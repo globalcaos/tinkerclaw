@@ -7,8 +7,9 @@
  * version, `.dreams/` or a consolidation log is a summary, a binary store is a search index).
  */
 
-import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { FORGET_TMP_RE } from "./redact.js";
 
 export const PLACES = [
   "note",
@@ -33,8 +34,10 @@ export const PLACE_TITLES: Record<PlaceId, string> = {
 };
 
 export type Root = {
-  /** A folder, or one file. */
+  /** A folder, or one file, as configured: receipts and indexes name files by it. */
   path: string;
+  /** Where it really is, when `path` leads there through a link. Reads, writes and ownership use it. */
+  real?: string;
   place: PlaceId;
   /** Folders only: walk sub-folders too (default true). */
   recurse?: boolean;
@@ -47,14 +50,14 @@ export type Root = {
 };
 
 const OLD_VERSION_RE =
-  /(^|\/)archive(\/|$)|ARCHIVE|\.bak($|[-._\d])|\.orig$|\.checkpoint\.|\.reset\.|\.deleted\.|~$/i;
+  /(^|\/)archive(\/|$)|\.bak($|[-._\d])|\.orig$|\.checkpoint\.|\.reset\.|\.deleted\.|~$/i;
 const SUMMARY_RE =
   /(^|\/)(\.dreams|dreams?|consolidation[^/]*|digests?|summaries|reflections)(\/|$)|(^|\/)DREAMS\.md$/i;
 /** Files that hold no searchable text: media, vectors, model weights. Never read. */
 export const SKIP_EXT_RE =
   /\.(png|jpe?g|gif|webp|bmp|ico|svg|mp3|mp4|m4a|wav|ogg|opus|webm|mov|pdf|npz|npy|vec|onnx|bin|pt|safetensors|woff2?|ttf|so|node|wasm)$/i;
 /** Archives and encrypted bundles: they can hold the fact, and nothing here can open them. */
-export const ARCHIVE_EXT_RE = /\.(tar|tgz|gz|zip|7z|xz|zst|bz2|gpg|age|enc|asc|kdbx)$/i;
+export const ARCHIVE_EXT_RE = /\.(tar|tgz|gz|zip|7z|xz|zst|bz2|gpg|age|enc|asc|kdbx|bundle)$/i;
 /** Folders never walked. The forget receipts hold no fact and must not be rewritten. */
 export const SKIP_DIRS = new Set([".git", "node_modules"]);
 
@@ -70,7 +73,8 @@ export function placeOf(root: Root, rel: string, kind: "text" | "binary"): Place
     return own;
   }
   const posix = rel.split(sep).join("/");
-  if (OLD_VERSION_RE.test(posix)) {
+  // ARCHIVE in capitals only: a note on "the town archive" is no old version.
+  if (OLD_VERSION_RE.test(posix) || posix.includes("ARCHIVE")) {
     return "old_versions";
   }
   if (root.place === "note" && SUMMARY_RE.test(posix)) {
@@ -101,12 +105,30 @@ function expandHome(p: string, home: string): string {
 
 const DATED_JSONL_RE = /^\d{4}-\d{2}-\d{2}\.jsonl$/;
 
+/** The half-made copies that a killed forget left beside one file. In a folder the walk finds them. */
+function leftBeside(path: string): string[] {
+  try {
+    const file = realpathSync(path);
+    return statSync(file).isFile()
+      ? readdirSync(dirname(file))
+          .filter((name) => FORGET_TMP_RE.test(name))
+          .map((name) => join(dirname(file), name))
+      : [];
+  } catch {
+    return []; // gone meanwhile, or a folder this user may not list
+  }
+}
+
 /** Every root that exists, most specific first, so a nested root claims its own files. */
 export function resolveRoots(inp: RootInputs): Root[] {
   const roots: Root[] = [];
   const add = (r: Root) => {
     if (existsSync(r.path)) {
-      roots.push({ ...r, path: resolve(r.path) });
+      const path = resolve(r.path);
+      roots.push({ ...r, path, real: realpathSync(path) });
+      for (const left of leftBeside(path)) {
+        roots.push({ ...r, path: left });
+      }
     }
   };
   for (const ws of inp.workspaceDirs) {
@@ -114,7 +136,7 @@ export function resolveRoots(inp: RootInputs): Root[] {
       path: ws,
       place: "note",
       recurse: false,
-      include: (rel) => /\.md$/i.test(rel),
+      include: (rel) => /\.md$/i.test(rel) || FORGET_TMP_RE.test(rel),
       topGlob: "*.md",
     });
     add({ path: join(ws, "memory"), place: "note" });
@@ -159,17 +181,39 @@ export function resolveRoots(inp: RootInputs): Root[] {
   for (const dir of inp.backupDirs) {
     add({ path: expandHome(dir, inp.home), place: "backups" });
   }
-  const seen = new Set<string>();
-  return roots
-    .filter((r) => (seen.has(r.path) ? false : (seen.add(r.path), true)))
-    .toSorted((a, b) => b.path.length - a.path.length);
+  // A folder named twice is swept once, unless the first root takes only the files at its top, as that
+  // of a workspace does: then the owner's own entry (extraRoots, extraPaths) has the rest.
+  const whole = (r: Root) => r.recurse !== false && !r.include;
+  const kept: Root[] = [];
+  for (const r of roots) {
+    const same = kept.filter((k) => realPathOf(k) === realPathOf(r));
+    if (same.length === 0 || (whole(r) && !same.some(whole))) {
+      kept.push(r);
+    }
+  }
+  return kept.toSorted((a, b) => realPathOf(b).length - realPathOf(a).length);
 }
 
-/** The root that owns `file`: the most specific one it sits under. */
+export function realPathOf(root: Root): string {
+  return root.real ?? root.path;
+}
+
+/** A name may begin with two dots; only `..` itself leads out of the folder. */
+const leadsOut = (rel: string) => rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+
+/**
+ * The root that owns `file` (its real path): the most specific one it sits under. A root that takes
+ * only files at the top of its folder passes the rest on to a wider root. Any other root keeps what
+ * it leaves out, so a wider one never reaches the logins that lie beside an agent's sessions.
+ */
 export function ownerRoot(roots: readonly Root[], file: string): Root | undefined {
   return roots.find((r) => {
-    const rel = relative(r.path, file);
-    return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+    const rel = relative(realPathOf(r), file);
+    if (rel === "") {
+      return true;
+    }
+    const keeps = r.recurse !== false || (!rel.includes(sep) && (r.include?.(rel) ?? true));
+    return keeps && !leadsOut(rel);
   });
 }
 
@@ -191,5 +235,5 @@ export function resolveEngramBaseDir(stateDir: string): string {
 /** A path for people to read: under the home folder it starts with "~". */
 export function displayPath(p: string, home: string): string {
   const rel = relative(home, p);
-  return rel && !rel.startsWith("..") && !isAbsolute(rel) ? `~/${rel}` : p;
+  return rel && !leadsOut(rel) ? `~/${rel}` : p;
 }

@@ -19,6 +19,7 @@ One directory per job:
 | `<id>/routine.md` | The full brief the agent executes. Self-contained, plain language, meant to be read before you switch the job on. |
 | `<id>/job.json`   | The schedule and payload skeleton the seeder installs.                                                            |
 | `<id>/*.mjs`      | Helper scripts a routine calls by path. They need only Node, which the repo already requires.                     |
+| `transcripts.mjs` | How the helper scripts read a chat transcript: the part they share.                                               |
 
 | job                      | when  | what it does                                                                                                                                                                                                                                           |
 | ------------------------ | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |

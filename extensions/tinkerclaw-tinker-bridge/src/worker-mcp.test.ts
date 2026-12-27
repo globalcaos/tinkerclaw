@@ -1,12 +1,12 @@
 import { execFile } from "node:child_process";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
 import {
   createJarvisToolsMcpServer,
@@ -56,9 +56,17 @@ type Upstream = {
   invokeCalls: Array<{ auth: string | undefined; body: Record<string, unknown> }>;
   listStatus: number;
   wsFrames: Array<{ method?: string; params?: Record<string, unknown> }>;
+  /** The shared token the gateway takes. */
+  shared: string;
 };
 
-const upstream: Upstream = { listCalls: [], invokeCalls: [], listStatus: 200, wsFrames: [] };
+const upstream: Upstream = {
+  listCalls: [],
+  invokeCalls: [],
+  listStatus: 200,
+  wsFrames: [],
+  shared: SHARED,
+};
 let server: http.Server;
 let port = 0;
 
@@ -148,7 +156,7 @@ beforeAll(async () => {
       upstream.wsFrames.push({ method: frame.method, params: frame.params });
       if (frame.method === "connect") {
         const ok =
-          frame.params.auth?.token === SHARED &&
+          frame.params.auth?.token === upstream.shared &&
           frame.params.client?.id === "gateway-client" &&
           frame.params.client?.mode === "backend";
         socket.send(
@@ -186,6 +194,7 @@ beforeEach(() => {
   upstream.invokeCalls.length = 0;
   upstream.wsFrames.length = 0;
   upstream.listStatus = 200;
+  upstream.shared = SHARED;
   configureWorkerEndpoint({ port, authMode: "token", token: SHARED });
 });
 
@@ -225,6 +234,7 @@ async function post(
     method,
     headers: { "content-type": "application/json", ...headers },
     ...(method === "POST" ? { body: JSON.stringify(body) } : {}),
+    signal: AbortSignal.timeout(10_000),
   });
   const text = await res.text();
   return { status: res.status, json: text ? (JSON.parse(text) as unknown) : undefined };
@@ -339,6 +349,29 @@ describe("the jarvis route refuses what is not a worker of this gateway", () => 
     expect(res.status).toBe(403);
   });
 
+  // FORK 2026-12-22 (bug id worker-route-unread-body): the rest of such a request stayed unread, so the next one on the same
+  // connection got no answer.
+  it("with a request over the size limit, and answers the next one on that connection", async () => {
+    const send = (body: string) =>
+      [
+        `POST ${JARVIS_MCP_PATH} HTTP/1.1`,
+        "Host: 127.0.0.1",
+        `Authorization: Bearer ${mintWorkerToken(key(), CHAT)}`,
+        `Content-Length: ${body.length}`,
+        "",
+        body,
+      ].join("\r\n");
+    const socket = net.connect(port, "127.0.0.1");
+    let answers = "";
+    socket.on("data", (data) => (answers += String(data)));
+    socket.write(send("x".repeat(3_000_000)));
+    socket.write(send('{"jsonrpc":"2.0","id":1,"method":"ping"}'));
+    await vi
+      .waitFor(() => expect(answers).toContain('"id":1'), { timeout: 4_000 })
+      .finally(() => socket.destroy());
+    expect(answers.match(/HTTP\/1\.1 \d+/g)).toEqual(["HTTP/1.1 413", "HTTP/1.1 200"]);
+  });
+
   it("off loopback", () => {
     expect(isLoopbackPeer("127.0.0.1")).toBe(true);
     expect(isLoopbackPeer("::1")).toBe(true);
@@ -372,6 +405,40 @@ describe("the jarvis route refuses what is not a worker of this gateway", () => 
       error: { code: -32601, message: "Method not found" },
     });
   });
+
+  // FORK 2026-12-22: `String()` throws on an object whose toString is not a function, and the request then got no answer.
+  it.each([
+    ["an object that cannot become a string", { toString: 1 }],
+    ["a list", ["read"]],
+    ["a number", 5],
+    ["nothing", undefined],
+  ])(
+    "answers a tools/call whose name is %s with Invalid params, as the SDK does",
+    async (_, name) => {
+      const auth = { authorization: `Bearer ${mintWorkerToken(key(), CHAT)}` };
+      const answer = await post(
+        JARVIS_MCP_PATH,
+        { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name, arguments: {} } },
+        auth,
+      );
+      expect(answer.status).toBe(200);
+      expect(answer.json).toMatchObject({ jsonrpc: "2.0", id: 9, error: { code: -32602 } });
+    },
+    10_000,
+  );
+
+  it("answers an initialize whose version is not a string with the version it speaks", async () => {
+    const auth = { authorization: `Bearer ${mintWorkerToken(key(), CHAT)}` };
+    const ask = (protocolVersion: unknown) =>
+      post(
+        JARVIS_MCP_PATH,
+        { jsonrpc: "2.0", id: 10, method: "initialize", params: { protocolVersion } },
+        auth,
+      );
+    const usual = await ask("no-such-version");
+    expect(usual.json).toMatchObject({ id: 10, result: { capabilities: { tools: {} } } });
+    expect(await ask({ toString: 1 })).toEqual(usual);
+  }, 10_000);
 });
 
 describe("a worker the bridge keeps across a gateway restart", () => {
@@ -431,6 +498,36 @@ describe("the plan-call route", () => {
     const unknown = await callRoute(token, { method: "sessions.send", params: {} });
     expect((unknown.json as { code: number }).code).toBe(3);
     expect(upstream.wsFrames).toHaveLength(0);
+  });
+
+  // FORK 2026-12-22 (bug id worker-route-null-body): the handler threw, and the caller waited for an answer until its time was up.
+  it("answers a body that is `null`", async () => {
+    const token = mintWorkerToken(key(), CHAT);
+    expect(await callRoute(token, null)).toMatchObject({ status: 200, json: { code: 3 } });
+  });
+
+  it("says that a call over the size limit was not sent, and why", async () => {
+    const call = { method: "prefrontal.plan.set", params: { intent: "x".repeat(3_000_000) } };
+    expect(await callRoute(mintWorkerToken(key(), CHAT), call)).toEqual({
+      status: 200,
+      json: { code: 3, err: expect.stringContaining("too large") },
+    });
+  });
+
+  // FORK 2026-12-22 (bug id redaction-breaks-json)
+  it("hands on an answer that is still JSON when the shared token is a number", async () => {
+    upstream.shared = "123456";
+    configureWorkerEndpoint({ port, authMode: "token", token: upstream.shared });
+    const res = await callRoute(mintWorkerToken(deriveWorkerTokenKey(upstream.shared), CHAT), {
+      method: "prefrontal.plan.set",
+      params: { sessionKey: CHAT, count: 123456, note: "token 123456" },
+    });
+    const { out } = res.json as { out: string };
+    expect(JSON.parse(out).plan.params).toEqual({
+      sessionKey: CHAT,
+      count: 123456,
+      note: "token <redacted>",
+    });
   });
 
   it("serves tc-rpc in a worker that has only its own token and the route URL (exit 0)", async () => {
@@ -607,5 +704,108 @@ describe("a spawn before gateway_start", () => {
     });
     expect((await workerMcpForSpawn(CHAT, "stdio")).ok).toBe(false);
     expect(calls).toBe(0);
+  });
+});
+
+// FORK 2026-12-22 (bug-log `worker-route-off-until-first-spawn`): a worker the bridge adopts at boot
+// carries on with its old token and spawns nothing, so its first request has to arm the endpoint.
+describe("a request of an adopted worker before gateway_start and before any spawn", () => {
+  const LIST = { jsonrpc: "2.0", id: 1, method: "tools/list" };
+  const PLAN_GET = { method: "prefrontal.plan.get", params: { sessionKey: CHAT } };
+  /** The token the worker was started with, by the gateway that is gone. */
+  const auth = () => ({ authorization: `Bearer ${mintWorkerToken(key(), CHAT)}` });
+  let calls: number;
+
+  beforeEach(() => {
+    resetWorkerEndpointForTest();
+    calls = 0;
+  });
+  afterEach(() => {
+    resetWorkerEndpointForTest();
+  });
+
+  it("reaches the gateway's tools and the plan calls", async () => {
+    setWorkerEndpointResolver(async () => {
+      calls += 1;
+      return { port, authMode: "token", token: SHARED };
+    });
+    const tools = await post(JARVIS_MCP_PATH, LIST, auth());
+    expect(tools.status).toBe(200);
+    expect((tools.json as { result: { tools: unknown[] } }).result.tools).toHaveLength(2);
+    const plan = await post(WORKER_RPC_PATH, PLAN_GET, auth());
+    expect(plan).toMatchObject({ status: 200, json: { code: 0 } });
+    expect(upstream.wsFrames.map((f) => f.method)).toEqual(["connect", "prefrontal.plan.get"]);
+    expect(calls).toBe(1);
+  });
+
+  it("waits with the others while the first one reads the config, which is read once", async () => {
+    let answer: () => void = () => undefined;
+    const read = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    setWorkerEndpointResolver(async () => {
+      calls += 1;
+      await read;
+      return { port, authMode: "token", token: SHARED };
+    });
+    const requests = [
+      post(JARVIS_MCP_PATH, LIST, auth()),
+      post(WORKER_RPC_PATH, PLAN_GET, auth()),
+      post(JARVIS_MCP_PATH, LIST, auth()),
+    ];
+    await vi.waitFor(() => expect(calls).toBe(1));
+    answer();
+    expect((await Promise.all(requests)).map((r) => r.status)).toEqual([200, 200, 200]);
+    expect(calls).toBe(1);
+  });
+
+  it("is refused with the reason when the config gives no endpoint, which is asked once, and served from gateway_start on", async () => {
+    setWorkerEndpointResolver(async () => {
+      calls += 1;
+      throw new Error("no gateway config");
+    });
+    for (const path of [WORKER_RPC_PATH, JARVIS_MCP_PATH, WORKER_RPC_PATH]) {
+      expect(await post(path, PLAN_GET, auth())).toEqual({
+        status: 503,
+        json: { error: "the gateway config gave no worker endpoint: no gateway config" },
+      });
+    }
+    expect(calls).toBe(1);
+    configureWorkerEndpoint({ port, authMode: "token", token: SHARED });
+    expect(await post(WORKER_RPC_PATH, PLAN_GET, auth())).toMatchObject({
+      status: 200,
+      json: { code: 0 },
+    });
+  });
+
+  it("goes by gateway_start when that comes while the config is being read", async () => {
+    let answer: () => void = () => undefined;
+    const read = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    setWorkerEndpointResolver(async () => {
+      calls += 1;
+      await read;
+      return { port: 1, authMode: "token", token: "another-secret" };
+    });
+    const request = post(WORKER_RPC_PATH, PLAN_GET, auth());
+    await vi.waitFor(() => expect(calls).toBe(1));
+    configureWorkerEndpoint({ port, authMode: "token", token: SHARED });
+    answer();
+    expect(await request).toMatchObject({ status: 200, json: { code: 0 } });
+  });
+
+  it("is still refused without a token of this gateway, and a browser page does not even arm it", async () => {
+    setWorkerEndpointResolver(async () => {
+      calls += 1;
+      return { port, authMode: "token", token: SHARED };
+    });
+    const page = await post(JARVIS_MCP_PATH, LIST, { ...auth(), origin: "http://127.0.0.1:18793" });
+    expect(page.status).toBe(403);
+    expect(calls).toBe(0);
+    const foreign = mintWorkerToken(deriveWorkerTokenKey("other"), CHAT);
+    const res = await post(JARVIS_MCP_PATH, LIST, { authorization: `Bearer ${foreign}` });
+    expect(res.status).toBe(401);
+    expect(upstream.listCalls).toHaveLength(0);
   });
 });

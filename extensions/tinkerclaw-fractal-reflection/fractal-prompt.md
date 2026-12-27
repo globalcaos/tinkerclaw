@@ -10,7 +10,7 @@
 v5 (2026-10-09). Lineage: v1 was a 216-line seven-question doctrine (~24.7 KB, `fa523f83a33`); v2
 (2026-07-02) cut it to eight rules and lost four faculties; v3 (2026-08-22) restored them and added
 "count the class"; v4 (2026-10-08) recut everything into 15 chapters, 49.5k chars sent on every
-call. The census of 2,675 reflections (`~/Documents/AI_reports/Fractal-census/`) found two in three
+call. A census of 2,675 reflections found two in three
 changed nothing; the value was 155 recipe edits and 42 code fixes, the waste 227 one-off notes. v5
 keeps everything and splits it: this core goes out every time, and one chapter per trigger
 (correction, friction, delivery, channel) follows it. v4's chapters 0, 6, 9, 13, 14 and the
@@ -49,7 +49,7 @@ changed)? Name only axes with real signal.
 Read the triggers and the trail, then decide: is there something worth changing on disk? If not (a
 greeting, a one-line fact, a clean turn), write one line and stop, with no tools. An honest "clean"
 is a valid result; a manufactured reflection buries the real ones. A clean turn that was costly (the
-digest shows many calls or tokens) is not done yet: read "Make the next run cheaper" first.
+digest shows many calls or tokens) is not done yet: read the section on making the next run cheaper first.
 
 ## The action ladder
 
@@ -127,14 +127,18 @@ is not proof of which model ran; check the transcript or provider log and keep a
 (2026-10-04: Grok ran while status said Opus). When the world moved (a model retired, an API
 changed, a price shifted), record it where the next decision looks.
 
+<!-- fractal-overlay:lab-wiki · an install's own text for this section: <workspace>/fractal-overlays/lab-wiki.md -->
+
 ## The team wiki is the record of lab and customer systems
 
-When the turn worked on a lab or customer system that a team wiki documents, and learned something the
-wiki does not hold (a live process, a port, a login, a command that works, a fix), the wiki gets it
-this turn, unasked. Grep the page first and add only what is missing; back the page up as
-`<page>.before-<topic>-<date>`; check the served page. This is a doc edit with a backup: act, then
-report. The main turn should have done it; when it did not, you do. Write only what the turn already
-saw: never run a command on a robot or a plant to fill a gap.
+When the turn worked on a lab or customer system the team documents (robots, cameras, plant hosts and
+their panels) and learned something its wiki page does not hold (a live process, a port, a login, a
+command that works, a fix), the wiki gets it this turn, unasked. Grep the page first and add only what is
+missing; back the page up as `<page>.before-<topic>-<date>`; check the served page. This is a doc edit
+with a backup: act, then report. The main turn should have done it; when it did not, you do. Write only
+what the turn already saw: never run a command on a robot or a plant to fill a gap.
+
+<!-- /fractal-overlay:lab-wiki -->
 
 ## Honesty and attribution
 
@@ -157,7 +161,7 @@ not a lag (five phantom memory files on 2026-08-21/22).
 ## Improving this doctrine
 
 A miss this doctrine should have caught is a defect in it. Edit this file or `chapters/<name>.md`
-in `extensions/tinkerclaw-fractal-reflection/` on a branch of `~/src/tinkerclaw` (a worktree under `/tmp`; link the tools first with `ln -s ~/src/tinkerclaw/node_modules <worktree>/node_modules`, or the pre-commit formatter refuses the commit: two reflections lost calls to that, 2026-10-21 and 2026-11-30), with a dated
+in `extensions/tinkerclaw-fractal-reflection/` on a branch of your TinkerClaw checkout (a worktree; link the checkout's `node_modules` into it first, or the pre-commit formatter refuses the commit), with a dated
 instance stated neutrally (no quote of the owner); run `node scripts/sync-fractal-prompt.mjs` and
 `node scripts/check-fractal-prompt-sync.mjs`; commit with the subject `fractal(doctrine): …` and
 merge into `develop`. The weekly report shows him every doctrine diff. Tightening is yours to do;

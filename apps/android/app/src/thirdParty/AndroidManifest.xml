@@ -7,7 +7,7 @@
         android:name="android.hardware.telephony"
         android:required="false" />
 
-    <!-- FORK 2026-10-19 (the architect: phone app) — what the Jarvis build adds: the jarvis://pair deep
+    <!-- FORK 2026-10-19 (phone app) — what the Jarvis build adds: the jarvis://pair deep
          link (one MainActivity instance, so the link lands in the running app), the self-updater
          (install permission + the PackageInstaller status receiver) and vibrate() for the page's
          JarvisNative bridge. -->

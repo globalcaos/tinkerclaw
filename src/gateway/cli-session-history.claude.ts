@@ -203,11 +203,28 @@ function isUserToolResultMessage(message: unknown): boolean {
   return Boolean(blocks && blocks.length > 0 && blocks.every(isToolResultBlock));
 }
 
+/**
+ * FORK 2026-12-23 (bug-log `chat-history-costs-whole-chat`): the row a tool call and its result were
+ * made into, kept with the call. A transcript that grew is folded again from its first message, and
+ * a new row for each of its pairs, about half of an import, made every memo chat.history keeps per
+ * row miss on all of them, at each tool step of a running turn.
+ */
+const foldedToolSteps = new WeakMap<
+  TranscriptLikeMessage,
+  { result: TranscriptLikeMessage; row: TranscriptLikeMessage }
+>();
+
 function coalesceClaudeCliToolMessages(messages: TranscriptLikeMessage[]): TranscriptLikeMessage[] {
   const coalesced: TranscriptLikeMessage[] = [];
   for (let index = 0; index < messages.length; index += 1) {
     const current = messages[index];
     const next = messages[index + 1];
+    const folded = foldedToolSteps.get(current);
+    if (folded && folded.result === next) {
+      coalesced.push(folded.row);
+      index += 1;
+      continue;
+    }
     if (!isAssistantToolCallMessage(current) || !isUserToolResultMessage(next)) {
       coalesced.push(current);
       continue;
@@ -233,10 +250,12 @@ function coalesceClaudeCliToolMessages(messages: TranscriptLikeMessage[]): Trans
     // Every caller hands this freshly parsed messages it never writes to (the transcript cache
     // copies on a non-shared serve), and the clone held every tool call and result of a cached
     // transcript twice: about half of the cache's heap on a tool-heavy transcript.
-    coalesced.push({
+    const row = {
       ...current,
       content: [...callBlocks, ...resultBlocks],
-    });
+    };
+    foldedToolSteps.set(current, { result: next, row });
+    coalesced.push(row);
     index += 1;
   }
   return coalesced;

@@ -137,7 +137,7 @@ Write the shared artifact in two blocks. First the INTENT block, in the plain-la
 
 Name the file with a TYPE PREFIX — `feature-`, `bug-`, `chore-`, `research-` — because intents accumulate and an ordered folder of them IS the backlog. Keep the section list and the prefix set STABLE: the value of a standard artifact is that the team, the agents and every downstream recipe read the same shape, and that value is destroyed by improving the format every other week. Change it deliberately, rarely, and everywhere at once.
 
-Then self-review the file before showing it: scan for placeholders ("TBD", "add error handling", "similar to the other one"), contradictions between sections, and scope that grew past what was agreed. Present the spec as prose in chat as well as writing the file; the user should be able to approve it without opening anything.
+Then self-review the file before showing it: scan for placeholders ("TBD", "add error handling", "similar to the other one"), contradictions between sections, and scope that grew past what was agreed. Before presenting, hand the spec file alone to ONE fresh agent that never saw the interview (the Elephant-Goldfish split, adopted 2026-12-19) and ask what a builder would have to guess. Answer each guess in the spec or move it to Open questions. A small spec (one Done-when line) skips this. Present the spec as prose in chat as well as writing the file; the user should be able to approve it without opening anything.
 
 ### 5. Approval gate
 

@@ -44,7 +44,7 @@ cd apps/android
 ./gradlew :app:testThirdPartyDebugUnitTest
 ```
 
-<!-- FORK 2026-10-19 (the architect: phone app) -->
+<!-- FORK 2026-10-19 (the owner: phone app) -->
 In TinkerClaw the thirdParty flavor is **Jarvis**: applicationId `ai.tinkerclaw.jarvis`, name and icon in
 `app/src/thirdParty/res`, versionName `<base>-jarvis`. Its versionCode is `JARVIS_VERSION_CODE` when set, else
 minutes since 2026-01-01 UTC, so every build installs over the last one. All thirdParty variants (debug and
@@ -59,7 +59,7 @@ What the Jarvis app does (code in `app/src/main/java/ai/openclaw/app/jarvis`, `u
   pasting / scanning that link. It keeps the door list and both tokens, then points the node at the door
   (plain `ws://` on the tailnet, header `X-Jarvis-Device`), and runs the stock permission steps once.
 - Home is one WebView on `<door>/tinker/`, the same page and tabs as the laptop. Doors are tried in order through
-  `/door/health` (Pi `100.64.0.10`, then laptop `100.64.0.20`, editable in Settings). The page gets
+  `/door/health` (the Pi's tailnet address first, then the laptop's, editable in Settings). The page gets
   `window.JarvisNative` and `html.jarvis-app`. Back goes to `window.__jarvisBack()` first.
 - The round trip button (top left) opens `<door>/trip/` and keeps the last good copy for when the door is unreachable.
 - Updates itself from `<door>/door/app/latest.json` (`{versionCode, versionName, file, sha256, notes}`, APK next

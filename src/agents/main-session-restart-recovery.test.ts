@@ -4,11 +4,17 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadSessionStore, type SessionEntry } from "../config/sessions.js";
 import { callGateway } from "../gateway/call.js";
-import { __testing as bridgeReattach } from "../infra/bridge-reattach.js";
+import { getAgentRunContext, resetAgentRunContextForTest } from "../infra/agent-events.js";
+import { __testing as bridgeReattach, stopBridgeHeldTurn } from "../infra/bridge-reattach.js";
+import { enqueueCommandInLane } from "../process/command-queue.js";
+import { resolveEmbeddedSessionLane } from "./embedded-agent-runner/lanes.js";
 import {
+  __setMainSessionRecoveryStateForTest,
+  letCutTurnGoFirst,
   markRestartAbortedMainSessionsFromLocks,
   markRunningMainSessionsAsInterrupted,
   recoverRestartAbortedMainSessions,
+  scheduleRestartAbortedMainSessionRecovery,
 } from "./main-session-restart-recovery.js";
 import type { SessionLockInspection } from "./session-write-lock.js";
 
@@ -25,6 +31,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   bridgeReattach.reset();
+  resetAgentRunContextForTest();
   await fs.rm(tmpDir, { recursive: true, force: true });
 });
 
@@ -164,12 +171,13 @@ describe("main-session-restart-recovery", () => {
       sessionKey: "agent:main:main",
       deliver: false,
       lane: "main",
+      inputProvenance: { kind: "internal_system" }, // in the turn's own session, however old (agent.ts)
     });
     const store = loadSessionStore(path.join(sessionsDir, "sessions.json"));
     expect(store["agent:main:main"]?.abortedLastRun).toBe(false);
   });
 
-  // FLAGGED to the architect 2026-05-31: pre-2026-05-10 this FAILED a stale
+  // FLAGGED to the owner 2026-05-31: pre-2026-05-10 this FAILED a stale
   // approval-pending tail; the 2026-05-10 "resume every recovered session"
   // directive made it resume instead. A toolResult tail is NOT idle (the
   // 2026-05-31 idle fix leaves it untouched), so it still resumes. Whether a
@@ -260,6 +268,48 @@ describe("main-session-restart-recovery", () => {
     const store = loadSessionStore(path.join(sessionsDir, "sessions.json"));
     expect(store["agent:main:main"]?.status).toBe("done");
     expect(store["agent:main:main"]?.abortedLastRun).toBe(false);
+  });
+
+  // bug-log `notice-taken-for-answer`: the page sends the chosen model with every prompt. For one that is typed into a turn at
+  // work the gateway writes "Model set to …", and a restart then found an "answer" at the end of the chat. So does the copy of a
+  // message that went to a channel meanwhile.
+  const notice = { provider: "openclaw", model: "gateway-injected" };
+  const copy = { provider: "openclaw", model: "delivery-mirror", idempotencyKey: "send-1" };
+  it.each<[string, object[], number]>([
+    ["goes on with a turn that has only a notice behind its prompt", [notice], 1],
+    ["goes on with a turn that has only the copy of a sent message there", [copy], 1],
+    [
+      "settles a finished one with both",
+      [{ provider: "example", model: "large" }, notice, copy],
+      0,
+    ],
+    ["settles a stopped one", [{ ...notice, idempotencyKey: "run-1:assistant" }, notice], 0],
+  ])("%s", async (_what, lines, recovered) => {
+    const sessionsDir = await makeSessionsDir();
+    const startedAt = Date.now() - 10_000;
+    await writeStore(sessionsDir, {
+      "agent:main:main": {
+        sessionId: "main-session",
+        updatedAt: startedAt,
+        startedAt,
+        status: "running",
+        abortedLastRun: true,
+      },
+    });
+    await writeTranscript(sessionsDir, "main-session", [
+      { role: "user", content: "hello", timestamp: startedAt },
+      ...lines.map((by) => ({
+        role: "assistant",
+        content: [{ type: "text", text: "Some words." }],
+        stopReason: "stop",
+        timestamp: startedAt + 1_000,
+        ...by,
+      })),
+    ]);
+
+    const result = await recoverRestartAbortedMainSessions({ stateDir: tmpDir });
+
+    expect(result).toEqual({ recovered, failed: 0, skipped: 1 - recovered });
   });
 
   // FORK 2026-09-29 (tinker-ui.md §5.8AB, U7): chat.history now serves an `openclaw:prompt-error`
@@ -543,7 +593,37 @@ describe("main-session-restart-recovery", () => {
       expect(gatewayCall("chat.restartNotice")?.params).toMatchObject({ how: "prompted" });
     });
 
-    it("reattaches a cc-bridge turn whose frozen worker the bridge adopted", async () => {
+    // FORK 2026-12-22 (bug-log `held-turn-on-another-model`): on Auto the session names the model of the turn before, if any.
+    it.each([
+      ["", { providerOverride: "claude-code" }],
+      [", on Auto after a turn of another provider", { modelProvider: "openai-codex" }],
+      [", on Auto in its first turn", {}],
+    ])("reattaches a cc-bridge turn whose frozen worker the bridge adopted%s", async (_, on) => {
+      const sessionsDir = await makeSessionsDir();
+      await writeStore(sessionsDir, {
+        "agent:main:main": {
+          sessionId: "main-session",
+          updatedAt: Date.now() - 10_000,
+          status: "running",
+          abortedLastRun: true,
+          ...on,
+        },
+      });
+      await writeTreeTranscript(sessionsDir, "main-session", [
+        { role: "user", content: "long task", timestamp: 1 },
+      ]);
+      bridgeReattach.set("agent:main:main", { unit: "tinkerclaw-worker-x", state: "pending" });
+
+      await recoverRestartAbortedMainSessions({ stateDir: tmpDir });
+
+      expect(gatewayCall("agent")?.params).toMatchObject({ continueFromTranscript: true });
+      expect(gatewayCall("chat.restartNotice")?.params).toMatchObject({ how: "reattached" });
+    });
+
+    // bug-log `restart-held-turn-settled-idle` (2026-12-16): the gateway wrote a model-reset
+    // acknowledgement during the run, so the tail looked answered while the real answer sat in the
+    // frozen worker. The held turn outranks the tail shape.
+    it("reattaches a held turn even when a gateway-injected row makes the tail look answered", async () => {
       const sessionsDir = await makeSessionsDir();
       await writeStore(sessionsDir, {
         "agent:main:main": {
@@ -555,12 +635,24 @@ describe("main-session-restart-recovery", () => {
         },
       });
       await writeTreeTranscript(sessionsDir, "main-session", [
-        { role: "user", content: "long task", timestamp: 1 },
+        { role: "user", content: "turn the reminders off", timestamp: 1 },
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: "Model reset to default (claude-code/claude-opus-5-5)." },
+          ],
+          stopReason: "stop",
+          api: "openai-responses",
+          provider: "openclaw",
+          model: "gateway-injected",
+          timestamp: 2,
+        },
       ]);
       bridgeReattach.set("agent:main:main", { unit: "tinkerclaw-worker-x", state: "pending" });
 
-      await recoverRestartAbortedMainSessions({ stateDir: tmpDir });
+      const result = await recoverRestartAbortedMainSessions({ stateDir: tmpDir });
 
+      expect(result).toMatchObject({ recovered: 1, skipped: 0 });
       expect(gatewayCall("agent")?.params).toMatchObject({ continueFromTranscript: true });
       expect(gatewayCall("chat.restartNotice")?.params).toMatchObject({ how: "reattached" });
     });
@@ -588,6 +680,293 @@ describe("main-session-restart-recovery", () => {
       expect(gatewayCall("chat.restartNotice")?.params).toMatchObject({ how: "reattached" });
       const store = loadSessionStore(path.join(sessionsDir, "sessions.json"));
       expect(store["agent:main:main"]?.abortedLastRun).toBe(false);
+    });
+
+    it("leaves a held turn to the prompt that takes it while the notice is posted", async () => {
+      const sessionsDir = await makeSessionsDir();
+      await writeStore(sessionsDir, {
+        "agent:main:main": {
+          sessionId: "main-session",
+          updatedAt: Date.now() - 10_000,
+          status: "running",
+          abortedLastRun: true,
+          providerOverride: "claude-code",
+        },
+      });
+      bridgeReattach.set("agent:main:main", { unit: "tinkerclaw-worker-x", state: "pending" });
+      vi.mocked(callGateway).mockImplementationOnce(async () => {
+        bridgeReattach.set("agent:main:main", { unit: "tinkerclaw-worker-x", state: "claimed" });
+        return {};
+      });
+
+      const result = await recoverRestartAbortedMainSessions({ stateDir: tmpDir });
+
+      expect(result).toMatchObject({ recovered: 1, failed: 0 });
+      expect(gatewayCall("agent")).toBeUndefined();
+    });
+
+    // FORK 2026-12-22 (bug-log `stop-lost-at-restart`): each session takes up to ten seconds, in the order of their keys, half of
+    // them for its notice. A Stop takes the held turn from the bridge; another run of the chat, on another provider, leaves it
+    // there. The calls: the notice and the run of the first chat, then those of the second.
+    describe.each([
+      ["while the one before it is resumed", 2],
+      ["while its own notice is posted", 3],
+    ])("%s", (_when, atCall) => {
+      it.each<[string, { held: boolean; stopped: boolean; stored?: boolean }]>([
+        ["leaves a session alone that the user stops", { held: false, stopped: true }],
+        ["leaves a held turn alone that the user stops", { held: true, stopped: true }],
+        // FORK 2026-12-23: the store's write of a Stop waits in a queue.
+        ["leaves it alone before the store says so", { held: true, stopped: true, stored: false }],
+        ["goes on with a held turn whose chat has had another run", { held: true, stopped: false }],
+      ])("%s", async (_name, { held, stopped, stored = true }) => {
+        const sessionsDir = await makeSessionsDir();
+        if (held) {
+          bridgeReattach.set("agent:main:b", { unit: "tinkerclaw-worker-x", state: "pending" });
+        }
+        const cut = (sessionId: string): SessionEntry => ({
+          sessionId,
+          updatedAt: Date.now() - 10_000,
+          status: "running",
+          abortedLastRun: true,
+          providerOverride: "claude-code",
+        });
+        const store = { "agent:main:a": cut("session-a"), "agent:main:b": cut("session-b") };
+        await writeStore(sessionsDir, store);
+        for (let call = 1; call < atCall; call++) {
+          vi.mocked(callGateway).mockImplementationOnce(async () => ({ runId: "run-resumed" }));
+        }
+        vi.mocked(callGateway).mockImplementationOnce(async () => {
+          if (stored) {
+            await writeStore(sessionsDir, {
+              ...store,
+              "agent:main:b": { ...cut("session-b"), status: "done" },
+            });
+          }
+          if (stopped) {
+            bridgeReattach.reset();
+          }
+          if (!stored) {
+            stopBridgeHeldTurn("agent:main:b");
+          }
+          return { runId: "run-resumed" };
+        });
+
+        const result = await recoverRestartAbortedMainSessions({ stateDir: tmpDir });
+
+        expect(result).toMatchObject(
+          stopped ? { recovered: 1, skipped: 1 } : { recovered: 2, skipped: 0 },
+        );
+        const asked = vi.mocked(callGateway).mock.calls.map(([call]) => call);
+        expect(asked.filter((c) => c.method === "agent").map((c) => c.params)).toEqual([
+          expect.objectContaining({ sessionKey: "agent:main:a" }),
+          ...(stopped
+            ? []
+            : [
+                expect.objectContaining({
+                  sessionKey: "agent:main:b",
+                  continueFromTranscript: true,
+                }),
+              ]),
+        ]);
+      });
+    });
+
+    // FORK 2026-12-22 (bug-log `phone-answer-lost-at-restart`): the resumed run answered in the session only; the person who had
+    // asked on the phone waited for nothing.
+    describe("a cut turn that was to be answered on a channel", () => {
+      const KEY = "agent:main:main";
+      const phone = { channel: "whatsapp", to: "+15550001111", accountId: "work", threadId: 7 };
+      const cut = (more: Partial<SessionEntry>): SessionEntry => ({
+        sessionId: "main-session",
+        updatedAt: Date.now() - 10_000,
+        startedAt: Date.now() - 60_000,
+        status: "running",
+        abortedLastRun: true,
+        providerOverride: "claude-code",
+        ...more,
+      });
+      const resumed = async (entry: SessionEntry, thenBy?: SessionEntry) => {
+        const sessionsDir = await makeSessionsDir();
+        await writeStore(sessionsDir, { [KEY]: entry });
+        if (thenBy) {
+          await markRunningMainSessionsAsInterrupted({ sessionsDir });
+          await writeStore(sessionsDir, { [KEY]: thenBy });
+        }
+        await recoverRestartAbortedMainSessions({ stateDir: tmpDir });
+        return gatewayCall("agent")?.params as Record<string, unknown>;
+      };
+
+      it.each(["held", "asked again"])("is answered there (%s)", async (how) => {
+        if (how === "held") {
+          bridgeReattach.set(KEY, { unit: "tinkerclaw-worker-x", state: "pending" });
+        }
+
+        const params = await resumed(cut({ runAnswerTo: phone }));
+
+        expect(params).toMatchObject({
+          deliver: true,
+          bestEffortDeliver: true,
+          channel: "whatsapp",
+          to: "+15550001111",
+          accountId: "work",
+          threadId: "7",
+        });
+        expect(params.continueFromTranscript ?? false).toBe(how === "held");
+        // The run that goes on has the address too: the next restart finds it again.
+        expect(getAgentRunContext(String(params.idempotencyKey))?.answerTo).toMatchObject({
+          channel: "whatsapp",
+          to: "+15550001111",
+        });
+      });
+
+      it.each([
+        [
+          "asked on the web page of a chat that a phone wrote to last",
+          { lastChannel: "whatsapp", lastTo: phone.to, deliveryContext: phone } as const,
+        ],
+        [
+          "asked more than twelve hours ago",
+          { runAnswerTo: phone, startedAt: Date.now() - 13 * 60 * 60_000 },
+        ],
+        ["of a channel that is not there any more", { runAnswerTo: { ...phone, channel: "gone" } }],
+      ])("stays in the session when it was %s", async (_name, more) => {
+        const params = await resumed(cut(more));
+
+        expect(params).toMatchObject({ deliver: false });
+        expect(params).not.toHaveProperty("channel");
+        expect(params).not.toHaveProperty("to");
+        expect(getAgentRunContext(String(params.idempotencyKey))).toBeUndefined();
+      });
+
+      // The bridge still holds the cut turn when the other prompt runs on another provider.
+      it.each([
+        ["on the phone", { runAnswerTo: phone }, { deliver: true, to: phone.to }],
+        ["on the web page", {}, { deliver: false }],
+      ])(
+        "asked %s, is answered there also when somebody else writes before recovery comes",
+        async (_where, more, expected) => {
+          bridgeReattach.set(KEY, { unit: "tinkerclaw-worker-x", state: "pending" });
+          const other = { ...phone, to: "+15550002222" };
+
+          const params = await resumed(
+            cut({ ...more, abortedLastRun: false }),
+            cut({ runAnswerTo: other, startedAt: Date.now(), abortedLastRun: false }),
+          );
+
+          expect(params).toMatchObject({ continueFromTranscript: true, ...expected });
+          expect(params.to).not.toBe(other.to);
+        },
+      );
+
+      // bug-log `answer-to-somebody-else`
+      describe("and a prompt that comes before recovery", () => {
+        const other = { ...phone, to: "+15550002222" };
+        let scheduled = true;
+        let sessionsDir: string;
+        /** Prompts that come one after another right after the start; gives the list of those that went on. */
+        const promptsAfterRestart = async (
+          runAnswerTo: SessionEntry["runAnswerTo"],
+          ...from: SessionEntry["runAnswerTo"][]
+        ): Promise<number[]> => {
+          sessionsDir = await makeSessionsDir();
+          await writeStore(sessionsDir, { [KEY]: cut({ runAnswerTo, abortedLastRun: false }) });
+          await markRunningMainSessionsAsInterrupted({ sessionsDir });
+          if (scheduled) {
+            __setMainSessionRecoveryStateForTest({ scheduled, firstPassEnded: false });
+          }
+          vi.useFakeTimers();
+          const storePath = path.join(sessionsDir, "sessions.json");
+          const wentOn: number[] = [];
+          for (const [index, answerTo] of from.entries()) {
+            void letCutTurnGoFirst({ storePath, sessionKey: KEY, answerTo }).then(() =>
+              wentOn.push(index),
+            );
+            await vi.advanceTimersByTimeAsync(100);
+          }
+          return wentOn;
+        };
+        afterEach(() => {
+          scheduled = true;
+          vi.useRealTimers();
+          __setMainSessionRecoveryStateForTest({ scheduled: false, firstPassEnded: false });
+        });
+
+        it.each([
+          ["on the phone", phone, other],
+          ["on the phone, and one of the web page", phone, undefined],
+          ["on the web page, and one of a phone", undefined, phone],
+        ])(
+          "from somebody else waits until the cut run is in its lane (asked %s)",
+          async (_where, asked, from) => {
+            const wentOn = await promptsAfterRestart(asked, from, from);
+            await vi.advanceTimersByTimeAsync(20_000);
+            expect(wentOn).toEqual([]);
+
+            let end = () => {};
+            const run = enqueueCommandInLane(
+              resolveEmbeddedSessionLane(KEY),
+              () => new Promise<void>((resolve) => (end = resolve)),
+            );
+            await vi.advanceTimersByTimeAsync(250);
+            expect(wentOn).toEqual([0, 1]);
+            end();
+            await run;
+          },
+        );
+
+        it("from the same person does not wait", async () => {
+          expect(await promptsAfterRestart(phone, { ...phone })).toEqual([0]);
+          vi.useRealTimers();
+          expect(await promptsAfterRestart(undefined, undefined)).toEqual([0]);
+        });
+
+        it("goes on when recovery leaves the chat alone, and after a minute in any case", async () => {
+          const wentOn = await promptsAfterRestart(phone, other);
+          expect(wentOn).toEqual([]);
+          __setMainSessionRecoveryStateForTest({ scheduled: true, firstPassEnded: true });
+          await vi.advanceTimersByTimeAsync(250);
+          expect(wentOn).toEqual([0]);
+          vi.useRealTimers();
+
+          const late = await promptsAfterRestart(phone, other);
+          await vi.advanceTimersByTimeAsync(59_000);
+          expect(late).toEqual([]);
+          await vi.advanceTimersByTimeAsync(1_000);
+          expect(late).toEqual([0]);
+        });
+
+        it("goes on at once when somebody stops the chat", async () => {
+          const wentOn = await promptsAfterRestart(phone, other);
+          await vi.advanceTimersByTimeAsync(5_000);
+          expect(wentOn).toEqual([]);
+          await writeStore(sessionsDir, { [KEY]: cut({ runAnswerTo: phone, status: "done" }) });
+          await vi.advanceTimersByTimeAsync(250);
+          expect(wentOn).toEqual([0]);
+        });
+
+        // startGatewaySidecars notes the cut runs, then starts the channels, and schedules recovery last.
+        it("waits also while the gateway still starts, and then its minute", async () => {
+          scheduled = false;
+          const wentOn = await promptsAfterRestart(phone, other);
+          await vi.advanceTimersByTimeAsync(120_000);
+          expect(wentOn).toEqual([]);
+
+          scheduleRestartAbortedMainSessionRecovery({ delayMs: 60 * 60_000 });
+          await vi.advanceTimersByTimeAsync(59_000);
+          expect(wentOn).toEqual([]);
+          await vi.advanceTimersByTimeAsync(2_000);
+          expect(wentOn).toEqual([0]);
+        });
+
+        it("goes on after five minutes when the start never comes to recovery", async () => {
+          scheduled = false;
+          const wentOn = await promptsAfterRestart(phone, other);
+          await vi.advanceTimersByTimeAsync(4 * 60_000);
+          expect(wentOn).toEqual([]);
+          await vi.advanceTimersByTimeAsync(60_000);
+          expect(wentOn).toEqual([0]);
+        });
+      });
     });
 
     it("never writes a headerless transcript while deciding (SessionManager.open would truncate it)", async () => {

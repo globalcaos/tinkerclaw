@@ -22,10 +22,16 @@ const opt = (name, dflt) => {
   return i >= 0 ? args[i + 1] : dflt;
 };
 const days = Number(opt("--days", "7"));
-const cutMs = opt("--cut") ? Date.parse(opt("--cut")) : undefined;
+const cutMs = args.includes("--cut") ? Date.parse(opt("--cut") ?? "") : undefined;
 const asJson = args.includes("--json");
 const nowMs = Date.now();
 const fromMs = nowMs - days * 86_400_000;
+if (!(days > 0) || [fromMs, cutMs ?? 0].some((ms) => Number.isNaN(new Date(ms).getTime()))) {
+  console.error(
+    "usage: thalamus-economy-report.mjs [--cut ISO] [--days N] [--json]  (--cut takes a date, --days a number)",
+  );
+  process.exit(2);
+}
 const dir = path.join(os.homedir(), ".openclaw/agents/main/sessions");
 
 // ESTIMATE: relative price of one token of each kind, input = 1. Anthropic publishes cache read 0.1x and a
@@ -82,7 +88,7 @@ for (const file of files) {
     if (m.role === "user") {
       const content = Array.isArray(m.content) ? m.content : [];
       if (!content.some((c) => c?.type === "tool_result" || c?.type === "toolResult")) {
-        const id = `u|${m.timestamp ?? row.timestamp}|${JSON.stringify(m.content).length}`;
+        const id = `u|${m.timestamp ?? row.timestamp}|${JSON.stringify(m.content ?? null).length}`;
         if (!seen.has(id)) {
           seen.add(id);
           b.prompts += 1;
@@ -92,17 +98,21 @@ for (const file of files) {
     }
     if (m.role !== "assistant" || !m.usage || !m.provider || m.provider === "openclaw") continue;
     const u = m.usage;
-    const id = `a|${m.timestamp}|${m.provider}|${m.model}|${u.input}|${u.output}|${u.cacheRead}|${u.cacheWrite}`;
-    if (seen.has(id)) continue;
-    seen.add(id);
-    const fam = family(m.provider);
-    const w = WEIGHT[fam];
     const n = {
       input: u.input ?? 0,
       cacheRead: u.cacheRead ?? 0,
       cacheWrite: u.cacheWrite ?? 0,
       output: u.output ?? 0,
     };
+    const key = boardKey(m.provider, m.model);
+    const last = prev;
+    prev = { key, provider: m.provider, t, ctx: n.input + n.cacheRead + n.cacheWrite };
+    // A copied row counts nothing again, but the next call of this file still follows it.
+    const id = `a|${m.timestamp ?? row.timestamp}|${m.provider}|${m.model}|${u.input}|${u.output}|${u.cacheRead}|${u.cacheWrite}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const fam = family(m.provider);
+    const w = WEIGHT[fam];
     const weighted =
       n.input * w.input +
       n.cacheRead * w.cacheRead +
@@ -113,23 +123,24 @@ for (const file of files) {
     b.weighted += weighted;
     b.outputWeighted += n.output * w.output;
     b.byFamily[fam] = (b.byFamily[fam] ?? 0) + weighted;
-    const key = boardKey(m.provider, m.model);
-    if (prev && prev.key !== key && t - prev.t < ttlMs(prev.provider) && prev.ctx >= WARM_MIN) {
+    if (last && last.key !== key && t - last.t < ttlMs(last.provider) && last.ctx >= WARM_MIN) {
       b.warmSwitches += 1;
-      if (family(prev.provider) !== fam) b.warmSwitchesCrossSupply += 1;
+      if (family(last.provider) !== fam) b.warmSwitchesCrossSupply += 1;
       b.warmSwitchRebuild += n.input + n.cacheWrite;
     }
-    prev = { key, provider: m.provider, t, ctx: n.input + n.cacheRead + n.cacheWrite };
   }
 }
 
 // Phase holds and re-picks, from the gateway journal (counts only).
 let holds = { held: 0, since: undefined };
 try {
-  const since = new Date(cutMs ?? fromMs).toISOString().replace("T", " ").slice(0, 19);
+  const sinceMs = cutMs ?? fromMs;
+  const since = new Date(sinceMs).toISOString();
+  // In seconds since 1970: journalctl reads a plain date and time as local time.
+  const at = `@${Math.floor(sinceMs / 1000)}`;
   const out = execFileSync(
     "journalctl",
-    ["--user", "-u", "openclaw-gateway.service", "--since", since, "-o", "cat", "--no-pager"],
+    ["--user", "-u", "openclaw-gateway.service", "--since", at, "-o", "cat", "--no-pager"],
     { encoding: "utf8", maxBuffer: 1 << 30, stdio: ["ignore", "pipe", "ignore"] },
   );
   holds = { held: out.split("\n").filter((l) => l.includes("[thalamus-phase] ")).length, since };

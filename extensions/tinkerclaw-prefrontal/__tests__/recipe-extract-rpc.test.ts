@@ -1,7 +1,8 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { recipeIndexPath } from "../recipe-index-publish.js";
 import {
   invalidateRecipeIndexCache,
   loadRecipeIndex,
@@ -57,7 +58,8 @@ beforeEach(async () => {
 afterEach(async () => {
   if (prevHome === undefined) delete process.env.OPENCLAW_HOME;
   else process.env.OPENCLAW_HOME = prevHome;
-  await fs.rm(tmp, { recursive: true, force: true });
+  // The catalog is published in the background and may still be writing below this folder.
+  await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   invalidateRecipeIndexCache();
 });
 
@@ -88,6 +90,21 @@ describe("prefrontal.recipe.extract", () => {
     expect(parent).toContain("uses: flight-search-step");
     const index = await loadRecipeIndex(own, recipeIndexExtraDirs(path.join(tmp, "bridged")));
     expect(index.find((e) => e.slug === "flight-search-step")).toBeTruthy();
+    // the matcher writes this file in the background; the cleanup must not run into it
+    await vi.waitFor(() => fs.stat(recipeIndexPath()));
+  });
+
+  it("writes a title of several lines on one line", async () => {
+    await fs.mkdir(path.join(own, "trip-plan"), { recursive: true });
+    await fs.writeFile(path.join(own, "trip-plan", "recipe.md"), PARENT);
+    const r = (await rpcs()["prefrontal.recipe.extract"]({
+      from: "trip-plan",
+      section: "2",
+      slug: "flight-search-step",
+      title: "Search flights\nfor a trip",
+    })) as { path: string };
+    expect(r).toMatchObject({ ok: true });
+    expect(await fs.readFile(r.path, "utf-8")).toContain("\n# Search flights for a trip\n");
   });
 
   it("is in the handler map the plugin registers (the kit.* alias is added by the plugin's rename loop)", async () => {

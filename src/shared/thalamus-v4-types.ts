@@ -162,6 +162,10 @@ export type SwitchReason =
   | "cron-auto"
   /** A ticket chat or spawned worker on Auto whose pair member was chosen by supply pace (2026-12-13). */
   | "pace-auto"
+  /** A mega-chat's code turn: Opus leads it, whatever Auto or an agent's pin said (2026-12-17). */
+  | "code-opus"
+  /** Placed by strength, room in every window and time to reset together (thalamus-quota-share.ts, 2026-12-21). */
+  | "quota-share"
   | "fresh-point"
   | "run-exceeds-n-star"
   | "single-step-pays"
@@ -181,7 +185,7 @@ export type SwitchDecision = {
 };
 
 /**
- * What became of the architect's suggestion for the dial's stop in one per-call decision (the architect, 2026-10-02:
+ * What became of the architect's suggestion for the dial's stop in one per-call decision (2026-10-02:
  * "his picks are suggestions"). Same rule as the per-turn router (`thalamusRoute` in thalamus-frontier.ts): the
  * suggestion's thread option is the pick unless a veto removed it or a rival clearing the dial's bar still beats
  * it for this task's measured domain strength after the prior.

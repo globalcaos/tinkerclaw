@@ -1,15 +1,18 @@
 // A cheap, read-only look at the context of one model call (design doc section 11.2, "shadow mode").
 //
 // WHAT THIS IS FOR. The shadow router runs before EVERY call, so it must not copy or serialise the conversation.
-// This walks the messages once, sums text lengths, and picks out the two things a read needs: what the person asked
+// This walks the messages once, sums text lengths, and picks out the two things a read needs: what this turn asks
 // and what the last tool was. It never mutates what it is given, and it accepts a context of any shape: an
 // unknown shape gives an empty view, never an exception.
 
 export type ContextView = {
   /** The most recent user message, as text. */
   lastUserText: string;
-  /** The first user message of the run: the task. */
-  firstUserText: string;
+  /**
+   * What this turn asks: the first user message after the last reply. `messages` is the whole conversation, so its first
+   * user message is an old request; a user message right behind the request is context the harness added for the turn.
+   */
+  requestText: string;
   /** The tool whose result is the last message, or undefined. */
   lastToolName?: string;
   /** Rough token count: characters over 3.5. */
@@ -20,6 +23,9 @@ export type ContextView = {
 const CHARS_PER_TOKEN = 3.5;
 /** A read never needs more than this much of a message; keeps the view small for enormous prompts. */
 const MAX_TEXT = 4000;
+/** The summaries of older history the agent session writes as user messages: never a request. */
+const HISTORY_SUMMARY =
+  /^The (?:conversation history before this point was compacted|following is a summary of a branch)/;
 
 function textOf(content: unknown): string {
   if (typeof content === "string") return content;
@@ -53,7 +59,7 @@ function lengthOf(content: unknown): number {
 export function viewContext(context: unknown): ContextView {
   const empty: ContextView = {
     lastUserText: "",
-    firstUserText: "",
+    requestText: "",
     estimatedTokens: 0,
     messageCount: 0,
   };
@@ -61,7 +67,8 @@ export function viewContext(context: unknown): ContextView {
   const c = context as { messages?: unknown; systemPrompt?: unknown };
   const messages = Array.isArray(c.messages) ? c.messages : [];
   let chars = typeof c.systemPrompt === "string" ? c.systemPrompt.length : 0;
-  let first: string | undefined;
+  let request = "";
+  let requestOpen = false;
   let last = "";
   for (const m of messages) {
     if (!m || typeof m !== "object") continue;
@@ -69,10 +76,13 @@ export function viewContext(context: unknown): ContextView {
     chars += lengthOf(msg.content);
     if (msg.role === "user") {
       const t = textOf(msg.content);
-      if (t) {
-        first ??= t;
-        last = t;
+      if (t) last = t;
+      if (t && !requestOpen && !HISTORY_SUMMARY.test(t)) {
+        request = t;
+        requestOpen = true;
       }
+    } else {
+      requestOpen = false;
     }
   }
   const tail = messages.at(-1) as { role?: unknown; toolName?: unknown } | undefined;
@@ -84,7 +94,7 @@ export function viewContext(context: unknown): ContextView {
       : undefined;
   return {
     lastUserText: last.slice(0, MAX_TEXT),
-    firstUserText: (first ?? "").slice(0, MAX_TEXT),
+    requestText: request.slice(0, MAX_TEXT),
     ...(lastToolName ? { lastToolName } : {}),
     estimatedTokens: Math.round(chars / CHARS_PER_TOKEN),
     messageCount: messages.length,

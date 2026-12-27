@@ -213,7 +213,7 @@ private val onboardingCaption2Style: TextStyle
 fun OnboardingFlow(
   viewModel: MainViewModel,
   modifier: Modifier = Modifier,
-  // FORK 2026-10-19 (the architect: phone app) — a Jarvis app paired through a door link already has its
+  // FORK 2026-10-19 (the owner: phone app) — a Jarvis app paired through a door link already has its
   // gateway: skip the Gateway step and connect through the door, keep the permission steps.
   jarvisPaired: Boolean = false,
 ) {
@@ -952,7 +952,7 @@ fun OnboardingFlow(
               ) {
                 Text("Connect", style = onboardingHeadlineStyle.copy(fontWeight = FontWeight.Bold))
               }
-              // FORK 2026-10-19 (the architect: phone app) — the Tinker page only needs the door, not the
+              // FORK 2026-10-19 (the owner: phone app) — the Tinker page only needs the door, not the
               // node: a gateway that holds the new device for approval, or a stale gw token, must
               // not lock a paired app out of Jarvis. The node keeps retrying in the background.
               if (jarvisPaired) {
@@ -971,7 +971,7 @@ fun OnboardingFlow(
   }
 }
 
-// FORK 2026-10-19 (the architect: phone app) — what the Review step shows as the gateway of a paired app.
+// FORK 2026-10-19 (the owner: phone app) — what the Review step shows as the gateway of a paired app.
 @Composable
 private fun jarvisDoorGatewayConfig(viewModel: MainViewModel): GatewayEndpointConfig? {
   val host by viewModel.manualHost.collectAsState()

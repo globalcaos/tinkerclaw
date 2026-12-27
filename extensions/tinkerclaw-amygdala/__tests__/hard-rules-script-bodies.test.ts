@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { AEGIS_RULES } from "../src/rules.js";
 
 // 2026-10-19: `grep -n "coverage" ~/.openclaw/scripts/nightly-backup.sh` was blocked as
-// DELETE_UNREQUESTED twice while the architect asked whether his backups were done. The hook appends the
+// DELETE_UNREQUESTED twice while the owner asked whether his backups were done. The hook appends the
 // body of every script the command RUNS, and a bare `~/x.sh` anywhere counted as running it, so
 // the backup script's prune `rm` lines were read as the command's own. Reading a script is not
 // running it; running it must still be seen (2026-10-12, `bash ~/pi-format-ssd.sh`).

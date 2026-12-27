@@ -1,11 +1,11 @@
 // tinker-ui/src/panels/smart-cost-chart.ts
-// FORK 2026-08-06 (the architect): SMARTNESS × COST constellation chart — Artificial
+// FORK 2026-08-06: SMARTNESS × COST constellation chart — Artificial
 // Analysis style (log cost × linear quality), one CONSTELLATION per model: a
 // circle per thinking-effort level, connected. Circle area ∝ context window;
 // colour = the model's EEG trace colour (resolveEegPaint), so the chart agrees
 // with the seismograph, the glows and the MODELS panel.
 //
-// FORK 2026-08-06 #2 (the architect): PER-TASK mode. Research into average tokens per
+// FORK 2026-08-06 #2: PER-TASK mode. Research into average tokens per
 // task (OckBench, arXiv:2511.05722 — the only public benchmark that measures
 // output tokens PER TASK across models AND effort levels — plus family anchors:
 // Anthropic's "Opus 5 = 26% fewer tokens than Opus 4.8 at max", DeepSeek-V4-Pro
@@ -60,6 +60,7 @@ import {
   biasPick,
   biasTarget,
   clampBiasIdx,
+  isManualOnlyThalamusModel,
   frontierRungsFor,
   paretoFrontier,
   thalamusRoutesByDomain,
@@ -96,14 +97,14 @@ export interface ScModel {
   labeled?: boolean;
 }
 
-// ─── Multi-vendor TWINS (the architect 2026-08-24) ───
+// ─── Multi-vendor TWINS (2026-08-24) ───
 // REVERSES the 2026-08-06 #10 fold. That rule dropped every Copilot re-sell and
 // left a pink "(copilot)" note on the vendor's dot, on the theory that the two
 // were "the same brain at the same index" and so the same POINT. Half of that is
 // true and the half that is false is the expensive half: same brain, same index —
 // but NOT the same price. Copilot bills its own published rate, so folding it
 // into the vendor's dot silently showed the CHEAPER of two routes and answered
-// "what does this model cost?" with a number the architect cannot actually pay on that
+// "what does this model cost?" with a number the owner cannot actually pay on that
 // route. Measured over the live catalog: 16 of 19 twin groups differ, by up to
 // 94x (claude-sonnet-4.6 — 0.0893 on our Anthropic plan, 8.36 through Copilot).
 //
@@ -118,11 +119,11 @@ export interface ScModel {
 // ~1.79x). The chart footer says this out loud; the connector must never be
 // read as "GitHub overcharges".
 export const SC_COPILOT_PROVIDERS = new Set(["github-copilot", "copilot", "copilot-proxy"]);
-/** Pink, per the architect — the one non-identity colour on the chart. Now marks the
+/** Pink, per the owner — the one non-identity colour on the chart. Now marks the
  *  Copilot ROUTE TAG on Copilot's own label, not a note on the vendor's. */
 export const SC_COPILOT_PINK = "#ff7ac6";
 
-// ─── THALAMUS ENVELOPE (the architect 2026-08-30; REDRAWN 2026-09-02/03) ───
+// ─── THALAMUS ENVELOPE (2026-08-30; REDRAWN 2026-09-02/03) ───
 // "take a distinct color and mark an envelope on the models thalamus is going to
 //  use (envelope means bigger circle plus lines connecting them), this will
 //  indicate me, upon a new best frontier model appearing, whether or not thalamus
@@ -506,7 +507,7 @@ export function scSyncTwinContext<T extends ScModel>(models: T[]): T[] {
   });
 }
 
-// ─── Effort stops (the architect 2026-08-27) ───
+// ─── Effort stops (2026-08-27) ───
 // Two independent facts, never mixed:
 //   · WHICH stops a model has comes from the vendor page via
 //     resolveProviderEffortLadder (updated 2026-08-27 from Anthropic / OpenAI /
@@ -534,7 +535,7 @@ export interface ScEffortStop {
   /** True when `smart` is AA's named per-effort measurement, not the headline. */
   measured: boolean;
   /** Present when `smart` is an ESTIMATE from other public benchmarks
-   *  (aa-effort-estimate.ts, the architect 2026-09-02) — never on a measured rung, never on
+   *  (aa-effort-estimate.ts, the owner 2026-09-02) — never on a measured rung, never on
    *  the rail. Carries the 1σ and the basis so the tooltip can say so. */
   estimate?: ScEstimateTag;
   /** The stop carrying the model's published (unmultiplied) price — drawn at
@@ -695,8 +696,13 @@ export const SC_CTX_RULES: { match: RegExp; ctx: number }[] = [
   // proportional to context window the chart's highest-scoring model would draw
   // 2.24x too small — wrong on the one channel a reader cannot check by hovering.
   { match: /claude-fable-5[.-][12]/i, ctx: 1_000_000 },
-  { match: /claude-opus-5[.-]5/i, ctx: 1_000_000 },
-  { match: /claude-sonnet-5[.-]5/i, ctx: 1_000_000 },
+  { match: /claude-opus-5[.-][56]/i, ctx: 1_000_000 },
+  { match: /claude-sonnet-5[.-][56]/i, ctx: 1_000_000 },
+  { match: /gpt-6\.3-astra/i, ctx: 1_050_000 },
+  { match: /ling-3\.3-flash/i, ctx: 262_144 },
+  { match: /kimi-k3\.2-flash/i, ctx: 1_048_576 },
+  { match: /subq-savant-1\.5/i, ctx: 4_194_304 },
+  { match: /muse-ember-1\.1/i, ctx: 1_048_576 },
   { match: /longcat-2\.0/i, ctx: 1_048_756 },
   { match: /nemotron-3\.5-lightning|ling-3\.0-flash/i, ctx: 262_144 },
   { match: /gemini/i, ctx: 1_000_000 }, // Gemini 2.x+ ship 1M windows
@@ -723,7 +729,7 @@ export function scTaskShiftDecades(modelId: string, effortLvl: string): number {
   return Math.log10(scTaskCostFactor(modelId, effortLvl));
 }
 
-// ─── OFFICIAL API LIST PRICE (the architect 2026-08-27) ───
+// ─── OFFICIAL API LIST PRICE (2026-08-27) ───
 // WHY THIS EXISTS. The x axis plots `relCost` — the EFFECTIVE price on the plan we
 // actually hold. For every metered route (OpenRouter, Google, the Chinese labs) that
 // IS the published price, so one number answers both questions. For the four
@@ -733,7 +739,7 @@ export function scTaskShiftDecades(modelId: string, effortLvl: string): number {
 // live quota reading and measured burn; see EEG_COST_TABLE for the whole derivation.
 // That factor is an OUTPUT of the arithmetic and must never be used as a shortcut).
 //
-// That single fact is the whole reconciliation the architect asked for. Comparing an
+// That single fact is the whole reconciliation the owner asked for. Comparing an
 // amortised Anthropic dot against a metered Kimi dot makes Claude look ~67x cheaper
 // than Kimi when at LIST PRICE Kimi ($15) is 1.67x CHEAPER than Opus 5 ($25). The
 // cost table already warns about this in prose ("never compare them to a metered row
@@ -764,8 +770,8 @@ export const SC_API_PRICE: { match: RegExp; out: number }[] = [
   // Fable 5.2 list is $8/$40 (live OpenRouter 2026-11-10), not Fable 5.1's $10/$50. Must sit ABOVE /fable/i.
   { match: /fable-5[.-]2/i, out: 40 },
   { match: /fable/i, out: 50 },
-  // Opus 5.5 list is $4/$20 (live OpenRouter 2026-09-23), not Opus 5's $5/$25.
-  { match: /opus-5[.-]5/i, out: 20 },
+  // Opus 5.5 and 5.6 list at $4/$20 (OpenRouter 2026-12-21).
+  { match: /opus-5[.-][56]/i, out: 20 },
   // FORK 2026-09-02: a `claude-opus-5-fast` row sat here at $50 out, deliberately
   // ABOVE the generic /opus/i $25 — a metered Anthropic route handed the amortised
   // subscription sticker draws its triangle to the LEFT of its own circle, rendering
@@ -775,7 +781,7 @@ export const SC_API_PRICE: { match: RegExp; out: number }[] = [
   // The hazard did not leave with it: any future Anthropic route sold METERED above
   // $25 needs its own entry ABOVE /opus/i, or it inherits the wrong basis silently.
   { match: /opus/i, out: 25 },
-  { match: /sonnet-5[.-]5/i, out: 10 }, // Sonnet 5.5 $2/$10 (OpenRouter 2026-09-29)
+  { match: /sonnet-5[.-][56]/i, out: 10 }, // Sonnet 5.5 and 5.6, $2/$10 (Anthropic, 2026-12-22)
   { match: /sonnet-5(?![.\d])/i, out: 10 }, // Sonnet 5 $2/$10
   { match: /sonnet/i, out: 15 }, // Sonnet 4.5/4.6 $3/$15
   { match: /haiku-5[.-]5/i, out: 0.5 }, // Haiku 5.5 $0.10/$0.50 (anthropic.com pricing 2026-10-08, prompts up to 100k)
@@ -786,7 +792,7 @@ export const SC_API_PRICE: { match: RegExp; out: number }[] = [
   // one family sat on two bases (developers.openai.com/api/docs/pricing, re-read
   // 2026-08-30). Long context doubles: $30 / $18 / $1.80. A promo currently bills
   // Sol at $10 on OpenRouter and Copilot; this axis ranks by STANDARD list, so the
-  // promo is reported to the architect rather than baked into a literal that outlives it.
+  // promo is reported to the owner rather than baked into a literal that outlives it.
   { match: /gpt-6-astra/i, out: 50 }, // $10/$50 list; plan circle is 0.4465
   // FORK 2026-09-30: the GPT-6 Sol/Luna rows were never added when they joined the picker
   // on 09-23, so neither drew a triangle or a plan ladder. Prices from the live OpenRouter
@@ -795,7 +801,7 @@ export const SC_API_PRICE: { match: RegExp; out: number }[] = [
   // FORK 2026-10-27: gpt-6.1-terra, $1/$5 (OpenRouter live catalog 2026-10-27).
   { match: /gpt-6\.1-terra/i, out: 5 },
   // FORK 2026-11-18: gpt-6.2-astra $8/$40 and gpt-6.2-sol $2/$10 (OpenRouter live catalog).
-  { match: /gpt-6\.2-astra/i, out: 40 },
+  { match: /gpt-6\.[23]-astra/i, out: 40 },
   { match: /gpt-6\.2-sol/i, out: 10 },
   { match: /gpt-6-sol/i, out: 10 },
   { match: /gpt-6-luna/i, out: 0.5 },
@@ -876,7 +882,7 @@ export function scApiMultiple(m: ScModel): number | undefined {
   return list / m.relCost;
 }
 
-// ─── PLAN-TIER WAYPOINTS (the architect 2026-09-23) ───
+// ─── PLAN-TIER WAYPOINTS (2026-09-23) ───
 // "for claude and openai models, a few landmarks of how much their tokens cost with
 //  what kind of subscription … API access (no fixed cost, already visible as a
 //  triangle), the 20€/month, the 100€/month, the corporate 125€/month and the 20x,
@@ -1037,7 +1043,7 @@ export interface ScScales {
   sqrtCtxMax: number;
 }
 
-// FORK 2026-08-06 #4 (the architect: linear ↔ log toggle). The domain now spans the
+// FORK 2026-08-06 #4 (the owner: linear ↔ log toggle). The domain now spans the
 // TASK-shifted costs too (cost × token-ratio), so dots land inside the plot in
 // BOTH toggle states of BOTH axes — no edge clipping in any of the four views.
 export function scComputeScales(models: ScModel[], xScale: ScXScale = "log"): ScScales {
@@ -1054,7 +1060,7 @@ export function scComputeScales(models: ScModel[], xScale: ScXScale = "log"): Sc
       maxCost = Math.max(maxCost, cost);
       maxTaskCost = Math.max(maxTaskCost, cost * scTaskCostFactor(m.id, e.lvl));
     }
-    // FORK 2026-08-27 (the architect): the API-price triangles are real marks and must be
+    // FORK 2026-08-27: the API-price triangles are real marks and must be
     // inside the plot on BOTH axes. Opus 5's list price is ~340x its plan price, so
     // omitting them here would push every triangle past the right edge, where
     // scCostX clamps — a pile of marks on the boundary reading as one price.
@@ -1232,7 +1238,7 @@ export function scRadius(ctxTokens: number, s: ScScales): number {
  *  the triangles together by construction. */
 export const SC_NONANCHOR_STROKE = 0.6;
 
-/** The accounting utilisation the prepaid circle is drawn at (the architect 2026-08-13).
+/** The accounting utilisation the prepaid circle is drawn at (2026-08-13).
  *  Max 20× / ChatGPT Plus / SuperGrok are not token-metered; 75% is the
  *  quota-ceiling convention the €/Mtok number was derived from. Owned by the cost
  *  table since 2026-09-23 so the circle and the table cannot disagree about it. */
@@ -1457,7 +1463,9 @@ export function renderSmartCostChart(
   // to, at two prices, so a twin pair can legitimately land on opposite sides of
   // the ceiling and `catalogSize` counts routes.
   const thalCatalog: Record<string, { intelligenceIndex?: number }> = {};
-  for (const m of models) thalCatalog[m.id] = { intelligenceIndex: m.index };
+  for (const m of models) {
+    if (!isManualOnlyThalamusModel(m.id)) thalCatalog[m.id] = { intelligenceIndex: m.index };
+  }
   const thal = thalamusCandidates({
     catalog: thalCatalog,
     snapshot: opts?.thalamusSnapshot,
@@ -1591,11 +1599,11 @@ export function renderSmartCostChart(
   // mark where each dot lands — faint, dashed, "targeting reticle" style.
   let linesCost = "";
   let linesTask = "";
-  // dashed COST rail through vendor efforts AA never scored (the architect 2026-08-30)
+  // dashed COST rail through vendor efforts AA never scored (2026-08-30)
   let rails = "";
   let ghosts = "";
   let dots = "";
-  // FORK 2026-08-27 (the architect): the API-price layer. `apiMarks` holds the triangles and
+  // FORK 2026-08-27: the API-price layer. `apiMarks` holds the triangles and
   // their two constellation polylines; `bridges` holds the dashed circle↔triangle
   // connectors. Kept in their own strings so the layer can sit UNDER the dots — the
   // circles are what this plan actually pays and must never be occluded by the
@@ -1643,7 +1651,7 @@ export function renderSmartCostChart(
     const vAttr = ` data-vendor="${esc(m.vendorKey ?? m.provider)}"`;
     const tAttr = m.twinKey ? ` data-twin="${esc(m.twinKey)}"` : "";
     // data-model is per ROUTE, not per brain: it is what ties THIS model's circles
-    // to THIS model's triangles so hovering either lights both (the architect 2026-08-27).
+    // to THIS model's triangles so hovering either lights both (2026-08-27).
     // Deliberately NOT data-twin — that one means "other sellers of the same brain",
     // a different question, and folding the two would light half the chart.
     const mAttr = ` data-model="${esc(m.id)}"`;
@@ -1665,7 +1673,7 @@ export function renderSmartCostChart(
       });
     }
     // TWO lines, because the constellation now carries two kinds of rung
-    // (the architect 2026-08-30). The SOLID polyline joins only the rungs AA actually
+    // (2026-08-30). The SOLID polyline joins only the rungs AA actually
     // scored — it is the measured intelligence curve and must not be diluted by
     // points that carry no measurement. The DASHED RAIL runs through every rung
     // the vendor exposes and is a COST ladder: it says "these settings exist and
@@ -1681,7 +1689,7 @@ export function renderSmartCostChart(
     // on the gliding groups (.sc-dotg / .sc-apig); on lines it is parked as an inert
     // --sc-delay so a future animated crossfade can opt back in deliberately.
     const measuredC = coords.filter((c) => c.p.measured);
-    // ESTIMATED rungs (the architect 2026-09-02) get a third line, DOTTED, through every rung
+    // ESTIMATED rungs (2026-09-02) get a third line, DOTTED, through every rung
     // that carries a number we stand behind at ±1σ — measured or estimated. It is the
     // best available shape of the curve and is visibly not the solid measured line.
     // The dashed rail below is kept only while some rung has neither.
@@ -1714,7 +1722,7 @@ export function renderSmartCostChart(
         ` stroke-dasharray="3 2.6" vector-effect="non-scaling-stroke"/>`;
     }
 
-    // ─── API-PRICE CONSTELLATION (the architect 2026-08-27) ───
+    // ─── API-PRICE CONSTELLATION (2026-08-27) ───
     // "draw a bunch of triangles connected by lines to describe the same model but
     // at API cost (its official price), slightly shaded, triangles defining the
     // different thinking efforts connected by dashed lines to their corresponding
@@ -1783,7 +1791,7 @@ export function renderSmartCostChart(
           ` x2="${fx(c.x + c.dx)}" y2="${c.y}" stroke="#f0e6d8" stroke-opacity="0" stroke-width="0.8"` +
           ` stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>`;
       }
-      // ─── plan-tier waypoints on EVERY rung's bridge (the architect 2026-09-23 #2, #3) ───
+      // ─── plan-tier waypoints on EVERY rung's bridge (2026-09-23 #2, #3) ───
       // #2: every waypoint is a triangle; dragging a circle selects (brightens) its row,
       //  the positions are sticky, and dropping the circle on one shows model and €/month.
       // #3: all triangles share one size and one behaviour.
@@ -1882,7 +1890,7 @@ export function renderSmartCostChart(
         `<circle class="sc-ghost" style="transition-delay:${delay}" r="${r}"` +
         ` fill="none" stroke="${m.color}" stroke-opacity="0.3" stroke-width="0.8"` +
         ` stroke-dasharray="2.4 2.2" vector-effect="non-scaling-stroke"/></g>`;
-      // the dot: an OUTLINE circle carrying the model logo (the architect 2026-08-06 #2),
+      // the dot: an OUTLINE circle carrying the model logo (2026-08-06 #2),
       // positioned by CSS custom properties so the task-mode toggle can glide it.
       const tokens = scTokensPerTask(m.id, c.p.lvl);
       // 2026-10-10: the hover tooltip must name the thinking effort — the stop label read as a
@@ -1924,7 +1932,7 @@ export function renderSmartCostChart(
       // the base position now lives in an SVG TRANSFORM ATTRIBUTE on an outer
       // <g class="sc-dotpos"> — always applied, always in user space, scales
       // with the viewBox. The old CSS transform(var(--sc-x),var(--sc-y)) for
-      // the BASE position silently collapsed dots to the SVG origin in the architect's
+      // the BASE position silently collapsed dots to the SVG origin in the owner's
       // browser (logos top-left, rings invisible). CSS now carries ONLY the
       // task-mode glide delta. Ring stroke widened so the outline reads clearly.
       const utilDrag = scIsUtilDrag(m);
@@ -2045,7 +2053,7 @@ export function renderSmartCostChart(
   // ─── thalamus envelope PATH + footer ───
   // ONE traversal order — the FRONTIER's own (task cost ascending, intelligence
   // strictly increasing) — reused by BOTH copies. Nothing is re-sorted here: the
-  // order is paretoFrontier's, computed on €/task, which is the axis the architect defined
+  // order is paretoFrontier's, computed on €/task, which is the axis the owner defined
   // the envelope on (2026-09-02).
   //
   // THE TASK COPY IS THE HONEST ONE. Its vertices are the frontier at their per-task
@@ -2139,7 +2147,7 @@ export function renderSmartCostChart(
   // counter-scale by: constant on-screen distance, so the name closes in on its
   // circle as you zoom. The right/left flip is gone — always right of the
   // max-effort bubble, as asked.
-  // SAME-PRICED routes share one label (the architect 2026-08-24, caught in the render).
+  // SAME-PRICED routes share one label (2026-08-24, caught in the render).
   // A price-spread twin puts its two names at two different x, so they read fine
   // and each needs its own. A ZERO-spread group is the opposite: openai,
   // openai-codex and codex all sell gpt-5.6-sol at 0.2679, so the three dots sit

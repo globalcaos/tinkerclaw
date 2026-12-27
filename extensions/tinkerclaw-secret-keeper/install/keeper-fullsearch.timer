@@ -1,0 +1,10 @@
+# 10:30: after the requests scan (it stops by 10:00) and the 10:15 alarm, far from the 02:15 pass and the 03:20 backup.
+[Unit]
+Description=Secret Keeper full search, daily slice while a cycle is open
+
+[Timer]
+OnCalendar=*-*-* 10:30:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -130,6 +130,11 @@ export function createWhatsAppOutboundBase({
     }
     const targetJid = toWhatsappJid(params.to);
     const cachedMeta = lookupInboundMessageMetaForTarget(params.accountId, targetJid, replyToId);
+    // A group quote has to name the quoted sender. With nobody known, the group itself would be
+    // shown as the author, so send the message without a quote.
+    if (targetJid.endsWith("@g.us") && !cachedMeta?.participant && !cachedMeta?.fromMe) {
+      return undefined;
+    }
     return {
       id: replyToId,
       remoteJid: cachedMeta?.remoteJid ?? targetJid,

@@ -5,8 +5,8 @@ const me = (displayName: string, admin: boolean) => ({ operatorId: "p1", display
 
 describe("Users tab: who am I", () => {
   it("names the person, marks an admin and offers the door's sign-out", () => {
-    const html = hiveWhoAmIHtml(me("the architect", true));
-    expect(html).toContain("Signed in as <b>the architect</b>");
+    const html = hiveWhoAmIHtml(me("Alex", true));
+    expect(html).toContain("Signed in as <b>Alex</b>");
     expect(html).toContain("hive-chip--admin");
     expect(html).toContain('href="/tinker/logout"');
   });

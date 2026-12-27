@@ -1,4 +1,4 @@
-// FORK 2026-10-19 (the architect: phone app) — the adopt-or-not rule of the live tab re-sync.
+// FORK 2026-10-19 (the owner: phone app) — the adopt-or-not rule of the live tab re-sync.
 import { describe, expect, it } from "vitest";
 import {
   decideTabResync,

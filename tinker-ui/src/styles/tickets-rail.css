@@ -221,6 +221,10 @@
   cursor: pointer;
   outline: none;
 }
+/* FORK 2026-12-22 (one colour per topic): the one topic this worker served, as an edge that takes no room. */
+.tk-w[data-topic-edge] .tk-body {
+  box-shadow: inset 3px 0 0 var(--tk-topic);
+}
 .tk-w:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -521,6 +525,10 @@
 .tk-jst-fail {
   --tk-st: var(--tk-red);
 }
+/* A helper the owner stopped by its own button: ended calmly, not an error. */
+.tk-jst-stop {
+  --tk-st: var(--tk-done);
+}
 .tk-chip--more {
   flex: 0 0 auto;
 }
@@ -682,4 +690,229 @@ body.phone #rim-tickets {
   .tk-live::before {
     animation: none;
   }
+}
+
+/* ── FORK 2026-12-18 (subjects weave, tinker-ui/SUBJECTS-WEAVE.md §4-5): a worker wears its subjects ──
+   The badges themselves are the shared .subject-badge (report-acts.css); here they are small and stay on the paper.
+   With a subject in focus, the workers that served it are lit and every other card (helpers too) dims. */
+.tk-subj {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 4px;
+  min-width: 0;
+  margin: 2px 0 1px;
+  font-size: 10.5px;
+}
+.tk-subj .subject-badge {
+  max-width: 12em;
+  padding: 0 0.5em 0 0.35em;
+}
+.tk-subj .subject-swatch {
+  width: 10px;
+  height: 10px;
+}
+.tk-subj-more {
+  color: var(--tk-ink-soft);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.tk-w.tk-subj-dim {
+  opacity: 0.42;
+  transition: opacity 0.15s ease;
+}
+.tk-w.tk-subj-dim:hover,
+.tk-w.tk-subj-dim:focus-within {
+  opacity: 0.8;
+}
+.tk-w.tk-subj-lit .tk {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+/* ── FORK 2026-12-18 (helpers inside their worker): a worker's helpers live in its card, small and quiet. One helper is
+   one mini row; a swarm is one line with its count that unfolds the rows. A row wears its state's mark and a rule in
+   its model's colour, as a job card did. ── */
+.tk-helpers {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--tk-chip-bg);
+  min-width: 0;
+}
+.tk-h {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 1px 4px 1px 6px;
+  border-left: 2px solid var(--tk-job, var(--tk-work));
+  border-radius: 4px;
+  color: var(--tk-ink-soft);
+  font-size: 10.5px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+/* FORK 2026-12-22: a helper takes its worker's one topic colour (its state stays on its icon). */
+.tk-w[data-topic-edge] .tk-h {
+  border-left-color: var(--tk-topic);
+}
+.tk-h:hover,
+.tk-h:focus-visible {
+  background: var(--tk-chip-bg);
+  color: var(--tk-ink);
+  outline: none;
+}
+.tk-h .tk-ico {
+  color: var(--tk-st);
+  font-size: 10px;
+}
+.tk-h-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.tk-h-age {
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+.tk-h-rm {
+  margin-left: 0;
+  font-size: 11px;
+}
+.tk-swarm {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  padding: 1px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--tk-ink-soft);
+  font:
+    600 10.5px/1.5 system-ui,
+    sans-serif;
+  text-align: left;
+  cursor: pointer;
+}
+.tk-swarm:hover,
+.tk-swarm:focus-visible {
+  background: var(--tk-chip-bg);
+  color: var(--tk-ink);
+}
+.tk-swarm--fail {
+  color: var(--tk-red);
+}
+.tk-swarm-caret {
+  flex: 0 0 auto;
+  width: 9px;
+}
+/* Helpers whose worker has no card here: a quiet strip under the group, "↳ <chat>" then its rows or swarm line. */
+.tk-loose {
+  margin: 2px 0 4px 8px;
+  padding: 2px 6px 3px;
+  border-radius: 6px;
+  background: var(--tk-chip-bg);
+}
+.tk-loose-head {
+  overflow: hidden;
+  color: var(--tk-ink-soft);
+  font-size: 10px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.tk-helpers--loose {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+.tk-loose.tk-subj-dim {
+  opacity: 0.45;
+}
+
+/* ── FORK 2026-12-22 (owner 12:47): what a worker REALLY runs on, under its title: the model's logo on a small dark
+   badge (the logos are the picker's; some are white, so the badge keeps them readable in the light and the dark look),
+   its name with the version, and its effort. A shape, not a colour: colour means the topic. ── */
+.tk-runs {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  margin: 1px 0 2px;
+  color: var(--tk-ink-soft);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.tk-runs-ico {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #2a231d;
+}
+.tk-runs-ico .model-provider-icon,
+.tk-runs-ico .model-provider-icon svg {
+  display: block;
+  width: 12px;
+  height: 12px;
+}
+.tk-runs-name {
+  overflow: hidden;
+  color: var(--tk-ink);
+  font-weight: 700;
+  text-overflow: ellipsis;
+}
+.tk-runs-eff {
+  flex: 0 0 auto;
+}
+.tk-runs-eff::before {
+  content: "· ";
+}
+.tk-runs--none {
+  color: var(--tk-ink-faint);
+  font-style: italic;
+}
+/* A helper's model and effort: quieter than its worker's line. Its logo is already the row's icon. */
+.tk-h .tk-icon .model-provider-icon {
+  display: inline-flex;
+  padding: 1px;
+  border-radius: 50%;
+  background: #2a231d;
+  vertical-align: -2px;
+}
+.tk-h-runs {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  opacity: 0.8;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+/* ■: stop this helper only. Smaller than the worker's "■ Stop", and it says so on hover. */
+.tk-h-stop {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--tk-red);
+  font:
+    700 10px/1.3 system-ui,
+    sans-serif;
+  cursor: pointer;
+}
+.tk-h-stop:hover,
+.tk-h-stop:focus-visible {
+  border-color: var(--tk-red);
+  outline: none;
 }

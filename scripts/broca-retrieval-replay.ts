@@ -2,7 +2,7 @@
 //
 // BROCA RETRIEVAL REPLAY: how well do today's retrievers, and the new recall stage, find the card the agent opened?
 //
-// WHAT THIS IS FOR. the architect's retrieval-v2 build (charter 2026-10-05) must answer to a measurement, not to a belief. This
+// WHAT THIS IS FOR. The owner's retrieval-v2 build (charter 2026-10-05) must answer to a measurement, not to a belief. This
 // script reads the ledger THALAMUS keeps (which list each task was shown, which cards the agent then used, the
 // redacted prompt), splits it by time, and scores retrievers on the later part. It prints the baseline of the two
 // retrievers in use today and, with `--recall`, the new recall stage.

@@ -1123,7 +1123,14 @@ function firstString(args: Record<string, unknown>, keys: readonly string[]): st
 const TRANSCRIPT_DIR_LINE = /^Transcript dir: (\/[^\n]+?)\s*$/m;
 const SUBAGENT_FILE = /^agent-[A-Za-z0-9_-]+\.jsonl$/;
 const SUBAGENT_MAX_FILES = 256;
-const SUBAGENT_CACHE_FILES = 1024;
+/**
+ * FORK 2026-12-23 (bug-log `subagent-files-reread-whole`): the files kept, the one read longest ago
+ * leaving first. It was 1,024 and the whole cache was emptied when it was full, so a chat whose
+ * Workflows wrote more files than that had every one of them read again from byte 0, on the event
+ * loop, each time its history was walked. History walks a chat's folders in one order: the cap must
+ * hold all of them, or the walk finds none.
+ */
+const SUBAGENT_CACHE_FILES = 16_384;
 const LINE_HEAD_BYTES = 512;
 
 interface SubagentFileState {
@@ -1132,6 +1139,13 @@ interface SubagentFileState {
   marks: UsageMark[];
 }
 const subagentFiles = new Map<string, SubagentFileState>();
+let subagentCacheFiles = SUBAGENT_CACHE_FILES;
+
+/** Test seam: keep at most `files` agent files (undefined restores the default); drops those held. */
+export function __setSubagentCacheFilesForTest(files: number | undefined): void {
+  subagentCacheFiles = files ?? SUBAGENT_CACHE_FILES;
+  subagentFiles.clear();
+}
 
 function claudeProjectsDir(homeDir: string): string {
   const configured = process.env.CLAUDE_CONFIG_DIR?.trim();
@@ -1172,6 +1186,20 @@ export function attributeSubagentUsage(
   reg: UsageRegistry,
   opts?: { homeDir?: string; cwd?: string },
 ): UsageMark[] {
+  return readSubagentUsage(dirOrFile, reg, opts).marks;
+}
+
+/**
+ * attributeSubagentUsage, and when one of the files was last written to (undefined: there are none).
+ * FORK 2026-12-23 (bug-log `chat-history-costs-whole-chat`): history asks again only while the agents
+ * are at work.
+ */
+export function readSubagentUsage(
+  dirOrFile: string,
+  reg: UsageRegistry,
+  opts?: { homeDir?: string; cwd?: string },
+): { marks: UsageMark[]; writtenAt: number | undefined } {
+  let writtenAt: number | undefined;
   try {
     let files: string[];
     if (dirOrFile.endsWith(".jsonl")) {
@@ -1186,11 +1214,15 @@ export function attributeSubagentUsage(
     }
     let out: UsageMark[] = [];
     for (const file of files) {
-      out = mergeUsageMarks(out, readSubagentFile(file, reg, opts));
+      const read = readSubagentFile(file, reg, opts);
+      if (read) {
+        out = mergeUsageMarks(out, read.marks);
+        writtenAt = Math.max(writtenAt ?? 0, read.writtenAt);
+      }
     }
-    return out;
+    return { marks: out, writtenAt };
   } catch {
-    return [];
+    return { marks: [], writtenAt };
   }
 }
 
@@ -1198,12 +1230,12 @@ function readSubagentFile(
   file: string,
   reg: UsageRegistry,
   opts: { homeDir?: string; cwd?: string } | undefined,
-): UsageMark[] {
+): { marks: UsageMark[]; writtenAt: number } | undefined {
   let stat: fs.Stats;
   try {
     stat = fs.statSync(file);
   } catch {
-    return [];
+    return undefined;
   }
   let state = subagentFiles.get(file);
   if (!state || state.ino !== stat.ino || stat.size < state.offset) {
@@ -1235,11 +1267,13 @@ function readSubagentFile(
       }
     }
   }
-  if (subagentFiles.size >= SUBAGENT_CACHE_FILES && !subagentFiles.has(file)) {
-    subagentFiles.clear();
-  }
+  subagentFiles.delete(file); // re-inserted as the newest
   subagentFiles.set(file, state);
-  return state.marks;
+  if (subagentFiles.size > subagentCacheFiles) {
+    const [oldest] = subagentFiles.keys();
+    subagentFiles.delete(oldest);
+  }
+  return { marks: state.marks, writtenAt: stat.mtimeMs };
 }
 
 function subagentMarksFromLines(

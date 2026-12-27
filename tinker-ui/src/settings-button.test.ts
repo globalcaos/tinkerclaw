@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getFlag } from "./panels/ui-state.js";
-import { mountSettingsButton, refreshSettingsSwitches } from "./settings-button.js";
+import {
+  mountSettingsButton,
+  refreshSettingsLanguage,
+  refreshSettingsSwitches,
+} from "./settings-button.js";
 import {
   areaTabsSettingsSwitch,
   FRACTAL_SETTINGS_SWITCH,
@@ -185,5 +189,83 @@ describe("the pages", () => {
     $("#nav-settings").click();
     expect(card()!.querySelector("h6, .settings-pages")).toBeNull();
     expect(card()!.textContent).not.toContain("Overview");
+  });
+});
+
+describe("the ⚙ in the page's language", () => {
+  afterEach(() => {
+    closeTopbarCard();
+    document.body.innerHTML = "";
+  });
+
+  it("writes its hint and switch labels again in the new language when the language changes", () => {
+    document.body.innerHTML = COLUMN;
+    let es = true;
+    const text = (en: string) =>
+      es
+        ? (({ Settings: "Ajustes", Voice: "Voz", on: "sí", off: "no" } as Record<string, string>)[
+            en
+          ] ?? en)
+        : en;
+    let on = true;
+    mountSettingsButton($("#nav-foot"), {
+      text,
+      switches: [
+        { id: "sw-voice", icon: "🔊", label: "Voice", on: () => on, set: (v) => void (on = v) },
+      ],
+      openConfig: () => {},
+    });
+    $("#nav-settings").click();
+    expect($("#nav-settings").dataset.hint).toBe("Ajustes");
+    expect($("#sw-voice").textContent).toContain("Voz");
+    es = false;
+    refreshSettingsSwitches();
+    expect($("#nav-settings").dataset.hint).toBe("Settings");
+    expect($("#nav-settings").getAttribute("aria-label")).toBe("Settings");
+    expect($("#sw-voice").textContent).toContain("Voice");
+    expect($("#sw-voice").textContent).toContain("on");
+    expect($("#sw-voice").textContent).not.toMatch(/Voz|sí/);
+  });
+});
+
+describe("the language switch", () => {
+  it("fills the open card again in the new language, look rows included, and keeps the focus", () => {
+    document.body.innerHTML = COLUMN;
+    let es = true;
+    const words: Record<string, string> = {
+      "All settings…": "Todos los ajustes…",
+      "Big text": "Letra grande",
+      Español: "Español",
+    };
+    const text = (en: string) => (es ? (words[en] ?? en) : en);
+    mountSettingsButton($("#nav-foot"), {
+      text,
+      fillLook: (c) => {
+        const b = document.createElement("button");
+        b.className = "look-row";
+        b.textContent = text("Big text");
+        c.append(b);
+      },
+      switches: [
+        { id: "sw-lang", icon: "🇪🇸", label: "Español", on: () => es, set: (v) => void (es = v) },
+      ],
+      openConfig: () => {},
+    });
+    $("#nav-settings").click();
+    $("#sw-lang").focus();
+    expect(card()!.textContent).toContain("Letra grande");
+    es = false;
+    refreshSettingsLanguage();
+    expect(card()!.textContent).toContain("Big text");
+    expect(card()!.textContent).toContain("All settings…");
+    expect(card()!.textContent).not.toMatch(/Letra grande|Todos los ajustes/);
+    expect(card()!.querySelectorAll(".look-row")).toHaveLength(1);
+    expect(document.activeElement?.id).toBe("sw-lang");
+  });
+
+  it("does nothing while the card is shut", () => {
+    mountSettingsButton($("#nav-foot"), { text: (en) => en, openConfig: () => {} });
+    refreshSettingsLanguage();
+    expect(card()).toBeNull();
   });
 });

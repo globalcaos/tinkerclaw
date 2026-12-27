@@ -306,6 +306,31 @@ describe("runEmbeddedAttempt context engine sessionKey forwarding", () => {
     expect(runLlmInput).not.toHaveBeenCalled();
   });
 
+  it("tells before_prompt_build who put the prompt in the chat", async () => {
+    const runBeforePromptBuild = vi.fn(async () => undefined);
+    hoisted.getGlobalHookRunnerMock.mockReturnValue({
+      hasHooks: vi.fn((name: string) => name === "before_prompt_build"),
+      runBeforePromptBuild,
+    });
+
+    await createContextEngineAttemptRunner({
+      contextEngine: createTestContextEngine({
+        assemble: vi.fn(async ({ messages }: { messages: AgentMessage[] }) => ({
+          messages,
+          estimatedTokens: 1,
+        })),
+      }),
+      sessionKey,
+      tempPaths,
+      attemptOverrides: { trigger: "user", inputProvenance: { kind: "inter_session" } },
+    });
+
+    expect(runBeforePromptBuild).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ trigger: "user", inputProvenanceKind: "inter_session" }),
+    );
+  });
+
   it("forwards sessionKey to bootstrap, assemble, and afterTurn", async () => {
     const { bootstrap, assemble } = createContextEngineBootstrapAndAssemble();
     const afterTurn = vi.fn(async (_params: { sessionKey?: string }) => {});

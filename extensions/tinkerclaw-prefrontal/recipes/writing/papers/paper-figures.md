@@ -35,7 +35,7 @@ Produce a paper's figures at `images/fig-*.png` in ONE consistent visual languag
 
 Not for: photographic assets or product screenshots.
 
-## THE ROUTING RULE (the architect, 2026-08-02 — read this before drawing anything)
+## THE ROUTING RULE (2026-08-02 — read this before drawing anything)
 
 | Figure carries…                                                                         | Tool                                                     | Why                                                           |
 | --------------------------------------------------------------------------------------- | -------------------------------------------------------- | ------------------------------------------------------------- |
@@ -107,7 +107,7 @@ Route each conceptual PNG through `nano-banana-pro` edit mode (`-i <in>.png`) wi
 - **Never restyle a numeric chart through the image model.** It will silently redraw ticks, values, and axis labels — a corrupted chart that still looks plausible. Numeric figures get their cohesion from the rcParams block in Step 2, full stop.
 - Compare before/after and **keep the better one**. A restyle that drops a label or re-authors an arrow is a regression: discard it and ship the Napkin original.
 - Skipping the pass is acceptable (budget, credits, a one-off figure). Skipping it silently is not — say so in the report.
-- Check the key before planning the pass: `printenv GEMINI_API_KEY`, then `grep -rl GEMINI_API_KEY ~/.openclaw/.env ~/.openclaw/credentials`. On the architect's laptop there has been none since 2026-08; the Gemini CLI login is free tier and has zero quota for this model. No key means the pass is skipped, and the report says why.
+- Check the key before planning the pass: `printenv GEMINI_API_KEY`, then `grep -rl GEMINI_API_KEY ~/.openclaw/.env ~/.openclaw/credentials`. On the owner's laptop there has been none since 2026-08; the Gemini CLI login is free tier and has zero quota for this model. No key means the pass is skipped, and the report says why.
 
 ### 4. Visually verify
 

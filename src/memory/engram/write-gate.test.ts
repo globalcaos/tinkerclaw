@@ -162,11 +162,11 @@ describe("gateMemoryWrite: one label, one outcome", () => {
       {
         file: "/w/AGENTS.md",
         line: 7,
-        text: "- Always reply to the architect in English, even when the files are Catalan.",
+        text: "- Always reply to Alex in English, even when the files are Catalan.",
       },
     ];
     const d = decide({
-      after: note("lang", "Do not reply to the architect in English when the files are Catalan."),
+      after: note("lang", "Do not reply to Alex in English when the files are Catalan."),
       rules,
     });
     expect(d).toMatchObject({
@@ -177,7 +177,7 @@ describe("gateMemoryWrite: one label, one outcome", () => {
     // Agreeing with the rule is not a clash.
     expect(
       decide({
-        after: note("lang", "Reply to the architect in English even when files are Catalan, always."),
+        after: note("lang", "Reply to Alex in English even when files are Catalan, always."),
         rules,
       }).label,
     ).not.toBe("clash");
@@ -448,14 +448,14 @@ describe("runMemoryGate: the door", () => {
   it("enforce: a clash is refused and queued for the owner", () => {
     const w = world(
       {},
-      "# Rules\n\n- Always reply to the architect in English, even when the files are Catalan.\n",
+      "# Rules\n\n- Always reply to Alex in English, even when the files are Catalan.\n",
     );
     const res = runMemoryGate({
       door: "claude-code",
       toolName: "Write",
       input: {
         file_path: path.join(w.mem, "lang.md"),
-        content: note("lang", "Do not reply to the architect in English when the files are Catalan."),
+        content: note("lang", "Do not reply to Alex in English when the files are Catalan."),
       },
       config: w.config("enforce"),
       stateDir: w.state,

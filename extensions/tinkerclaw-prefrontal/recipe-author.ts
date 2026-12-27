@@ -13,7 +13,7 @@
  * See bible subagents-and-kits.md (kit/1.0 spec + sandbox enforcement).
  */
 
-import type { JsonSchema, Port } from "./recipe-types.js";
+import { isDirectiveLine, maskCodeFences, type JsonSchema, type Port } from "./recipe-types.js";
 import { collectWhenRefs } from "./when-eval.js";
 
 export interface RecipeStepSpec {
@@ -33,8 +33,8 @@ export interface RecipeStepSpec {
   earlyExit?: boolean;
 }
 
-/** SS-params (2026-06-07): the 5 supported recipe-parameter value types. */
-export type RecipeParamType = "string" | "number" | "boolean" | "enum" | "list<string>";
+/** SS-params (2026-06-07): the supported recipe-parameter value types. */
+export type RecipeParamType = "string" | "number" | "integer" | "boolean" | "enum" | "list<string>";
 
 /**
  * SS-params: a typed declaration for one recipe parameter. Names + types + prompts
@@ -56,6 +56,28 @@ export interface RecipeParamSpec {
   pattern?: string;
   /** enum-only: the allowed values (required when type === "enum"). */
   enum?: string[];
+  /** number- and integer-only: the smallest and the largest allowed value. */
+  min?: number;
+  max?: number;
+}
+
+/** What a number or an integer parameter must be, in words. */
+export function numberRule({ type, min, max }: Partial<RecipeParamSpec>): string {
+  return [
+    type === "integer" ? "a whole number" : "a finite number",
+    ...(min === undefined ? [] : [`at least ${min}`]),
+    ...(max === undefined ? [] : [`at most ${max}`]),
+  ].join(", ");
+}
+
+/** The value of a number or an integer parameter as its canonical text, or undefined when its declaration forbids it. */
+export function numberValue(
+  raw: string,
+  { type, min = -Infinity, max = Infinity }: Partial<RecipeParamSpec>,
+): string | undefined {
+  const n = raw.trim() === "" ? Number.NaN : Number(raw);
+  const allowed = Number.isFinite(n) && (type !== "integer" || Number.isInteger(n));
+  return allowed && n >= min && n <= max ? String(n) : undefined;
 }
 
 export interface RecipeSpec {
@@ -84,6 +106,10 @@ export interface RecipeValidationResult {
 }
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,63}$/;
+/** What can stand in `{{…}}`: no braces, no line break, no space at either end. */
+const PARAM_NAME_RE = /^[^\s{}](?:[^{}\r\n]*[^\s{}])?$/;
+const BLANK_TOP_RE = /^(?:[ \t]*\n)+/;
+export const isRecipeSlug = (slug: string): boolean => SLUG_RE.test(slug);
 const CANONICAL_CATEGORIES = [
   "coding",
   "writing",
@@ -94,15 +120,41 @@ const CANONICAL_CATEGORIES = [
   "marketing",
 ];
 
+/** What the runner starts a step on (parseKitStepsAndParallelism in recipe-runner.ts). `\s` runs over a line break too. */
+const STEP_HEADING_RE = /^#{1,6}\s+\d+\.\s+/m;
+/** Every character that begins a new line for the `^` above. */
+const LINE_BREAK_RE = /[\n\r\u2028\u2029]/;
+
+/** For a text from outside that goes into a field of one line. */
+export function oneLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
 /**
  * Validate a RecipeSpec before it is written to disk. Mirrors the merge-gate
  * invariants in subagents-and-kits.md: parseable slug/title/summary, ≥1 step,
  * parallelism groups that are in-range, non-overlapping, and cover every step.
  * Slug is also the on-disk directory name, so it must be traversal-safe.
+ *
+ * FORK 2026-12-22: the runner starts a step on every "### N. …" line, whatever field it
+ * was written in, so no field may bring one along.
  */
 export function validateRecipeSpec(spec: unknown): RecipeValidationResult {
   const errors: string[] = [];
   const s = spec as Partial<RecipeSpec> | null;
+  const mustBeOneLine = (field: string, value: unknown): void => {
+    if (typeof value === "string" && LINE_BREAK_RE.test(value)) {
+      errors.push(`${field} must be one line`);
+    }
+  };
+  /** `written` is the text as buildRecipeMd writes it: the first line of a list item stands behind its dash. */
+  const mustHoldNoStep = (field: string, written: string): void => {
+    if (STEP_HEADING_RE.test(written)) {
+      errors.push(
+        `${field} has a numbered markdown heading ("### N. …") that would reparse as a phantom step — reword it`,
+      );
+    }
+  };
 
   if (!s || typeof s !== "object") {
     return { ok: false, errors: ["spec is not an object"] };
@@ -113,8 +165,22 @@ export function validateRecipeSpec(spec: unknown): RecipeValidationResult {
       `slug must match ${SLUG_RE} (lowercase, no slashes or '..') — got ${JSON.stringify(s.slug)}`,
     );
   }
-  if (typeof s.title !== "string" || !s.title.trim()) errors.push("title is required");
+  if (typeof s.title !== "string" || !s.title.trim()) {
+    errors.push("title is required");
+  } else if (LINE_BREAK_RE.test(s.title)) {
+    errors.push("title must be one line");
+  } else if (STEP_HEADING_RE.test(`# ${s.title}`)) {
+    errors.push(`title must not start with a number and a dot ("# 1. …" reads as a step)`);
+  }
   if (typeof s.summary !== "string" || !s.summary.trim()) errors.push("summary is required");
+  mustHoldNoStep("summary", `> ${s.summary}`);
+  mustHoldNoStep("goal", s.goal ?? "");
+  for (const field of ["whenToUse", "constraints", "safetyNotes", "failuresOvercome"] as const) {
+    const items = s[field];
+    for (const item of Array.isArray(items) ? items : []) {
+      mustHoldNoStep(field, `- ${item}`);
+    }
+  }
   if (!Array.isArray(s.tags) || s.tags.length === 0) errors.push("tags must be a non-empty array");
   if (
     s.category !== undefined &&
@@ -130,14 +196,23 @@ export function validateRecipeSpec(spec: unknown): RecipeValidationResult {
       else {
         if (typeof st.title !== "string" || !st.title.trim())
           errors.push(`step ${i} missing title`);
-        if (typeof st.body !== "string" || !st.body.trim()) errors.push(`step ${i} missing body`);
-        // A numbered markdown heading in the body would reparse as a PHANTOM
-        // step (the runner splits on "### N. Title"), desyncing step count and
-        // parallelism dispatch. Forbid it (review finding 2026-05-29).
-        else if (/^#{1,6}\s+\d+\.\s+/m.test(st.body))
-          errors.push(
-            `step ${i} body has a numbered markdown heading ("### N. …") that would reparse as a phantom step — reword it`,
-          );
+        if (typeof st.body !== "string" || !st.body.trim()) {
+          errors.push(`step ${i} missing body`);
+        } else {
+          // A numbered markdown heading in the body would reparse as a PHANTOM
+          // step (the runner splits on "### N. Title"), desyncing step count and
+          // parallelism dispatch. Forbid it (review finding 2026-05-29). One inside a
+          // code fence is an example: the runner does not split there.
+          mustHoldNoStep(`step ${i} body`, maskCodeFences(st.body));
+        }
+        for (const field of ["title", "doneWhen", "invokeSkill"] as const) {
+          mustBeOneLine(`step ${i} ${field}`, st[field]);
+        }
+        for (const tool of Array.isArray(st.tools) ? st.tools : []) {
+          mustBeOneLine(`step ${i} tools`, tool);
+        }
+        // Written as JSON, which escapes a line feed but not every line break.
+        mustHoldNoStep(`step ${i} out/in`, JSON.stringify([st.out, st.in]));
         // SS1: validate optional typed IO.
         if (st.out !== undefined) {
           if (st.out === null || typeof st.out !== "object" || Array.isArray(st.out)) {
@@ -172,6 +247,7 @@ export function validateRecipeSpec(spec: unknown): RecipeValidationResult {
           if (typeof st.when !== "string" || st.when.trim() === "") {
             errors.push(`step ${i + 1}: when: must be a non-empty string`);
           } else {
+            mustBeOneLine(`step ${i + 1}: when:`, st.when);
             for (const refStr of collectWhenRefs(st.when)) {
               const m = /^steps\.(\d+)\.out/.exec(refStr);
               if (!m) {
@@ -190,7 +266,14 @@ export function validateRecipeSpec(spec: unknown): RecipeValidationResult {
 
   // SS-params: typed parameter declarations. Names + types + prompts + constraints
   // only; values never live here. Reserved names collide with the {{…}} namespace.
-  const PARAM_TYPES: RecipeParamType[] = ["string", "number", "boolean", "enum", "list<string>"];
+  const PARAM_TYPES: RecipeParamType[] = [
+    "string",
+    "number",
+    "integer",
+    "boolean",
+    "enum",
+    "list<string>",
+  ];
   if (s.params !== undefined) {
     if (s.params === null || typeof s.params !== "object" || Array.isArray(s.params)) {
       errors.push("params must be an object mapping name → spec");
@@ -198,6 +281,11 @@ export function validateRecipeSpec(spec: unknown): RecipeValidationResult {
       for (const [name, raw] of Object.entries(s.params as Record<string, unknown>)) {
         if (name === "item" || name === "index" || /^steps\./.test(name)) {
           errors.push(`params.${name} is a reserved name (item/index/steps.* collide with {{…}})`);
+          continue;
+        }
+        mustBeOneLine(`the name of params.${name}`, name);
+        if (!PARAM_NAME_RE.test(name)) {
+          errors.push(`params: ${JSON.stringify(name)} cannot be used as {{…}} in a step`);
           continue;
         }
         if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -237,6 +325,22 @@ export function validateRecipeSpec(spec: unknown): RecipeValidationResult {
             }
           }
         }
+        // min, max: numbers only, and they must leave a value.
+        for (const limit of ["min", "max"] as const) {
+          if (p[limit] === undefined) {
+            continue;
+          }
+          if (p.type !== "number" && p.type !== "integer") {
+            errors.push(
+              `params.${name}.${limit} is only allowed when type is "number" or "integer"`,
+            );
+          } else if (typeof p[limit] !== "number" || !Number.isFinite(p[limit])) {
+            errors.push(`params.${name}.${limit} must be a finite number`);
+          }
+        }
+        if (typeof p.min === "number" && typeof p.max === "number" && p.min > p.max) {
+          errors.push(`params.${name}.min is above max`);
+        }
         // default: cannot coexist with required; must satisfy type (+ pattern when string).
         if (p.default !== undefined) {
           if (p.required === true) {
@@ -256,8 +360,10 @@ export function validateRecipeSpec(spec: unknown): RecipeValidationResult {
               }
               break;
             case "number":
-              if (typeof d !== "number" || !Number.isFinite(d))
-                errors.push(`params.${name}.default must be a finite number`);
+            case "integer":
+              if (typeof d !== "number" || numberValue(String(d), p) === undefined) {
+                errors.push(`params.${name}.default must be ${numberRule(p)}`);
+              }
               break;
             case "boolean":
               if (typeof d !== "boolean") errors.push(`params.${name}.default must be a boolean`);
@@ -323,6 +429,68 @@ function defaultGroups(stepCount: number): number[][] {
 }
 
 /**
+ * FORK 2026-12-22: the text of a new step. The runner takes a directive in any case, but recipes and documents write all of
+ * them small, and a text may well begin with `Return:` and a list, or with `When: …`. Such a line becomes bold: then the
+ * runner reads the beginning of the text in it.
+ */
+export function newStepText(body: string): string {
+  const lines = body.split("\n");
+  const isMeant = (line: string) => isDirectiveLine(line) && /^\s*[a-z]/.test(line);
+  const first = lines.findIndex((line) => line.trim() !== "" && !isMeant(line));
+  if (first >= 0 && isDirectiveLine(lines[first])) {
+    lines[first] = lines[first].replace(/^(\s*)([^:]+:)/, "$1**$2**");
+  }
+  return lines.join("\n");
+}
+
+/**
+ * One step as the runner reads it. The runner takes directives from the first unbroken block of lines only, so a
+ * directive that leads the body joins the ones from the fields, above the `**Tools:**` / `**Done when:**` lines.
+ * What the body says already is not said twice, so a recipe that was read can be written again.
+ */
+export function renderStep(st: RecipeStepSpec, heading: string): string {
+  const fields: string[] = [];
+  // SS1: typed-port directives lead the step body (single-line JSON), mirroring `uses:`.
+  if (st.out !== undefined) {
+    fields.push(`out: ${JSON.stringify(st.out)}`);
+  }
+  if (st.in !== undefined) {
+    fields.push(`in: ${JSON.stringify(st.in)}`);
+  }
+  // SS3: invoke a stdlib skill primitive inline (sibling directive of out:/in:/uses:).
+  if (st.invokeSkill) {
+    fields.push(`invoke skill: ${st.invokeSkill}`);
+  }
+  // SS2a: control-flow directives (guard + early-exit), siblings of the above.
+  if (st.when) {
+    fields.push(`when: ${st.when}`);
+  }
+  if (st.earlyExit) {
+    fields.push(`return:`);
+  }
+  const notes: string[] = [];
+  if (st.tools && st.tools.length > 0) {
+    notes.push(`**Tools:** ${st.tools.join(", ")}`);
+  }
+  if (st.doneWhen) {
+    notes.push(`**Done when:** ${st.doneWhen}`);
+  }
+
+  const lines = st.body.replace(BLANK_TOP_RE, "").split("\n");
+  const end = lines.findIndex((line) => !isDirectiveLine(line));
+  const lead = end < 0 ? lines : lines.slice(0, end);
+  const rest = lines.slice(lead.length).join("\n");
+  const said = new Set(lead.map((line) => line.trim().toLowerCase()));
+  const top = [...fields.filter((line) => !said.has(line.toLowerCase())), ...lead].join("\n");
+  const notesLeft = notes.filter((note) => !lines.some((line) => line.trim() === note));
+  const parts =
+    lead.length > 0 && notesLeft.length === 0
+      ? [rest ? `${top}\n${rest}` : top]
+      : [top, notesLeft.join("\n"), rest.replace(BLANK_TOP_RE, "")];
+  return [heading, ...parts].filter((part) => part !== "").join("\n\n");
+}
+
+/**
  * Assemble a kit/1.0 markdown document from a validated RecipeSpec. The frontmatter
  * keys (schema/slug/title/summary/tags/category/parallelism.groups) are exactly
  * the ones the matcher (recipe-matcher.ts) and the lister (recipe-rpcs.ts parseKitMd)
@@ -372,13 +540,21 @@ export function buildRecipeMd(spec: RecipeSpec): string {
     for (const [name, param] of Object.entries(spec.params)) {
       const safe: RecipeParamSpec = param.secret ? { ...param, default: undefined } : param;
       const fields: string[] = [`type: ${JSON.stringify(safe.type)}`];
-      if (safe.required) fields.push("required: true");
+      if (safe.required !== undefined) {
+        fields.push(`required: ${safe.required}`);
+      }
       if (safe.default !== undefined) fields.push(`default: ${JSON.stringify(safe.default)}`);
       if (safe.secret) fields.push("secret: true");
       if (safe.description) fields.push(`description: ${JSON.stringify(safe.description)}`);
       if (safe.pattern) fields.push(`pattern: ${JSON.stringify(safe.pattern)}`);
       if (safe.enum) fields.push(`enum: [${safe.enum.map((e) => JSON.stringify(e)).join(", ")}]`);
-      fm.push(`  ${name}: { ${fields.join(", ")} }`);
+      if (safe.min !== undefined) {
+        fields.push(`min: ${safe.min}`);
+      }
+      if (safe.max !== undefined) {
+        fields.push(`max: ${safe.max}`);
+      }
+      fm.push(`  ${JSON.stringify(name)}: { ${fields.join(", ")} }`);
     }
   }
   fm.push("---", "");
@@ -394,21 +570,7 @@ export function buildRecipeMd(spec: RecipeSpec): string {
   }
   body.push("## Steps", "");
   spec.steps.forEach((st, i) => {
-    body.push(`### ${i + 1}. ${st.title}`, "");
-    // SS1: typed-port directives lead the step body (single-line JSON), mirroring `uses:`.
-    if (st.out !== undefined) body.push(`out: ${JSON.stringify(st.out)}`);
-    if (st.in !== undefined) body.push(`in: ${JSON.stringify(st.in)}`);
-    // SS3: invoke a stdlib skill primitive inline (sibling directive of out:/in:/uses:).
-    if (st.invokeSkill) body.push(`invoke skill: ${st.invokeSkill}`);
-    // SS2a: control-flow directives (guard + early-exit), siblings of the above.
-    if (st.when) body.push(`when: ${st.when}`);
-    if (st.earlyExit) body.push(`return:`);
-    if (st.out !== undefined || st.in !== undefined || st.invokeSkill || st.when || st.earlyExit)
-      body.push("");
-    if (st.tools && st.tools.length > 0) body.push(`**Tools:** ${st.tools.join(", ")}`);
-    if (st.doneWhen) body.push(`**Done when:** ${st.doneWhen}`);
-    if (st.tools?.length || st.doneWhen) body.push("");
-    body.push(st.body, "");
+    body.push(renderStep(st, `### ${i + 1}. ${st.title}`), "");
   });
   if (spec.constraints && spec.constraints.length > 0) {
     body.push("## Constraints", "");

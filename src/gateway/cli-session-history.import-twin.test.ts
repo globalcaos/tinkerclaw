@@ -162,6 +162,8 @@ describe("withoutChatRowContract — an imported prompt shows the owner's words,
     expect(c).toBe(clean);
     const untouched = [clean, answer];
     expect(withoutChatRowContract(untouched)).toBe(untouched);
+    // FORK 2026-12-23: a cut row is the same object at every read, so what is remembered of it holds.
+    expect(withoutChatRowContract([asString])[0]).toBe(s);
   });
 });
 

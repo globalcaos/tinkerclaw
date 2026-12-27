@@ -71,6 +71,11 @@ export interface SessionContext {
   history?: (absPath: string) => TargetHistory | null;
   /** Who started the turn, as the prompt seam saw it (session-tracker.ts). */
   turnKind?: TurnKind;
+  /**
+   * Set while his last prompt was nothing but the Allow of an upload stopped only as a send (grant-code.ts): what was
+   * asked before it, by whom, and in which turn. Every other step is judged with that (decide.ts).
+   */
+  before?: { request?: string; turnKind?: TurnKind; turnId?: string };
   /** Absolute paths the agent created earlier in this session, and existing ones it changed (session-tracker.ts). */
   createdPaths?: string[];
   editedPaths?: string[];

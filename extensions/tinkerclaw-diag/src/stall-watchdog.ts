@@ -15,6 +15,9 @@
  * or marked timer explains and that is at least half GC is named `gc <kind>`. Core also marks its
  * own interval timers, the WebSocket broadcast and the chat agent-event handler, so fewer stalls
  * read "outside".
+ *
+ * FORK 2026-12-21: every line also says how much CPU the main thread itself used inside the stall. The rest of the
+ * stall it was runnable without a core, or waiting for disk or swap: that part is the machine's load, not this code.
  */
 import { constants as perfConstants, PerformanceObserver, performance } from "node:perf_hooks";
 
@@ -69,6 +72,15 @@ export type StallRecord = {
    */
   gcMs?: number | null;
   gcLongest?: string | null;
+  /** FORK 2026-12-21: CPU time of the main thread over the stall; absent when the runtime cannot tell. */
+  cpuMs?: number;
+  /**
+   * FORK 2026-12-24: the kernel's share of `cpuMs` and the process's major page faults over the stall.
+   * High system time alongside major faults can indicate paging. Faults cover all threads and
+   * can also come from file-backed pages, so neither counter identifies swap-in on its own.
+   */
+  cpuSysMs?: number;
+  majorFaults?: number;
 };
 
 const SCOPES_KEY = Symbol.for("openclaw.mainThreadScopes");
@@ -138,7 +150,31 @@ export function formatStall(r: StallRecord, thresholdMs: number): string {
     typeof r.gcMs === "number" && r.gcMs > 0
       ? `; gc ${r.gcMs} ms in it${r.gcLongest ? ` (longest ${r.gcLongest})` : ""}`
       : "";
-  return `${head}; ${where}${gc}${flight}`;
+  const split = [
+    typeof r.cpuSysMs === "number" ? `system ${r.cpuSysMs} ms` : null,
+    typeof r.majorFaults === "number" ? `${r.majorFaults} major faults` : null,
+  ].filter(Boolean);
+  const cpu =
+    typeof r.cpuMs === "number"
+      ? `; cpu ${r.cpuMs} ms of it${split.length > 0 ? ` (${split.join(", ")})` : ""}`
+      : "";
+  return `${head}; ${where}${cpu}${gc}${flight}`;
+}
+
+type CpuReading = { totalMs: number; sysMs?: number; majorFaults?: number };
+
+function threadCpu(): CpuReading | undefined {
+  const read = (process as { threadCpuUsage?: () => { user: number; system: number } })
+    .threadCpuUsage;
+  if (typeof read !== "function") {
+    return undefined;
+  }
+  const u = read.call(process);
+  return {
+    totalMs: (u.user + u.system) / 1000,
+    sysMs: u.system / 1000,
+    majorFaults: process.resourceUsage().majorPageFault,
+  };
 }
 
 export type StallWatchdog = {
@@ -163,6 +199,10 @@ export function createStallWatchdog(opts: {
   observeGc?: boolean;
   /** Test seam: GC entries instead of a PerformanceObserver; with it the line is not deferred. */
   readGc?: () => readonly GcEntry[];
+  /** Test seam: CPU ms the main thread has used so far. */
+  readCpuMs?: () => number | undefined;
+  /** Test seam: the main thread's CPU so far with its system share and the process's major faults. */
+  readCpu?: () => CpuReading | undefined;
 }): StallWatchdog {
   const thresholdMs = opts.thresholdMs ?? DEFAULT_STALL_THRESHOLD_MS;
   const now = opts.now ?? (() => performance.now());
@@ -172,14 +212,31 @@ export function createStallWatchdog(opts: {
   let gcObserver: PerformanceObserver | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
   let last = 0;
+  const readCpuMs = opts.readCpuMs;
+  const readCpu =
+    opts.readCpu ??
+    (readCpuMs
+      ? () => {
+          const ms = readCpuMs();
+          return ms === undefined ? undefined : { totalMs: ms };
+        }
+      : threadCpu);
+  let lastCpu: CpuReading | undefined;
 
   const readGc = opts.readGc ?? (opts.observeGc ? () => gcEntries : undefined);
 
-  const report = (start: number, end: number, stallMs: number, at: string) => {
+  const report = (
+    start: number,
+    end: number,
+    stallMs: number,
+    at: string,
+    cpu?: Pick<StallRecord, "cpuMs" | "cpuSysMs" | "majorFaults">,
+  ) => {
     const record: StallRecord = {
       at,
       stallMs,
       ...describeStall(readState(), start, end, readGc?.()),
+      ...cpu,
     };
     stalls.push(record);
     if (stalls.length > KEEP_STALLS) {
@@ -192,15 +249,29 @@ export function createStallWatchdog(opts: {
     const t = now();
     const late = t - last - STALL_TICK_MS;
     last = t;
+    const reading = readCpu();
+    let cpu: Pick<StallRecord, "cpuMs" | "cpuSysMs" | "majorFaults"> | undefined;
+    if (reading && lastCpu) {
+      // The tick's own interval is in the reading, so the CPU is capped at the stall.
+      const cpuMs = Math.round(Math.min(reading.totalMs - lastCpu.totalMs, late));
+      cpu = { cpuMs };
+      if (reading.sysMs !== undefined && lastCpu.sysMs !== undefined) {
+        cpu.cpuSysMs = Math.round(Math.min(reading.sysMs - lastCpu.sysMs, cpuMs));
+      }
+      if (reading.majorFaults !== undefined && lastCpu.majorFaults !== undefined) {
+        cpu.majorFaults = reading.majorFaults - lastCpu.majorFaults;
+      }
+    }
+    lastCpu = reading;
     if (late < thresholdMs) {
       return;
     }
     const at = new Date().toISOString();
     if (opts.observeGc && !opts.readGc) {
-      setTimeout(() => report(t - late, t, Math.round(late), at), GC_SETTLE_MS).unref?.();
+      setTimeout(() => report(t - late, t, Math.round(late), at, cpu), GC_SETTLE_MS).unref?.();
       return;
     }
-    report(t - late, t, Math.round(late), at);
+    report(t - late, t, Math.round(late), at, cpu);
   };
 
   return {
@@ -234,6 +305,7 @@ export function createStallWatchdog(opts: {
         gcObserver.observe({ entryTypes: ["gc"] });
       }
       last = now();
+      lastCpu = readCpu();
       timer = setInterval(tick, STALL_TICK_MS);
       timer.unref?.();
     },

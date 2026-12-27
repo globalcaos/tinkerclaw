@@ -125,7 +125,7 @@ describe("the raw name", () => {
     expect(rawResultName("abc")).not.toBe(rawResultName("abcc"));
   });
   it("carries no path and nothing from the text", () => {
-    const n = rawResultName("secret /home/oscar/file");
+    const n = rawResultName("secret /home/user/file");
     expect(n).toMatch(/^res-[0-9a-f]{8}-[0-9a-z]+$/);
     expect(n).not.toContain("secret");
     expect(n).not.toContain("/");

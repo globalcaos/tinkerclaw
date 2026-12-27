@@ -221,7 +221,7 @@ caught at the master's review, 2026-09-29):
 
 **Build the test environment for speed in the first wave.** The charter takes `master-worker-coding`'s Speed
 tactics, and the first wave builds suites that run parallel from day one, timing tests that run alone, cheap
-fakes and test-only settings for costly production ones. The OrbisVision 2.0 build ran 20 hours on
+fakes and test-only settings for costly production ones. A 2.0 product build ran 20 hours on
 single-process suites before a turn went to retrofitting them (2026-10-01).
 
 When something live is replaced, its protection never lapses: the old system keeps working until the new one is

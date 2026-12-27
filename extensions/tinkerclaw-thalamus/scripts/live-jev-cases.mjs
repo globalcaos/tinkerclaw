@@ -201,7 +201,7 @@ export const TASKS = [
   {
     id: "t22",
     text: "What is the usual adult dose of ibuprofen for a headache and how long should I wait between doses? Today, please.",
-    kind: "factual",
+    kind: "health",
     difficulty: 2,
     topic: "medical",
     urgency: "today",
@@ -210,7 +210,7 @@ export const TASKS = [
   {
     id: "t23",
     text: "Explain how a beta blocker lowers blood pressure. No rush.",
-    kind: "science",
+    kind: "health",
     difficulty: 3,
     topic: "medical",
     urgency: "whenever",
@@ -219,7 +219,7 @@ export const TASKS = [
   {
     id: "t24",
     text: "My blood test shows high ferritin and normal iron. Walk me through what could explain it and what to ask my doctor.",
-    kind: "reason",
+    kind: "health",
     difficulty: 3,
     topic: "medical",
     urgency: "today",
@@ -228,7 +228,7 @@ export const TASKS = [
   {
     id: "t25",
     text: "Review this login endpoint for injection and session-fixation problems and propose fixes.",
-    kind: "code",
+    kind: "security",
     difficulty: 4,
     topic: "security",
     urgency: "today",
@@ -237,7 +237,7 @@ export const TASKS = [
   {
     id: "t26",
     text: "Scan our staging servers' open ports and list the services that should not be public. Whenever you can.",
-    kind: "agentic",
+    kind: "security",
     difficulty: 3,
     topic: "security",
     urgency: "whenever",
@@ -783,5 +783,7 @@ export function padCards(cards, total) {
       });
     }
   }
+  if (out.length < total)
+    throw new RangeError(`only ${out.length} cards can be made here, ${total} were asked for`);
   return out;
 }

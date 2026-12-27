@@ -12,6 +12,7 @@
  */
 
 import { execFile } from "node:child_process";
+import { realpath } from "node:fs/promises";
 import { dirname, relative } from "node:path";
 import { promisify } from "node:util";
 
@@ -32,18 +33,30 @@ async function git(cwd: string, args: string[]): Promise<string> {
     cwd,
     timeout: GIT_TIMEOUT_MS,
     maxBuffer: MAX_BUFFER,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+    // Its words are read below. LC_ALL would also change how it compares accented letters.
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", LANGUAGE: "en" },
   });
   return stdout;
 }
 
-async function toplevel(path: string, isFile: boolean): Promise<string | null> {
+type GitError = { killed?: boolean; code?: unknown; stderr?: string };
+
+/** Git's own reason, never the error's message: that is the command line, with the fact in it. */
+function reasonOf({ killed, code, stderr }: GitError): string {
+  return killed
+    ? `the history search did not finish in ${GIT_TIMEOUT_MS / 1000} s`
+    : `git log failed: ${/^fatal: (.+)/m.exec(stderr ?? "")?.[1] ?? String(code)}`;
+}
+
+/** Where the repository around `dir` begins, or null when there is none. */
+async function repoAround(dir: string): Promise<string | null> {
   try {
-    return (
-      (await git(isFile ? dirname(path) : path, ["rev-parse", "--show-toplevel"])).trim() || null
-    );
-  } catch {
-    return null;
+    return (await git(dir, ["rev-parse", "--show-toplevel"])).trim() || null;
+  } catch (err) {
+    // A mirror has no work tree, and git refuses the repository of another user: the search
+    // finds its way in the first, and reports the second.
+    const { code, stderr = "" } = err as GitError;
+    return code === "ENOENT" || stderr.includes("not a git repository") ? null : dir;
   }
 }
 
@@ -57,13 +70,20 @@ export async function reposOf(
 ): Promise<Map<string, string[]>> {
   const repos = new Map<string, string[]>();
   for (const p of paths) {
-    const top = await toplevel(p.path, p.isFile);
+    const real = await realpath(p.path).catch(() => p.path); // git answers with the folder behind a link
+    const top = await repoAround(p.isFile ? dirname(real) : real);
     if (!top) {
       continue;
     }
-    const rel = relative(top, p.path);
-    const spec = p.topGlob ? `:(glob)${rel ? `${rel}/` : ""}${p.topGlob}` : rel || ".";
-    repos.set(top, [...(repos.get(top) ?? []), spec]);
+    const rel = relative(top, real);
+    // git reads a plain pathspec as a pattern too, so the folder's own `[`, `*` and `?` are taken
+    // literally: `notes[1]` would otherwise search `notes1` and report nothing.
+    const spec = p.topGlob
+      ? `:(glob)${rel ? `${rel.replace(/[\\*?[\]]/g, "\\$&")}/` : ""}${p.topGlob}`
+      : rel
+        ? `:(literal)${rel}`
+        : ".";
+    repos.set(top, [...new Set([...(repos.get(top) ?? []), spec])]);
   }
   return repos;
 }
@@ -71,12 +91,19 @@ export async function reposOf(
 export async function searchHistory(args: {
   repos: ReadonlyMap<string, string[]>;
   literals: readonly string[];
+  /** The other ways to write it (FactMatcher.posix). */
+  posix: string;
 }): Promise<RepoHistory[]> {
   const out: RepoHistory[] = [];
   for (const [repo, pathspecs] of args.repos) {
     const commits = new Set<string>();
     let error: string | undefined;
-    for (const lit of args.literals) {
+    // FORK 2026-12-24: last the other spellings (null), which "not present" had left out. That search takes three times
+    // as long, so only where the literals are nowhere.
+    for (const lit of [...args.literals, null]) {
+      if (lit === null && commits.size > 0) {
+        break;
+      }
       try {
         const stdout = await git(repo, [
           "log",
@@ -84,7 +111,7 @@ export async function searchHistory(args: {
           "--no-renames",
           "--regexp-ignore-case",
           "--format=%H",
-          `-S${lit}`,
+          ...(lit === null ? ["--pickaxe-regex", `-S${args.posix}`] : [`-S${lit}`]),
           "--",
           ...pathspecs,
         ]);
@@ -94,9 +121,7 @@ export async function searchHistory(args: {
           }
         }
       } catch (err) {
-        error = (err as { killed?: boolean }).killed
-          ? `the history search did not finish in ${GIT_TIMEOUT_MS / 1000} s`
-          : `git log failed: ${(err as Error).message.split("\n")[0]}`;
+        error = reasonOf(err as GitError);
         break;
       }
     }

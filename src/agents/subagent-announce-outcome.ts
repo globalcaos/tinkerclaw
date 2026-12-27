@@ -1,3 +1,4 @@
+import { splitErrorEnvelope } from "../fork/turn-outcome.js";
 import type { AgentInternalEventStatus } from "./internal-event-contract.js";
 
 /**
@@ -43,6 +44,20 @@ export function describeAnnounceOutcome(params: {
       statusLabel: "completed with no output",
       findings,
       producedNoOutput: true,
+    };
+  }
+
+  // FORK 2026-12-21: a turn the provider refused ends as an ordinary message that carries an error envelope, so the
+  // transport says ok. Five subagents cut by a login renewal were announced as "completed successfully" that way.
+  // The envelope is the last thing in the message, after what the turn had already written. "interrupted" is a Stop or a
+  // pause on purpose: not a cut.
+  const { before, envelope, after } = splitErrorEnvelope(raw);
+  if (params.status === "ok" && envelope && !after && envelope.category !== "interrupted") {
+    const why = envelope.headline;
+    return {
+      statusLabel: `cut before it finished: ${why}`,
+      findings: `${before ? `${before}\n\n` : ""}${why}. ${envelope.explanation} (${envelope.raw ?? "no detail"})\nIts task is not done. Send it again or continue its session.`,
+      producedNoOutput: false,
     };
   }
 

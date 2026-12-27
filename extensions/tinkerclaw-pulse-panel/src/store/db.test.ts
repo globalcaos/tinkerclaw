@@ -10,6 +10,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { resolveControlPanelConfig, resolvePollerCredentials } from "../paths.js";
 import { closeDb, getDb } from "./db.js";
@@ -48,6 +49,18 @@ afterEach(() => {
   tmpDirs = [];
 });
 
+describe("a store that could not be opened the first time", () => {
+  // Another process held the new file, or the file was damaged. getDb had kept the connection before the tables were
+  // made, so every later call met a store without tables until the gateway restarted (2026-12-22).
+  it("is built by the next call, when the reason is gone", () => {
+    const cfg = freshConfig();
+    fs.writeFileSync(cfg.dbPath, "this is no database file".repeat(50));
+    expect(() => getDb(cfg)).toThrow(/not a database/);
+    fs.rmSync(cfg.dbPath);
+    expect(tableNames(getDb(cfg))).toContain("metric_definition");
+  });
+});
+
 describe("getDb table ownership", () => {
   it("creates the pulse-owned metric tables by default", () => {
     const names = tableNames(getDb(freshConfig()));
@@ -75,6 +88,32 @@ describe("getDb table ownership", () => {
   });
 });
 
+describe("manageTaskSchema on a store from before the back_burner status", () => {
+  it("opens it and keeps the history of its tasks", () => {
+    const cfg = freshConfig({ manageTaskSchema: true });
+    const seed = new Database(cfg.dbPath);
+    // The shape of that time, cut to what the migration looks at; `metadata_json` holds the JSON text "null".
+    seed.exec(`
+      CREATE TABLE task (id TEXT PRIMARY KEY, text TEXT NOT NULL, context_md TEXT,
+        status TEXT NOT NULL CHECK (status IN ('open','in_progress','resolved','dropped','dismissed')),
+        source TEXT NOT NULL, source_ref TEXT, briefing_pass_id TEXT, priority_axis TEXT,
+        priority_rank INTEGER NOT NULL DEFAULT 50, carry_days INTEGER NOT NULL DEFAULT 0,
+        age_seconds INTEGER NOT NULL DEFAULT 0, due_date TEXT, dismissal_kind TEXT, dismissal_note TEXT,
+        est_minutes INTEGER, hands TEXT, inferred_signal_json TEXT, metadata_json TEXT, recurrence_rule_text TEXT,
+        recurrence_parent_id TEXT REFERENCES task(id), created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        resolved_at INTEGER);
+      CREATE TABLE task_event (id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL REFERENCES task(id) ON DELETE CASCADE,
+        ts INTEGER NOT NULL, kind TEXT NOT NULL, payload_json TEXT);
+      INSERT INTO task (id, text, status, source, metadata_json, created_at, updated_at)
+        VALUES ('t1', 'a task', 'open', 'manual', 'null', 1, 1);
+      INSERT INTO task_event (task_id, ts, kind) VALUES ('t1', 1, 'created');
+    `);
+    seed.close();
+    expect(getDb(cfg).prepare("SELECT kind FROM task_event").all()).toEqual([{ kind: "created" }]);
+  });
+});
+
 describe("resolved defaults", () => {
   it("defaults manageTaskSchema off and polling on", () => {
     const cfg = resolveControlPanelConfig({});
@@ -89,6 +128,12 @@ describe("resolved defaults", () => {
 
   it("floors tickSeconds so a typo cannot become a busy loop", () => {
     expect(resolveControlPanelConfig({ polling: { tickSeconds: 0 } }).polling.tickSeconds).toBe(10);
+  });
+
+  it("caps tickSeconds at the longest timer there is: over it Node fires every millisecond", () => {
+    const { tickSeconds } = resolveControlPanelConfig({ polling: { tickSeconds: 1e9 } }).polling;
+    expect(tickSeconds * 1000).toBeLessThan(2 ** 31);
+    expect(tickSeconds).toBeGreaterThan(24 * 86_400);
   });
 });
 

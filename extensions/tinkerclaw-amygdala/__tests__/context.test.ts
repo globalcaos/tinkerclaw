@@ -51,6 +51,23 @@ describe("TurnContexts", () => {
     const fresh = new TurnContexts({ store });
     expect(fresh.get("s", "t1").sendBackAttempts).toBe(2);
   });
+  it("sees a send-back another runtime of the same gateway counted after this one met the turn", () => {
+    const { store, ctx } = make();
+    const other = new TurnContexts({ store });
+    const mine = ctx.get("s", "t1");
+    other.bumpSendBack(other.get("s", "t1"));
+    expect(ctx.get("s", "t1")).toBe(mine);
+    expect(mine.sendBackAttempts).toBe(1);
+  });
+  it("past its cap it drops the turn used longest ago, not the one opened first", () => {
+    const ctx = new TurnContexts({ store: new AmygdalaStore(":memory:"), maxTurns: 2 });
+    const long = ctx.get("s", "t1");
+    const idle = ctx.get("s", "t2");
+    ctx.get("s", "t1");
+    ctx.get("s", "t3");
+    expect(ctx.get("s", "t1")).toBe(long);
+    expect(ctx.get("s", "t2")).not.toBe(idle);
+  });
   it("recent holds age out of the window", () => {
     let t = 0;
     const { ctx } = make({ now: () => t });

@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import os from "node:os";
 import { dirname, join } from "node:path";
+import type { SubagentRunInfo } from "./prefrontal-monitor.js";
 import type { PrefrontalRecoveryState, PrefrontalTreeResponse } from "./prefrontal-types.js";
 
 export function recoveryPath(): string {
@@ -27,9 +28,11 @@ export function recoveryPath(): string {
   );
 }
 
+/** The state of each agent is in the tree; its session and its uncut task are only in the runs. */
 export function writeRecoveryState(
   prefrontalSessionKey: string,
   tree: PrefrontalTreeResponse,
+  runs: SubagentRunInfo[],
   originalPrompt: string,
 ): void {
   const file = recoveryPath();
@@ -43,13 +46,16 @@ export function writeRecoveryState(
     prefrontalSessionKey,
     activeSubagents: (tree.root?.children ?? [])
       .filter((c) => c.status !== "completed" && c.status !== "failed")
-      .map((c) => ({
-        runId: c.runId,
-        childSessionKey: "",
-        task: c.label,
-        model: c.model,
-        status: c.status === "stalled" ? "stalled" : "running",
-      })),
+      .map((c) => {
+        const run = runs.find((r) => r.runId === c.runId);
+        return {
+          runId: c.runId,
+          childSessionKey: run?.childSessionKey ?? "",
+          task: run?.task ?? c.label,
+          model: c.model,
+          status: c.status === "stalled" ? "stalled" : "running",
+        };
+      }),
     pendingTasks: [],
     originalPrompt,
   };

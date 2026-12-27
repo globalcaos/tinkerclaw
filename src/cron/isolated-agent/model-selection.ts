@@ -1,6 +1,17 @@
 import { paidModelRefusal } from "../../agents/paid-model-admission.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { readThalamusBoard } from "../../infra/thalamus-board.js";
+import { noteClaudeDispatch, reserveBlocks } from "../../infra/thalamus-reserve.js";
+import { pickByShare } from "../../infra/thalamus-share-pick.js";
+import {
+  codeRuleOn,
+  codeWaitText,
+  isCodeGradeKey,
+  isCodeWork,
+  isOpusKey,
+  quotaShareOn,
+  codeKeys,
+} from "../../shared/thalamus-code-rule.js";
 import { pickCronAutoModel } from "../../shared/thalamus-cron-auto.js";
 import {
   SECOND_OPINION_ONLY_SUPPLIES,
@@ -46,7 +57,7 @@ export type ResolveCronModelSelectionResult =
       provider: string;
       model: string;
       /** Set when the model came from `auto`: the effort Thalamus picked and why. */
-      auto?: { effort: string; reason: string };
+      auto?: { effort: string; reason: string; kind?: "quota-share" };
     }
   | {
       ok: false;
@@ -72,7 +83,7 @@ export function isCronAutoModel(raw: string | undefined): boolean {
 }
 
 /**
- * The model for a cron run on `auto` (the architect, 2026-12-13): closest to the reference in intelligence, on the
+ * The model for a cron run on `auto` (2026-12-13): closest to the reference in intelligence, on the
  * subscription supply furthest behind an even pace to its reset. See src/shared/thalamus-cron-auto.ts.
  */
 export function resolveCronAutoModel(
@@ -90,16 +101,26 @@ export function resolveCronAutoModel(
       : UNFUNDED_BY_DEFAULT_SUPPLIES),
     ...(process.env.OPENCLAW_THALAMUS_ALLOW_GOOGLE === "on" ? [] : SECOND_OPINION_ONLY_SUPPLIES),
   ]);
+  // Five-hour reserve (2026-12-24): while Claude is held, its supply reads as cooling, so the reference stays priced.
+  // The ChatGPT plan the same way (2026-12-25).
+  const held = [
+    ...(reserveBlocks("claude-code/claude-opus-5-5", "cron", nowMs) ? ["anthropic"] : []),
+    ...(reserveBlocks("openai-codex/gpt-6.3-astra", "cron", nowMs) ? ["openai"] : []),
+  ];
+  const cooling = held.length
+    ? new Set<string>([...((board.cooling as ReadonlySet<string> | undefined) ?? []), ...held])
+    : (board.cooling as ReadonlySet<string> | undefined);
   const pick = pickCronAutoModel({
     rungs: board.rungs,
     supplies: board.supplies,
     reference: cfg.cron?.autoReference,
     band: cfg.cron?.autoBand,
-    cooling: board.cooling as ReadonlySet<string> | undefined,
+    cooling,
     excludedSupplies: excluded,
     supportsEffort,
   });
   if (!pick.ok) return { ok: false, error: pick.reason };
+  noteClaudeDispatch(pick.rung.key, nowMs);
   const slash = pick.rung.key.indexOf("/");
   return {
     ok: true,
@@ -275,6 +296,36 @@ export async function resolveCronModelSelection(
         model = resolvedSessionOverride.ref.model;
       }
     }
+  }
+
+  // CODE RUNS ON OPUS OR ASTRA (2026-12-21, owner order; src/shared/thalamus-code-rule.ts). A coding job goes through
+  // the quota share whatever its payload model, `auto` or the session pin says (Astra or Fable named on it is kept).
+  // When neither can run, the run fails with a wait message and the job's next run tries again; nothing stands in.
+  const jobMessage = params.payload.kind === "agentTurn" ? params.payload.message : undefined;
+  const chosenKey = `${provider}/${model}`;
+  if (
+    codeRuleOn() &&
+    isCodeWork(jobMessage) &&
+    (!isCodeGradeKey(chosenKey) || (quotaShareOn() && isOpusKey(chosenKey)))
+  ) {
+    const pick = pickByShare({
+      cfg: params.cfg,
+      keys: codeKeys(),
+      role: "worker",
+      promptText: jobMessage ?? "",
+    });
+    if ("none" in pick) return { ok: false, error: `${codeWaitText(pick.none)}.` };
+    const slash = pick.key.indexOf("/");
+    return {
+      ok: true,
+      provider: pick.key.slice(0, slash),
+      model: pick.key.slice(slash + 1),
+      auto: {
+        effort: pick.effort ?? auto?.effort ?? "",
+        reason: `code share: ${pick.why} (was ${chosenKey})`,
+        kind: "quota-share",
+      },
+    };
   }
 
   const refusal = paidModelRefusal(

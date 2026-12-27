@@ -5,22 +5,37 @@
  * ~/.claude/.credentials.json and refreshes it on use. This file just
  * sanity-checks the credential file exists and isn't expired.
  *
+ * FORK 2026-12-22: a token of `claude setup-token` in CLAUDE_CODE_OAUTH_TOKEN is a login
+ * too, and never writes that file. worker.ts hands the variable to claude, which uses it
+ * before the file, so it is looked at first here.
+ *
  * If the check fails, the provider's auth step fails and OpenClaw's
  * fallback chain kicks in (today: Ollama gemma4:26b as emergency).
  */
 import fs from "node:fs";
 import { CREDENTIALS_PATH } from "./defaults.js";
 
-export type CredentialsStatus = { ok: true; expiresAt: number } | { ok: false; reason: string };
+export type CredentialsStatus =
+  | {
+      ok: true;
+      /** Epoch ms; 0 when unknown. */
+      expiresAt: number;
+      source: "CLAUDE_CODE_OAUTH_TOKEN" | "~/.claude/.credentials.json";
+    }
+  | { ok: false; reason: string };
 
 export function checkClaudeCredentials(
   credentialsPath: string = CREDENTIALS_PATH,
+  env: NodeJS.ProcessEnv = process.env,
 ): CredentialsStatus {
+  if (env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) {
+    return { ok: true, expiresAt: 0, source: "CLAUDE_CODE_OAUTH_TOKEN" };
+  }
   try {
     if (!fs.existsSync(credentialsPath)) {
       return {
         ok: false,
-        reason: `no credentials file at ${credentialsPath} — run 'claude' to log in`,
+        reason: `no credentials file at ${credentialsPath} — run 'claude' to log in, or set CLAUDE_CODE_OAUTH_TOKEN (from 'claude setup-token')`,
       };
     }
     const raw = fs.readFileSync(credentialsPath, "utf8");
@@ -36,7 +51,7 @@ export function checkClaudeCredentials(
     if (expiresAt > 0 && expiresAt < now) {
       return { ok: false, reason: `credentials expired at ${new Date(expiresAt).toISOString()}` };
     }
-    return { ok: true, expiresAt };
+    return { ok: true, expiresAt, source: "~/.claude/.credentials.json" };
   } catch (err) {
     return { ok: false, reason: `failed to read credentials: ${(err as Error).message}` };
   }

@@ -3,7 +3,7 @@
 # public keys. Run AS ROOT by the master (GO-LIVE-RUNBOOK.md step 1). Idempotent; it never overwrites a key.
 #
 # FOR: the recipients file every adoption encrypts to (keeper key + recovery key), the keeper's private key that only
-#      the keeper user (and root) can read, and the recovery private key for the architect to print and then delete.
+#      the keeper user (and root) can read, and the recovery private key for the owner to print and then delete.
 # DERIVED: 2026-11-28, turn 05. Paths follow plan 4.2 and keeperconf.py DEFAULTS. A later move of the keeper to a board
 #      changes the recipients file and the spool address only.
 # CHANGE: the owner of the spool is --owner (default globalcaos): the user the gateway and the scrubber run as.
@@ -14,7 +14,7 @@
 # Layout (and the choice the turn-05 brief asked me to state):
 #   /var/lib/keeper                0711 keeper:keeper  traverse only: nobody else can list it
 #   /var/lib/keeper/keeper.key     0600 keeper:keeper  the keeper's age private key
-#   /var/lib/keeper/RECOVERY-KEY-PRINT-AND-DELETE.txt  0600 root:root  the recovery private key, for the architect
+#   /var/lib/keeper/RECOVERY-KEY-PRINT-AND-DELETE.txt  0600 root:root  the recovery private key, for the owner
 #   /var/lib/keeper/spool          0700 OWNER:OWNER   the adoption drop folder. Chosen: owned by the writer, because the
 #                                  gateway (ingest filter) and the scrubber both run as OWNER and must create and check
 #                                  their own files. It holds cipher text and value-free records only; OWNER can read back

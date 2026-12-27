@@ -44,8 +44,11 @@ export async function purgeTranscriptIndexes(args: {
   const items: IndexItem[] = [];
   for (const name of names.toSorted()) {
     const path = join(args.engramBaseDir, name);
-    const index = openTranscriptIndex(path);
+    let index: ReturnType<typeof openTranscriptIndex> | undefined;
     try {
+      // Inside the try: the files are redacted by now, so a corrupt or locked index is a row on the
+      // receipt, never the end of the request.
+      index = openTranscriptIndex(path);
       const indexed = new Set(index.indexedPaths());
       const hit = args.redacted.filter((p) => indexed.has(p));
       if (hit.length === 0) {
@@ -67,9 +70,9 @@ export async function purgeTranscriptIndexes(args: {
         detail: `${hit.length} transcript(s) dropped, scrubbed and read again from the redacted files`,
       });
     } catch (err) {
-      items.push({ path, status: "failed", detail: `could not rebuild: ${String(err)}` });
+      items.push({ path, status: "failed", detail: `could not rebuild ${name}: ${String(err)}` });
     } finally {
-      index.close();
+      index?.close();
     }
   }
   return items;

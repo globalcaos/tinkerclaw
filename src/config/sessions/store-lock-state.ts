@@ -28,6 +28,17 @@ export type SessionStoreLockQueue = {
 
 export const LOCK_QUEUES = new Map<string, SessionStoreLockQueue>();
 
+/** Resolves when every write that a session store was asked for is on the disk, also those that come meanwhile. */
+export async function sessionStoreWritesDone(): Promise<void> {
+  while (LOCK_QUEUES.size > 0) {
+    await Promise.allSettled(
+      [...LOCK_QUEUES.values()].flatMap((queue) =>
+        queue.drainPromise ? [queue.drainPromise] : [],
+      ),
+    );
+  }
+}
+
 export function clearSessionStoreCacheForTest(): void {
   clearSessionStoreCaches();
   for (const queue of LOCK_QUEUES.values()) {

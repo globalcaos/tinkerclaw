@@ -40,6 +40,11 @@ export async function runNativeHookRelayCli(
     rawPayload = rawInput.trim() ? JSON.parse(rawInput) : null;
   } catch (error) {
     writeText(stderr, formatRelayCliError("failed to read native hook input", error));
+    if (event === "pre_tool_use" || event === "permission_request") {
+      const refusal = renderNativeHookRelayUnavailableResponse({ provider, event });
+      writeText(stdout, refusal.stdout);
+      return refusal.exitCode;
+    }
     return 1;
   }
 

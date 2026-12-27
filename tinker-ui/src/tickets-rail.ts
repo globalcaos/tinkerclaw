@@ -20,10 +20,22 @@
 // failed job. The handle's badge then counts the panel's cards, so the number he sees is the number he can answer
 // there. Areas without a butler keep the old rules. A working chat's icon and a running job's icon (not a stalled one)
 // carry tk-ico--spin, the turning arrow, in every area.
+//
+// FORK 2026-12-18 (subjects weave, tinker-ui/SUBJECTS-WEAVE.md §2, §4, §5): the owner sees a ticket as a
+// WORKER and a job card as a HELPER (code keeps "ticket"). A worker's card wears the badges of the subjects it served
+// (the board's card steps whose ticket is this chat; a master's card counts its slave's too), at most three, then
+// "+N". With a subject in focus (app.ts subjectFocusNow), the workers that served it are lit and every other card dims.
 import { childTrailEntries } from "./child-trail.js";
 import { stripInjectedFractalDoctrine } from "./fractal-prompt-strip.js";
+import { readableJobLabel } from "./job-label.js";
 import type { TrailEntry } from "./job-trail.js";
 import { cutTitle, presentTurn } from "./projects-panel.js";
+import {
+  subjectBadgeHtml,
+  subjectLook,
+  subjectsOfWorker,
+  type SubjectLook,
+} from "./subject-groups.js";
 import { detectAgentMessage, detectSystemNotice, stripRecallPack } from "./system-notice.js";
 
 type Escape = (s: string) => string;
@@ -144,7 +156,112 @@ export type TicketChat = {
   usage?: TicketUsage | null;
   /** FORK 2026-12-08: Delete was pressed once; the next press deletes. */
   armed?: boolean;
+  /**
+   * FORK 2026-12-22 (owner 12:47, a model icon with name, version and effort on each worker): the model and effort the
+   * worker REALLY runs on (the live run, else its last run), never only the pin.
+   * null: no run yet, the line says so. Absent: no line (a page that does not know).
+   */
+  runs?: RunsOn | null;
 };
+
+/**
+ * What a worker or a helper runs on, in the page's own words: the model's logo (the picker's, safe HTML), its name with
+ * the version (thinking-model-label.ts detailedModelLabel: Opus 5.5, GPT-6.3 Astra) and the effort word (effortLabel);
+ * effort "" when nothing reported it. hint: where each fact came from, said on hover.
+ */
+export type RunsOn = {
+  iconHtml: string;
+  name: string;
+  effort: string;
+  hint: string;
+  last?: boolean;
+};
+
+/**
+ * The effort words: "effort High" for the turn running now or a stored pin, "last effort High" when it is the level
+ * an earlier turn ran at (butler 16:25), "" when no run ever reported one: no words, never a guess.
+ */
+export function runsOnEffort(r: RunsOn): string {
+  return r.effort ? `${r.last ? "last effort" : "effort"} ${r.effort}` : "";
+}
+
+/** The words of a "runs on" line: "Opus 5.5 · effort High", "Opus 5.5 · last effort Medium", "GPT-6.3 Astra". */
+export function runsOnWords(r: RunsOn): string {
+  const eff = runsOnEffort(r);
+  return eff ? `${r.name} · ${eff}` : r.name;
+}
+
+/**
+ * The effort a chat's last turn ran at, from the bridge's own record of that turn (effort-handshake.ts EffortRecord,
+ * broadcast as a lifecycle event on run "<run>:effort"): the level the worker confirmed it applied, else the level the
+ * bridge set for the turn (sent with it, or already in place). null: not such a record, or no level in it.
+ */
+export function effortOfBridgeRecord(
+  runId: unknown,
+  data: unknown,
+): { level: string; confirmed: boolean } | null {
+  if (
+    typeof runId !== "string" ||
+    !runId.endsWith(":effort") ||
+    !data ||
+    typeof data !== "object"
+  ) {
+    return null;
+  }
+  const d = data as { applied?: { effort?: unknown } | null; selected?: { level?: unknown } };
+  const applied = d.applied?.effort;
+  if (typeof applied === "string" && applied && applied !== "host-default") {
+    return { level: applied, confirmed: true };
+  }
+  const level = d.selected?.level;
+  if (typeof level === "string" && level && level !== "none") {
+    return { level, confirmed: false };
+  }
+  return null;
+}
+
+/**
+ * The model and effort of a run, from its effort stream (bridge stream.ts emitEffort, every 1.5 s while it thinks and
+ * at its end; infra/effort-telemetry.ts for other runs): the effort the turn asked for, else its thinking level. "off"
+ * counts only when a pin set it; otherwise it means no level was named (the host's own). null: nothing to show.
+ */
+export function effortOfStreamEvent(data: unknown): { level: string; model: string } | null {
+  if (!data || typeof data !== "object") {
+    return null;
+  }
+  const d = data as {
+    effort?: unknown;
+    thinkLevel?: unknown;
+    thinkSource?: unknown;
+    model?: unknown;
+  };
+  const model = typeof d.model === "string" ? d.model : "";
+  if (typeof d.effort === "string" && d.effort) {
+    return { level: d.effort, model };
+  }
+  const think = typeof d.thinkLevel === "string" ? d.thinkLevel : "";
+  if (think && (think !== "off" || d.thinkSource === "pin")) {
+    return { level: think, model };
+  }
+  return null;
+}
+
+/** The muted line under a worker's title: logo, name and version, effort. null: one plain "no model yet" line. */
+export function runsOnHtml(r: RunsOn | null, esc: Escape): string {
+  if (!r) {
+    return `<div class="tk-runs tk-runs--none" data-hint="This worker has not run a turn the page knows of yet.">Model not known yet</div>`;
+  }
+  return (
+    `<div class="tk-runs" data-hint="${esc(r.hint)}">` +
+    `<span class="tk-runs-ico" aria-hidden="true">${r.iconHtml}</span>` +
+    `<b class="tk-runs-name">${esc(r.name)}</b>` +
+    (runsOnEffort(r) ? `<span class="tk-runs-eff">${esc(runsOnEffort(r))}</span>` : "") +
+    `</div>`
+  );
+}
+
+/** FORK 2026-12-22: a running helper's own stop, apart from the worker's Stop. */
+export const HELPER_STOP_HINT = "Stop this helper only. The worker and its other helpers go on.";
 
 /**
  * FORK 2026-12-08 (ticket controls: stop, model, effort, close, delete and token share from the mega-chat, owner's
@@ -285,13 +402,13 @@ export const CARD_NO_PLAN = "No plan to chart yet";
 /** The card's Close: what the head's ✕ and Sleep did. */
 export const CARD_CLOSE_HINT = "Close the tab. The chat is kept; a click in Asleep wakes it.";
 /** FORK 2026-12-08 (ticket controls): the hints of Stop, Delete and the Effort menu. */
-export const CARD_STOP_HINT = "Stop this ticket's turn and every helper it started.";
+export const CARD_STOP_HINT = "Stop this worker's turn and every helper it started.";
 export const CARD_DELETE_HINT =
-  "Delete this ticket: press twice. A running turn is stopped first; the transcript stays in the archive.";
+  "Delete this worker: press twice. A running turn is stopped first; the transcript stays in the archive.";
 export const CARD_DELETE_ARMED_HINT =
-  "Press again to delete this ticket. It goes back in 5 seconds.";
+  "Press again to delete this worker. It goes back in 5 seconds.";
 export const CARD_EFFORT_HINT =
-  "Effort. Auto: Thalamus sets it each turn. A level stays on this ticket for every turn, the butler's too.";
+  "Effort. Auto: Thalamus sets it each turn. A level stays on this worker for every turn, the butler's too.";
 
 /** The card's two switches from the chat's chain and chart (the head's bar reads the same facts). */
 export function ticketControlsOf(i: {
@@ -303,7 +420,7 @@ export function ticketControlsOf(i: {
       ? { on: true, hint: "This chat drives a slave. Off releases the chain." }
       : i.chain?.role === "slave"
         ? { on: true, hint: `Slave of ${i.chain.masterTitle}. Off releases the chain.` }
-        : { on: false, hint: "Pick a slave for this chat from the other tickets of its area." };
+        : { on: false, hint: "Pick a slave for this chat from the other workers of its area." };
   const gantt = i.gantt.available
     ? {
         available: true,
@@ -315,6 +432,53 @@ export function ticketControlsOf(i: {
 }
 
 export type AsleepChat = { key: string; title: string };
+
+// FORK 2026-12-19 (a busy worker with no tab, tinker-ui.md §5.8BY): he usually keeps no ticket open, so a worker that
+// runs, or whose helpers run, with no tab would sit in Asleep and its swarm would never show. It gets a card in Working
+// instead. The card carries this tab id (no real tab has it): a click wakes the chat as an asleep chip does.
+export const TABLESS_TAB_PREFIX = "chat:";
+
+export function tablessTabId(key: string): string {
+  return TABLESS_TAB_PREFIX + key;
+}
+
+/** The session key of a tab-less card's tab id; null for a real tab. */
+export function tablessKeyOf(tabId: string): string | null {
+  return tabId.startsWith(TABLESS_TAB_PREFIX)
+    ? tabId.slice(TABLESS_TAB_PREFIX.length) || null
+    : null;
+}
+
+/** The asleep chats that are busy leave Asleep for a card; the rest stay chips, in their order. */
+export function splitBusyAsleep(
+  asleep: readonly AsleepChat[],
+  busy: (key: string) => boolean,
+): { busy: AsleepChat[]; asleep: AsleepChat[] } {
+  const out = { busy: [] as AsleepChat[], asleep: [] as AsleepChat[] };
+  for (const a of asleep) {
+    (busy(a.key) ? out.busy : out.asleep).push(a);
+  }
+  return out;
+}
+
+/** How recently a tab-less chat changed for the page to ask for its helpers, and how many it asks for at most. */
+export const TABLESS_POLL_WITHIN_MS = 2 * 60 * 60 * 1000;
+export const TABLESS_POLL_MAX = 12;
+
+/**
+ * The tab-less chats whose background helpers the page asks for: those changed in the last two hours, newest first,
+ * twelve at most. A worker that only waits on its helpers has no turn running, so nothing else would show it busy.
+ */
+export function tablessPollKeys(
+  chats: readonly { key: string; updatedAt: number }[],
+  now: number,
+): string[] {
+  return chats
+    .filter((c) => c.updatedAt > 0 && now - c.updatedAt <= TABLESS_POLL_WITHIN_MS)
+    .toSorted((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, TABLESS_POLL_MAX)
+    .map((c) => c.key);
+}
 
 export type TicketChip = {
   kind: "model" | "slave" | "slave-of" | "held" | "more" | "parent" | "cards" | "tokens";
@@ -359,6 +523,11 @@ export type RailGroups = {
   jobWorking?: JobTicket[];
   /** Jobs that ended well, newest end first: the group "Done". */
   done?: JobTicket[];
+  /**
+   * FORK 2026-12-18 (helpers inside their worker): the jobs drawn inside a worker's card, by the card's tab id. Display
+   * only: the jobs stay in the arrays above, so the badge, the counts and "clear" are unchanged; the groups skip them.
+   */
+  helpers?: Map<string, JobTicket[]>;
 };
 
 /** The short human text of an open hold or ask (amygdala-types.ts InterventionView). */
@@ -377,7 +546,8 @@ export function gaugeOf(ctx: number | null): number | null {
 function chipsOf(c: TicketChat, held: number): TicketChip[] {
   const chips: TicketChip[] = [];
   // With the Model menu on the card, the menu shows the model (one control per setting, owner 2026-12-08).
-  if (c.model && !(c.pins && c.key)) {
+  // FORK 2026-12-22: nor when the card has its "runs on" line (logo, name, version, effort).
+  if (c.model && !(c.pins && c.key) && c.runs === undefined) {
     chips.push({ kind: "model", text: c.model.name, hint: "Model", color: c.model.color });
   }
   if (c.chain?.role === "master") {
@@ -572,9 +742,131 @@ export function railGroups(
     groups.jobWorking = cards
       .filter((t) => t.state === "work")
       .toSorted((a, b) => (a.job.startedAt ?? jobs.now) - (b.job.startedAt ?? jobs.now));
-    groups.done = cards.filter((t) => t.state === "done").toSorted(newestEnd);
+    groups.done = cards.filter((t) => t.state === "done" || t.state === "stop").toSorted(newestEnd);
+    groups.helpers = helpersByCard(chats, shown, cards, match);
   }
   return groups;
+}
+
+const HELPER_ORDER: Record<JobTicketState, number> = { work: 0, fail: 1, stop: 2, done: 3 };
+
+/**
+ * Which worker's card each job sits in: the card of the chat that set it running, or, for a slave hidden behind its
+ * master, the master's card. A job whose chat has no card on the rail (asleep, or the mega-chat itself) is in no card
+ * and keeps its own. Inside a card: running first (oldest start), then failed, then done (newest end).
+ */
+function helpersByCard(
+  chats: readonly TicketChat[],
+  shown: readonly TicketChat[],
+  cards: readonly JobTicket[],
+  match: KeyMatch,
+): Map<string, JobTicket[]> {
+  const out = new Map<string, JobTicket[]>();
+  const cardOf = (key: string): TicketChat | undefined => {
+    const own = shown.find((c) => !!c.key && match(c.key, key));
+    if (own) {
+      return own;
+    }
+    const slave = chats.find((c) => !!c.key && match(c.key, key) && c.chain?.role === "slave");
+    const master =
+      slave?.chain?.role === "slave" ? (slave.chain as { masterKey: string }).masterKey : "";
+    return master ? shown.find((c) => !!c.key && match(c.key, master)) : undefined;
+  };
+  for (const t of cards) {
+    const key = t.job.parentKey;
+    const chat = key ? cardOf(key) : undefined;
+    if (!chat) {
+      continue;
+    }
+    const list = out.get(chat.tabId) ?? [];
+    list.push(t);
+    out.set(chat.tabId, list);
+  }
+  for (const list of out.values()) {
+    list.sort(
+      (a, b) =>
+        HELPER_ORDER[a.state] - HELPER_ORDER[b.state] ||
+        (a.state === "work"
+          ? (a.job.startedAt ?? 0) - (b.job.startedAt ?? 0)
+          : (b.job.endedAt ?? 0) - (a.job.endedAt ?? 0)),
+    );
+  }
+  return out;
+}
+
+/** The ids of every job drawn inside a card; the groups leave these out. */
+export function nestedJobIds(g: RailGroups): Set<string> {
+  return new Set([...(g.helpers?.values() ?? [])].flat().map((t) => t.job.id));
+}
+
+/** "8 helpers · 2 running · 5 done · 1 failed": the swarm line's words, states with none left out. */
+export function swarmWords(list: readonly JobTicket[]): string {
+  const n = (s: JobTicketState) => list.filter((t) => t.state === s).length;
+  const parts = [`${list.length} helpers`];
+  if (n("work")) parts.push(`${n("work")} running`);
+  if (n("done")) parts.push(`${n("done")} done`);
+  if (n("fail")) parts.push(`${n("fail")} failed`);
+  if (n("stop")) parts.push(`${n("stop")} stopped`);
+  return parts.join(" · ");
+}
+
+/** One helper as a mini row: its state, its icon and name, its time; × once it ended. Opens like a job card. */
+function helperRowHtml(t: JobTicket, esc: Escape): string {
+  const j = t.job;
+  const time = t.time
+    ? `<time class="tk-h-age" data-hint="${esc(t.time.hint)}">${esc(t.time.text)}</time>`
+    : "";
+  // FORK 2026-12-22 (the strip's per-row stop moves here): a running helper that can be stopped alone carries ■; an
+  // ended one carries ×. A background task of the worker's own shell has no stop of its own: the worker's Stop ends it.
+  const rm =
+    t.state === "work"
+      ? j.kind === "background"
+        ? ""
+        : `<button type="button" class="tk-h-stop" data-tk-hstop="${esc(j.id)}" aria-label="${esc(`Stop the helper ${j.label}`)}" data-hint="${esc(HELPER_STOP_HINT)}">■</button>`
+      : `<button type="button" class="tk-rm tk-h-rm" data-tk-rm="${esc(j.id)}" aria-label="Remove this helper" data-hint="Remove this helper. The work stays in the chat.">×</button>`;
+  // FORK 2026-12-22: a child says its model and effort, quieter than its worker's line (its logo is already its icon).
+  const runs = j.runs
+    ? `<span class="tk-h-runs" data-hint="${esc(j.runs.hint)}"><span data-no-translate>${esc(j.runs.name)}</span>${j.runs.effort ? ` · ${esc(runsOnEffort(j.runs))}` : ""}</span>`
+    : j.kind !== "child" && j.models.length > 0
+      ? `<span class="tk-h-runs" data-no-translate>${esc(j.models.map((m) => m.name).join(", "))}</span>`
+      : "";
+  return (
+    `<div class="tk-h tk-jst-${t.state}${t.stalled ? " tk-stall" : ""}" role="button" tabindex="0" data-tk-job="${esc(j.id)}" data-tk-job-kind="${esc(j.kind)}" aria-label="${esc(`${j.label}, ${JOB_WORDS[t.state]}`)}" style="--tk-job:${esc(j.color)}">` +
+    `${icoHtml(JOB_ICON[t.state], t.state === "work" && !t.stalled)}` +
+    `<span class="tk-h-name" data-hint="${esc(t.live ? `${j.label} · ${t.live}` : j.label)}"><span class="tk-icon">${j.iconHtml}</span> ${esc(j.label)}</span>` +
+    runs +
+    time +
+    rm +
+    `</div>`
+  );
+}
+
+/**
+ * A worker's helpers inside its card: one helper is one mini row; a swarm is one line with its count, a button that
+ * unfolds the rows (open: the tab ids unfolded). Empty: "".
+ */
+export function helpersHtml(
+  tabId: string,
+  list: readonly JobTicket[] | undefined,
+  open: boolean,
+  esc: Escape,
+): string {
+  if (!list || list.length === 0) {
+    return "";
+  }
+  if (list.length === 1) {
+    return `<div class="tk-helpers">${helperRowHtml(list[0], esc)}</div>`;
+  }
+  const working = list.some((t) => t.state === "work");
+  const failed = list.some((t) => t.state === "fail");
+  const cls = `tk-swarm${working ? " tk-swarm--work" : ""}${failed ? " tk-swarm--fail" : ""}`;
+  return (
+    `<div class="tk-helpers">` +
+    `<button type="button" class="${cls}" data-tk-swarm="${esc(tabId)}" aria-expanded="${open ? "true" : "false"}" data-hint="${open ? "Fold the helpers" : "Show each helper"}">` +
+    `<span class="tk-swarm-caret" aria-hidden="true">${open ? "▾" : "▸"}</span> 🧩 ${esc(swarmWords(list))}</button>` +
+    (open ? list.map((t) => helperRowHtml(t, esc)).join("") : "") +
+    `</div>`
+  );
 }
 
 /** Open chats: the head's count words count chats only, never their jobs. */
@@ -654,7 +946,8 @@ export type TicketJob = {
   id: string;
   kind: TicketJobKind;
   /** running, or ended with its verdict; unknown: ended, its result not read. */
-  status: "running" | "done" | "failed" | "unknown";
+  /** stopped: the owner stopped this helper with its own button (the page remembers which). */
+  status: "running" | "done" | "failed" | "stopped" | "unknown";
   label: string;
   /** The icon its row under the thinking dots shows, already safe HTML. */
   iconHtml: string;
@@ -676,12 +969,16 @@ export type TicketJob = {
   models: readonly { name: string; color: string }[];
   /** The title of the chat that set it running, when that chat is not the one on screen. */
   parent: string | null;
+  /** FORK 2026-12-18 (helpers inside their worker): the session key of the chat that set it running. */
+  parentKey?: string;
+  /** FORK 2026-12-22: a child's model and effort, as a worker's card says them; absent for the other kinds. */
+  runs?: RunsOn | null;
   /** Said on hover over its time; "" for none. */
   hint: string;
 };
 
 /** work: runs; fail: ended and failed (Needs you); done: ended well, or ended with no result read (Done). */
-export type JobTicketState = "work" | "fail" | "done";
+export type JobTicketState = "work" | "fail" | "stop" | "done";
 
 export type JobTicket = {
   job: TicketJob;
@@ -752,7 +1049,13 @@ function jobBar(j: TicketJob): BarSegment[] | null {
 /** One job's card at `now`: its state, its lines, its time in whole minutes, its chips and bar. */
 export function jobTicketOf(j: TicketJob, now: number): JobTicket {
   const running = j.status === "running";
-  const state: JobTicketState = running ? "work" : j.status === "failed" ? "fail" : "done";
+  const state: JobTicketState = running
+    ? "work"
+    : j.status === "failed"
+      ? "fail"
+      : j.status === "stopped"
+        ? "stop"
+        : "done";
   const stalled = running && !!j.stall;
   let task = "";
   if (j.kind === "child") {
@@ -774,7 +1077,7 @@ export function jobTicketOf(j: TicketJob, now: number): JobTicket {
       time = { text: jobMinutes(now - j.startedAt), hint: j.hint || "Running for" };
     } else if (j.endedAt !== null) {
       time = {
-        text: `took ${jobMinutes(j.endedAt - j.startedAt)}`,
+        text: `${state === "stop" ? "stopped after" : "took"} ${jobMinutes(j.endedAt - j.startedAt)}`,
         hint: j.hint || "How long it ran",
       };
     }
@@ -783,7 +1086,7 @@ export function jobTicketOf(j: TicketJob, now: number): JobTicket {
     time = { text: "ended", hint: j.hint };
   }
   return {
-    job: j,
+    job: { ...j, label: readableJobLabel(j.label, j.id) },
     state,
     stalled,
     task,
@@ -927,7 +1230,7 @@ const STATE_WORDS: Record<TicketState, string> = {
 };
 
 /**
- * A card's state icon. A working one turns (the turning arrow, the architect 2026-12-07): the class tk-ico--spin sits on a
+ * A card's state icon. A working one turns (the turning arrow, the owner 2026-12-07): the class tk-ico--spin sits on a
  * wrapper around the .tk-ico, so the plain icon's markup stays as it was; CSS turns it only with motion allowed.
  */
 function icoHtml(glyph: string, spin: boolean): string {
@@ -968,7 +1271,7 @@ function controlsHtml(c: TicketChat, esc: Escape): string {
     `${disabled ? ` aria-disabled="true"` : ""} ${attr}="${id}" data-hint="${esc(hint)}"><i aria-hidden="true"></i>${label}</button>`;
   const k = c.controls;
   const mid = k
-    ? `<button type="button" class="tk-c" data-tk-rename="${id}" data-hint="Rename this ticket">Rename</button>` +
+    ? `<button type="button" class="tk-c" data-tk-rename="${id}" data-hint="Rename this worker">Rename</button>` +
       sw("data-tk-slave", "Slave", k.slave.on, k.slave.hint, false) +
       sw("data-tk-gantt", "Gantt", k.gantt.open, k.gantt.hint, !k.gantt.available)
     : "";
@@ -978,7 +1281,7 @@ function controlsHtml(c: TicketChat, esc: Escape): string {
         ` data-hint="${esc(c.armed ? CARD_DELETE_ARMED_HINT : CARD_DELETE_HINT)}">${c.armed ? "Delete for good?" : "Delete"}</button>`
       : "";
   const all = stop + close + mid + pinsHtml(c, esc) + del;
-  return all ? `<div class="tk-ctl" role="group" aria-label="This ticket">${all}</div>` : "";
+  return all ? `<div class="tk-ctl" role="group" aria-label="This worker">${all}</div>` : "";
 }
 
 /** FORK 2026-12-08 (ticket controls): the card's Model and Effort menus, and its slave's when it has one. */
@@ -986,7 +1289,7 @@ function pinsHtml(c: TicketChat, esc: Escape): string {
   if (!c.pins || !c.key) {
     return "";
   }
-  const own = menusHtml(c.key, c.pins, "this ticket", esc);
+  const own = menusHtml(c.key, c.pins, "this worker", esc);
   const ch = c.chain;
   const slave =
     ch?.role === "master" && ch.slaveKey && ch.slavePins
@@ -1040,9 +1343,105 @@ function menusHtml(rawKey: string, p: TicketPins, who: string, esc: Escape): str
   return model + effort;
 }
 
-/** One ticket card: a focusable button-like box (it holds buttons, so it cannot be a <button>). */
-export function ticketHtml(t: Ticket, esc: Escape): string {
+/** FORK 2026-12-18 (subjects weave): a worker's card shows this many subject badges, then "+N". */
+export const WORKER_SUBJECTS_MAX = 3;
+
+/** FORK 2026-12-18 (subjects weave): what the rail needs to draw the subjects each worker served. */
+export type RailSubjects = {
+  /** The board's cards (the Tasks feed): each step names the worker (ticket key) on it and when it was asked. */
+  cards: readonly {
+    id: string;
+    steps: readonly { ticket: { key: string } | null; askedAt: number }[];
+  }[];
+  /** The page's subject looks by card id (subjectLooksOf). */
+  looks: ReadonlyMap<string, SubjectLook>;
+  /** The subject in focus on the page, or null. */
+  focus: string | null;
+  /** The page's session key match (a step's key is canonical, a tab's may be bare); absent: equal strings. */
+  match?: KeyMatch;
+};
+
+/** The subjects the workers with these session keys served, newest task first (subject-groups.ts subjectsOfWorker). */
+export function workerSubjects(s: RailSubjects, keys: readonly string[]): string[] {
+  const own = keys.filter(Boolean);
+  if (own.length === 0) {
+    return [];
+  }
+  const match = s.match ?? ((a: string, b: string) => a === b);
+  const me = own[0];
+  const cards = s.cards.map((c) => ({
+    id: c.id,
+    steps: c.steps.map((st) => ({
+      ticket: st.ticket && own.some((k) => match(st.ticket!.key, k)) ? { key: me } : null,
+      askedAt: st.askedAt,
+    })),
+  }));
+  return subjectsOfWorker(cards, me);
+}
+
+/** A worker's own key, and its slave's when it drives one (the slave has no card of its own). */
+function workerKeysOf(c: TicketChat): string[] {
+  return c.chain?.role === "master" && c.chain.slaveKey ? [c.key, c.chain.slaveKey] : [c.key];
+}
+
+/**
+ * The badges under a worker's title: the newest three, then "+N" that names the rest on hover. The subject in focus is
+ * always among the badges shown. Each badge is the shared one (subjectBadgeHtml): a tap focuses its subject.
+ */
+export function workerSubjectsHtml(ids: readonly string[], s: RailSubjects, esc: Escape): string {
+  if (ids.length === 0) {
+    return "";
+  }
+  let shown = ids.slice(0, WORKER_SUBJECTS_MAX);
+  if (s.focus && ids.includes(s.focus) && !shown.includes(s.focus)) {
+    shown = [...shown.slice(0, WORKER_SUBJECTS_MAX - 1), s.focus];
+  }
+  const rest = ids.filter((id) => !shown.includes(id));
+  const more = rest.length
+    ? `<span class="tk-subj-more" data-hint="${esc(rest.map((id) => subjectLook(id, s.looks).name).join(" · "))}">+${rest.length}</span>`
+    : "";
+  return (
+    `<div class="tk-subj" role="group" aria-label="Topics this worker served">` +
+    shown
+      .map((id) => subjectBadgeHtml(subjectLook(id, s.looks), esc, { focus: id === s.focus }))
+      .join("") +
+    more +
+    `</div>`
+  );
+}
+
+/**
+ * FORK 2026-12-22 (one colour per topic, owner 09:19): a worker that served exactly one topic wears that topic's colour
+ * as a thin edge on its body (styles/tickets-rail.css), the colour its chip, Docket card and Gantt bar show. A worker of
+ * several topics keeps only its badges: no guess between them. The model colours of its live line stay as they are.
+ */
+export function topicEdgeAttrs(
+  ids: readonly string[],
+  s: RailSubjects | undefined,
+  esc: Escape,
+): string {
+  if (!s || ids.length !== 1) {
+    return "";
+  }
+  const look = subjectLook(ids[0], s.looks);
+  return ` data-topic-edge="${esc(look.id)}" style="--tk-topic:${esc(look.color)}"`;
+}
+
+/** With a subject in focus: " tk-subj-lit" on a card that served it, " tk-subj-dim" on any other; "" without focus. */
+function focusClass(ids: readonly string[], s: RailSubjects | undefined): string {
+  if (!s?.focus) {
+    return "";
+  }
+  return ids.includes(s.focus) ? " tk-subj-lit" : " tk-subj-dim";
+}
+
+/**
+ * One ticket card: a focusable button-like box (it holds buttons, so it cannot be a <button>). FORK 2026-12-18: with
+ * `subj`, it wears the subjects this worker served and is lit or dimmed by the page's subject focus.
+ */
+export function ticketHtml(t: Ticket, esc: Escape, subj?: RailSubjects, helpers = ""): string {
   const c = t.chat;
+  const ids = subj ? workerSubjects(subj, workerKeysOf(c)) : [];
   const gauge =
     t.gauge === null
       ? ""
@@ -1063,27 +1462,37 @@ export function ticketHtml(t: Ticket, esc: Escape): string {
       ? ` data-tk-card="${esc(c.cards.first)}"`
       : "";
   return (
-    `<div class="tk-w tk-st-${t.state}${c.current ? " tk-sel" : ""}" role="button" tabindex="0" data-tk-tab="${esc(c.tabId)}"${card} aria-label="${esc(label)}"${c.current ? ' aria-current="true"' : ""}>` +
+    `<div class="tk-w tk-st-${t.state}${c.current ? " tk-sel" : ""}${focusClass(ids, subj)}" role="button" tabindex="0" data-tk-tab="${esc(c.tabId)}"${card}${topicEdgeAttrs(ids, subj, esc)} aria-label="${esc(label)}"${c.current ? ' aria-current="true"' : ""}>` +
     `<div class="tk">` +
     `<div class="tk-stub">${icoHtml(STATE_ICON[t.state], t.state === "work")}${gauge}</div>` +
     `<div class="tk-body">` +
     `<div class="tk-top"><b class="tk-title" data-hint="${esc(c.title)}"><span class="tk-icon">${c.iconHtml}</span> ${esc(c.title)}</b>${age}</div>` +
+    (c.runs === undefined ? "" : runsOnHtml(c.runs, esc)) +
+    (subj ? workerSubjectsHtml(ids, subj, esc) : "") +
     task +
     live +
     `<div class="tk-foot">${t.chips.map((ch) => chipHtml(ch, esc)).join("")}${barHtml(t.bar)}</div>` +
+    helpers +
     controlsHtml(c, esc) +
     `</div></div></div>`
   );
 }
 
-const JOB_ICON: Record<JobTicketState, string> = { work: "↻", done: "✓", fail: "✗" };
-const JOB_WORDS: Record<JobTicketState, string> = { work: "working", done: "done", fail: "failed" };
+const JOB_ICON: Record<JobTicketState, string> = { work: "↻", done: "✓", fail: "✗", stop: "■" };
+const JOB_WORDS: Record<JobTicketState, string> = {
+  work: "working",
+  done: "done",
+  fail: "failed",
+  stop: "stopped",
+};
 
 /**
  * One job's card: a chat's card set in under the chats, with a rule in the job's colour, no gauge and no Sleep. An
  * ended one carries × (forget the card; the work stays in the chat). It is a button-like box, like a chat's card.
+ * FORK 2026-12-18 (subjects weave): a helper wears no subject badges; with a subject in focus it dims, as every card
+ * that is not a worker of that subject does.
  */
-export function jobTicketHtml(t: JobTicket, esc: Escape): string {
+export function jobTicketHtml(t: JobTicket, esc: Escape, subj?: RailSubjects): string {
   const j = t.job;
   const time = t.time
     ? `<time class="tk-age" data-hint="${esc(t.time.hint)}">${esc(t.time.text)}</time>`
@@ -1097,7 +1506,7 @@ export function jobTicketHtml(t: JobTicket, esc: Escape): string {
     t.state === "work"
       ? ""
       : `<button type="button" class="tk-rm" data-tk-rm="${esc(j.id)}" aria-label="Remove this card" data-hint="Remove this card. The work stays in the chat.">×</button>`;
-  const cls = `tk-w tk-job tk-jst-${t.state}${t.stalled ? " tk-stall" : ""}`;
+  const cls = `tk-w tk-job tk-jst-${t.state}${t.stalled ? " tk-stall" : ""}${focusClass([], subj)}`;
   return (
     `<div class="${cls}" role="button" tabindex="0" data-tk-job="${esc(j.id)}" data-tk-job-kind="${esc(j.kind)}" aria-label="${esc(`${j.label}, ${JOB_WORDS[t.state]}`)}" style="--tk-job:${esc(j.color)}">` +
     `<div class="tk">` +
@@ -1116,13 +1525,19 @@ export type RailView = {
   groups: RailGroups;
   /** How many asleep chips fit (asleepCut); the rest go behind "+n". */
   asleepShown: number;
+  /** FORK 2026-12-18 (subjects weave): the board's cards, looks and focus; absent: cards carry no subjects. */
+  subjects?: RailSubjects;
+  /** FORK 2026-12-18 (helpers inside their worker): the tab ids whose swarm of helpers is unfolded. */
+  swarmOpen?: ReadonlySet<string>;
+  /** FORK 2026-12-24 (phone offline): the phone app has no door; an empty list then means "not known", not "none". */
+  offline?: boolean;
 };
 
 /** The rail's head: the ticket icon and the area, the counts, and + (a new chat in this area). */
 export function railHeadHtml(v: RailView, esc: Escape): string {
   return (
     `<div class="tk-head">` +
-    `<span class="tk-head-title"><span aria-hidden="true">🎫</span> Tickets · ${esc(v.area.name)}</span>` +
+    `<span class="tk-head-title"><span aria-hidden="true">🎫</span> Workers · ${esc(v.area.name)}</span>` +
     `<span class="tk-count">${esc(railCountWords(v.groups))}</span>` +
     `<button type="button" class="tk-add" data-tk-new="${esc(v.area.id)}" aria-label="New chat in this area" data-hint="New chat in this area">+</button>` +
     `</div>`
@@ -1133,20 +1548,54 @@ function groupHtml(
   words: string,
   tickets: readonly Ticket[],
   esc: Escape,
-  jobs: readonly JobTicket[] = [],
+  jobsIn: readonly JobTicket[] = [],
+  v?: RailView,
 ): string {
+  const subj = v?.subjects;
+  const nested = v ? nestedJobIds(v.groups) : new Set<string>();
+  const jobs = jobsIn.filter((t) => !nested.has(t.job.id));
+  const helpers = (t: Ticket) =>
+    helpersHtml(
+      t.chat.tabId,
+      v?.groups.helpers?.get(t.chat.tabId),
+      !!v?.swarmOpen?.has(t.chat.tabId),
+      esc,
+    );
   return tickets.length + jobs.length === 0
     ? ""
-    : `<div class="tk-sec">${esc(words)}</div>${tickets.map((t) => ticketHtml(t, esc)).join("")}${jobs.map((t) => jobTicketHtml(t, esc)).join("")}`;
+    : `<div class="tk-sec">${esc(words)}</div>${tickets.map((t) => ticketHtml(t, esc, subj, helpers(t))).join("")}${looseHtml(jobs, esc, v)}`;
+}
+
+/**
+ * Helpers whose worker has no card here (its chat is asleep, or it is the mega-chat itself): never a worker-like card.
+ * They gather by the chat that set them running under one quiet "↳ <chat>" line, as mini rows or a folded swarm.
+ */
+function looseHtml(jobs: readonly JobTicket[], esc: Escape, v?: RailView): string {
+  const byParent = new Map<string, JobTicket[]>();
+  for (const t of jobs) {
+    const k = t.job.parentKey || `job:${t.job.id}`;
+    byParent.set(k, [...(byParent.get(k) ?? []), t]);
+  }
+  return [...byParent.entries()]
+    .map(([k, list]) => {
+      const id = `loose:${k}`;
+      const who = list[0].job.parent;
+      const head = who
+        ? `<div class="tk-loose-head" data-hint="${esc(`Helpers set running by ${who}`)}">↳ ${esc(cutTitle(who, 30))}</div>`
+        : "";
+      return `<div class="tk-loose${focusClass([], v?.subjects)}">${head}${helpersHtml(id, list, !!v?.swarmOpen?.has(id), esc).replace('<div class="tk-helpers">', '<div class="tk-helpers tk-helpers--loose">')}</div>`;
+    })
+    .join("");
 }
 
 /** The group "Done": the jobs that ended well, and a "clear" that removes every one of this area's. */
 function doneHtml(v: RailView, esc: Escape): string {
-  const done = v.groups.done ?? [];
+  const nested = nestedJobIds(v.groups);
+  const done = (v.groups.done ?? []).filter((t) => !nested.has(t.job.id));
   return done.length === 0
     ? ""
     : `<div class="tk-sec tk-sec--done">Done<button type="button" class="tk-clear" data-tk-clear="${esc(v.area.id)}" data-hint="Remove every Done card of this area. The work stays in the chats.">clear</button></div>` +
-        done.map((t) => jobTicketHtml(t, esc)).join("");
+        looseHtml(done, esc, v);
 }
 
 /**
@@ -1157,11 +1606,11 @@ export function railListHtml(v: RailView, esc: Escape): string {
   const g = v.groups;
   let html =
     openCount(g) + jobCount(g) === 0
-      ? `<div class="tk-empty">No open tickets</div>`
-      : groupHtml("Needs you", g.needs, esc, g.jobNeeds) +
-        groupHtml("Working", g.working, esc, g.jobWorking) +
-        groupHtml("With the butler", g.withButler ?? [], esc, g.jobButler) +
-        groupHtml("Idle · close?", g.idle, esc) +
+      ? `<div class="tk-empty">${v.offline ? "📴 Offline: the workers list comes from the Pi" : "No open workers"}</div>`
+      : groupHtml("Needs you", g.needs, esc, g.jobNeeds, v) +
+        groupHtml("Working", g.working, esc, g.jobWorking, v) +
+        groupHtml("With the butler", g.withButler ?? [], esc, g.jobButler, v) +
+        groupHtml("Idle · close?", g.idle, esc, [], v) +
         doneHtml(v, esc);
   if (g.asleep.length > 0) {
     const shown = Math.max(0, Math.min(v.asleepShown, g.asleep.length));

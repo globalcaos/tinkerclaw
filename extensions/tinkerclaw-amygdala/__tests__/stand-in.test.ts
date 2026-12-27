@@ -5,6 +5,7 @@ import { QuestionBook } from "../src/question-book.js";
 import { SendBlocked } from "../src/redact.js";
 import { buildSituation } from "../src/situation.js";
 import {
+  askRungs,
   buildStandInPrompt,
   createStandIn,
   judgeName,
@@ -278,6 +279,8 @@ describe("toStandInVerdicts", () => {
   it("names the judge for people", () => {
     expect(judgeName("claude-code/claude-sonnet-5-5")).toBe("Sonnet");
     expect(judgeName("claude-code/claude-haiku-4-5")).toBe("Haiku");
+    expect(judgeName("openai-codex/gpt-6-luna")).toBe("Luna");
+    expect(judgeName("xai/grok-4.7")).toBe("Grok");
   });
 });
 
@@ -334,21 +337,84 @@ describe("createStandIn", () => {
       "instruction-source",
     ]);
     expect(r?.asked).toEqual(["runs-or-quotes", "danger-level", "instruction-source"]);
-    expect(answered).toEqual(["claude-code/claude-sonnet-5-5"]);
+    expect(answered).toEqual(["openai-codex/gpt-6-luna"]);
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatch(
-      /^\[amygdala\] stand-in seam=pre-tool turn=turn-1 questions=runs-or-quotes,danger-level,instruction-source model=claude-code\/claude-sonnet-5-5 ms=\d+ answered=3\/3$/,
+      /^\[amygdala\] stand-in seam=pre-tool turn=turn-1 questions=runs-or-quotes,danger-level,instruction-source model=openai-codex\/gpt-6-luna ms=\d+ answered=3\/3$/,
     );
     expect(lines.join("\n")).not.toContain(SECRET);
   });
 
+  it("falls through to Grok when Luna has no room, and never names a Claude model", async () => {
+    const rungs: string[] = [];
+    const { judge, lines, answered } = make(async (_p, rung) => {
+      rungs.push(rung);
+      if (rung.includes("luna")) throw new Error("usage limit reached");
+      return answerAll();
+    });
+    const r = await judge.judge({ situation: situation(), questions: STEP_QS() });
+    expect(rungs).toEqual(["openai-codex/gpt-6-luna", "xai/grok-4.7"]);
+    expect(r?.model).toBe("xai/grok-4.7");
+    expect(r?.verdicts).toHaveLength(3);
+    expect(answered).toEqual(["xai/grok-4.7"]);
+    expect(lines[0]).toMatch(
+      /model=xai\/grok-4.7 ms=\d+ answered=3\/3 tried=openai-codex\/gpt-6-luna:error$/,
+    );
+  });
+
+  it("passes to Grok when Luna's object holds no usable answer", async () => {
+    for (const bad of ["{}", JSON.stringify({ "danger-level": { answer: "2", sure: "yes" } })]) {
+      const { judge, lines } = make(async (_p, rung) =>
+        rung.includes("luna") ? bad : answerAll(),
+      );
+      const r = await judge.judge({ situation: situation(), questions: STEP_QS() });
+      expect(r?.model).toBe("xai/grok-4.7");
+      expect(r?.verdicts).toHaveLength(3);
+      expect(lines[0]).toMatch(/answered=3\/3 tried=openai-codex\/gpt-6-luna:unparsed$/);
+    }
+  });
+
+  it("aborts a late rung at the shared limit and gives Grok only the time Luna left", async () => {
+    const clock = { now: 0 };
+    const aborted: string[] = [];
+    const budgets: number[] = [];
+    const got = await askRungs(
+      "p",
+      ["openai-codex/gpt-6-luna", "xai/grok-4.7"],
+      (_p, rung, signal) =>
+        new Promise<string>((_res, rej) => {
+          budgets.push(1000 - clock.now);
+          signal.addEventListener("abort", () => {
+            aborted.push(rung);
+            clock.now += 800;
+            rej(new Error("aborted"));
+          });
+        }),
+      1000,
+      () => null,
+      () => clock.now,
+    );
+    expect("answer" in got).toBe(false);
+    expect(aborted).toEqual(["openai-codex/gpt-6-luna"]);
+    expect(budgets).toEqual([1000]);
+  });
+
   it("the time limit, an error, an unsure answer and text that does not parse give no verdict", async () => {
     const cases: [RunOnce, RegExp][] = [
-      [() => new Promise<string>(() => undefined), /skipped=timeout$/],
-      [async () => Promise.reject(new Error("boom")), /skipped=error why=run$/],
-      [async () => answerAll("no"), /skipped=unsure$/],
-      [async () => `As the state says: ${answerAll()}`, /skipped=error why=unparsed$/],
-      [async () => "", /skipped=error why=unparsed$/],
+      [
+        () => new Promise<string>(() => undefined),
+        /skipped=timeout tried=openai-codex\/gpt-6-luna:timeout,xai\/grok-4.7:timeout$/,
+      ],
+      [
+        async () => Promise.reject(new Error("boom")),
+        /skipped=error why=run tried=\S+:error,\S+:error$/,
+      ],
+      [async () => answerAll("no"), /model=openai-codex\/gpt-6-luna ms=\d+ skipped=unsure$/],
+      [
+        async () => `As the state says: ${answerAll()}`,
+        /skipped=error why=unparsed tried=\S+:unparsed,\S+:unparsed$/,
+      ],
+      [async () => "", /skipped=error why=unparsed tried=\S+:empty,\S+:empty$/],
     ];
     for (const [run, tail] of cases) {
       const { judge, lines, answered } = make(run);
@@ -395,30 +461,26 @@ describe("createStandIn", () => {
   });
 
   it("runs one call at a time per chat", async () => {
-    let release: (v: string) => void = () => undefined;
-    const { judge, lines, runs } = make(
-      () =>
-        new Promise<string>((r) => {
-          release = r;
-        }),
-      { timeoutMs: 5000 },
-    );
+    const release: ((v: string) => void)[] = [];
+    const { judge, lines, runs } = make(() => new Promise<string>((r) => release.push(r)), {
+      timeoutMs: 5000,
+    });
     const first = judge.judge({ situation: situation(), questions: STEP_QS() });
     const second = await judge.judge({ situation: situation(), questions: STEP_QS() });
     expect(second).toBeNull();
     expect(lines.at(-1)).toMatch(/skipped=busy$/);
+    // Another chat is not held up by the first one's call, which is still open.
+    const other = judge.judge({
+      situation: situation("pre-tool", "agent:main:tinker:t2"),
+      questions: STEP_QS(),
+    });
     await new Promise((r) => setTimeout(r, 0));
-    release(answerAll());
+    expect(runs).toHaveLength(2);
+    release[1]?.(answerAll());
+    expect((await other)?.verdicts).toHaveLength(3);
+    release[0]?.(answerAll());
     expect((await first)?.verdicts).toHaveLength(3);
-    expect(runs).toHaveLength(1);
-    // Another chat is not held up by the first one's call.
-    const other = make(async () => answerAll());
-    expect(
-      await other.judge.judge({
-        situation: situation("pre-tool", "agent:main:tinker:t2"),
-        questions: STEP_QS(),
-      }),
-    ).not.toBeNull();
+    expect(runs).toHaveLength(2);
   });
 
   it("does nothing when switched off", async () => {

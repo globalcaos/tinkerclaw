@@ -18,7 +18,13 @@ function sendJson(res: ServerResponse, status: number, data: unknown): void {
 
 export function createPrefrontalHttpHandler(getTreeState: TreeStateGetter) {
   return function handlePrefrontalRequest(req: IncomingMessage, res: ServerResponse): boolean {
-    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", "http://localhost"); // only path and query are read, never the host
+    } catch {
+      sendJson(res, 400, { error: "Bad request" });
+      return true;
+    }
     const pathname = url.pathname;
 
     if (!pathname.startsWith("/api/prefrontal/")) {

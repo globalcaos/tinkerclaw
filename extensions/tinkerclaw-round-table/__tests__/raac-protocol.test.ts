@@ -407,6 +407,11 @@ describe("checkConvergence compares short texts by what they say", () => {
     expect(checkConvergence("Yes", "No")).toBe(false);
     expect(checkConvergence("We can", "Do not")).toBe(false);
   });
+  it("converges on the same short answer with a full stop after it", () => {
+    expect(checkConvergence("Yes", "Yes.")).toBe(true);
+    expect(checkConvergence("Yes.", "No.")).toBe(false);
+  });
+
   it("still converges on the same short answer", () => {
     expect(checkConvergence("Yes ", "yes")).toBe(true);
   });
@@ -482,9 +487,11 @@ describe("a debate in which the models failed is not a consensus", () => {
   };
 
   it("never converges on an error text, even when every vote says accept", async () => {
+    const architect = createMockParticipant("a", "architect");
     const synthesizer = createMockParticipant("b", "synthesizer");
+    architect.synthesize = async () => "[x/a/architect] (error)";
     synthesizer.synthesize = async () => "[x/b/synthesizer] (error)";
-    const result = await runDebate("Task", [createMockParticipant("a", "architect"), synthesizer], {
+    const result = await runDebate("Task", [architect, synthesizer], {
       ...DEFAULT_DEBATE_CONFIG,
       maxRounds: 3,
     });
@@ -498,6 +505,130 @@ describe("a debate in which the models failed is not a consensus", () => {
     });
     expect(result.converged).toBe(false);
     expect(result.rounds).toHaveLength(1);
+  });
+
+  it("does not ask a synthesizer that came back for a plan nobody proposed", async () => {
+    const back = dead("b", "synthesizer");
+    back.synthesize = vi.fn(async () => "an invented plan");
+    back.ratify = vi.fn(async () => "accept" as const);
+    const result = await runDebate("Task", [dead("a", "architect"), back], {
+      ...DEFAULT_DEBATE_CONFIG,
+      maxRounds: 3,
+    });
+    expect(back.synthesize).not.toHaveBeenCalled();
+    expect(back.ratify).not.toHaveBeenCalled();
+    expect(result.finalSynthesis).toBe("");
+    expect(result.converged).toBe(false);
+    expect(result.rounds).toHaveLength(1);
+  });
+});
+
+describe("every model goes down after a round that had a synthesis", () => {
+  it("the debate returns that synthesis, not the error text of the round that failed", async () => {
+    let round = 0;
+    const goesDown = (id: string, role: string): DebateParticipant => {
+      const say = (text: string) => async () => (round <= 1 ? text : `[x/${id}/${role}] (error)`);
+      return {
+        ...createRejectingParticipant(id, role),
+        propose: say("Use a cache"),
+        challenge: say("What about stale entries?"),
+        defend: say("They expire after a minute."),
+        synthesize: say("Use a cache whose entries expire after a minute."),
+      };
+    };
+    const first = goesDown("a", "architect");
+    const propose = first.propose;
+    first.propose = async (...args) => {
+      round += 1;
+      return propose(...args);
+    };
+    const result = await runDebate("Task", [first, goesDown("b", "synthesizer")], {
+      ...DEFAULT_DEBATE_CONFIG,
+      maxRounds: 4,
+    });
+    expect(result.rounds).toHaveLength(2);
+    expect(result.finalSynthesis).toBe("Use a cache whose entries expire after a minute.");
+  });
+});
+
+describe("the synthesizer is down", () => {
+  const error = "[x/s/synthesizer] (error)";
+  const live = (id: string, role: string): DebateParticipant => {
+    const p = createMockParticipant(id, role);
+    p.synthesize = vi.fn(async (proposals: string[]) => `merged by ${id}: ${proposals.length}`);
+    return p;
+  };
+  const deadSynthesizer = (): DebateParticipant => ({
+    ...createMockParticipant("s", "synthesizer"),
+    propose: async () => error,
+    challenge: async () => error,
+    defend: async () => error,
+    synthesize: vi.fn(async () => error),
+  });
+
+  it("another participant that answered merges the proposals", async () => {
+    const synthesizer = deadSynthesizer();
+    const participants = [live("a", "architect"), live("b", "critic"), synthesizer];
+    const round = await runDebateRound("Task", participants, 1);
+    expect(round.synthesis).toBe("merged by a: 2");
+    expect(synthesizer.synthesize).not.toHaveBeenCalled();
+    expect(round.costs.filter((c) => c.phase === "synthesize").map((c) => c.model)).toEqual(["a"]);
+  });
+
+  it("also when a backup had written the synthesizer's proposal", async () => {
+    const participants = [live("a", "architect"), deadSynthesizer()];
+    const round = await runDebateRound("Task", participants, 1, undefined, undefined, {
+      selectBackup: () => createMockParticipant("backup", "synthesizer"),
+      callBackup: async () => "a proposal of the backup",
+    });
+    expect(round.synthesis).toBe("merged by a: 2");
+  });
+
+  it("a backup that answered merges when nobody else did", async () => {
+    const synthesizer = deadSynthesizer();
+    const round = await runDebateRound("Task", [synthesizer], 1, undefined, undefined, {
+      selectBackup: () => live("backup", "synthesizer"),
+      callBackup: async () => "a proposal of the backup",
+    });
+    expect(round.synthesis).toBe("merged by backup: 1");
+    expect(synthesizer.synthesize).not.toHaveBeenCalled();
+  });
+
+  it("a synthesizer that fails only at the merge is replaced for it", async () => {
+    const synthesizer = live("s", "synthesizer");
+    synthesizer.synthesize = async () => error;
+    const participants = [live("a", "architect"), live("b", "critic"), synthesizer];
+    const round = await runDebateRound("Task", participants, 1);
+    expect(round.synthesis).toBe("merged by a: 3");
+  });
+
+  it("a synthesizer that answers is still the one that merges", async () => {
+    const participants = [live("a", "architect"), live("s", "synthesizer")];
+    expect((await runDebateRound("Task", participants, 1)).synthesis).toBe("merged by s: 2");
+  });
+});
+
+describe("the vote of a round", () => {
+  it("is not asked for when no proposal could be merged", async () => {
+    const participants = [
+      createMockParticipant("a", "architect"),
+      createMockParticipant("s", "synthesizer"),
+    ];
+    for (const p of participants) {
+      p.synthesize = async () => `[x/${p.modelId}/${p.role}] (error)`;
+      p.ratify = vi.fn(p.ratify);
+    }
+    const round = await runDebateRound("Task", participants, 1);
+    expect(round.ratification).toEqual({});
+    expect(participants[0].ratify).not.toHaveBeenCalled();
+    expect(round.costs.map((c) => c.phase)).not.toContain("ratify");
+  });
+
+  it("leaves out a participant whose vote failed", async () => {
+    const a = createMockParticipant("a", "architect");
+    const b = createMockParticipant("b", "critic");
+    b.ratify = async () => null;
+    expect((await runDebateRound("Task", [a, b], 1)).ratification).toEqual({ a: "accept" });
   });
 });
 
@@ -521,6 +652,23 @@ describe("a failed answer does not travel into the later phases", () => {
     expect(healthy.synthesize).toHaveBeenCalledWith([round.proposals.b], [], ["my defense"]);
     expect(round.proposals.a).toBe(sentinel); // the record keeps the failure
   });
+
+  it("is not handed to the next round to refine", async () => {
+    const told: (string | undefined)[] = [];
+    let merges = 0;
+    const participant: DebateParticipant = {
+      ...createMockParticipant("a", "synthesizer"),
+      propose: async (_task, _role, prior) => {
+        told.push(prior);
+        return "Use a cache.";
+      },
+      synthesize: async () => (++merges === 1 ? "[x/a/synthesizer] (error)" : "Use a cache."),
+    };
+    const config = { ...DEFAULT_DEBATE_CONFIG, maxRounds: 2 };
+    const thread = { priorSynthesis: "Use a queue." };
+    await runDebate("Task", [participant], config, undefined, thread);
+    expect(told).toEqual(["Use a queue.", "Use a queue."]);
+  });
 });
 
 describe("checkConvergence compares words, not their punctuation", () => {
@@ -532,5 +680,112 @@ describe("checkConvergence compares words, not their punctuation", () => {
   it("still sees a changed number", () => {
     expect(checkConvergence("Move 100% of traffic", "Move 20% of traffic")).toBe(false);
     expect(checkConvergence("Keep 3 replicas.", "Keep 5 replicas.")).toBe(false);
+  });
+});
+
+describe("7E: a synthesizer that is down does not cost the round its proposals", () => {
+  const ERROR = "[x/model/role] (error)";
+  const recovery: RecoveryHooks = { selectBackup: () => null, callBackup: async () => "unused" };
+  const table = () => {
+    const architect = createMockParticipant("claude-opus", "architect");
+    const critic = createMockParticipant("gpt-o3", "critic");
+    const synthesizer = createMockParticipant("claude-sonnet", "synthesizer");
+    synthesizer.synthesize = async () => ERROR;
+    return { architect, critic, synthesizer };
+  };
+
+  it("has the best other synthesizer among those who answered write it, and charges both calls", async () => {
+    const { architect, critic, synthesizer } = table();
+    architect.synthesize = vi.fn(async () => "merged by the architect");
+    critic.synthesize = vi.fn(async () => "merged by the critic");
+    const round = await runDebateRound(
+      "Task",
+      [critic, architect, synthesizer],
+      1,
+      undefined,
+      DEFAULT_DEBATE_CONFIG,
+      recovery,
+    );
+    expect(round.synthesis).toBe("merged by the architect");
+    expect(architect.synthesize).toHaveBeenCalledWith(
+      Object.values(round.proposals),
+      expect.any(Array),
+      expect.any(Array),
+    );
+    expect(critic.synthesize).not.toHaveBeenCalled();
+    expect(round.costs.filter((c) => c.phase === "synthesize").map((c) => c.model)).toEqual([
+      "claude-sonnet",
+      "claude-opus",
+    ]);
+    expect(round.dropouts).toBeUndefined();
+  });
+
+  it("does not ask a participant whose own proposal failed", async () => {
+    const { architect, critic, synthesizer } = table();
+    architect.propose = async () => ERROR;
+    architect.synthesize = vi.fn(async () => "merged by the architect");
+    critic.synthesize = async () => "merged by the critic";
+    const round = await runDebateRound(
+      "Task",
+      [architect, critic, synthesizer],
+      1,
+      undefined,
+      DEFAULT_DEBATE_CONFIG,
+      recovery,
+    );
+    expect(round.synthesis).toBe("merged by the critic");
+    expect(architect.synthesize).not.toHaveBeenCalled();
+  });
+
+  it("records the dropout when the stand-in fails too, and ends with the last real synthesis", async () => {
+    const { architect, synthesizer } = table();
+    let calls = 0;
+    synthesizer.synthesize = async () => (++calls === 1 ? "the plan of round one" : ERROR);
+    architect.synthesize = async () => ERROR;
+    architect.ratify = async () => "amend";
+    const result = await runDebate(
+      "Task",
+      [architect, synthesizer],
+      { ...DEFAULT_DEBATE_CONFIG, maxRounds: 2 },
+      recovery,
+    );
+    expect(result.rounds[1].dropouts).toEqual([
+      { modelId: "claude-sonnet", phase: "synthesize", reason: "stand-in also failed" },
+    ]);
+    expect(result.finalSynthesis).toBe("the plan of round one");
+    expect(result.converged).toBe(false);
+  });
+});
+
+describe("an empty synthesis", () => {
+  it("is a text like any other when two rounds are compared", () => {
+    expect(checkConvergence("", "")).toBe(true);
+    expect(checkConvergence("a plan with a cache", "")).toBe(false);
+    expect(checkConvergence("", "a plan with a cache")).toBe(false);
+  });
+
+  it("is never the consensus, however often it comes back and whoever accepts it", async () => {
+    const architect = createMockParticipant("a", "architect");
+    const synthesizer = createMockParticipant("b", "synthesizer");
+    architect.synthesize = async () => "";
+    synthesizer.synthesize = async () => "";
+    const result = await runDebate("Task", [architect, synthesizer], {
+      ...DEFAULT_DEBATE_CONFIG,
+      maxRounds: 3,
+    });
+    expect(result.converged).toBe(false);
+  });
+});
+
+describe("a debate without a budget", () => {
+  it("calls no model", async () => {
+    const a = createMockParticipant("a", "architect");
+    a.propose = vi.fn(async () => "a proposal");
+    const result = await runDebate("Task", [a], {
+      ...DEFAULT_DEBATE_CONFIG,
+      maxBudgetPerDebate: 0,
+    });
+    expect(a.propose).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ rounds: [], finalSynthesis: "", converged: false });
   });
 });

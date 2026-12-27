@@ -10,6 +10,7 @@ b. Two presses, and the first round's rebuild lands before the second round's co
    the first press is carried onto that rebuild (it goes with the second round), not set aside. With the second
    press time alone in the flag, the first round's copy was not found and that mark left the page.
 c. The second round's rebuild applies that mark, and the flag goes.
+d. One round answers several presses (each sends every note): a rebuild with no mark left clears them all.
 """
 import importlib.util
 import os
@@ -93,6 +94,7 @@ with tempfile.TemporaryDirectory(prefix="apply-pile-") as tmp:
         check(server.pending_applies(pdf) == 1 and flag.read_text().splitlines()[0] == " ".join(lines[:2]),
               f"a. a failed wake takes its own press back, the first stays: {flag.read_text()!r}")
         server.add_press(pdf)
+        hl(pdf, "one", "a mark still waiting for the next round")  # a mark carried: the later round has work left
         md2pdf.release_flag(pdf)
         check(server.pending_applies(pdf) == 1, f"a. a clean rebuild takes one round off: {flag.read_text()!r}")
         md2pdf.release_flag(pdf)
@@ -114,12 +116,12 @@ with tempfile.TemporaryDirectory(prefix="apply-pile-") as tmp:
         hl(pdf, "Alpha", "taken by the first round")
         now = time.time()
         flag.write_text(stamp(now - 30) + "\n")  # the first press, before its copy
-        shutil.copy(pdf, folder / "pile-test-marques-oscar-1.pdf")  # the first round's copy
+        shutil.copy(pdf, folder / "pile-test-marques-reviewer-1.pdf")  # the first round's copy
         hl(pdf, "Charlie", "made after the first press")
         # the second press, after that copy by more than the 5 s margin (written ahead, so the test does not sleep)
         flag.write_text(stamp(now - 30) + "\n" + stamp(now + 60) + "\n")
         os.utime(flag, (now + 60, now + 60))  # the second press wrote the flag: its mtime is that press too
-        check(carry.round_copy(pdf) == folder / "pile-test-marques-oscar-1.pdf", "b. the first round still finds its copy")
+        check(carry.round_copy(pdf) == folder / "pile-test-marques-reviewer-1.pdf", "b. the first round still finds its copy")
         alone = folder / "alone.flag.txt"
         alone.write_text(stamp(now + 60))
         saved = flag.read_text()
@@ -136,13 +138,28 @@ with tempfile.TemporaryDirectory(prefix="apply-pile-") as tmp:
               f"b. the second round is still pending: {flag.read_text()!r}")
 
         # ---- c ------------------------------------------------------------------------------------------------
-        shutil.copy(pdf, folder / "pile-test-marques-oscar-2.pdf")  # the second round's copy (its prep ran now)
+        shutil.copy(pdf, folder / "pile-test-marques-reviewer-2.pdf")  # the second round's copy (its prep ran now)
         os.utime(flag, (now + 60, now + 60))
         page_pdf(clean1, ["Alpha opens the page, as the first round asked", "Bravo comes second", "Charlie is third, as asked"])
         r = subprocess.run([sys.executable, str(ROOT / "md2pdf.py"), str(md), str(pdf)], capture_output=True, text=True, env=env, cwd=tmp)
         check(r.returncode == 0, f"c. the second round's rebuild ran ({r.stderr.strip()[-200:]})")
         check(notes(pdf) == [], f"c. its mark is applied and gone: {notes(pdf)}")
         check(not flag.exists() and server.pending_applies(pdf) == 0, "c. nothing pending, the flag is gone")
+
+        # ---- d (2026-12-23, ch01: five presses left after every note was in) ------------------------------------
+        # Each press sends every note in the PDF, so one round answers them all; its rebuild leaves no mark of his.
+        page_pdf(pdf, ["one"])
+        for _ in range(3):
+            server.add_press(pdf)
+        check(server.pending_applies(pdf) == 3, "d. three presses pending")
+        md2pdf.release_flag(pdf)
+        check(not flag.exists() and server.pending_applies(pdf) == 0,
+              "d. a rebuild with no mark left answers every press: the flag is gone")
+        for _ in range(3):
+            server.add_press(pdf)
+        hl(pdf, "one", "made after the round's copy")
+        md2pdf.release_flag(pdf)
+        check(server.pending_applies(pdf) == 2, "d. control: a mark carried keeps the later presses (oldest off)")
     finally:
         flag.unlink(missing_ok=True)
 

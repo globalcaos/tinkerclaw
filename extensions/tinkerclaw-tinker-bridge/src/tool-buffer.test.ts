@@ -20,7 +20,15 @@ describe("tool-buffer orphan expiry", () => {
     vi.useFakeTimers();
   });
   afterEach(() => {
-    for (const id of ["r-orphan", "r-drained", "r-retry", "r-none"]) {
+    for (const id of [
+      "r-orphan",
+      "r-drained",
+      "r-retry",
+      "r-none",
+      "r-keep",
+      "r-gone",
+      "r-twice",
+    ]) {
       discardToolEventsForRun(id);
     }
     vi.useRealTimers();
@@ -58,6 +66,62 @@ describe("tool-buffer orphan expiry", () => {
     vi.advanceTimersByTime(2_000);
     expect(onDrop).not.toHaveBeenCalled();
     expect(consumeToolEventsForRun("r-retry")).toHaveLength(2);
+  });
+
+  // FORK 2026-12-22 (bug id tool-expiry-by-clock): "since the stream ended" was read off the wall clock, which can go back.
+  it("keeps what a retry recorded when the clock was set back in between", () => {
+    recordToolEvent("r-retry", ev("a"));
+    const onDrop = vi.fn();
+    expireToolEventsForRunLater("r-retry", { graceMs: 1_000, onDrop });
+    vi.advanceTimersByTime(10);
+    vi.setSystemTime(Date.now() - 60_000);
+    recordToolEvent("r-retry", ev("b"));
+    vi.advanceTimersByTime(2_000);
+    expect(consumeToolEventsForRun("r-retry")).toEqual([ev("a"), ev("b")]);
+    expect(onDrop).not.toHaveBeenCalled();
+  });
+
+  it("keeps a second buffer of the run, begun after the drain took the first", () => {
+    recordToolEvent("r-drained", ev("a"));
+    const onDrop = vi.fn();
+    expireToolEventsForRunLater("r-drained", { graceMs: 1_000, onDrop });
+    consumeToolEventsForRun("r-drained");
+    vi.advanceTimersByTime(10);
+    vi.setSystemTime(Date.now() - 60_000);
+    recordToolEvent("r-drained", ev("b"));
+    vi.advanceTimersByTime(2_000);
+    expect(consumeToolEventsForRun("r-drained")).toEqual([ev("b")]);
+    expect(onDrop).not.toHaveBeenCalled();
+  });
+
+  // 2026-12-22 (bug-log `tool-buffer-timer-retains-turn`): the 30-minute timer stayed armed after the
+  // drain and kept `opts.onDrop` alive, and with it the bridge stream's scope (the turn's whole
+  // message list). CONTROL: on develop the first test fails, one timer is still pending.
+  it("the drain cancels the pending expiry, so nothing keeps the callback after the turn", () => {
+    recordToolEvent("r-keep", ev("a"));
+    expireToolEventsForRunLater("r-keep", { onDrop: vi.fn() });
+    expect(vi.getTimerCount()).toBe(1);
+    expect(consumeToolEventsForRun("r-keep")).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(toolBufferStats().armedExpiries).toBe(0);
+  });
+
+  it("a discard cancels the pending expiry too", () => {
+    recordToolEvent("r-gone", ev("a"));
+    expireToolEventsForRunLater("r-gone", { onDrop: vi.fn() });
+    discardToolEventsForRun("r-gone");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a run whose stream ends twice keeps one expiry, and it still drops an orphan", () => {
+    recordToolEvent("r-twice", ev("a"));
+    const onDrop = vi.fn();
+    expireToolEventsForRunLater("r-twice", { graceMs: 1_000, onDrop });
+    expireToolEventsForRunLater("r-twice", { graceMs: 1_000, onDrop });
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(1_000);
+    expect(onDrop).toHaveBeenCalledTimes(1);
+    expect(toolBufferStats().armedExpiries).toBe(0);
   });
 
   it("arms nothing for a run with no buffer or no id", () => {

@@ -22,8 +22,14 @@
 import type { ToolBufferedEvent } from "./tool-buffer.types.js";
 
 const buffers = new Map<string, ToolBufferedEvent[]>();
-/** When each run last recorded an event (the orphan expiry below compares against it). */
+/**
+ * The number of each run's last recorded event (the orphan expiry below compares against it).
+ * FORK 2026-12-22 (bug id tool-expiry-by-clock): a counter, not the wall clock. Two readings of the clock
+ * told "recorded since the stream ended" before, and a clock that was set back in between made new events
+ * look old. The number also tells a new buffer of the run from the one the stream left.
+ */
 const lastRecordedAt = new Map<string, number>();
+let recordCount = 0;
 
 /**
  * FORK 2026-12-09 (gateway RAM, lane CHURN; bug-log `tinker-bridge-tool-buffer-orphans`): how long a
@@ -35,6 +41,22 @@ const lastRecordedAt = new Map<string, number>();
 export const TOOL_BUFFER_ORPHAN_GRACE_MS = 30 * 60_000;
 
 const orphanStats = { runsDropped: 0, eventsDropped: 0 };
+
+/**
+ * 2026-12-22 (bug-log `tool-buffer-timer-retains-turn`): the pending expiry of each run. The drain
+ * and the discard cancel it. A timer left armed for its 30 minutes kept `opts` alive, and with it
+ * whatever scope the caller's `onDrop` closed over: for the bridge's stream, the turn's whole message
+ * list (a 205 MB mega-chat transcript is ~350 MB of rows), once per tool-bearing turn.
+ */
+const expiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function cancelExpiry(runId: string): void {
+  const timer = expiryTimers.get(runId);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    expiryTimers.delete(runId);
+  }
+}
 
 // FORK (Mechanism A): `event` is stored verbatim, so a START event's optional
 // `textOffset` (the assistant-text char count before the tool fired) is
@@ -50,7 +72,7 @@ export function recordToolEvent(runId: string | undefined, event: ToolBufferedEv
     buffers.set(runId, arr);
   }
   arr.push(event);
-  lastRecordedAt.set(runId, Date.now());
+  lastRecordedAt.set(runId, ++recordCount);
 }
 
 /** Atomically read + clear all buffered events for a runId. */
@@ -61,6 +83,7 @@ export function consumeToolEventsForRun(runId: string): ToolBufferedEvent[] {
   }
   buffers.delete(runId);
   lastRecordedAt.delete(runId);
+  cancelExpiry(runId);
   return arr;
 }
 
@@ -77,27 +100,35 @@ export function expireToolEventsForRunLater(
   if (!runId || !buffers.has(runId)) {
     return;
   }
-  const endedAt = Date.now();
+  const endedAt = lastRecordedAt.get(runId);
+  const onDrop = opts.onDrop;
+  cancelExpiry(runId);
   const timer = setTimeout(() => {
+    expiryTimers.delete(runId);
     const arr = buffers.get(runId);
     if (!arr) {
       return;
     }
-    const last = lastRecordedAt.get(runId);
-    if (last !== undefined && last > endedAt) {
+    if (lastRecordedAt.get(runId) !== endedAt) {
       return;
     }
     discardToolEventsForRun(runId);
     orphanStats.runsDropped += 1;
     orphanStats.eventsDropped += arr.length;
-    opts.onDrop?.(runId, arr.length);
+    onDrop?.(runId, arr.length);
   }, opts.graceMs ?? TOOL_BUFFER_ORPHAN_GRACE_MS);
   timer.unref?.();
+  expiryTimers.set(runId, timer);
 }
 
 /** Runs buffered now, and what the orphan expiry dropped since start (diagnostics and tests). */
-export function toolBufferStats(): { runs: number; runsDropped: number; eventsDropped: number } {
-  return { runs: buffers.size, ...orphanStats };
+export function toolBufferStats(): {
+  runs: number;
+  runsDropped: number;
+  eventsDropped: number;
+  armedExpiries: number;
+} {
+  return { runs: buffers.size, ...orphanStats, armedExpiries: expiryTimers.size };
 }
 
 /**
@@ -113,6 +144,7 @@ export function peekToolEventsForRun(runId: string): ToolBufferedEvent[] {
 export function discardToolEventsForRun(runId: string): void {
   buffers.delete(runId);
   lastRecordedAt.delete(runId);
+  cancelExpiry(runId);
 }
 
 export type { ToolBufferedEvent };

@@ -26,7 +26,7 @@ const BATCHED_ENTRY_MAINTENANCE_SLACK_RATIO = 0.1;
 const MIN_EVICTABLE_ENTRY_SLOTS = 25;
 
 /**
- * FORK 2026-08-11 (the architect) — session key classes that carry a real conversation
+ * FORK 2026-08-11 — session key classes that carry a real conversation
  * (a human on one end) or a pinned runtime lane. These are NEVER evicted by
  * entry maintenance, at any `maxEntries` and any `pruneAfterMs`.
  *
@@ -53,6 +53,24 @@ function isProtectedSessionKey(key: string): boolean {
     key.includes(":dashboard:") ||
     key.includes(":whatsapp:")
   );
+}
+
+/** The longest a run may work (the 48 h agent timeout): a `running` row older than this is a leftover. */
+const RUNNING_ENTRY_KEEP_MS = 48 * 60 * 60 * 1000;
+
+/**
+ * FORK 2026-12-25 (bug-log `subagent-cut-by-restart-parent-not-told`) — a row whose run is still at work.
+ * A sub-agent row gets its `updatedAt` when it starts and not again until it ends, so a long run fell
+ * out of the 25 evictable slots while it worked (12-25: two Opus workers spawned 12:45, gone from the
+ * store by the 13:41 restart). The boot then found no row, pruned their runs as `missing-session-entry`
+ * and told no one.
+ */
+function isEntryInFlight(entry: SessionEntry | undefined, now: number): boolean {
+  if (entry?.status !== "running") {
+    return false;
+  }
+  const since = entry.startedAt ?? entry.updatedAt;
+  return typeof since === "number" && now - since < RUNNING_ENTRY_KEEP_MS;
 }
 
 export type SessionMaintenanceWarning = {
@@ -213,10 +231,11 @@ export function pruneStaleEntries(
   } = {},
 ): number {
   const maxAgeMs = overrideMaxAgeMs ?? resolveMaintenanceConfigFromInput().pruneAfterMs;
-  const cutoffMs = Date.now() - maxAgeMs;
+  const now = Date.now();
+  const cutoffMs = now - maxAgeMs;
   let pruned = 0;
   for (const [key, entry] of Object.entries(store)) {
-    if (opts.preserveKeys?.has(key) || isProtectedSessionKey(key)) {
+    if (opts.preserveKeys?.has(key) || isProtectedSessionKey(key) || isEntryInFlight(entry, now)) {
       continue;
     }
     if (entry?.updatedAt != null && entry.updatedAt < cutoffMs) {
@@ -326,8 +345,11 @@ export function capEntryCount(
   } = {},
 ): number {
   const maxEntries = overrideMax ?? resolveMaintenanceConfigFromInput().maxEntries;
+  const now = Date.now();
   const isPreserved = (key: string): boolean =>
-    Boolean(opts.preserveKeys?.has(key)) || isProtectedSessionKey(key);
+    Boolean(opts.preserveKeys?.has(key)) ||
+    isProtectedSessionKey(key) ||
+    isEntryInFlight(store[key], now);
   const preservedCount = Object.keys(store).filter(isPreserved).length;
   const maxRemovableEntries = Math.max(
     0,

@@ -1,4 +1,4 @@
-import type { RecipeParamSpec } from "./recipe-author.js";
+import { numberValue, type RecipeParamSpec } from "./recipe-author.js";
 
 // ─── BROCA MEMORY resolution tier (Seam 2 of the CONTEXT+MEMORY micro-design) ──
 //
@@ -80,10 +80,9 @@ function validateRecalledValue(raw: string, spec: RecipeParamSpec): string | nul
       }
       return value;
     }
-    case "number": {
-      const n = Number(value);
-      return Number.isFinite(n) ? String(n) : null;
-    }
+    case "number":
+    case "integer":
+      return numberValue(value, spec) ?? null;
     case "boolean": {
       const lc = value.toLowerCase();
       if (BOOL_TRUE.has(lc)) return "true";
@@ -112,6 +111,11 @@ function validateRecalledValue(raw: string, spec: RecipeParamSpec): string | nul
  * name), and the captured value is VALIDATED against the decl (enum/type/pattern);
  * a value that fails its own type/enum/pattern is DROPPED. Returns only validated
  * `{name: value}` pairs (possibly empty). Never throws.
+ *
+ * FORK 2026-12-22: the name must start its line, after spaces, `>` quoting or a list
+ * marker at most, and the value must stand on that line. A miss goes on to the ask;
+ * the value of `base_url`, or the line below an empty `url:`, must never fill `url`.
+ * The speaker that the notes of a closed chat put before a message is no part of its text.
  */
 export function parseMemoryHit(
   snippet: string,
@@ -119,12 +123,18 @@ export function parseMemoryHit(
 ): Record<string, string> {
   const out: Record<string, string> = {};
   if (typeof snippet !== "string" || snippet === "") return out;
+  // A snippet cut out of a longer text may start with dots.
+  const text = snippet.replace(/^\s*(?:\.{3}|…)/, "");
   for (const [name, spec] of Object.entries(missingDecls)) {
     if (spec.secret === true) continue; // backstop: never recall a secret
-    // Escape the var name for use in a RegExp, then match `name <sep> value`.
+    // Escape the var name for use in a RegExp, then match `name <sep> value`. A longer
+    // sign (`>=`, `://`) is no separator.
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const re = new RegExp(`${escaped}\\s*[=:>]\\s*([^\\n]+)`, "i");
-    const m = re.exec(snippet); // first match wins
+    const re = new RegExp(
+      String.raw`^(?:(?:user|assistant): )?[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d+[.)])[ \t]+)?${escaped}[ \t]*[=:>](?![=:>]|//)[ \t]*(\S.*)`,
+      "im",
+    );
+    const m = re.exec(text); // first match wins
     if (!m) continue;
     const validated = validateRecalledValue(m[1], spec);
     if (validated !== null) out[name] = validated; // drop on validation fail

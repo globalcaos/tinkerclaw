@@ -42,6 +42,7 @@ import {
   type TriggerCase,
   type UseLike,
 } from "openclaw/plugin-sdk/fork-thalamus";
+import { createStageTimer, type StageTimer } from "./learning-timing.js";
 import type { ThalamusStore, UseRow } from "./store.js";
 import { readCardFile } from "./task-ranker.js";
 
@@ -79,6 +80,7 @@ export type CardLoopReport = {
   groups: number;
   replaySet: number;
   pinnedReplayable: number;
+  /** Pins that cannot be replayed: no text on file, or a private task. */
   pinsWithoutText: number;
   attempts: Attempt[];
   kept: number;
@@ -132,12 +134,14 @@ const asLike = (u: UseRow): UseLike => ({
 });
 
 /** Recall over the cards as given, rebuilt once per card set: what a prompt is ranked by, without a chat's history. */
-function recallRanker(read: (path: string) => string | undefined): Ranker {
+function recallRanker(read: (path: string) => string | undefined, timer?: StageTimer): Ranker {
   const built = new WeakMap<readonly EnhancementCard[], ReturnType<typeof createRecall>>();
+  const build = (cards: readonly EnhancementCard[]) => createRecall(docsFromCards(cards, read));
+  const timedBuild = timer ? timer.wrap("triggerCatalogueBuild", build) : build;
   return (text, cards) => {
     let r = built.get(cards);
     if (!r) {
-      r = createRecall(docsFromCards(cards, read));
+      r = timedBuild(cards);
       built.set(cards, r);
     }
     return r.recall({ text, sources: ["text", "surface"] }).map((x) => x.cardId);
@@ -147,16 +151,22 @@ function recallRanker(read: (path: string) => string | undefined): Ranker {
 export function createCardLoop(d: CardLoopDeps) {
   const rank = d.rank ?? defaultRank;
 
-  async function run(o: { dry: boolean }): Promise<CardLoopReport | undefined> {
+  /** `timer`: the learning run's stage timer (s23); a run without one keeps its own, unread. */
+  async function run(o: { dry: boolean; timer?: StageTimer }): Promise<CardLoopReport | undefined> {
     const store = d.store();
     if (!store) return undefined;
+    const st = o.timer ?? createStageTimer({ dry: o.dry });
+    st.mark();
     const now = d.now();
     const since = now - LOOKBACK_DAYS * 86_400_000;
     const rows = store.listUses({ sinceTs: since });
     const uses = rows.map(asLike);
+    st.lap("cards.read");
+    st.count("uses", uses.length);
     const rates = estimateRates(uses);
     const misses = missesFrom(uses, rates);
     const groups = groupMisses(misses);
+    st.lap("cards.rates");
 
     // The held-out set: tasks whose redacted text is on file (approved sources only), with the card the agent used.
     const useById = new Map(rows.map((u) => [u.taskId, u]));
@@ -176,13 +186,14 @@ export function createCardLoop(d: CardLoopDeps) {
         });
       }
     }
-    // An owner's pin names its card outright, even when the use row does not list it.
-    const haveText = new Map(
-      store.listReplayTexts({ sinceTs: 0, limit: 5000 }).map((t) => [t.taskId, t.text]),
-    );
+    // An owner's pin names its card outright, even when the use row does not list it. Its text is read by task, however old;
+    // a private task's text stays out here too, and its pin is counted.
     let pinsWithoutText = 0;
     for (const p of pins) {
-      const text = haveText.get(p.taskId);
+      // FORK 2026-12-22: a pin does not lift the privacy rule; a private task's text may be on file for Jev alone. A task
+      // that ended in a retry stays: the label is the owner's, not the run's.
+      const isPrivate = (useById.get(p.taskId) ?? store.getUse(p.taskId))?.private === true;
+      const text = isPrivate ? undefined : store.getReplayText(p.taskId);
       if (text === undefined) {
         pinsWithoutText += 1;
         continue;
@@ -199,22 +210,33 @@ export function createCardLoop(d: CardLoopDeps) {
     }
 
     let cards = store.activeCards();
+    st.lap("cards.replay");
+    st.count("replay", replay.length);
     const attempts: Attempt[] = [];
     let kept = 0;
     if (d.writer) {
       for (const group of groups.slice(0, MAX_GROUPS_PER_NIGHT)) {
         const card = cards.find((c) => c.id === group.cardId);
         if (!card) continue;
-        const examples = group.taskIds
-          .map((id) => haveText.get(id))
-          .filter((x): x is string => typeof x === "string")
-          .slice(0, 5);
+        // The writer sees at most half of the group, and its edit has to gain on the others. A pin it saw can still refuse it.
+        const withText = group.taskIds.flatMap((id) => {
+          const text = store.getReplayText(id);
+          return text === undefined ? [] : [{ id, text }];
+        });
+        const examples = withText.slice(0, Math.min(5, Math.ceil(withText.length / 2)));
+        const seen = new Set(examples.map((x) => x.id));
+        const heldOut = replay.filter((t) => !seen.has(t.taskId));
+        const seenPins = replay.filter((t) => t.pinned && seen.has(t.taskId));
         let edits: CardEdit[] = [];
+        st.lap("cards.writer.prepare");
         try {
-          edits = (await d.writer.propose({ card, group, examples })).slice(0, 1);
+          edits = (
+            await d.writer.propose({ card, group, examples: examples.map((x) => x.text) })
+          ).slice(0, 1);
         } catch (err) {
           d.onError?.(err);
         }
+        st.lap("cards.writer.wait", { wait: true });
         for (const edit of edits) {
           const next = applyEdit(card, edit);
           if (!next) {
@@ -231,7 +253,11 @@ export function createCardLoop(d: CardLoopDeps) {
             continue;
           }
           const after = cards.map((c) => (c.id === card.id ? next : c));
-          const v = evaluateEdit({ tasks: replay, before: cards, after, rank });
+          const judge = (tasks: readonly ReplayTask[]) =>
+            evaluateEdit({ tasks, before: cards, after, rank });
+          let v = judge(heldOut);
+          if (v.keep && judge(seenPins).pinnedLost.length > 0)
+            v = { ...v, keep: false, why: "pinned-case-lost" };
           const attempt: Attempt = {
             cardId: card.id,
             groupKind: group.kind,
@@ -255,6 +281,7 @@ export function createCardLoop(d: CardLoopDeps) {
           }
           attempts.push(attempt);
         }
+        st.lap("cards.writer.judge");
       }
     }
 
@@ -262,6 +289,7 @@ export function createCardLoop(d: CardLoopDeps) {
     // set, the same keep rule and the same versioning, with the retriever a prompt is really ranked by.
     let triggers: CardLoopReport["triggers"];
     if (d.triggers !== false) {
+      st.mark();
       const cases: TriggerCase[] = [];
       for (const t of store.listReplayTexts({ sinceTs: since, limit: 500 })) {
         const u = useById.get(t.taskId);
@@ -278,42 +306,68 @@ export function createCardLoop(d: CardLoopDeps) {
           pinned: pins.filter((p) => p.taskId === t.taskId).map((p) => p.cardId),
         });
       }
+      st.lap("cards.triggers.cases");
+      st.count("triggerCases", cases.length);
+      const triggerRank = st.wrap(
+        "triggerRank",
+        d.triggers?.rank ?? recallRanker(d.triggers?.readCard ?? readCardFile, st),
+      );
       const result = learnTriggers({
         cases,
         cards,
-        rank: d.triggers?.rank ?? recallRanker(d.triggers?.readCard ?? readCardFile),
+        rank: triggerRank,
         weight: (taskId, cardId, onList) =>
           weightOf(
             onList ? useById.get(taskId)?.used.find((x) => x.cardId === cardId)?.rank : undefined,
             rates.pi,
           ),
       });
-      for (const a of result.attempts) {
-        if (!a.kept) continue;
+      // The pass above only knows the pins of its own cases: one on an older task, or on a task that used no card, has its
+      // say here, before the edit is stored.
+      st.lap("cards.triggers.learn");
+      st.count("triggerAttempts", result.attempts.length);
+      // The ranker serves the pin recheck below too: snapshot what learnTriggers alone used.
+      st.count("triggerRankCallsLearn", st.get("triggerRankCalls"));
+      st.count("triggerCatalogueBuildCallsLearn", st.get("triggerCatalogueBuildCalls"));
+      const pinned = replay.filter((r) => r.pinned);
+      let keptHere = 0;
+      let undone = 0;
+      const checked = result.attempts.map((a): TriggerAttempt => {
         const prev = cards.find((c) => c.id === a.cardId);
         const next = result.cards.find((c) => c.id === a.cardId);
-        if (!prev || !next) continue;
+        if (!a.kept || !prev || !next) return a;
+        const after = cards.map((c) => (c.id === a.cardId ? next : c));
+        const v = evaluateEdit({ tasks: pinned, before: cards, after, rank: triggerRank });
+        if (v.pinnedLost.length > 0) {
+          undone += a.hit3After - a.hit3Before;
+          return { ...a, kept: false, why: "pinned-case-lost" };
+        }
         if (!o.dry)
           store.addCardVersion(next, {
             createdAt: now,
             parent: prev.version,
             replay: { before: a.before, after: a.after, n: a.n },
           });
-      }
-      kept += result.kept;
-      cards = result.cards;
+        keptHere += 1;
+        cards = after;
+        return a;
+      });
+      st.lap("cards.triggers.pins");
+      kept += keptHere;
       triggers = {
         cases: cases.length,
         train: result.train,
         validation: result.validation,
-        kept: result.kept,
-        attempts: result.attempts,
-        hit3: result.hit3,
+        kept: keptHere,
+        attempts: checked,
+        hit3: { ...result.hit3, after: result.hit3.after - undone },
       };
     }
 
+    st.mark();
     const cal = fitCalibrationFrom(uses);
     const found = proposalsFrom(uses);
+    st.lap("cards.calibration");
     let added = 0;
     if (!o.dry) {
       store.putRates(
@@ -329,6 +383,7 @@ export function createCardLoop(d: CardLoopDeps) {
       const have = new Set(store.listProposals().map((p) => p.id));
       added = found.filter((p) => !have.has(p.key)).length;
     }
+    st.lap("cards.persist");
 
     return {
       dry: o.dry,

@@ -6,7 +6,11 @@
  * Catches: a directive treated as prose; the old >=3 leading-directive cap dropping a 4th directive.
  */
 import { describe, it, expect } from "vitest";
-import { parseWhenDirective, parseEarlyExitDirective } from "../recipe-runner.js";
+import {
+  parseEarlyExitDirective,
+  parseParamsFromText,
+  parseWhenDirective,
+} from "../recipe-runner.js";
 import { parseStepIoDirectives } from "../recipe-types.js";
 
 describe("SS2a directive parsing", () => {
@@ -57,18 +61,21 @@ function baseSpec(params?: Record<string, RecipeParamSpec>): RecipeSpec {
 }
 
 describe("SS-params frontmatter round-trip", () => {
-  it("round-trips all 5 param types through build → parse", () => {
+  it("round-trips all 6 param types through build → parse", () => {
     const params: Record<string, RecipeParamSpec> = {
       repo: { type: "string", required: true, description: "the repo" },
       pattern_str: { type: "string", default: "abc", pattern: "^[a-z]+$" },
       count: { type: "number", default: 3 },
+      leads: { type: "integer", default: 100, min: 10, max: 500 },
       verbose: { type: "boolean", default: false },
       mode: { type: "enum", enum: ["fast", "slow"], default: "fast" },
       domains: { type: "list<string>", default: ["a.com", "b.com"] },
     };
+    expect(validateRecipeSpec(baseSpec(params)).errors).toEqual([]);
     const md = buildRecipeMd(baseSpec(params));
     const parsed = parseRecipeMd(md);
     expect(parsed.params).toEqual(params);
+    expect(parseParamsFromText(md)).toEqual(params);
   });
 
   it("strips a secret:true param's default from the emitted .md (PII boundary)", () => {
@@ -131,6 +138,17 @@ describe("validateRecipeSpec params validation", () => {
     );
     expect(r.ok).toBe(false);
     expect(r.errors.join()).toMatch(/finite number/);
+  });
+
+  it.each([
+    ["a limit on a type without one", { type: "string", min: 1 }, /only allowed when type is/],
+    ["a limit that is no number", { type: "integer", max: "500" }, /max must be a finite number/],
+    ["limits that leave no value", { type: "integer", min: 5, max: 4 }, /min is above max/],
+    ["a default above the limit", { type: "integer", max: 500, default: 5000 }, /at most 500/],
+    ["a default with a fraction", { type: "integer", default: 1.5 }, /must be a whole number/],
+  ])("rejects %s", (_name, spec, reason) => {
+    const { errors } = validateRecipeSpec(baseSpec({ n: spec as unknown as RecipeParamSpec }));
+    expect(errors).toEqual([expect.stringMatching(reason)]);
   });
 
   it("rejects an enum type without an enum list", () => {

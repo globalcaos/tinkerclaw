@@ -6,6 +6,7 @@ import {
   ERROR_ENVELOPE_MARKER,
   isTurnOutcome,
   outcomeFromEnvelope,
+  renderErrorEnvelopes,
   splitErrorEnvelope,
   type TurnOutcome,
 } from "./turn-outcome.js";
@@ -184,6 +185,61 @@ describe("splitErrorEnvelope", () => {
   it("unparseable payload → envelope null, never a throw", () => {
     const r = splitErrorEnvelope(`${ERROR_ENVELOPE_MARKER}{not json`);
     expect(r.envelope).toBeNull();
+  });
+});
+
+describe("renderErrorEnvelopes", () => {
+  const busy = `${ERROR_ENVELOPE_MARKER}${JSON.stringify(
+    buildErrorEnvelope({
+      code: "lane_busy",
+      raw: 'lane "main" {busy}',
+      sessionKey: "agent:main:main",
+      details: { source: "gateway_draining" },
+    }),
+  )}`;
+  const busyLine = "🔄 Previous run still shutting down";
+  const cut = busy.slice(0, 60);
+
+  it.each([
+    { name: "an envelope alone", text: busy, expected: busyLine },
+    {
+      name: "an envelope glued to a partial answer",
+      text: `Half an answer.${busy}`,
+      expected: `Half an answer.\n\n${busyLine}`,
+    },
+    {
+      name: "two envelopes with text around them",
+      text: `Before ${busy}\nbetween ${busy} after`,
+      expected: `Before\n\n${busyLine}\n\nbetween\n\n${busyLine}\n\nafter`,
+    },
+    {
+      name: "an envelope that was cut",
+      text: `Half an answer.\n${cut}`,
+      expected: "Half an answer.\n\n⚠️ The turn failed",
+    },
+    {
+      name: "a cut envelope with more lines after it",
+      text: `${cut}\nNext line.`,
+      expected: "⚠️ The turn failed\n\nNext line.",
+    },
+    {
+      name: "an object that does not parse",
+      text: `${ERROR_ENVELOPE_MARKER}{...} and the rest`,
+      expected: "⚠️ The turn failed\n\nand the rest",
+    },
+  ])("shows one plain line for $name", ({ text, expected }) => {
+    expect(renderErrorEnvelopes({ text, replyToId: "m1" })).toEqual({
+      text: expected,
+      replyToId: "m1",
+    });
+  });
+
+  it.each([
+    { text: "just an answer" },
+    { text: `A sentence may name the ${ERROR_ENVELOPE_MARKER} prefix.` },
+    { mediaUrl: "https://example.com/a.png" },
+  ])("returns a payload without an envelope as it is", (payload: { text?: string }) => {
+    expect(renderErrorEnvelopes(payload)).toBe(payload);
   });
 });
 

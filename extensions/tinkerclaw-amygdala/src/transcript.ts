@@ -16,7 +16,8 @@ import {
 import { basename, join } from "node:path";
 import { isAgentPrompt, stripPromptEnvelope } from "openclaw/plugin-sdk/fork-prompt-envelope";
 import { evidenceLines } from "./claims.js";
-import { classifyEffect, isShellTool } from "./effect-class.js";
+import { isShellTool, recordedEffect } from "./effect-class.js";
+import { onlyAllowsUpload } from "./grant-code.js";
 import type { ObservedCall } from "./hypotheses.js";
 import type { ToolRecordEntry } from "./types.js";
 
@@ -234,7 +235,7 @@ export function readTranscriptTail(path: string, o: { maxBytes?: number } = {}):
             const input =
               b.input && typeof b.input === "object" ? (b.input as Record<string, unknown>) : {};
             const cmd = typeof input.command === "string" ? input.command : null;
-            const eff = classifyEffect(b.name, cmd, input).value;
+            const eff = recordedEffect(b.name, cmd, input);
             const ts = e.timestamp ? Date.parse(e.timestamp) : 0;
             const entry: ToolRecordEntry = {
               tool: b.name,
@@ -487,7 +488,9 @@ function exchangeTurns(text: string): ExchangeTurn[] {
     const raw = promptOf(e);
     const content = e?.message?.content;
     if (raw !== undefined) {
-      if (isHarnessLine(e, raw)) continue;
+      // The Allow of an upload stopped only as a send asks for nothing (2026-12-23): next to an open reading the judge could
+      // take it for a yes. What the agent says after it belongs to the prompt before.
+      if (isHarnessLine(e, raw) || onlyAllowsUpload(raw)) continue;
       const ask = stripPromptEnvelope(raw).replace(/\s+/g, " ").trim();
       if (!ask) continue;
       turns.push({

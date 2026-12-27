@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  getAgentRunContext,
   onAgentEvent,
   resetAgentRunContextForTest,
   type AgentEventPayload,
@@ -224,5 +225,22 @@ describe("createFollowupRunner links a follow-up run to its prompt (prompt-queue
     );
 
     expect(linkEvents()[0]?.data.promptKeys).toEqual(["steer-1", "steer-2"]);
+  });
+
+  it("hands its keys to the model run, which writes them before the row of the prompt", async () => {
+    // FORK 2026-12-23 (bug-log `waiting-prompt-taken-for-answered`): without them that row could take the key of the next prompt.
+    await runFollowup(webchatFollowup({ messageId: "steer-2", promptKeys: ["steer-1"] }));
+
+    expect(runEmbeddedPiAgentMock.mock.calls[0]?.[0]).toMatchObject({
+      promptKeys: ["steer-1", "steer-2"],
+    });
+  });
+
+  it("names its keys in the context of the run, for a channel too", async () => {
+    // FORK 2026-12-23 (bug-log `queued-prompt-answered-twice`): the prompt ledger reads them there when the run starts.
+    await runFollowup(createMockFollowupRun({ messageId: "wamid-1" }));
+
+    const { runId } = runEmbeddedPiAgentMock.mock.calls[0]?.[0] as { runId: string };
+    expect(getAgentRunContext(runId)?.promptKeys).toEqual(["wamid-1"]);
   });
 });

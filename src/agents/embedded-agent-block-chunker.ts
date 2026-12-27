@@ -1,3 +1,4 @@
+import { indexOfErrorEnvelope } from "../fork/turn-outcome.js";
 import type { FenceSpan } from "../markdown/fences.js";
 import { findFenceSpanAt, isSafeFenceBreak, parseFenceSpans } from "../markdown/fences.js";
 
@@ -132,6 +133,21 @@ export class EmbeddedBlockChunker {
   }
 
   drain(params: { force: boolean; emit: (chunk: string) => void }) {
+    // FORK 2026-12-23: an error envelope is one JSON value. Cut, no surface can read it, and its
+    // later pieces carry no marker to know them by. The answer before it is cut as usual; the
+    // envelope waits for the forced drain and goes out whole.
+    const envelopeAt = indexOfErrorEnvelope(this.#buffer);
+    if (envelopeAt !== -1) {
+      const envelope = this.#buffer.slice(envelopeAt);
+      this.#buffer = this.#buffer.slice(0, envelopeAt);
+      this.drain(params);
+      if (params.force) {
+        params.emit(envelope);
+      } else {
+        this.#buffer += envelope;
+      }
+      return;
+    }
     // KNOWN: We cannot split inside fenced code blocks (Markdown breaks + UI glitches).
     // When forced (maxChars), we close + reopen the fence to keep Markdown valid.
     const { force, emit } = params;

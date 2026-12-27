@@ -25,6 +25,7 @@ import { CodexAppServerRpcError } from "./client.js";
 import * as elicitationBridge from "./elicitation-bridge.js";
 import type { CodexServerNotification } from "./protocol.js";
 import {
+  interruptActiveCodexTurnsAtGatewayStop,
   runCodexAppServerAttempt,
   shouldResetCodexWebsocketClientAfterStartupFailure,
   __testing,
@@ -434,7 +435,10 @@ describe("runCodexAppServerAttempt", () => {
     sessionManager.appendMessage(assistantMessage("previous turn", Date.now()));
     const harness = createStartedThreadHarness();
 
-    const run = runCodexAppServerAttempt(createParams(sessionFile, workspaceDir));
+    const run = runCodexAppServerAttempt({
+      ...createParams(sessionFile, workspaceDir),
+      inputProvenance: { kind: "inter_session" },
+    });
     await harness.waitForMethod("turn/start");
     await new Promise<void>((resolve) => setImmediate(resolve));
     await harness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
@@ -448,6 +452,7 @@ describe("runCodexAppServerAttempt", () => {
       expect.objectContaining({
         runId: "run-1",
         sessionId: "session-1",
+        inputProvenanceKind: "inter_session",
       }),
     );
     expect(harness.requests).toEqual(
@@ -466,6 +471,39 @@ describe("runCodexAppServerAttempt", () => {
         },
       ]),
     );
+  });
+
+  // FORK 2026-12-23 (owner, worker cards): the turn names its effort when it starts, not after it ends.
+  it("emits the turn's effort on the effort stream when the turn starts", async () => {
+    const globalAgentEvents: AgentEventPayload[] = [];
+    const off = onAgentEvent((event) => globalAgentEvents.push(event));
+    try {
+      const sessionFile = path.join(tempDir, "session.jsonl");
+      const workspaceDir = path.join(tempDir, "workspace");
+      const harness = createStartedThreadHarness();
+      const params = createParamsWithRuntimePlan(sessionFile, workspaceDir);
+      params.thinkLevel = "high";
+      const run = runCodexAppServerAttempt(params);
+      await Promise.race([
+        harness.waitForMethod("turn/start"),
+        run.then(() => {
+          throw new Error("Codex attempt finished before turn/start");
+        }),
+      ]);
+      // Before the turn completes: the card must know the level while the turn runs.
+      const effortEvents = globalAgentEvents.filter((event) => event.stream === "effort");
+      expect(effortEvents).toEqual([
+        expect.objectContaining({
+          runId: "run-1",
+          sessionKey: "agent:main:session-1",
+          data: { phase: "live", model: "gpt-5.4-codex", provider: "codex", thinkLevel: "high" },
+        }),
+      ]);
+      await harness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
+      await run;
+    } finally {
+      off();
+    }
   });
 
   it("fires llm_input, llm_output, and agent_end hooks for codex turns", async () => {
@@ -656,6 +694,73 @@ describe("runCodexAppServerAttempt", () => {
     expect(nativeHookRelayTesting.getNativeHookRelayRegistrationForTests(relayId)).toBeUndefined();
   });
 
+  it("waits for the turn/start response before accepting the first hook", async () => {
+    let finishStart!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finishStart = resolve;
+    });
+    const harness = createStartedThreadHarness(async (method) => {
+      if (method === "turn/start") {
+        await pending;
+      }
+    });
+    const run = runCodexAppServerAttempt(
+      createParams(path.join(tempDir, "session.jsonl"), path.join(tempDir, "workspace")),
+    );
+    await harness.waitForMethod("turn/start");
+    const start = harness.requests.find((request) => request.method === "thread/start");
+    const hook = nativeHookRelayTesting.invokeNativeHookRelay({
+      provider: "codex",
+      relayId: extractRelayIdFromThreadRequest(start?.params),
+      event: "pre_tool_use",
+      rawPayload: { turn_id: "turn-1", tool_name: "Bash", tool_input: { command: "pwd" } },
+    });
+    expect(nativeHookRelayTesting.getNativeHookRelayInvocationsForTests()).toHaveLength(0);
+    finishStart();
+    await expect(hook).resolves.toMatchObject({ exitCode: 0 });
+    await harness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
+    await run;
+  });
+
+  it("keeps a quiet turn guarded past an hour and drops the relay at completion", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    const guard = vi.fn(async () => ({ block: true, blockReason: "guard reached" }));
+    initializeGlobalHookRunner(
+      createMockPluginRegistry([{ hookName: "before_tool_call", handler: guard }]),
+    );
+    const harness = createStartedThreadHarness();
+    const params = createParams(
+      path.join(tempDir, "session.jsonl"),
+      path.join(tempDir, "workspace"),
+    );
+    params.timeoutMs = 90 * 60_000;
+    const run = runCodexAppServerAttempt(params);
+    try {
+      await harness.waitForMethod("turn/start");
+      const start = harness.requests.find((request) => request.method === "thread/start");
+      const id = extractRelayIdFromThreadRequest(start?.params);
+      await vi.waitFor(() => expect(vi.getTimerCount()).toBeGreaterThan(0));
+      vi.advanceTimersByTime(61 * 60_000);
+      const registration = nativeHookRelayTesting.getNativeHookRelayRegistrationForTests(id);
+      expect(registration?.expiresAtMs).toBeGreaterThan(Date.now());
+      const response = await nativeHookRelayTesting.invokeNativeHookRelay({
+        provider: "codex",
+        relayId: id,
+        event: "pre_tool_use",
+        rawPayload: { turn_id: "turn-1", tool_name: "Bash", tool_input: { command: "pwd" } },
+      });
+      expect(JSON.parse(response.stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+      expect(guard).toHaveBeenCalledOnce();
+      await harness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
+      expect(nativeHookRelayTesting.getNativeHookRelayRegistrationForTests(id)).toBeUndefined();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      abortAgentHarnessRun(params.sessionId);
+      vi.useRealTimers();
+      await run;
+    }
+  });
+
   // G2 2026-12-08: codex 0.172 keeps a loaded thread's first hook command on a connection, so the
   // next run of the same session must answer to the same relay id (live probe in the bible).
   it("gives every run of a session the same relay id and a 25 s client deadline", async () => {
@@ -746,11 +851,9 @@ describe("runCodexAppServerAttempt", () => {
     const startRequest = harness.requests.find((request) => request.method === "thread/start");
     const relayId = extractRelayIdFromThreadRequest(startRequest?.params);
     expect(abortAgentHarnessRun("session-1")).toBe(true);
-
-    const result = await run;
-
-    expect(result.aborted).toBe(true);
     expect(nativeHookRelayTesting.getNativeHookRelayRegistrationForTests(relayId)).toBeUndefined();
+    const result = await run;
+    expect(result.aborted).toBe(true);
   });
 
   it("fires agent_end with failure metadata when the codex turn fails", async () => {
@@ -892,6 +995,38 @@ describe("runCodexAppServerAttempt", () => {
       }),
       expect.any(Object),
     );
+  });
+
+  // FORK 2026-12-23: a gateway that is on its way out stores every end without `answered` as cut.
+  it.each([
+    ["has answered", "completed", { answered: true }],
+    ["was aborted in the middle of its answer", "aborted", { aborted: true }],
+  ] as const)("says in its end that a turn %s", async (_name, how, says) => {
+    const ends: unknown[] = [];
+    onAgentEvent(({ stream, data }) => {
+      if (stream === "lifecycle" && data.phase !== "start") {
+        ends.push(data);
+      }
+    });
+    const { completeTurn, notify, waitForMethod } = createStartedThreadHarness();
+    const run = runCodexAppServerAttempt(
+      createParams(path.join(tempDir, "session.jsonl"), path.join(tempDir, "workspace")),
+    );
+    await waitForMethod("turn/start");
+    await notify({
+      method: "item/agentMessage/delta",
+      params: { threadId: "thread-1", turnId: "turn-1", itemId: "msg-1", delta: "hello back" },
+    });
+    if (how === "completed") {
+      await completeTurn({ threadId: "thread-1", turnId: "turn-1" });
+    } else {
+      abortAgentHarnessRun("session-1");
+    }
+    await run;
+
+    expect(ends).toEqual([
+      { phase: "end", startedAt: expect.any(Number), endedAt: expect.any(Number), ...says },
+    ]);
   });
 
   it("forwards queued user input and aborts the active app-server turn", async () => {
@@ -1961,5 +2096,125 @@ describe("shouldResetCodexWebsocketClientAfterStartupFailure", () => {
     expect(
       shouldResetCodexWebsocketClientAfterStartupFailure(new Error("aborted"), aborted.signal),
     ).toBe(false);
+  });
+});
+
+describe("active Codex turns at gateway stop", () => {
+  beforeEach(async () => {
+    resetAgentEventsForTest();
+    __testing.activeCodexTurns.clear();
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-stop-"));
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    __testing.activeCodexTurns.clear();
+    __testing.resetCodexAppServerClientFactoryForTests();
+    nativeHookRelayTesting.clearNativeHookRelaysForTests();
+    resetAgentEventsForTest();
+    vi.restoreAllMocks();
+    await fs.rm(tempDir, { recursive: true, force: true });
+  });
+
+  function fakeClient(request: (method: string, params: unknown) => Promise<unknown>) {
+    return { request: vi.fn(request) } as never;
+  }
+
+  it("registers a started turn and removes it when the turn completes", async () => {
+    const harness = createStartedThreadHarness();
+    const run = runCodexAppServerAttempt(
+      createParams(path.join(tempDir, "session.jsonl"), path.join(tempDir, "workspace")),
+    );
+    await vi.waitFor(() => expect(__testing.activeCodexTurns.size).toBe(1), { interval: 1 });
+    expect([...__testing.activeCodexTurns][0]).toMatchObject({
+      threadId: "thread-1",
+      turnId: "turn-1",
+    });
+    await harness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
+    await run;
+    expect(__testing.activeCodexTurns.size).toBe(0);
+    const result = await interruptActiveCodexTurnsAtGatewayStop(50);
+    expect(result).toEqual({ interrupted: 0, answered: 0 });
+    expect(harness.requests.filter((entry) => entry.method === "turn/interrupt")).toHaveLength(0);
+  });
+
+  it("removes the turn when the run aborts", async () => {
+    const harness = createStartedThreadHarness();
+    const run = runCodexAppServerAttempt(
+      createParams(path.join(tempDir, "session.jsonl"), path.join(tempDir, "workspace")),
+    );
+    await harness.waitForMethod("turn/start");
+    await vi.waitFor(() => expect(__testing.activeCodexTurns.size).toBe(1), { interval: 1 });
+    expect(abortAgentHarnessRun("session-1")).toBe(true);
+    expect(__testing.activeCodexTurns.size).toBe(0);
+    await run;
+    expect(__testing.activeCodexTurns.size).toBe(0);
+  });
+
+  it("removes the turn when its client closes", () => {
+    let close: (() => void) | undefined;
+    const client = {
+      request: vi.fn(),
+      addCloseHandler: (handler: () => void) => {
+        close = handler;
+        return () => undefined;
+      },
+    } as never;
+    __testing.registerActiveCodexTurn({ client, threadId: "t", turnId: "u" });
+    expect(__testing.activeCodexTurns.size).toBe(1);
+    close?.();
+    expect(__testing.activeCodexTurns.size).toBe(0);
+  });
+
+  it("interrupts every active turn and waits for the answers", async () => {
+    const a = fakeClient(async () => ({}));
+    const b = fakeClient(async () => {
+      throw new Error("gone");
+    });
+    __testing.registerActiveCodexTurn({ client: a, threadId: "t1", turnId: "u1" });
+    __testing.registerActiveCodexTurn({ client: b, threadId: "t2", turnId: "u2" });
+    const result = await interruptActiveCodexTurnsAtGatewayStop(1_000);
+    expect(result).toEqual({ interrupted: 2, answered: 1 });
+    expect((a as { request: ReturnType<typeof vi.fn> }).request).toHaveBeenCalledWith(
+      "turn/interrupt",
+      { threadId: "t1", turnId: "u1" },
+    );
+    expect((b as { request: ReturnType<typeof vi.fn> }).request).toHaveBeenCalledWith(
+      "turn/interrupt",
+      { threadId: "t2", turnId: "u2" },
+    );
+    expect(__testing.activeCodexTurns.size).toBe(0);
+  });
+
+  it("stops waiting at the bound when a client never answers", async () => {
+    vi.useFakeTimers();
+    const silent = fakeClient(() => new Promise(() => undefined));
+    const quick = fakeClient(async () => ({}));
+    __testing.registerActiveCodexTurn({ client: silent, threadId: "t1", turnId: "u1" });
+    __testing.registerActiveCodexTurn({ client: quick, threadId: "t2", turnId: "u2" });
+    let settled: { interrupted: number; answered: number } | undefined;
+    const stop = interruptActiveCodexTurnsAtGatewayStop(3_000).then((result) => {
+      settled = result;
+    });
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(settled).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    await stop;
+    expect(settled).toEqual({ interrupted: 2, answered: 1 });
+  });
+
+  it("does not interrupt a turn that already ended", async () => {
+    const ended = fakeClient(async () => ({}));
+    const live = fakeClient(async () => ({}));
+    const unregister = __testing.registerActiveCodexTurn({
+      client: ended,
+      threadId: "t1",
+      turnId: "u1",
+    });
+    __testing.registerActiveCodexTurn({ client: live, threadId: "t2", turnId: "u2" });
+    unregister();
+    const result = await interruptActiveCodexTurnsAtGatewayStop(1_000);
+    expect(result).toEqual({ interrupted: 1, answered: 1 });
+    expect((ended as { request: ReturnType<typeof vi.fn> }).request).not.toHaveBeenCalled();
   });
 });

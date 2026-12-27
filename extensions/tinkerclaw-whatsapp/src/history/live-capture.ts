@@ -100,22 +100,16 @@ export function extractQuotedInfo(msg: Record<string, unknown>): {
   quotedId: string | null;
   quotedText: string | null;
 } {
-  const ext = msg.extendedTextMessage as Record<string, unknown> | undefined;
-  const ctx = ext?.contextInfo as Record<string, unknown> | undefined;
+  // The reply can be a photo, a voice note or a document too: each type has its own contextInfo.
+  const ctx = Object.values(msg)
+    .map((content) => (content as { contextInfo?: Record<string, unknown> } | null)?.contextInfo)
+    .find((info) => info != null);
   const quotedId = ((ctx?.stanzaID ?? ctx?.stanzaId) as string | undefined) || null;
   if (!ctx?.quotedMessage) {
     return { quotedId, quotedText: null };
   }
 
-  const qm = ctx.quotedMessage as Record<string, unknown>;
-  let quotedText: string | null = null;
-  if (typeof qm.conversation === "string") {
-    quotedText = qm.conversation;
-  } else if ((qm.extendedTextMessage as Record<string, unknown>)?.text) {
-    quotedText = (qm.extendedTextMessage as Record<string, unknown>).text as string;
-  }
-
-  return { quotedId, quotedText };
+  return { quotedId, quotedText: extractText(ctx.quotedMessage as Record<string, unknown>).text };
 }
 
 // Backfill logic lives in ../backfill/index.ts — lazy-loaded so history

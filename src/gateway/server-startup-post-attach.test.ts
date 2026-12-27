@@ -502,7 +502,7 @@ describe("startGatewayPostAttachRuntime", () => {
     });
   });
 
-  it("passes typed gateway_start context with config, workspace dir, and a live cron getter", async () => {
+  it("passes typed gateway_start context with config, workspace dir, broadcaster, and a live cron getter", async () => {
     const runGatewayStart = vi.fn<
       (event: PluginHookGatewayStartEvent, ctx: PluginHookGatewayContext) => Promise<void>
     >(async () => undefined);
@@ -544,6 +544,7 @@ describe("startGatewayPostAttachRuntime", () => {
       port: 18789,
       config: params.gatewayPluginConfigAtStart,
       workspaceDir: "/tmp/openclaw-workspace",
+      broadcast: params.broadcast,
     });
     expect(typeof ctx.getCron).toBe("function");
     const getCron = ctx.getCron;

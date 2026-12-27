@@ -1,4 +1,4 @@
-// An Apply round locks the comments it takes (the architect 2026-11-15 18:07). As the laptop and as the phone:
+// An Apply round locks the comments it takes (2026-11-15 18:07). As the laptop and as the phone:
 //   L1 after ✎ Apply comments every comment on the page shows the Apply button's robot on its icon: one saved in the
 //      file before the page opened, one made on the page
 //   L2 a locked comment cannot change: a tap on its marking opens no tools (a note says why); its card opens without

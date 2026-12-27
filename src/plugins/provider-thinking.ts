@@ -26,6 +26,8 @@ type ThinkingRegistryState = {
       provider: ThinkingProviderPlugin;
     }>;
   } | null;
+  /** The gateway pins its startup registry here (runtime.ts); without a pin it is the active one. */
+  channel?: { registry?: ThinkingRegistryState["activeRegistry"] };
 };
 
 function matchesProviderId(provider: ThinkingProviderPlugin, providerId: string): boolean {
@@ -49,7 +51,10 @@ function resolveActiveThinkingProvider(providerId: string): ThinkingProviderPlug
   if (activeProvider) {
     return activeProvider;
   }
-  return undefined;
+  // A scoped plugin load can activate a registry without this provider; the pinned one still has it.
+  return state?.channel?.registry?.providers?.find((entry) => {
+    return matchesProviderId(entry.provider, providerId);
+  })?.provider;
 }
 
 type ThinkingHookParams<TContext> = {

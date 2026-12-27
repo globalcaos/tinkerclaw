@@ -76,6 +76,7 @@ import statedb  # noqa: E402
 import sweep  # noqa: E402
 
 SQLITE_MAGIC = b"SQLite format 3\x00"
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 SKIP_DIRS = sweep.SKIP_DIRS
 # .json is NOT here: outside a transcript folder a .json file is config a program may read (L2, never edited)
 TEXT_SUFFIXES = (".jsonl", ".log", ".txt", ".md", ".ndjson", ".out", ".err")
@@ -101,9 +102,16 @@ def sniff(path):
         return "sqlite"
     if head[:2] == b"\x1f\x8b":
         return "gz"
+    if head[:4] == ZSTD_MAGIC:
+        return "zst"
     if b"\x00" in head:
         return "binary"
     return "text"
+
+
+def is_forensic_path(path):
+    p = path.replace(keeperconf.HOME, "~", 1)
+    return "/forensic-sessions/" in p or "/forensic-dumps/" in p
 
 
 def store_class(path, kind):
@@ -112,10 +120,15 @@ def store_class(path, kind):
         return "databases"
     if kind == "gz":
         return "archives"
+    if kind == "zst":
+        # 2026-12-24 (forensic-dumps-fill-disk): the gateway packs its dumps with zstd. A packed dump stays under the
+        # forensics switch (enforce), not archives (report), so packing never weakens redaction. Other zstd files are
+        # left alone, as before.
+        return "forensics" if is_forensic_path(path) else None
     if kind != "text":
         return None
     p = path.replace(keeperconf.HOME, "~", 1)
-    if "/forensic-sessions/" in p or "/forensic-dumps/" in p:
+    if is_forensic_path(path):
         return "forensics"  # turn 22: dumps of a chat run, one JSON document each; their own switch (report first)
     if p.endswith((".jsonl", ".ndjson")) or "/sessions/" in p or "/.claude/projects/" in p:
         return "transcripts"
@@ -368,13 +381,17 @@ class Scrubber:
                 self._state.end()
             lock.close()
 
-    def run_pass(self, full=False):
+    def run_pass(self, full=False, wait=0.0):
+        """`wait`: seconds to wait for the pass lock (the nightly pass waits out a short timer pass; the timer does not)."""
         cfg = self.cfg
         if os.path.exists(cfg["kill_switch"]):
             return {"status": "killed"}
-        lock = self.lock()
+        lock = self.lock(wait=wait)
         if lock is None:
             return {"status": "busy"}
+        if os.path.exists(cfg["kill_switch"]):  # a STOP made while this pass waited for the lock
+            lock.close()
+            return {"status": "killed"}
         try:
             self.open_state()
             self.now = self.clock()
@@ -670,6 +687,8 @@ class Scrubber:
             try:
                 if cls == "archives":
                     done = self.do_archive(path, bmode, False)
+                elif cls == "forensics" and sniff(path) == "zst":
+                    done = self.do_archive(path, bmode, False, cls)
                 else:
                     done = self.do_lines(path, cls, bmode, False, until, backlog=True)
             except (OSError, adopt.AdoptError, safeout.Unsafe, redact.Deferred, ValueError) as ex:
@@ -717,11 +736,14 @@ class Scrubber:
                 del due[path]
                 continue
             whole = bool(ent[1])
-            heavy = cls in ("databases", "archives") or self.pending_bytes(path, mode, whole) > HEAVY_BYTES
+            packed = cls == "forensics" and sniff(path) == "zst"
+            heavy = cls in ("databases", "archives") or packed or self.pending_bytes(path, mode, whole) > HEAVY_BYTES
             if heavy:
                 self.mark_current(path)
             try:
-                if cls in ("transcripts", "logs", "forensics"):
+                if packed:
+                    done = self.do_archive(path, mode, whole, cls)
+                elif cls in ("transcripts", "logs", "forensics"):
                     done = self.do_lines(path, cls, mode, whole, until)
                 elif cls == "databases":
                     done = self.do_db(path, mode, whole, until)
@@ -984,7 +1006,8 @@ class Scrubber:
         self.state.save()
         self.bump("databases.backups_sealed")
 
-    def do_archive(self, path, mode, full):
+    def do_archive(self, path, mode, full, cls="archives"):
+        """A packed file (gzip archive, or since 2026-12-24 a zstd forensic dump: cls "forensics"), rewritten whole."""
         st = os.stat(path)
         files = self.state.data["files"]
         key = path
@@ -996,14 +1019,14 @@ class Scrubber:
                 and not (mode == "enforce" and open_from is not None):
             return True
         if self.clock() - st.st_mtime < self.cfg["wait_seconds"] or open_by_a_process(path):
-            self.bump("archives.deferred.still_written")
+            self.bump("%s.deferred.still_written" % cls)
             files[key] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "waiting": True, "open_from": open_from,
                           "seen": self.seen_for(e, st)}
             return True
         r = self.redactor(mode, store_name(path), None)
         status = redact_archive(r, path, self.cfg["max_archive_mb"])
-        self.bump("archives.%s" % status)
-        self.absorb(r, "archives", mode)
+        self.bump(("%s.packed.%s" if cls != "archives" else "%s.%s") % (cls, status))
+        self.absorb(r, cls, mode)
         st2 = os.stat(path)
         left = bool(r.deferred.get("waiting") or r.deferred.get("adopt_failed") or r.deferred.get("verify_failed") or r.deferred.get("keeper_quota"))
         found = bool(r.events) if mode != "enforce" else left
@@ -1176,11 +1199,37 @@ def db_signature(path):
     return [st.st_size, st.st_mtime_ns, wst.st_size if wst else 0, wst.st_mtime_ns if wst else 0]
 
 
+def zstd_unpack(path, limit):
+    """At most limit + 1 bytes of a zstd file (the zstd program: this Python has no zstd module)."""
+    with subprocess.Popen(["zstd", "-dcq", "--", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+        data = p.stdout.read(limit + 1)
+        if len(data) > limit:
+            p.kill()
+            p.wait()
+            return data
+        err = p.stderr.read()
+        if p.wait() != 0:
+            raise ValueError("zstd -d failed on %s: %s" % (safeout.safe_path(path), err[:200].decode("utf-8", "replace")))
+    return data
+
+
+def zstd_pack(data):
+    res = subprocess.run(["zstd", "-3", "-cq"], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if res.returncode != 0:
+        raise ValueError("zstd failed: %s" % res.stderr[:200].decode("utf-8", "replace"))
+    return res.stdout
+
+
 def redact_archive(r, path, max_mb):
-    """Rewrite a closed gzip file whole: unpack, redact line by line, pack, swap in one rename. -> a status word."""
+    """Rewrite a closed packed file whole (gzip, or zstd since 2026-12-24): unpack, redact line by line, pack in the
+    same format, swap in one rename. -> a status word."""
     limit = max_mb * 1024 * 1024
-    with gzip.open(path, "rb") as f:
-        data = f.read(limit + 1)
+    zst = sniff(path) == "zst"
+    if zst:
+        data = zstd_unpack(path, limit)
+    else:
+        with gzip.open(path, "rb") as f:
+            data = f.read(limit + 1)
     if len(data) > limit:
         r.defer("archive_too_big")
         return "too_big"
@@ -1210,7 +1259,8 @@ def redact_archive(r, path, max_mb):
         changed += 1
     if not changed:
         return "clean"
-    new = gzip.compress("\n".join(out).encode("utf-8"), mtime=0)
+    plain = "\n".join(out).encode("utf-8")
+    new = zstd_pack(plain) if zst else gzip.compress(plain, mtime=0)
     with open(path, "rb") as f:
         original = f.read()
     obj = r.adopter.adopt_object("archive-" + r.events[-1][1], original)

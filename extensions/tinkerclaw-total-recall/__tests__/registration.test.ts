@@ -131,9 +131,11 @@ describe("Total Recall registration", () => {
     mod.default.register(api as any);
 
     // FORK 2026-12-13 (recall line): plus the recall switch's get and set.
-    expect(registerGatewayMethod).toHaveBeenCalledTimes(3);
+    // FORK 2026-12-19: plus engram.clearSession, the page's /clear.
+    expect(registerGatewayMethod).toHaveBeenCalledTimes(4);
     expect(registerGatewayMethod.mock.calls[0][0]).toBe("engram.search");
     expect(registerGatewayMethod.mock.calls.slice(1).map((c) => c[0])).toEqual([
+      "engram.clearSession",
       "recall.switch.get",
       "recall.switch.set",
     ]);

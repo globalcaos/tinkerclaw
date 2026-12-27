@@ -45,7 +45,7 @@ and lists the files or stores behind it.
 | Place            | What is swept                                                                                                                                                                                                                                                                              |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | The notes        | Each agent workspace's `*.md` files, `memory/`, `memorySearch.extraPaths`, Claude Code's `autoMemoryDirectory` and `~/.claude/projects/*/memory`, `<stateDir>/memory`, and `extraRoots`.                                                                                                   |
-| Old versions     | `archive/` folders, `*ARCHIVE*`, `.bak` and `.orig` copies, transcript checkpoint, reset and deleted copies: redacted like the rest. The git history of every swept folder that is a repository is searched and reported: a redacted note is clean at HEAD, and old commits still hold it. |
+| Old versions     | `archive/` folders, `*ARCHIVE*`, `.bak` and `.orig` copies, transcript checkpoint, reset and deleted copies: redacted like the rest. The git history of each repository in the swept folders is searched and reported: a redacted note is clean at HEAD, and old commits still hold it.    |
 | The search index | The engram transcript index behind `recall` drops each redacted transcript with SQLite `secure_delete`, reads it again, merges its full-text index and truncates its WAL. The memory search index behind `memory_search` re-syncs, and is rebuilt from scratch if a search still finds it. |
 | Summaries        | Dreaming state (`memory/.dreams/`, `DREAMS.md`), consolidation logs, the memory wiki (`<stateDir>/wiki`), and the engram packs, reflections and artifacts.                                                                                                                                 |
 | The chat record  | Gateway transcripts (`<stateDir>/agents/*/sessions/`), the engram event logs, and, with `claudeCode` on, Claude Code's transcripts and prompt history. Swept again 1 and 10 minutes after an apply, for the copies the request itself made.                                                |
@@ -54,7 +54,11 @@ and lists the files or stores behind it.
 
 A binary store (SQLite, vectors) is only read, never edited. After the owners rebuild their indexes, each store that
 still holds the fact is out of reach, with a note to rebuild or delete it. Stores over `maxBinaryScanMB` are listed as
-not searched. Anything outside the swept folders is not searched, and the receipt says which folders those were.
+not searched, and so is a file or a folder that the system does not let this user read. Anything outside the swept
+folders is not searched, and the receipt says which folders those were.
+
+Nothing here renames a file. A file or folder that is named after the fact, like the event log of a chat with one
+person, is out of reach: rename or delete it by hand.
 
 ## What a redaction does
 
@@ -66,8 +70,10 @@ pass starts again. There is no backup copy, because a backup of a forgotten fact
 ## The receipt
 
 An apply writes `<stateDir>/data/forget/receipts/<id>.json` and one line in `<stateDir>/data/forget/receipts.md`.
-The follow-up passes are added to both. A receipt names files and counts copies. It never holds the fact, or a hash of
-it, since a phone number's hash is brute-forced in seconds.
+The follow-up passes are added to both; one still to come when the gateway stops runs then, for at most 10 seconds,
+and the receipts say so when it could not finish. A receipt names files and counts copies. It never holds the fact, or a hash of
+it, since a phone number's hash is brute-forced in seconds; in the name of a file the fact is replaced too. If the
+receipt cannot be saved (a full disk), the answer says so and is its only copy.
 
 ## Modes
 

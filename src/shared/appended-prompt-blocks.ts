@@ -21,6 +21,30 @@ export const FRACTAL_DOCTRINE_MARKER = "⟦FRACTAL-DOCTRINE⟧";
 export const CHAT_ROW_CONTRACT_RE = /\n\s*<!-- TINKERCLAW chat-row contract -->/;
 
 /**
+ * FORK 2026-12-19 (big green helper notice) — the per-turn contracts the plugins put in FRONT of a prompt
+ * (tinkerclaw-megachat butler-contract.ts: butler, ticket, master sheet; tinkerclaw-prefrontal slave-contract.ts) and
+ * the front desk the mega-chat puts BEHIND it (tinkerclaw-megachat index.ts). The agent-RPC path stores them in the
+ * turn, so a subagent's completion notice reached a mega-chat as a 36 KB row that opened with `<butler_contract>`, and
+ * the page drew it as a green owner prompt. Only a whole block with its own closing tag, at the very start or the very
+ * end, is cut: a contract quoted inside his words stays his.
+ * FORK 2026-12-22: and the notes the prefrontal plugin puts in front (its index.ts and effort-router.ts). With recall and
+ * the humor note off, one of them opens the turn.
+ */
+const TURN_CONTRACT_HEAD =
+  /^\s*<(butler_contract|ticket_contract|slave_contract|master_sheet|effort_adaptation|branch_decompose|active_recipe|recipe_gap|recipe_low_confidence|corf_debate|forcing_questions)\b[^>\n]*>[\s\S]*?<\/\1>\s*/;
+const FRONT_DESK_TAIL =
+  /\s*<megachat_front_desk>(?:(?!<megachat_front_desk>)[\s\S])*<\/megachat_front_desk>\s*$/;
+
+/** The prompt without the plugins' contracts in front and the front desk behind; the rest untouched. */
+export function withoutTurnContracts(text: string): string {
+  let out = text;
+  for (let m = TURN_CONTRACT_HEAD.exec(out); m; m = TURN_CONTRACT_HEAD.exec(out)) {
+    out = out.slice(m[0].length);
+  }
+  return out.replace(FRONT_DESK_TAIL, "");
+}
+
+/**
  * FORK 2026-10-10 — blocks the tinker-bridge puts IN FRONT of the owner's words in the CLI's copy of a
  * prompt: the per-turn `<turn_context>` (turn-context.ts, since 5bc62f2b020) and the Fractal result of
  * the reverted 2026-10-10 inject (`[Background Fractal reflection …]` … `---`, still in that day's CLI
@@ -45,8 +69,10 @@ export const LEADING_PROMPT_BLOCKS: readonly RegExp[] = [
   // way, and only up to a stamp or cron mark (the lookahead), so a text with no seam stays whole.
   /^\s*(?:\[Queued user message that arrived while the previous turn was still active\]\n)?\s*## (?:Retrieved Memory Context|From the Shared Memory Bank|Humor: the purple line only)\n[\s\S]*\n(?=\s*\[(?:[^\]\n]*\d{4}-\d{2}-\d{2} \d{2}:\d{2}[^\]\n]*|cron:[0-9a-f-]{36}[^\]\n]*)\])/,
   // FORK 2026-12-14 (green announce rows): Jev's advice tag in FRONT of the humor block or a stamp (agent-to-agent
-  // announce turns). Cut only when one of those follows, so the humor cut above runs next.
-  /^\s*<recipe_advice\b[^>]*>[\s\S]*?<\/recipe_advice>\s*(?=## Humor: the purple line only\n|\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{4}-\d{2}-\d{2}\b)/,
+  // announce turns). Cut only when one of those or a prefrontal note follows, so the cut for that one runs next.
+  /^\s*<recipe_advice\b[^>]*>[\s\S]*?<\/recipe_advice>\s*(?=## Humor: the purple line only\n|<(?:corf_debate|forcing_questions)>|\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{4}-\d{2}-\d{2}\b)/,
+  // FORK 2026-12-19 (big green helper notice): the plugins' contracts in front (withoutTurnContracts above).
+  TURN_CONTRACT_HEAD,
 ];
 
 // FORK 2026-12-13 (recall line): the seam rule of the recall-line design, as one function. tinker-ui keeps its own

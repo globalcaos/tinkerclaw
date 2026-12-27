@@ -114,6 +114,8 @@ export type EmbeddedRunAttemptResult = {
   systemPromptReport?: SessionSystemPromptReport;
   finalPromptText?: string;
   messagesSnapshot: AgentMessage[];
+  /** Index in messagesSnapshot of this attempt's prompt; what follows is this turn. */
+  currentAttemptMessageStart?: number;
   assistantTexts: string[];
   toolMetas: Array<{ toolName: string; meta?: string }>;
   lastAssistant: AssistantMessage | undefined;

@@ -77,6 +77,11 @@ describe("thalamus price table: Anthropic list prices", () => {
   });
 
   it("lists input and output prices", () => {
+    expect(ratesFor("claude-code/claude-opus-5-6", 1)).toEqual({
+      inputPerMTok: 4,
+      outputPerMTok: 20,
+      cacheReadPerMTok: 0.2,
+    });
     expect(ratesFor("claude-code/claude-opus-5-5", 1)).toMatchObject({
       inputPerMTok: 4,
       outputPerMTok: 20,

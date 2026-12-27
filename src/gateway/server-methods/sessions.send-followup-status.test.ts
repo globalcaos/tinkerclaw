@@ -91,6 +91,8 @@ describe("sessions.send completed subagent follow-up status", () => {
     const respond = vi.fn() as unknown as RespondFn;
     const context = {
       chatAbortControllers: new Map(),
+      broadcast: vi.fn(),
+      nodeSendToSession: vi.fn(),
       broadcastToConnIds,
       getSessionEventSubscriberConnIds: () => new Set(["conn-1"]),
       getRuntimeConfig: () => ({}),

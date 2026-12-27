@@ -1,4 +1,4 @@
-// Tap-to-comment, end to end, as a phone (2026-10-23). the architect's flow: 💬 Comment on, tap a word, type,
+// Tap-to-comment, end to end, as a phone (2026-10-23). The owner's flow: 💬 Comment on, tap a word, type,
 // let the autosave run, press Add, and the comment must be in the SAVED FILE. The first version of
 // this tool was "verified" by seeing the box open; Add then failed twice over (a reload under the box,
 // and no save after Add). Stopping before Add is the gap this test closes.

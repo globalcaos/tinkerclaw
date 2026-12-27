@@ -5,7 +5,7 @@ import { join } from "node:path";
 import MarkdownIt from "markdown-it";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import lists from "./__fixtures__/browser-voices.json";
-import { createAnswerLines, finishedAnswer } from "./voice-answers.js";
+import { createAnswerLines, finishedAnswer, openChatPresence } from "./voice-answers.js";
 import {
   chooseVoice,
   nudgeVoice,
@@ -328,12 +328,15 @@ describe("what is purple on the page is what is spoken", () => {
     "const voiceName = voiceSpeakerName",
     "// FORK 2026-06-10 (amygdala retirement)",
   );
-  const reader = between("purple: (text) => {", "\n      },\n    })\n  : null;");
   const purple = new Function(
     "parser",
     "voiceSpeakerName",
-    `const md = (text) => { let h = parser.render(text); ${rules}; return h; };
-     return ({ ${reader} } }).purple;`,
+    `return (text) => {
+      let h = parser.render(text); ${rules};
+      const template = document.createElement("template");
+      template.innerHTML = h;
+      return [...template.content.querySelectorAll(".jarvis-voice")].map((e) => e.textContent);
+    };`,
   )(new MarkdownIt({ html: false, linkify: true, breaks: true }), "Ada B.") as (
     text: string,
   ) => string[];
@@ -502,6 +505,137 @@ describe("the queue, fed by this page's answers", () => {
     await pass(10_000);
     expect(synth.texts()).toEqual(["Una línea algo larga para cortarla."]);
     expect(highlighted.at(-1)).toBeNull();
+  });
+});
+
+// 2026-12-21 (bug id browser-voice-unfed): the queue as app.ts sets it up on a hosted install without areas: strict (one
+// line of the exact chat on screen), fed by this page's answers. The lines file is never asked for.
+describe("a hosted install: the strict queue, fed by this page's answers", () => {
+  const A = "agent:main:tinker:a";
+  const B = "agent:main:tinker:b";
+  let open: string;
+  let focused: boolean;
+  let on: boolean;
+  let areas: boolean;
+  let lit: Array<string | null>;
+  const gate = {
+    fresh: () => false, // nobody has touched the page for longer than the gate lasts
+    typing: () => true,
+    presentAt: () => false,
+    presentSince: () => Number.POSITIVE_INFINITY,
+    onChange: () => () => undefined,
+  };
+  const start = () => {
+    const answers = createAnswerLines({
+      name: () => "Ada",
+      purple: (t) => [...t.matchAll(/\*\*Ada:\*\* \*([^*]+)\*/g)].map((m) => m[1]),
+      session: (key) => (open.endsWith(`:${key}`) ? open : key),
+      listening: () => on,
+      newestOnly: () => !areas,
+    });
+    stopPolling = startVoicePolling({
+      base: "/tinker",
+      activeSession: () => open,
+      focused: () => focused,
+      enabled: () => on,
+      fetchImpl: answers.recent,
+      markHeard: answers.claim,
+      strictLine: (l) => l.session === open,
+      presence: openChatPresence(gate, () => !areas),
+      play: (_u, text, guard) => speakWithBrowserVoice(text ?? "", false, undefined, guard),
+      onLine: (l) => lit.push(l?.text ?? null),
+    });
+    return (chat: string, run: string, line: string) => {
+      if (answers.note(final(chat, run, `**Ada:** *${line}*`))) {
+        nudgeVoice();
+      }
+    };
+  };
+  beforeEach(() => {
+    open = A;
+    focused = true;
+    on = true;
+    areas = false;
+    lit = [];
+  });
+
+  it("the open chat's finished answer is said once, to a reader who only waits", async () => {
+    const arrive = start();
+    await pass(60_000);
+    arrive(A, "r1", "Hecho.");
+    arrive(A, "r1", "Hecho.");
+    await pass(5000);
+    expect(synth.texts()).toEqual(["Hecho."]);
+    expect(lit).toEqual(["Hecho.", null]);
+  });
+
+  it("an event that names the chat by its short key is the open chat's", async () => {
+    const arrive = start();
+    await pass(100);
+    arrive("tinker:a", "r1", "Hecho.");
+    await pass(3000);
+    expect(synth.texts()).toEqual(["Hecho."]);
+  });
+
+  it("another chat's answer is never said, not even when that chat is opened", async () => {
+    const arrive = start();
+    await pass(100);
+    arrive(B, "r1", "En la otra.");
+    await pass(3000);
+    open = B;
+    nudgeVoice();
+    await pass(5000);
+    expect(synth.spoken).toHaveLength(0);
+  });
+
+  it("blur cuts the voice, and coming back reads nothing: not that line, not one that ended meanwhile", async () => {
+    const arrive = start();
+    await pass(100);
+    arrive(A, "r1", "Una línea algo larga para cortarla.");
+    await pass(300);
+    focused = false;
+    window.dispatchEvent(new Event("blur"));
+    expect(lit.at(-1)).toBeNull();
+    arrive(A, "r2", "Mientras no estabas.");
+    await pass(5000);
+    focused = true;
+    window.dispatchEvent(new Event("focus"));
+    await pass(5000);
+    expect(synth.texts()).toEqual(["Una línea algo larga para cortarla."]);
+  });
+
+  it("an answer that ends while the voice is off is not read when it is on again", async () => {
+    const arrive = start();
+    await pass(100);
+    on = false;
+    arrive(A, "r1", "En silencio.");
+    await pass(3000);
+    on = true;
+    await pass(5000);
+    expect(synth.spoken).toHaveLength(0);
+  });
+
+  it("the newest answer takes the place of one still waiting", async () => {
+    const arrive = start();
+    await pass(100);
+    arrive(A, "r1", "Una línea algo larga para que las otras esperen.");
+    await pass(300);
+    arrive(A, "r2", "La segunda.");
+    arrive(A, "r3", "La tercera.");
+    await pass(10_000);
+    expect(synth.texts()).toEqual([
+      "Una línea algo larga para que las otras esperen.",
+      "La tercera.",
+    ]);
+  });
+
+  it("with areas on the presence gate holds, as in a mega-chat", async () => {
+    areas = true;
+    const arrive = start();
+    await pass(100);
+    arrive(A, "r1", "Hecho.");
+    await pass(5000);
+    expect(synth.spoken).toHaveLength(0);
   });
 });
 

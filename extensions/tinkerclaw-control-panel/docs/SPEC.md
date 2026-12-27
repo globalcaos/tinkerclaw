@@ -243,6 +243,11 @@ CREATE TABLE task_event (
   kind TEXT NOT NULL,                               -- 'created' | 'status_changed' | 'note' | 'auto_resolved' | 'dismissed' | 'rescheduled' | 'context_added'
   payload_json TEXT
 );
+
+CREATE TABLE task_removed (                         -- (2026-12-22) ids of tasks the person deleted: no briefing brings them back
+  id TEXT PRIMARY KEY,
+  removed_at INTEGER NOT NULL
+);
 ```
 
 #### Status semantics (v3.1, refined)
@@ -329,7 +334,9 @@ Todoist is deprecated as a source-of-truth and as a capture endpoint. A one-shot
 
 ### 2.3 Calendar event cache (NEW in v3.1)
 
-Caches calendar events from external sources for fast date-range queries (used by the strip + the reschedule picker). Synced by `src/calendar/sync.ts` every 30 min for the next 14 days.
+Caches calendar events from external sources for fast date-range queries (used by the strip + the reschedule picker). A half-hourly job runs `scripts/sync-calendar.mjs` for the next 14 days; the reschedule picker reads its 52 weeks again each time it opens (`src/store/calendar-sync.ts`).
+
+Both paths follow the same rules (2026-12-22): all pages are read (`gog` gives 10 events by itself); a complete answer takes the place of the stored events of its range, so a removed, cancelled or moved appointment goes; an answer that is not complete changes nothing and is reported as failed. `calendar_read` holds when the calendar was last read. `calendar.list` returns it as `read_at` (null: never; absent: `calendarSync.enabled` is false, then the picker asks no calendar, its stored appointments are not shown and days are free). A day is called `free` only when the calendar was read: until then the picker shows `…`, after a failure `?` with the reason, and the load of today reads `calendar?` when the last read is more than a day old.
 
 ```sql
 CREATE TABLE calendar_event_cache (
@@ -348,6 +355,10 @@ CREATE TABLE calendar_event_cache (
 );
 CREATE INDEX calendar_event_date ON calendar_event_cache(date);
 CREATE INDEX calendar_event_start ON calendar_event_cache(start_ts);
+CREATE TABLE calendar_read (
+  source TEXT PRIMARY KEY,
+  read_at INTEGER NOT NULL                          -- unix ms of the last complete read with today in its range
+);
 ```
 
 Density-per-day = sum of (end_ts − start_ts) per date, normalised against a 10-hour working day for the heat color. Title list per-day is read raw for hover tooltips and the reschedule picker.
@@ -404,13 +415,18 @@ The morning briefing emits a structured task manifest at the end of its run. The
 
 | Manifest vs DB                                                | Action                                                                                                                                                                         |
 | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Task in manifest, not in DB                                   | Insert as `open`, `source = 'briefing'`, `briefing_pass_id = current_pass`, `carry_days = 0`                                                                                   |
-| Task in manifest AND DB, both `open`                          | Update text/priority/inferred_signal/context_md (no status change), bump `carry_days += 1`                                                                                     |
+| Task in manifest, not in DB                                   | Insert as `open`, `source = 'briefing'`, `briefing_pass_id = current_pass`, `carry_days = 0`. Skip when the person has deleted it (`task_removed`)                             |
+| Task in manifest AND DB, both `open`                          | Update text/priority/inferred_signal/context_md (no status change), bump `carry_days += 1`. A field the manifest does not carry stays as it is                                 |
 | Task in manifest AND DB, DB is `resolved`                     | Skip — don't re-open a closed task unless the manifest sets `force_reopen: true`                                                                                               |
 | Task in manifest AND DB, DB is `dismissed`                    | **(v3.1)** Consult `dismissal_kind` rule (§2.2 dismiss feedback loop) — skip, re-propose with lower rank, or re-propose with `dismissal_note` shown as context                 |
+| Task in manifest AND DB, DB is `dropped`                      | Re-open when an earlier import had dropped it as a `manifest_omission`; skip when somebody else dropped it                                                                     |
 | Task in DB, not in manifest, status `open`, source `briefing` | Mark as `dropped` with `source_note = 'manifest_omission'` (unless the manifest sets `prune_missing: false`, in which case leave alone — the briefing may have just missed it) |
 | Task in DB, not in manifest, source ≠ `briefing`              | Untouched (manual/conversation tasks survive briefings)                                                                                                                        |
-| Task in DB, status `open`, `due_date > today`                 | Untouched (rescheduled — out of today's view but still owned)                                                                                                                  |
+| Task in DB, status `open`, `due_date > today`                 | Untouched when the person chose that day (rescheduled — out of today's view but still owned). A later day that a briefing gave stays the briefing's to change or drop          |
+| Task in DB, status `open`, the person chose its day           | The day stays, also once it has come, and no briefing drops the task. Chosen = moved, taken away (not by a snooze alone), or given by hand. A reopened task gets a new day     |
+| Task in DB, status `back_burner`                              | Untouched (snoozed; the day it wakes up is in its metadata)                                                                                                                    |
+
+A known task moves to the current pass, unless nobody has read that one yet and the task belongs to one that was read today: the day's progress counts read passes only (§7.5).
 
 #### v3.5 update — axes RPCs accept `parent_id`
 
@@ -547,7 +563,7 @@ Data comes from `control-panel.calendar.density` for the heat + `control-panel.t
 
 | Progress bar | Detail                                                                                                                                                                                                       |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Denominator  | Count of tasks where `briefing_pass_id = today's first user-delivered pass` AND status ≠ `dismissed`                                                                                                         |
+| Denominator  | Count of tasks where `briefing_pass_id` is one of today's user-delivered passes AND status ≠ `dismissed` (a second briefing adds its tasks to the morning's)                                                 |
 | Numerator    | Count of those where status = `resolved` or `dropped`                                                                                                                                                        |
 | Visual       | Solid horizontal bar with a percentage label; color: red (<25%), amber (25–66%), green (≥67%)                                                                                                                |
 | Anchor       | "Today's pass" — anchored to the user-delivered briefing pass, not the cron pass. (Connects to the `feedback_briefing_cron_vs_user_pass.md` lesson: a cron-only pass doesn't count until the user reads it.) |
@@ -565,7 +581,7 @@ Data comes from `control-panel.calendar.density` for the heat + `control-panel.t
 
 👨‍👩‍👧 Family (2)
   ⬜ Classify Ivo (friend / family / kid / adult)      T-4 10s  user ⋯
-  ⬜ Robin-Apr-4 flowers (Day 37, firm nudge zone)     37d 2m   user ⋯
+  ⬜ Friend-Apr-4 flowers (Day 37, firm nudge zone)     37d 2m   user ⋯
 
 🏃 Me (1)
   ⬜ Sign bank loan document                           58h 3m   user ⋯

@@ -99,7 +99,7 @@ describe("which openings make a report", () => {
     expect(isReportOpener(user("a", WAKE, { _rewoundExchange: true }), textOf)).toBe(false);
   });
 
-  // 2026-12-11 (the architect 21:57): the buttons go under EVERY answer; his own prompt opens an exchange with acts too.
+  // 2026-12-11 (21:57): the buttons go under EVERY answer; his own prompt opens an exchange with acts too.
   it("acts: any prompt opens an exchange with Dismiss and Discuss, his own included; never a reply or a rewind", () => {
     expect(opensAnswerWithActs(user("a", WAKE), textOf)).toBe(true);
     expect(opensAnswerWithActs(user("a", "[System] The gateway restarted."), textOf)).toBe(true);
@@ -233,6 +233,22 @@ describe("buildChatUnits — report acts", () => {
     const found = r.seen.find((x) => x.found)?.found;
     expect(found?.task).toBe("find a cheaper supplier");
     expect(found?.openerText).toBe(wake);
+  });
+
+  // FORK 2026-12-25 (butler decision 22:13): a butler's `report collapse` waits while that answer is on his screen.
+  it("a butler's fold waits while the answer is on his screen; his own fold does not", () => {
+    const k = reportKey(ANSWER) ?? "";
+    const draw = (by: "butler" | "owner", onScreen: string[]) => {
+      const r = reports({
+        readKeys: new Set([k]),
+        marks: new Map([[k, { at: 1, by }]]),
+        onScreen: new Set(onScreen),
+      });
+      return buildChatUnits(rows, deps({ reports: r.deps })).map((u) => u.key);
+    };
+    expect(draw("butler", ["u:a2"])).not.toContain("report:u:w1");
+    expect(draw("butler", [])).toContain("report:u:w1");
+    expect(draw("owner", ["u:a2"])).toContain("report:u:w1");
   });
 
   it("an owner's mark shows no reason; a wake without a task line keeps today's title", () => {
@@ -395,5 +411,98 @@ describe("buildChatUnits — Full answer", () => {
     expect(html(rows, { reports: reports({ tickets: other }).deps })).toBe(
       html(rows, { reports: reports().deps }),
     );
+  });
+});
+
+describe("worker chats under a mega-chat answer", () => {
+  const tickets = Array.from({ length: 7 }, (_, i) => ({
+    key: `agent:main:tinker:work${i}`,
+    title: `Crew ${i}`,
+  }));
+  const workerDeps = (keys: string[], over: Partial<ReportDeps> = {}) =>
+    reports({
+      tickets,
+      workers: { root: "tinker:home", subjects: new Map([["t-shop", keys]]) },
+      ...over,
+    }).deps;
+  const rows = [user("p", "Check this"), say("a", "Ready.\n⟦subject:t-shop final⟧")];
+  const call = {
+    role: "assistant",
+    _uid: "c1",
+    content: [
+      {
+        type: "tool_use",
+        id: "t-c1",
+        name: "exec",
+        input: {
+          command: `cd scripts && node ./openclaw-ticket.mjs send 'work0' ask; openclaw-ticket.mjs send tinker:work1 ask`,
+        },
+      },
+    ],
+  };
+  it("joins the last mark and this run's visible orders, once per current area ticket, then keeps report controls", () => {
+    const h = html([rows[0], call, result("r1"), rows[1]], {
+      reports: workerDeps(["tinker:work0", "tinker:foreign", tickets[2].key]),
+    });
+    expect(h.match(/data-answer-worker=/g)).toHaveLength(3);
+    expect(h.indexOf("Ready.")).toBeLessThan(h.indexOf("Crew 0"));
+    expect(h).toContain("Crew 1");
+    expect(h.indexOf("Crew 2")).toBeLessThan(h.indexOf("report-discuss"));
+    expect(h).not.toContain("foreign");
+  });
+  it("uses the CLI receipt for a variable destination without guessing from shell text", () => {
+    const draw = (command: string, content: string) =>
+      html(
+        [
+          rows[0],
+          { ...call, content: [{ ...call.content[0], name: "Bash", input: { command } }] },
+          { ...result("r1"), content: [{ type: "tool_result", tool_use_id: "t-c1", content }] },
+          rows[1],
+        ],
+        { reports: workerDeps([]) },
+      );
+    const cmd = 'node ./openclaw-ticket.mjs send "$worker" ask';
+    const receipt =
+      "opened a chat\nsent to agent:main:tinker:work3 (run test)\nsent to tinker:work4; asleep";
+    expect(draw(cmd, receipt).match(/data-answer-worker=/g)).toHaveLength(2);
+    expect(draw(cmd, "no receipt")).not.toContain("answer-workers");
+    expect(draw("echo openclaw-ticket.mjs send work0 ask", receipt)).not.toContain(
+      "answer-workers",
+    );
+    expect(draw("node ./openclaw-ticket.mjs send work0 ask", "nothing was sent")).not.toContain(
+      "answer-workers",
+    );
+  });
+  it("keeps old answers current, escaped and unabridged after a rename and a card join", () => {
+    const renamed = "📋 A long name <taken> & kept in full";
+    const h = html([rows[0], say("a", "Ready.\n⟦subject:t-older⟧")], {
+      reports: workerDeps([tickets[0].key], {
+        topicAlias: new Map([["t-older", "t-shop"]]),
+        tickets: [{ ...tickets[0], title: renamed }],
+      }),
+    });
+    expect(h).toContain("data-no-translate>📋 A long name &lt;taken> &amp; kept in full</button>");
+  });
+  it("folds after five and reveals only the rest on expansion", () => {
+    const rep = workerDeps(tickets.map((t) => t.key));
+    const h = html(rows, { reports: rep });
+    expect(h.match(/data-answer-worker=/g)).toHaveLength(5);
+    expect(h).toContain(">+2</button>");
+    const id = h.match(/data-tid="(answer-workers:[^"]+)"/)![1];
+    const all = html(rows, { reports: rep, expandedTools: new Set([id]) });
+    expect(all.match(/data-answer-worker=/g)).toHaveLength(7);
+    expect(all).toContain("Crew 6");
+  });
+  it("does not infer from answer text, another chat, failed tools, or an unfinished turn", () => {
+    const rep = workerDeps([tickets[0].key]);
+    const text = say("a", "openclaw-ticket.mjs send work0 ask");
+    expect(html([rows[0], text], { reports: rep })).not.toContain("answer-workers");
+    expect(html([rows[0], call, result("r1"), rows[1]])).not.toContain("answer-workers");
+    const error = {
+      ...result("r1"),
+      content: [{ type: "tool_result", tool_use_id: "t-c1", is_error: true, content: "failed" }],
+    };
+    expect(html([rows[0], call, error, text], { reports: rep })).not.toContain("answer-workers");
+    expect(html(rows, { reports: { ...rep, tailInFlight: true } })).not.toContain("answer-workers");
   });
 });

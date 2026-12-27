@@ -1,4 +1,6 @@
 import { isAgentPrompt, ownerWords } from "../../src/shared/prompt-envelope.js";
+import { answerWorkersHtml, sentWorkers } from "./answer-workers.js";
+import { canonSessionKey } from "./areas.js";
 import { railCapHtml, railSegmentHtml, type ChatRail, type RailModel } from "./chat-rail.js";
 import { settleChoices, type ChoicesState } from "./choices-block.js";
 import { historyRowIdentity, historyRowTime } from "./history-reconcile.js";
@@ -12,6 +14,8 @@ import {
   type RunMsgKind,
 } from "./reply-grouping.js";
 import {
+  limitNoticeKey,
+  silentReport,
   reportActsHtml,
   reportFoldHtml,
   reportFrom,
@@ -46,7 +50,23 @@ import { isFractalSectionText } from "./sectioned-reply.js";
  * the queue) is injected, so the grouping rules are testable here with no browser entry point.
  */
 import { placeStopBubbles, type StopBubble } from "./stop-bubble-placement.js";
+import {
+  fillSubjectChips,
+  topicBlocks,
+  rowSubject,
+  rowWithoutSubject,
+  rowWithoutQuotedMarks,
+  subjectChipSlot,
+  subjectFocusLineHtml,
+  subjectLook,
+  subjectStatesOf,
+  type SubjectExchange,
+  type SubjectMark,
+  type SubjectLook,
+  type SubjectStates,
+} from "./subject-groups.js";
 import { detectAgentMessage, detectSystemNotice, stripRecallPack } from "./system-notice.js";
+import { placeTimingBoxes } from "./timing-owner.js";
 
 /** A transcript row as the renderer reads it: server wire JSON plus the client's `_` stamps. */
 // oxlint-disable-next-line typescript-eslint/no-explicit-any
@@ -153,6 +173,8 @@ export type ChatUnitDeps = {
    * and the answer stay in view. Absent or false = the steps stay flat until the turn ends, as always.
    */
   foldLive?: boolean;
+  /** FORK 2026-12-21 (timing-owner.ts) — a turn runs in the tab on screen. Absent: `reports.tailInFlight` says so. */
+  turnInFlight?: boolean;
   /**
    * FORK 2026-12-06 (report acts, tinker-ui.md §5.8BM) — set only in the mega view (the area switch on, an area's root
    * chat on screen). Each complete REPORT (an exchange opened by a prompt, his own or an agent's or the
@@ -172,6 +194,10 @@ export type ReportDeps = {
   errors?: ReadonlyMap<string, string>;
   /** Report key → who set its mark and why (report-acts.ts markInfosFor): a butler's reason shows on the folded line. */
   marks?: ReadonlyMap<string, MarkInfo>;
+  /** FORK 2026-12-18 (topic blocks) — the area's backfill: opening row id (`oc:<id>`) → its topic's card id. */
+  topicMap?: ReadonlyMap<string, string>;
+  /** FORK 2026-12-22 (docket clearing): a joined card's id → the card it went into; its marks gather there. */
+  topicAlias?: ReadonlyMap<string, string>;
   /**
    * FORK 2026-12-13 (response receipts) — report key → his receipt (report-acts.ts receiptsFor, this page's unconfirmed
    * ticks over it). Absent: no Read tick state and no hint beyond "unseen" under a report, none on a folded line.
@@ -184,8 +210,33 @@ export type ReportDeps = {
    * ticket's wake whose chat is one of them gets Full answer (report-acts.ts reportTicketOf). Absent: no such button.
    */
   tickets?: readonly AreaTicket[];
+  workers?: { root: string; subjects: ReadonlyMap<string, readonly string[]> };
   /** The page's session-key comparison (`tinker:x` = `agent:main:tinker:x`); exact equality when absent. */
   keysMatch?: (a: string, b: string) => boolean;
+  /**
+   * FORK 2026-12-17 (mega-chat subjects, subject-groups.ts) — the area's board cards as looks, by card id: a tagged
+   * answer's chip, its cycle's bar and its faint line show them. Absent or a card it lacks: the fallback look.
+   */
+  subjects?: ReadonlyMap<string, SubjectLook>;
+  /**
+   * FORK 2026-12-18 (subjects weave, tinker-ui/SUBJECTS-WEAVE.md §4) — the subject in focus (app.ts
+   * subjectFocusNow): its exchanges are gathered at the bottom (topic gather), a line on top says so. Absent or null:
+   * every exchange shows, as before.
+   */
+  focus?: string | null;
+  /** The OPEN subjects he folded in this area (ids): each is one closed bar at its latest message. */
+  foldedSubjects?: ReadonlySet<string>;
+  /** FORK 2026-12-18 (topic gather): the subjects he dismissed in this chat, with when; each is one line. */
+  dismissedSubjects?: ReadonlyMap<string, number>;
+  reopenedSubjects?: ReadonlyMap<string, number>;
+  rememberOpenTopics?: (ids: readonly string[]) => void;
+  pendingSubjects?: ReadonlyMap<string, readonly number[]>;
+  /** FORK 2026-12-25: the unit keys on his screen at the last paint (app.ts chatOnScreenNow); none folds by itself. */
+  onScreen?: ReadonlySet<string>;
+  /** FORK 2026-12-25: report keys he glimpsed or read before the rest cutoff (subject-groups REST_CUTOFF). */
+  restedBefore?: ReadonlySet<string>;
+  /** Called once per paint with each subject's unread count, the open ones and the closed ones. */
+  subjectsSeen?: (states: SubjectStates) => void;
 };
 
 /** A complete report as the feed drew it: its key, its answer's source, its opening row and its folded line. */
@@ -278,7 +329,7 @@ function ownerAnswerOf(row: Row, extractUserText: (msg: unknown) => string | nul
  * FORK 2026-12-11 (acts on every answer) — a row that opens an exchange whose complete answer gets Dismiss and Discuss
  * in the mega view: any prompt, his own or one an agent or the system wrote. The mega-chat carries several subjects at
  * once and each answer is about one: Discuss answers that subject without retyping which, Dismiss folds what he has
- * read. Both needs hold whoever opened the exchange (the architect 2026-12-11 21:57: buttons on only half the answers).
+ * read. Both needs hold whoever opened the exchange (2026-12-11 21:57: buttons on only half the answers).
  */
 export function opensAnswerWithActs(
   row: Row,
@@ -329,8 +380,44 @@ export function reportExchanges(
   return out;
 }
 
-export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
-  const { renderMsg, extractUserText, expandedTools, streamRunId, streamMsgUid, esc } = deps;
+/** Repeated provider notices can have a wake and timing box between them. Keep the
+ * newest visible with a toggle for its predecessors. Never cross a reader's prompt. */
+function noticeFolds(view: Row[], deps: ChatUnitDeps, liveTail: boolean) {
+  const folds = new Map<number, { id: string; count: number; last: number }>();
+  let previous: string | null = null;
+  let last = -1;
+  for (let j = 0; j < view.length; j++) {
+    const row = view[j];
+    if (row._isPhaseTiming || (row.role === "user" && isReportOpener(row, deps.extractUserText)))
+      continue;
+    const key =
+      row.role === "assistant" && !row._temporary && !(liveTail && j === view.length - 1)
+        ? limitNoticeKey(rowText(row))
+        : null;
+    if (key && key === previous) {
+      const fold = folds.get(last) ?? {
+        id: `limits-${chatRowKey(view[last], last)}`,
+        count: 1,
+        last,
+      };
+      fold.count++;
+      fold.last = j;
+      folds.set(last, fold);
+      folds.set(j, fold);
+    }
+    previous = key;
+    last = j;
+  }
+  return folds;
+}
+
+export function buildChatUnits(page: Row[], deps: ChatUnitDeps): ChatUnit[] {
+  const { extractUserText, expandedTools, streamRunId, streamMsgUid, esc } = deps;
+  // FORK 2026-12-17 (mega-chat subjects) — THE ONE PLACE THE SUBJECT MARKER LEAVES. The butler ends a mega-chat answer
+  // with `⟦subject:<card id>⟧` (subject-groups.ts); every row is drawn, and every report is keyed and titled, from the
+  // row without it (rowWithoutSubject: the row itself when it has none, so every other chat draws byte for byte).
+  const renderMsg: ChatUnitDeps["renderMsg"] = (msg, ...rest) =>
+    deps.renderMsg(rowWithoutQuotedMarks(rowWithoutSubject(msg)), ...rest);
   const units: ChatUnit[] = [];
   // FORK 2026-12-06 (choice buttons) — a reply's choices block is LIVE until the owner's next prompt,
   // then ANSWERED by it (choices-block.ts settleChoices). The state is a pure function of the
@@ -396,13 +483,34 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
     if (extractUserText(m) === null) {
       return false;
     }
+    // FORK 2026-12-18 (compaction mid-turn) — Claude Code compacts INSIDE a turn and stores the summary as a user row,
+    // between two tool calls of the same answer. As a boundary it cut the exchange in two: the owner's prompt kept the
+    // first sentence and one tool call, and the final answer (choices, points, topic marker) opened a second exchange
+    // under the summary, so the prompt lost its topic. The summary is the system talking, not a prompt: it folds into
+    // the turn it interrupted (intermediate, like a tool result) and is still drawn there.
+    if (detectInjectedContext(extractUserText(m))?.kind === "compaction-summary") {
+      return false;
+    }
     return true;
   };
+  // FORK 2026-12-21 (timing-owner.ts) — each TURN TIMING box is drawn in its own turn, or not at all while that turn is
+  // not on the page. Everything below reads `view`; the page's own rows are never moved.
+  const { view, starting } = placeTimingBoxes(page, {
+    isBoundary: isRunBoundary,
+    textOf: extractUserText,
+    inFlight: deps.turnInFlight ?? deps.reports?.tailInFlight === true,
+  });
+  // While a run is starting, the page's last turn is not the one in flight: it is as finished as it was.
+  const tailIsLive = starting.length === 0;
+  const tailInFlight = deps.reports?.tailInFlight === true && tailIsLive;
   // FORK 2026-09-08 (no heuristic dedup of any kind) — the
   // 2026-09-07 render-time dedup that sat here is DELETED, not disabled. It was scaffolding around
   // `messages = incoming` in loadChat, which is the defect that manufactured the duplicates and is
   // itself gone (see history-reconcile.ts). The page is paper: what was written is painted, once,
   // in the order it was written. No rule here may drop a row.
+  const notices = deps.reports
+    ? noticeFolds(view, deps, tailInFlight || streamMsgUid !== null)
+    : undefined;
   const thinkingSet = new Set<number>();
   // FORK 2026-11-13 — the tab's send-backs, read once per paint (the mark below uses them).
   const sendBacks = deps.rowStartedAt ? (deps.sendBackTimes?.() ?? []) : [];
@@ -575,7 +683,7 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
       // neither true nor false — so it is never classified, falls through to the answer branch, and
       // renders as a final answer for the rest of the session. The run is then split by CLASS
       // rather than by time (all intermediates emitted first, all "answers" after), which is
-      // exactly the destroyed chronology the architect diagnosed from the outside.
+      // exactly the destroyed chronology the owner diagnosed from the outside.
       //
       // Measured on this session's own transcript, run 68→278 (`agent:main:tinker:mtievarb`):
       // 210 messages — 86 tool, 63 thinking, 61 text — and the SERVED history is perfectly
@@ -627,6 +735,7 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
   }
   // Build a global tool result map: tool_use_id → { content, isError, name }
   // so tool_use blocks can find their paired results even across messages.
+  let workerIndex: Map<string, AreaTicket> | undefined;
   const globalResultMap: ToolResultMap = new Map();
   const globalToolNames: ToolNameMap = new Map();
   for (const m of view) {
@@ -654,6 +763,8 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
     let openerUnitIdx = -1;
     /** The unit key of the first of those rows (several agent rows in a row open one exchange). */
     let openerUnitKey = "";
+    // FORK 2026-12-17 (mega-chat subjects) — each exchange as a span of units, for regroupSubjects after the loop.
+    const exchanges: SubjectExchange[] = [];
     for (let i = 0; i <= view.length; i++) {
       const isUserOrEnd = i === view.length || isRunBoundary(view[i]);
       if (!isUserOrEnd) {
@@ -721,7 +832,7 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
 
       // FORK 2026-12-03 — the run a turn is writing, with `foldLive`: every step goes in the group but the newest text and
       // a tool that failed after it. A row that is not the model's work (a notice) is never folded while it is news.
-      const live = deps.foldLive === true && i === view.length;
+      const live = deps.foldLive === true && i === view.length && tailIsLive;
       const blocksOf = (j: number): Row[] =>
         Array.isArray(view[j].content) ? view[j].content : [];
       const isThought = (j: number) => thinkingSet.has(j) || view[j]._isReasoning === true;
@@ -782,17 +893,43 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
       // or the system's: opensAnswerWithActs, since 2026-12-11), it has an answer, and that answer
       // is complete: nothing streams in it, and the chat's turn is not still going (the last run).
       const opener = runStart > 0 ? view[runStart - 1] : null;
+      const finished = !isStreaming && !(i === view.length && (tailInFlight || live));
+      const hidden = new Set<number>();
+      if (rep && finished) {
+        for (const j of answerIndices) {
+          const fold = notices?.get(j);
+          if (fold && fold.last !== j && !expandedTools.has(fold.id)) hidden.add(j);
+        }
+        if (
+          answerIndices.some((j) => rowText(view[j]).includes("NO_REPLY")) &&
+          answerIndices.every((j) => blocksOf(j).every((b) => b.type === "text"))
+        ) {
+          const source = answerIndices.map((j) => rowText(rowWithoutSubject(view[j]))).join("\n\n");
+          const purposes: string[] = [];
+          for (let j = runStart; j < runEnd; j++) {
+            for (const b of blocksOf(j)) {
+              if (b.type === "tool_use" && typeof b._purpose === "string")
+                purposes.push(b._purpose);
+            }
+          }
+          if (silentReport(source, purposes)) for (const j of answerIndices) hidden.add(j);
+        }
+        if (hidden.size) {
+          for (let k = answerIndices.length - 1; k >= 0; k--) {
+            if (hidden.has(answerIndices[k])) answerIndices.splice(k, 1);
+          }
+        }
+      }
       let report: ReportFound | null = null;
       if (
         rep &&
         opener &&
         openerUnitIdx >= 0 &&
         answerIndices.length > 0 &&
-        !isStreaming &&
-        !(i === view.length && (rep.tailInFlight || live)) &&
+        finished &&
         opensAnswerWithActs(opener, extractUserText)
       ) {
-        const source = answerIndices.map((j) => rowText(view[j])).join("\n\n");
+        const source = answerIndices.map((j) => rowText(rowWithoutSubject(view[j]))).join("\n\n");
         const key = reportKey(source);
         if (key) {
           const last = view[answerIndices[answerIndices.length - 1]];
@@ -822,6 +959,23 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
           };
         }
       }
+
+      // FORK 2026-12-17 (mega-chat subjects) — the subject this exchange's answer names on its last line, and whether
+      // that answer is complete (the report test above, less the key): only a complete final closes a cycle.
+      // FORK 2026-12-18 (topic blocks): an answer with no mark takes its topic from the area's backfill map, by the row
+      // that opened the exchange (never `final`: only the butler's own mark closes a topic).
+      const backfilled = (): SubjectMark | null => {
+        const id = opener ? historyRowIdentity(opener) : null;
+        const t = id ? rep?.topicMap?.get(id) : undefined;
+        return t ? { id: t, final: false } : null;
+      };
+      const named =
+        rep && answerIndices.length > 0
+          ? (rowSubject(view[answerIndices[answerIndices.length - 1]]) ?? backfilled())
+          : null;
+      const alias = named ? rep?.topicAlias?.get(named.id) : undefined;
+      const mark = named && alias ? { ...named, id: alias } : named;
+      const complete = answerIndices.length > 0 && finished;
 
       // FORK 2026-08-24 (Fractal pass timings show only when Fractal is expanded) — IS THIS RUN THE REFLECTION PASS?
       //
@@ -860,6 +1014,13 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
           j,
           renderMsg(view[j], j, thinking, globalResultMap, globalToolNames, structured),
         );
+        const fold = notices?.get(j);
+        if (fold?.last === j) {
+          return (
+            out +
+            `<button type="button" class="subject-bar" data-tid="${esc(fold.id)}" aria-expanded="${expandedTools.has(fold.id)}">×${fold.count}</button>`
+          );
+        }
         const m = view[j] as Record<string, unknown>;
         if (!m?._isPhaseTiming || j < firstAnswerIdx) {
           return out;
@@ -935,7 +1096,7 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
         // reach it, "select all + copy" did not copy it. That is a DELETION, not a compaction, and
         // it is the mechanism behind "others disappear". Emit them ALWAYS and hide the container
         // with the `hidden` attribute (see `.reasoning-content[hidden]` in base.css) — the change of
-        // APPEARANCE the architect explicitly allowed, with nothing removed from the page.
+        // APPEARANCE the owner explicitly allowed, with nothing removed from the page.
         g += `<div class="reasoning-content"${expanded ? "" : " hidden"}>`;
         g += inner;
         g += `</div>`;
@@ -974,13 +1135,70 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
       } else {
         // Streaming run or no intermediates — render flat
         for (let j = runStart; j < runEnd; j++) {
-          units.push({ key: chatRowKey(view[j], j), html: renderRunMsg(j, thinkingSet.has(j)) });
+          if (!hidden.has(j))
+            units.push({ key: chatRowKey(view[j], j), html: renderRunMsg(j, thinkingSet.has(j)) });
+        }
+      }
+
+      // FORK 2026-12-17 (mega-chat subjects) — the subject's chip on the answer (its first row, before the rail wraps
+      // it, so the chip sits inside the run's line) and on the row that opened the exchange.
+      // FORK 2026-12-18 (subjects weave): a SLOT for each chip, written by fillSubjectChips once the whole feed is
+      // known (open subject, unread row, focus). A tagged exchange is always pushed below in this same pass (a run
+      // with an answer never joins the next one), so its index is exchanges.length now.
+      if (mark) {
+        const slot = exchanges.length;
+        const firstKey = chatRowKey(view[answerIndices[0]], answerIndices[0]);
+        for (let u = runFirstUnit; u < units.length; u++) {
+          if (units[u].key === firstKey) {
+            units[u] = {
+              key: firstKey,
+              html: subjectChipSlot(slot, "answer") + units[u].html,
+            };
+            break;
+          }
+        }
+        if (opener && openerUnitIdx >= 0 && opensAnswerWithActs(opener, extractUserText)) {
+          const ou = units[openerUnitIdx];
+          units[openerUnitIdx] = {
+            key: ou.key,
+            html: subjectChipSlot(slot, "prompt") + ou.html,
+          };
         }
       }
 
       // FORK 2026-12-06 (report acts) — Read and Discuss under the report's answer, a unit of their own right after its
       // last answer row, so the answer's HTML stays as renderMsg wrote it; inside the run, so the rail runs beside it.
-      if (report && !report.folded) {
+      // Like the report controls, put links after the last bubble, inside any topic/report fold.
+      let workers = "";
+      if (complete && rep?.workers) {
+        const keys = [...(mark ? (rep.workers.subjects.get(mark.id) ?? []) : [])];
+        for (let j = runStart; j < runEnd; j++) {
+          if (view[j].role !== "assistant") continue;
+          for (const b of blocksOf(j)) {
+            if (
+              b.type === "tool_use" &&
+              (b.name === "exec" || b.name === "Bash") &&
+              typeof b.input?.command === "string" &&
+              !globalResultMap.get(b.id)?.isError
+            ) {
+              keys.push(
+                ...sentWorkers(
+                  b.input.command,
+                  rep.workers.root,
+                  globalResultMap.get(b.id)?.content,
+                ),
+              );
+            }
+          }
+        }
+        if (keys.length) {
+          workerIndex ??= new Map(rep.tickets?.map((t) => [canonSessionKey(t.key), t]));
+          const last = answerIndices[answerIndices.length - 1];
+          const fold = `answer-workers:${encodeURIComponent(chatRowKey(view[last], last))}`;
+          workers = answerWorkersHtml(keys, workerIndex, fold, expandedTools.has(fold), esc);
+        }
+      }
+      if (workers || (report && !report.folded)) {
         const lastIdx = answerIndices[answerIndices.length - 1];
         const lastKey = chatRowKey(view[lastIdx], lastIdx);
         let at = units.length;
@@ -990,19 +1208,21 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
             break;
           }
         }
-        units.splice(at, 0, {
-          key: `report-acts:${lastKey}`,
-          html: reportActsHtml(
-            report.key,
-            rep?.errors?.get(report.key),
-            esc,
-            report.ticket,
-            report.receipt,
-          ),
-        });
+        if (workers) units.splice(at++, 0, { key: `answer-workers:${lastKey}`, html: workers });
+        if (report && !report.folded)
+          units.splice(at, 0, {
+            key: `report-acts:${lastKey}`,
+            html: reportActsHtml(
+              report.key,
+              rep?.errors?.get(report.key),
+              esc,
+              report.ticket,
+              report.receipt,
+            ),
+          });
       }
 
-      // FORK 2026-10-01 (the architect) — the answering model's rail: each of the run's units carries its
+      // FORK 2026-10-01 — the answering model's rail: each of the run's units carries its
       // own stretch of the line, and the logos are units of their own before and after the run, so
       // no unit's markup depends on what follows it (chat-rail.ts). It closes before the amygdala's
       // cards and never reaches the prompt below: those are not the model's answer.
@@ -1025,7 +1245,7 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
           ? deps.runRail(
               view.slice(runStart, runEnd),
               prevRailModel,
-              i === view.length,
+              i === view.length && tailIsLive,
               runStart > 0 ? view[runStart - 1] : null,
             )
           : null;
@@ -1137,6 +1357,15 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
           answerIndices.length > 0 ? view[answerIndices[answerIndices.length - 1]] : opener;
         const at = historyRowTime(lastRow) ?? undefined;
         rep.seen?.(report ? { report: report.key, at, found: report } : { report: null, at });
+        // FORK 2026-12-25 (butler decision 22:13): a butler's `report collapse` waits while that answer is on his
+        // screen; his own Dismiss folds at once.
+        if (
+          report?.folded &&
+          rep.marks?.get(report.key)?.by === "butler" &&
+          units.slice(openerUnitIdx).some((u) => rep.onScreen?.has(u.key))
+        ) {
+          report.folded = false;
+        }
         if (report?.folded) {
           const inner = units
             .slice(openerUnitIdx)
@@ -1147,6 +1376,26 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
             html: reportFoldHtml(report.key, report, inner, rep.errors?.get(report.key), esc),
           });
         }
+        const hasOpener = !!opener && openerUnitIdx >= 0;
+        exchanges.push({
+          start: hasOpener ? openerUnitIdx : runFirstUnit,
+          end: units.length,
+          opener: hasOpener,
+          owner: !!opener && promptAuthorOf(opener, extractUserText)?.by === "owner",
+          mark,
+          complete,
+          // FORK 2026-12-21: its turn ended with no answer (a wake with nothing to say). It is not a run being written.
+          ...(answerIndices.length === 0 && finished
+            ? { settled: true, home: backfilled()?.id ?? null }
+            : {}),
+          answers: answerIndices.length,
+          report,
+          // FORK 2026-12-18 (subjects weave, never miss): its time and his receipt, for the unread of its subject.
+          ...(at !== undefined ? { at } : {}),
+          ...(report && (report.folded || report.receipt)
+            ? { receipt: report.folded ? "read" : report.receipt }
+            : {}),
+        });
       }
 
       // Render the user message that ends this run (if not end-of-array)
@@ -1162,6 +1411,60 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
         units.push({ key: chatRowKey(view[i], i), html: b });
       }
       runStart = i + 1;
+    }
+    // FORK 2026-12-17 (mega-chat subjects) — a subject's final answer gathers its cycle: his prompt, one folded bar,
+    // the result; dismissed, one faint line (subject-groups.ts). Nothing tagged: the units stay exactly as built.
+    // FORK 2026-12-18 (topic gather): the subject in focus is gathered at the bottom, a dismissed one is one line;
+    // FORK 2026-12-18 (subjects weave): an open subject he folded
+    // is one bar, every chip slot is written, the focus line goes on top, and the page learns each subject's state.
+    const focus = rep?.focus ?? null;
+    if (rep && exchanges.length > 0) {
+      // FORK 2026-12-18 (topic blocks, owner 17:01): one block per topic, bare minimum in view (subject-groups.ts).
+      // If the board joins two topics after history was drawn, the joined topic
+      // inherits both opening times. An explicit Dismiss still wins in topicBlocks.
+      const reopened = new Map(rep.reopenedSubjects);
+      for (const [from, to] of rep.topicAlias ?? []) {
+        const opened = rep.reopenedSubjects?.get(from);
+        if (opened && opened > (reopened.get(to) ?? 0)) reopened.set(to, opened);
+      }
+      const regrouped = topicBlocks(
+        units,
+        exchanges,
+        rep.subjects,
+        expandedTools,
+        esc,
+        rep.errors,
+        {
+          focus,
+          folded: rep.foldedSubjects,
+          dismissed: rep.dismissedSubjects,
+          reopened,
+          rememberOpenTopics: rep.rememberOpenTopics,
+          pending: rep.pendingSubjects,
+          onScreen: rep.onScreen,
+          restedBefore: rep.restedBefore,
+        },
+      );
+      units.splice(
+        0,
+        units.length,
+        ...fillSubjectChips(regrouped, exchanges, rep.subjects, esc, focus, false),
+      );
+      const states = subjectStatesOf(exchanges);
+      if (focus) {
+        units.unshift({
+          key: "subject-focus-line",
+          html: subjectFocusLineHtml(
+            subjectLook(focus, rep.subjects),
+            states.unread.get(focus) ?? 0,
+            states.messages.get(focus) ?? 0,
+            esc,
+          ),
+        });
+      }
+      rep.subjectsSeen?.(states);
+    } else {
+      rep?.subjectsSeen?.(subjectStatesOf([]));
     }
   }
 
@@ -1194,6 +1497,14 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
       units.push({ key: t.key, html: t.html });
     }
   }
+  // FORK 2026-12-21 (timing-owner.ts) — the box of a run that is starting, until its prompt's row arrives: with that run
+  // at the end of the chat, never in the topic above it.
+  starting.forEach((m, k) => {
+    units.push({
+      key: chatRowKey(m, view.length + k),
+      html: renderMsg(m, view.length + k, false, globalResultMap, globalToolNames),
+    });
+  });
   const amyTail = deps.amygdalaTail?.() ?? "";
   if (amyTail) units.push({ key: "amy:tail", html: amyTail });
   units.push({ key: THINKING_UNIT_KEY, html: deps.renderThinkingIndicator() });

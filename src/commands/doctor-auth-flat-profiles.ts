@@ -252,7 +252,11 @@ export async function maybeRepairLegacyFlatAuthProfileStores(params: {
   for (const entry of legacyStores) {
     try {
       const backupPath = backupAuthProfileStore(entry.authPath, now);
-      saveAuthProfileStore(entry.store, entry.agentDir, { syncExternalCli: false });
+      saveAuthProfileStore(entry.store, entry.agentDir, {
+        syncExternalCli: false,
+        // FORK 2026-12-22: any other save leaves a file in the old format alone.
+        replaceOldFormat: true,
+      });
       result.changes.push(
         `Rewrote ${shortenHomePath(entry.authPath)} to the canonical auth profile format (backup: ${shortenHomePath(backupPath)}).`,
       );

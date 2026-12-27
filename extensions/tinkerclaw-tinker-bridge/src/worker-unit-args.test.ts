@@ -17,6 +17,8 @@ import {
 const UNIT = "tinkerclaw-worker-4242-mgx1k2a-q7w3e9";
 const DIR = `/run/user/1000/tinkerclaw-workers/${UNIT}`;
 const OOM = "--property=OOMScoreAdjust=500";
+const NO_METERED_KEY =
+  "--property=UnsetEnvironment=ANTHROPIC_API_KEY CLAUDE_API_KEY ANTHROPIC_AUTH_TOKEN";
 const CPU = "--property=CPUWeight=10";
 
 describe("workerUnitBaseArgs", () => {
@@ -28,6 +30,14 @@ describe("workerUnitBaseArgs", () => {
     }
   });
 
+  // FORK 2026-12-22: a unit inherits the environment of the systemd user manager. An API key somebody set there would
+  // reach claude, which then bills every turn to it instead of the subscription.
+  it("both transports keep a metered API key of the user manager away from claude", () => {
+    for (const workerDir of [DIR, null]) {
+      expect(workerUnitBaseArgs({ unitId: UNIT, workerDir })).toContain(NO_METERED_KEY);
+    }
+  });
+
   it("file transport (workerDir set) keeps --collect and TC_WORKER_DIR, and has no --pipe", () => {
     const args = workerUnitBaseArgs({ unitId: UNIT, workerDir: DIR });
     expect(args).toContain("--collect");
@@ -35,14 +45,16 @@ describe("workerUnitBaseArgs", () => {
     expect(args).not.toContain("--pipe");
   });
 
-  it("pipe transport (workerDir null) keeps --pipe, and has no --collect", () => {
+  // FORK 2026-12-22: this one asserted that the flag was missing, and each failed worker stayed in the user manager.
+  // FORK 2026-12-23 (bug-log `stop-does-not-reach-claude`): --collect here too, since its unit gets the signals.
+  it("pipe transport (workerDir null) keeps --pipe, and collects a unit that failed", () => {
     const args = workerUnitBaseArgs({ unitId: UNIT, workerDir: null });
     expect(args).toContain("--pipe");
-    expect(args).not.toContain("--collect");
+    expect(args).toContain("--collect");
     expect(args.some((a) => a.startsWith("--setenv=TC_WORKER_DIR="))).toBe(false);
   });
 
-  it("is the pre-change flag list, same order, with only the new property added at the end", () => {
+  it("is the pre-change flag list, same order, with only the new properties added at the end", () => {
     const oldFile = [
       "--user",
       "--quiet",
@@ -51,9 +63,17 @@ describe("workerUnitBaseArgs", () => {
       `--unit=${UNIT}`,
       `--setenv=TC_WORKER_DIR=${DIR}`,
     ];
-    const oldPipe = ["--user", "--pipe", "--quiet", "--same-dir", `--unit=${UNIT}`];
-    expect(workerUnitBaseArgs({ unitId: UNIT, workerDir: DIR })).toEqual([...oldFile, OOM]);
-    expect(workerUnitBaseArgs({ unitId: UNIT, workerDir: null })).toEqual([...oldPipe, OOM]);
+    const oldPipe = ["--user", "--pipe", "--quiet", "--collect", "--same-dir", `--unit=${UNIT}`];
+    expect(workerUnitBaseArgs({ unitId: UNIT, workerDir: DIR })).toEqual([
+      ...oldFile,
+      OOM,
+      NO_METERED_KEY,
+    ]);
+    expect(workerUnitBaseArgs({ unitId: UNIT, workerDir: null })).toEqual([
+      ...oldPipe,
+      OOM,
+      NO_METERED_KEY,
+    ]);
   });
 
   it("the score sits above the user manager's default of 200 and inside the kernel's range", () => {
@@ -71,15 +91,18 @@ describe("workerUnitBaseArgs", () => {
       `--unit=${UNIT}`,
       `--setenv=TC_WORKER_DIR=${DIR}`,
       OOM,
+      NO_METERED_KEY,
       CPU,
     ]);
     expect(workerUnitBaseArgs({ unitId: UNIT, workerDir: null, background: true })).toEqual([
       "--user",
       "--pipe",
       "--quiet",
+      "--collect",
       "--same-dir",
       `--unit=${UNIT}`,
       OOM,
+      NO_METERED_KEY,
       CPU,
     ]);
   });

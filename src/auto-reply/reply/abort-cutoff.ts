@@ -49,6 +49,22 @@ export function applyAbortCutoffToSessionEntry(
   entry.abortCutoffTimestamp = cutoff?.timestamp;
 }
 
+/**
+ * What a typed Stop writes into the session's entry. FORK 2026-12-22 (bug-log `stop-lost-at-restart`): as with the Stop of the
+ * web chat (settleSessionAfterAbort), it does not stay `running`: recovery would take the turn for cut by the restart and
+ * go on with it.
+ */
+export function markSessionStopped(entry: SessionEntry, cutoff: AbortCutoff | undefined): void {
+  const now = Date.now();
+  entry.abortedLastRun = true;
+  if (entry.status === "running") {
+    entry.status = "done";
+    entry.endedAt = now;
+  }
+  applyAbortCutoffToSessionEntry(entry, cutoff);
+  entry.updatedAt = now;
+}
+
 function toNumericMessageSid(value: string | undefined): bigint | undefined {
   const trimmed = normalizeOptionalString(value);
   if (!trimmed || !/^\d+$/.test(trimmed)) {

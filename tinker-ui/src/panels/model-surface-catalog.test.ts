@@ -9,9 +9,19 @@ import {
   panelIdsDownToCopilot,
   pickerChipLabels,
   softHyphenate,
+  sparkQwenPickerLabel,
   spentBackLabel,
   withoutRouteTwins,
 } from "./model-surface-catalog.js";
+
+it("shows both Opus choices without reviving older versions or duplicate routes", () => {
+  const current = "claude-code/claude-opus-5-5";
+  const manual = "claude-code/claude-opus-5-6";
+  const ids = latestOfFamily([manual, current, "claude-code/claude-opus-5", "aa:claude-opus-5-6"]);
+  expect(ids).toEqual([manual, current]);
+  expect(new Set(pickerChipLabels(ids).values()).size).toBe(2);
+  expect(latestOfFamily([manual])).toEqual([manual]);
+});
 
 // 2026-11-18: "Hydrog / en" and "Copilo / t" on the live picker; a soft hyphen near the middle
 // moves the break to a syllable and draws a hyphen there.
@@ -124,7 +134,7 @@ describe("MORE MODELS never draws a model twice", () => {
 });
 
 describe("picker + SMART MODELS cut at Copilot (display only)", () => {
-  test("keeps everything down to and including Copilot, nothing below but Haiku (the architect's keep list)", () => {
+  test("keeps everything down to and including Copilot, nothing below but Haiku (the owner's keep list)", () => {
     const smartestFirst = [
       "claude-code/claude-opus-5-5",
       "openrouter/moonshotai/kimi-k3",
@@ -159,7 +169,7 @@ describe("picker + SMART MODELS cut at Copilot (display only)", () => {
     ]);
   });
 
-  test("keeps the Spark local model and Haiku below Copilot (the architect's keep list), nothing else", () => {
+  test("keeps the Spark local model and Haiku below Copilot (the owner's keep list), nothing else", () => {
     const copilot = "copilot/copilot-think-deeper";
     const local = "spark-ollama/huihui_ai/qwen3.8-abliterated:latest";
     expect(
@@ -173,7 +183,7 @@ describe("picker + SMART MODELS cut at Copilot (display only)", () => {
   });
 });
 
-describe("latestOfFamily: one version per model name (the architect 2026-11-13, 2026-11-18)", () => {
+describe("latestOfFamily: one version per model name (2026-11-13, 2026-11-18)", () => {
   it("keeps the final release over its preview on the same route, in either order", () => {
     const final = "deepinfra/tencent/Hy4";
     const preview = "deepinfra/tencent/Hy4-preview";
@@ -405,6 +415,26 @@ describe("latestOfFamily: one version per model name (the architect 2026-11-13, 
   });
 });
 
+describe("Spark Qwen picker identity", () => {
+  test("names only the exact configured local route, never Auto, siblings or cloud twins", () => {
+    expect(sparkQwenPickerLabel("spark-ollama/qwen4-abl-dfs:35b-a3b")).toBe("Spark Qwen4 Abl");
+    expect(sparkQwenPickerLabel("spark-ollama/swift-qwen4-abl:35b-a3b")).toBe("Spark Swift Qwen4");
+    for (const id of [
+      null,
+      "spark-ollama/huihui_ai/qwen3.8-abliterated:latest",
+      "spark-ollama/qwen4:35b-a3b-test",
+      "spark-ollama/huihui_ai/Qwen4-abliterated:latest",
+      "spark-ollama/huihui_ai/Qwen4-abliterated:35b-a3b-UD-Q4_K_M",
+      "spark-ollama/qwen4:35b-a3b",
+      "openrouter/qwen/qwen4:35b-a3b",
+      "deepinfra/Qwen/Qwen4-35B-A3B",
+      "aa:qwen4-35b-a3b",
+    ]) {
+      expect(sparkQwenPickerLabel(id)).toBeUndefined();
+    }
+  });
+});
+
 describe("pickerChipLabels: the nickname, no version, unique on screen (the owner 2026-11-18)", () => {
   test("the picker of 2026-11-18 reads Fable, Opus, Sonnet, Terra, Sol, Astra …", () => {
     const ids = [
@@ -458,8 +488,8 @@ describe("pickerChipLabels: the nickname, no version, unique on screen (the owne
   });
 });
 
-// Picker cleanup (the architect's order of Saturday 12 Dec): every picker entry must give him a reason to pick it.
-// Kimi is back in the picker since Sunday 13 Dec (the architect 12:30).
+// Picker cleanup (the owner's order of Saturday 12 Dec): every picker entry must give him a reason to pick it.
+// Kimi is back in the picker since Sunday 13 Dec (12:30).
 describe("picker cleanup: Kimi shown again, spent chips say when they come back", () => {
   test("no Kimi route is held out of the picker (2026-12-13)", () => {
     for (const id of [

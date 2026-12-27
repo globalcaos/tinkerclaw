@@ -25,7 +25,7 @@ import { colorForSubagent } from "../subagent-color.js";
 // (yellow) ONLY when the label is EXACTLY a known skill id; otherwise it returns
 // the HTML-escaped label unchanged. No fuzzy prose matching, no links.
 import { colorSkillTokens } from "./broca.js";
-// FORK 2026-08-06 (the architect: unify the thinking indicators): the root node's glow
+// FORK 2026-08-06 (the owner: unify the thinking indicators): the root node's glow
 // is the running model's EEG trace color, resolved at the same central point as
 // every other surface — eeg-trace.ts is pure (no DOM), so panels may import it.
 import { resolveEegGlowColor } from "./eeg-trace.js";
@@ -566,7 +566,7 @@ export function mountPrefrontalTree(container: HTMLElement): PrefrontalTreeContr
       header.appendChild(ageEl);
       const childCount = root.children?.length ?? 0;
       const parallelTag =
-        childCount > 0 ? ` • ${childCount} worker${childCount === 1 ? "" : "s"}` : "";
+        childCount > 0 ? ` • ${childCount} helper${childCount === 1 ? "" : "s"}` : "";
       const modelLabel = root.model ?? "model";
       const headerText = document.createTextNode(`▼ Current Plan — ${modelLabel}${parallelTag}`);
       header.insertBefore(headerText, ageEl);

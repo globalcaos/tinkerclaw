@@ -6,8 +6,11 @@ export interface DebateOptions {
 
 export interface DebateResult {
   consensus: string;
-  confidence: number;
+  /** Only when the models voted. */
+  confidence?: number;
   dissent: string[];
+  /** Models that were down when the votes were taken. */
+  didNotVote?: string[];
   actionItems: string[];
   diversityScore: number;
   rounds: DebateRound[];

@@ -5,7 +5,7 @@
  * GitHub's `/stats/code_frequency` 422s on this repo (too many commits) and
  * `/stats/commit_activity` is a weekly histogram of every author, including
  * the imported OpenClaw history. GraphQL `history(author: {id: viewer})` is
- * the series the architect asked for: when HE pushed, and how much.
+ * the series the owner wanted: when the owner pushed, and how much.
  *
  * AUTH. GraphQL needs a credential: the operator-supplied token
  * (`plugins.tinkerclaw-pulse-panel.credentials.githubToken`), sent to
@@ -20,7 +20,7 @@ import type { PollerFn } from "./index.js";
 
 const DAY = 86_400_000;
 const PAGE = 100;
-const MAX_PAGES = 40; // 4000 commits — well above the architect's ~1.3k on this repo.
+const MAX_PAGES = 40; // 4000 commits — well above the owner's ~1.3k on this repo.
 
 export type ActivityMetric = "commits" | "additions" | "deletions";
 export type DayBucket = {
@@ -41,7 +41,7 @@ export function parseActivityArgs(args: string): ActivityArgs {
   const slash = repo.indexOf("/");
   const owner = repo.slice(0, slash);
   const name = repo.slice(slash + 1);
-  if (!METRICS.has(metric) || !owner || !name || name.includes("/")) {
+  if (!METRICS.has(metric) || slash < 0 || !owner || !name || name.includes("/")) {
     throw new Error(
       `github.activity needs "<commits|additions|deletions>:<owner>/<repo>", got "${args}"`,
     );
@@ -136,16 +136,20 @@ type HistoryPayload = {
   };
 };
 
-let VIEWER_ID: string | null | undefined;
+/** Whose commits are counted: the account of the token, asked again when the token changes. */
+let VIEWER: { token: string | undefined; id: string } | undefined;
 
 async function viewerId(): Promise<string> {
-  if (VIEWER_ID) return VIEWER_ID;
+  const token = githubToken();
+  if (VIEWER && VIEWER.token === token) {
+    return VIEWER.id;
+  }
   const data = await githubGraphql(VIEWER_QUERY);
   const id = (data.viewer as { id?: string } | undefined)?.id;
   if (!id) {
     throw new PollerNotConfiguredError("github.activity: GraphQL viewer has no id");
   }
-  VIEWER_ID = id;
+  VIEWER = { token, id };
   return id;
 }
 
@@ -187,7 +191,9 @@ export async function fetchActivityTimeline(
 
 export const githubActivityDaily: PollerFn = async (args) => {
   const { metric, owner, repo } = parseActivityArgs(args);
-  const days = await fetchActivityTimeline(owner, repo, Date.now() - 3 * DAY);
+  // From midnight, not from this millisecond: the start is part of the cache key the sibling metrics share.
+  const since = Math.floor(Date.now() / DAY) * DAY - 3 * DAY;
+  const days = await fetchActivityTimeline(owner, repo, since);
   if (!days.length) return 0;
   return days[days.length - 1][metric];
 };

@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 
+const sessionEntries = vi.hoisted(
+  () => new Map<string, { spawnedBy?: string; chatSessionKey?: string }>(),
+);
+
 vi.mock("../../auto-reply/reply/abort.js", () => ({
   stopSubagentsForRequester: vi.fn(() => ({ stopped: 0 })),
 }));
@@ -29,11 +33,11 @@ vi.mock("../session-utils.js", async () => {
     await vi.importActual<typeof import("../session-utils.js")>("../session-utils.js");
   return {
     ...original,
-    loadSessionEntry: () => ({
+    loadSessionEntry: (key: string) => ({
       cfg: {},
       storePath: "",
-      entry: undefined,
-      canonicalKey: "main",
+      entry: sessionEntries.get(key),
+      canonicalKey: sessionEntries.has(key) ? key : "main",
     }),
   };
 });
@@ -179,5 +183,63 @@ describe("chat.abort authorization", () => {
     expect(ok).toBe(true);
     expect(payload).toMatchObject({ aborted: false, runIds: [] });
     expect(clearSessionQueues).toHaveBeenCalled();
+  });
+
+  describe("a session stopping the sub-agents it spawned (2026-12-17)", () => {
+    const child = "agent:main:subagent:child-1";
+    function childContext() {
+      return createChatAbortContext({
+        chatAbortControllers: new Map([
+          ["run-1", createActiveRun(child, { owner: { connId: "conn-x", deviceId: "dev-x" } })],
+        ]),
+      });
+    }
+    async function abortAs(requesterSessionKey: string, context = childContext()) {
+      const respond = await invokeChatAbortHandler({
+        handler: chatHandlers["chat.abort"],
+        context,
+        request: { sessionKey: child, runId: "run-1", requesterSessionKey },
+        client: {
+          connId: "conn-cli",
+          connect: { device: { id: "dev-cli" }, scopes: ["operator.write"] },
+        },
+      });
+      return { respond, context };
+    }
+
+    it("allows the spawning session (spawnedBy) from another connection", async () => {
+      sessionEntries.clear();
+      sessionEntries.set(child, { spawnedBy: "agent:main:tinker:ticket-a" });
+      const { respond, context } = await abortAs("agent:main:tinker:ticket-a");
+      expect(respond.mock.calls.at(-1)?.[0]).toBe(true);
+      expect(context.chatAbortControllers.has("run-1")).toBe(false);
+    });
+
+    it("allows the chat that asked for the spawn (chatSessionKey) when spawnedBy is the shared sink", async () => {
+      sessionEntries.clear();
+      sessionEntries.set(child, {
+        spawnedBy: "agent:main:orchestrator",
+        chatSessionKey: "agent:main:tinker:ticket-a",
+      });
+      const { respond } = await abortAs("agent:main:tinker:ticket-a");
+      expect(respond.mock.calls.at(-1)?.[0]).toBe(true);
+    });
+
+    it("refuses a session that did not spawn it", async () => {
+      sessionEntries.clear();
+      sessionEntries.set(child, { spawnedBy: "agent:main:tinker:ticket-a" });
+      const { respond, context } = await abortAs("agent:main:tinker:ticket-b");
+      const [ok, , error] = respond.mock.calls.at(-1) ?? [];
+      expect(ok).toBe(false);
+      expect(error).toMatchObject({ message: "unauthorized" });
+      expect(context.chatAbortControllers.has("run-1")).toBe(true);
+    });
+
+    it("refuses when the child records no spawner", async () => {
+      sessionEntries.clear();
+      sessionEntries.set(child, {});
+      const { respond } = await abortAs("agent:main:tinker:ticket-a");
+      expect(respond.mock.calls.at(-1)?.[0]).toBe(false);
+    });
   });
 });

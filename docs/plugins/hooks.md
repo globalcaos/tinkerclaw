@@ -306,9 +306,14 @@ install.
 ## Gateway lifecycle
 
 Use `gateway_start` for plugin services that need Gateway-owned state. The
-context exposes `ctx.config`, `ctx.workspaceDir`, and `ctx.getCron?.()` for
-cron inspection and updates. Use `gateway_stop` to clean up long-running
+context exposes `ctx.config`, `ctx.workspaceDir`, `ctx.getCron?.()` for
+cron inspection and updates, and `ctx.broadcast?.(event, payload)` to send an
+event to the connected clients. Use `gateway_stop` to clean up long-running
 resources.
+
+Name such an event `plugin.<id>.<name>`: it goes to clients with
+`operator.write` or `operator.admin`. An event with another name that the Gateway
+does not know is dropped, without an error.
 
 Do not rely on the internal `gateway:startup` hook for plugin-owned runtime
 services.

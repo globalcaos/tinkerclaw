@@ -3,6 +3,13 @@ import { assistantTextOfPayloadMessage } from "./error-bubble.js";
 import { answerTextOf, outcomeOf, renderOutcomeBubble } from "./outcome-bubble.js";
 
 const FLAGGED = /safeguards flagged|anthropic\.com\/legal\/aup/i;
+/**
+ * FORK 2026-12-20: a provider that refuses with an HTTP error and a refusal sentence. The gateway wraps it as
+ * an "Agent failed before reply: 403" line whose body is an apology that it cannot help (Grok 4.6, 2026-12-04); no stop
+ * seam runs, so Jev never marks it. A 403 about credits or a login stays an ordinary error.
+ */
+const FAILED_REFUSAL =
+  /^\s*(?:⚠️\s*)?Agent failed before reply: (4\d\d) "((?:I(?:'|’)m sorry,? (?:but )?)?I (?:can(?:'|’)t|cannot|won(?:'|’)t|am unable to|(?:'|’)m unable to|am not able to) (?:help|assist|comply)[^"]{0,200})"/i;
 
 /** Provider reports only, not ordinary assistant prose mentioning safeguards. */
 export function providerSafeguardOutcome(message: unknown) {
@@ -31,6 +38,16 @@ export function providerSafeguardOutcome(message: unknown) {
     (outcome.envelope?.category === "safeguard" || FLAGGED.test(outcome.detail ?? ""))
   ) {
     return { ...outcome, kind: "refusal" as const, recoverable: false };
+  }
+  const failed = FAILED_REFUSAL.exec(text);
+  if (failed) {
+    return {
+      kind: "refusal" as const,
+      recoverable: false,
+      headline: "The provider refused this request",
+      detail: `HTTP ${failed[1]}: ${failed[2]}`,
+      source: "cli" as const,
+    };
   }
   const start = text.indexOf("__ERR_ENV__:");
   if (start >= 0) {

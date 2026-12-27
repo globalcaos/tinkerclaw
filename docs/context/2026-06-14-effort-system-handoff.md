@@ -1,7 +1,12 @@
 # Effort system — handoff brief for Claude Code (ultracode)
 
 > Author: Jarvis (Opus 4.8), 2026-06-14. Grounded by 3 parallel recon agents.
-> Status: **diagnosis only — no fix applied.** This brief asks you to design the fix.
+> Status: **dated record, 2026-06-14.** The fix shipped the same day (design bible `bible.md` §5.84), so
+> the text and its line numbers describe the code before it. Also different today: models with adaptive
+> effort (Claude 5.x, Fable, Opus 4.7+) take the level as a Claude Code effort, and only older ones as
+> a `MAX_THINKING_TOKENS` budget, capped by the model's output limit (`thinking-budget.ts`); `adaptive`
+> is no longer a key of that map; the router's `modelTier` is never written into the injected block; and
+> the legacy `before_agent_start` result also carries the model and provider overrides.
 > Scope: the "effort" feature has THREE distinct problems. They interlock. Please
 > read all three, then propose an architecture before editing.
 

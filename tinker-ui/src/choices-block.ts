@@ -39,6 +39,53 @@ export type ChoicesState = { kind: "live" } | { kind: "answered"; text: string }
 export const CHOICES_LANG = "choices";
 
 /**
+ * FORK 2026-12-23 (the Jarvis figure shows): a ```show fence names one thing on the screen, in plain words, that
+ * the owner asked to be shown. When the answer ends in the chat on screen, the figure fetches the ladder, points,
+ * and an outline is drawn round it (butler-stage.ts show). In the message it is a small chip; a click shows it again.
+ */
+export const SHOW_LANG = "show";
+const SHOW_MAX = 60;
+
+/** The words of a show block's body: its first non-empty line, folded to one line. Null when empty. */
+export function showWords(body: string): string | null {
+  const line = body
+    .split("\n")
+    .map((l) => l.replace(/\s+/g, " ").trim())
+    .find(Boolean);
+  return line ? line.slice(0, SHOW_MAX) : null;
+}
+
+/** The words of the last closed ```show block of an answer's source, or null. */
+export function showWordsOf(text: string): string | null {
+  // Fence-aware, like the renderer: a ```show example inside a longer fence (````, ~~~) is code, not an ask.
+  let words: string | null = null;
+  let outer: string | null = null; // the marker of an open fence that is not a show block
+  let body: string[] | null = null; // the lines of an open show block
+  for (const line of text.split("\n")) {
+    const m = /^ {0,3}(`{3,}|~{3,})\s*([^`\s]*)/.exec(line);
+    if (body) {
+      if (/^ {0,3}`{3}\s*$/.test(line)) {
+        words = showWords(body.join("\n")) ?? words;
+        body = null;
+      } else body.push(line);
+      continue;
+    }
+    if (outer) {
+      if (m && m[1][0] === outer[0] && m[1].length >= outer.length && !m[2]) outer = null;
+      continue;
+    }
+    if (m && m[1] === "```" && m[2] === SHOW_LANG) body = [];
+    else if (m) outer = m[1];
+  }
+  return words;
+}
+
+export function showChipHtml(words: string, esc: (s: string) => string): string {
+  const w = esc(words);
+  return `<button type="button" class="butler-show-chip" data-butler-show="${w}" title="Show it again">📍 ${w}</button>`;
+}
+
+/**
  * FORK 2026-12-06 (report acts) — a ```points fence is data, not text: the title and the topics of a report, which the
  * page reads from the message's source (report-acts.ts pointsOf) for its Read and Discuss buttons. Matched exactly.
  */
@@ -178,6 +225,11 @@ export function drawChoicesBlocks(md: MarkdownIt): void {
     // FORK 2026-12-06 (report acts): a `points` block draws nothing on every surface, open (streaming) or closed.
     if (token.info.trim() === POINTS_LANG) {
       return "";
+    }
+    // FORK 2026-12-23: a `show` block is a chip, open or closed.
+    if (token.info.trim() === SHOW_LANG) {
+      const words = showWords(token.content);
+      return words ? showChipHtml(words, md.utils.escapeHtml) : "";
     }
     if (token.info.trim() !== CHOICES_LANG) {
       return fallback(tokens, idx, options, env, self);

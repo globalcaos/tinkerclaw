@@ -185,6 +185,11 @@ export type LeafModelRequest = {
   thinking?: string;
   /** Absent means `orchestrate-auto`, the first and original consumer. */
   site?: ModelChoiceSite;
+  /**
+   * false = the five-hour reserve does not apply: a re-pick for a child already running (2026-12-24). New work is
+   * gated by the spawn plan, which never sets this.
+   */
+  reserve?: boolean;
 };
 
 export type LeafModelChoice = {

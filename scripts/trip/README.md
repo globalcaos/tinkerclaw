@@ -46,7 +46,7 @@ The user manager's PATH usually has no nvm directory, so set `PATH` (with the no
 
 Each source is asked at most once per flight per ~10 min (cache in `provider-cache.json`). Both public pages can change shape without notice; the parser tests on the saved fixtures show which one broke.
 
-## Checklist placement (the architect, 2026-10-19/20)
+## Checklist placement (2026-10-19/20)
 
 - Every item has a short `text` (one phrase: "ESTA", not a paragraph) and a `group` (folding section).
 - `due` is the day the task must HAPPEN, and the item renders inside that day of the plan, above its

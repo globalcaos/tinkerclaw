@@ -109,7 +109,7 @@ def do_play(msg):
     with os.fdopen(fd, "wb") as f:
         f.write(b64decode(msg.get("base64") or ""))
     # Detached so Chrome is not held for the length of the sentence; the player removes the file.
-    # 2026-11-21 (the architect: two or three lines spoke at once): this answers before the line ends, so the
+    # 2026-11-21 (the owner: two or three lines spoke at once): this answers before the line ends, so the
     # page sent the next line over it. Every play now waits on the lock the Pi's `jarvis` uses.
     subprocess.Popen(
         ["sh", "-c",

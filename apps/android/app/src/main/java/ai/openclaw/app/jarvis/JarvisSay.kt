@@ -23,7 +23,7 @@ import java.nio.ByteOrder
  * Firebase wake brings the node back, then retries the invoke). Same voice as in the app: GBD,
  * faster, intonation widened, the singing fork and the metallic chain (JarvisVoiceFx), pitch dropped
  * at playback. The words are chosen on the Pi and are discreet by rule (jarvis-voice SKILL.md
- * § Calling the architect). 2026-10-23: the speed and pitch drop come from the pack's voice-fx.json too, and
+ * § Calling the owner). 2026-10-23: the speed and pitch drop come from the pack's voice-fx.json too, and
  * the say verb (JarvisVerbs) may override speed, voice name, or skip the effects (voice.fx = false).
  */
 object JarvisSay {

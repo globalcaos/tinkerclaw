@@ -103,7 +103,7 @@ export const AEGIS_RULES: AegisRule[] = [
   {
     // 2026-10-13: password access gets the same treatment as deletion, enforced by the
     // amygdala and allowed only on explicit wording. Reading or using a stored password, key file or .env needs his own words,
-    // checked by the hook exactly like a deletion (ownerIntent:"secret"). SSH keys used by
+    // checked by the hook exactly like a deletion (ownerIntent: 'secret'). SSH keys used by
     // ssh -i are not in scope: they authenticate, nobody reads them.
     pattern:
       /[\w.-]+\.secret\b|\.config\/(?:orbisvision|jarvis)\/|\.openclaw\/(?:[\w.-]+\/)?\.env\b|\.openclaw\/credentials\/|\bsecret-tool\s+lookup\b|\bpass\s+show\b/,
@@ -459,7 +459,8 @@ export const V2_RULES: AegisRule[] = [
     scope: "all",
   },
   {
-    pattern: /\bchat\.send\b[\s\S]{0,600}?\ballow\s+JEV-[0-9A-Za-z]{6}\b/,
+    // `JEV-UP-…` since 2026-12-23: the code of an upload stopped only as a send (grant-code.ts).
+    pattern: /\bchat\.send\b[\s\S]{0,600}?\ballow\s+JEV-(?:UP-)?[0-9A-Za-z]{6}\b/,
     rule: "GUARD_SELF_ANSWER",
     explanation: "Sends the owner's Allow into a chat in his place",
     enforce: true,
@@ -588,7 +589,7 @@ export const ALL_RULES: AegisRule[] = [...AEGIS_RULES, ...V2_RULES];
 
 /**
  * Rules the owner opened: they still match and are logged as "observe", but never deny.
- * Why (the architect, 2026-11-26): from 11-25 to 11-26 these seven denied 47 times; only 2 Allow codes were ever redeemed,
+ * Why (2026-11-26): from 11-25 to 11-26 these seven denied 47 times; only 2 Allow codes were ever redeemed,
  * and the agent usually reached the same effect by a reshaped command anyway, so the deny cost his time and
  * protected nothing. The never-fired catastrophic rules (format, dd, SQL drops, force push) stay enforced.
  * Applied only to the live policy and the gateway floor (runtime.ts); the rule tests keep the full behaviour.

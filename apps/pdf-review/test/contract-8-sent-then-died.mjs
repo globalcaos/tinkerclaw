@@ -38,6 +38,12 @@ const refusedWith = (note) => {
 async function sentThenDied(name, { oldViewer = false, rebuilt = false } = {}) {
   const A = `${name}: first mark, reached the Pi`, B = `${name}: second mark, the page died first`;
   const doc = makeDoc(srv, name);
+  // Apply is available only for a registered document. context() intercepts the wake.
+  const owner = await fetch(`${srv.base}/api/origin?path=${encodeURIComponent(doc.served)}`, {
+    method: "POST",
+    body: JSON.stringify({ session: "chat:journal-recovery" }),
+  });
+  if (!owner.ok) throw new Error(`Could not register the test document: ${owner.status}`);
   const ctx = await context(browser);
   const errors = [];
   const watch = (page) => page.on("console", (m) => { if (m.type() === "error" && /\[(journal|save|redo)\]/.test(m.text())) errors.push(m.text().slice(0, 200)); });
@@ -72,7 +78,7 @@ async function sentThenDied(name, { oldViewer = false, rebuilt = false } = {}) {
     check(await until(async () => (await waitingOnDevice(page)) === 0, 30000), `${name}: nothing left waiting on the device`);
 
     const before = redos;
-    await page.evaluate(() => document.getElementById("redoDocument").click());
+    await page.click("#redoDocument");
     check(await until(() => redos > before, 30000), `${name}: Apply wakes the chat`, `redo requests ${redos - before}`);
     check(!errors.length, `${name}: no journal, save or page errors`, errors.join(" | "));
   } finally {

@@ -7,6 +7,7 @@ import { isLoopbackHost } from "../gateway/net.js";
 import { getBridgeAuthForPort } from "./bridge-auth-registry.js";
 import { resolveBrowserConfig, resolveProfile } from "./config.js";
 import { resolveBrowserControlAuth } from "./control-auth.js";
+import { getBrowserProfileCapabilities } from "./profile-capabilities.js";
 import { resolveBrowserRateLimitMessage } from "./rate-limit-message.js";
 
 // Application-level error from the browser control service (service is reachable
@@ -129,6 +130,83 @@ function resolveDispatcherBrowserControlOwnership(url: string): BrowserControlOw
   }
 }
 
+// FORK 2026-12-17 — the existing-session profile a dispatcher URL targets. A stuck call on
+// one of those must be reset on our timeout: a Chrome MCP session for chrome-mcp profiles,
+// the cached Playwright CDP connection for the rest (chrome-relay on the Pi).
+function resolveDispatcherExistingSessionProfile(
+  url: string,
+): { name: string; cdpUrl: string; usesChromeMcp: boolean } | undefined {
+  if (isAbsoluteHttp(url)) {
+    return undefined;
+  }
+  try {
+    const cfg = getRuntimeConfig();
+    const resolved = resolveBrowserConfig(cfg?.browser, cfg);
+    const parsed = new URL(url, "http://localhost");
+    const requested = parsed.searchParams.get("profile")?.trim() || resolved.defaultProfile;
+    const profile = resolveProfile(resolved, requested);
+    if (profile?.driver !== "existing-session") {
+      return undefined;
+    }
+    return {
+      name: profile.name,
+      cdpUrl: profile.cdpUrl,
+      usesChromeMcp: getBrowserProfileCapabilities(profile).usesChromeMcp,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function readTargetId(body: unknown): string | undefined {
+  let parsed = body;
+  if (typeof parsed === "string") {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return undefined;
+    }
+  }
+  const id =
+    parsed && typeof parsed === "object" ? (parsed as { targetId?: unknown }).targetId : undefined;
+  return typeof id === "string" && id.trim() ? id.trim() : undefined;
+}
+
+// Returns true only when something was actually reset, so the agent is never told
+// "the session was reset" after a no-op.
+async function resetStuckExistingSession(
+  url: string,
+  timeoutMs: number,
+  body: unknown,
+): Promise<boolean> {
+  const profile = resolveDispatcherExistingSessionProfile(url);
+  if (!profile) {
+    return false;
+  }
+  const path = new URL(url, "http://localhost").pathname;
+  const reason = `${path} after ${timeoutMs}ms`;
+  const source = "client-fetch.dispatch-timeout";
+  try {
+    if (profile.usesChromeMcp) {
+      const { abandonChromeMcpSessions } = await import("./chrome-mcp.js");
+      return (await abandonChromeMcpSessions(profile.name, reason, source)) > 0;
+    }
+    if (!profile.cdpUrl) {
+      return false;
+    }
+    const { forceDisconnectPlaywrightForTarget } = await import("./pw-session.js");
+    return await forceDisconnectPlaywrightForTarget({
+      cdpUrl: profile.cdpUrl,
+      targetId: readTargetId(body),
+      reason,
+      source,
+      profile: profile.name,
+    });
+  } catch {
+    return false;
+  }
+}
+
 function resolveBrowserFetchOperatorHint(
   url: string,
   opts?: { ownership?: BrowserControlOwnership },
@@ -189,11 +267,18 @@ async function discardResponseBody(res: Response): Promise<void> {
   }
 }
 
-function enhanceDispatcherPathError(url: string, err: unknown): Error {
+const SESSION_RESET_HINT =
+  "The browser session that hung was reset, so the next browser call starts on a fresh one. " +
+  "If this action changes the page, check the page before repeating it.";
+
+function enhanceDispatcherPathError(url: string, err: unknown, sessionReset = false): Error {
   const msg = normalizeErrorMessage(err);
   const kind = classifyBrowserFetchFailure(err);
   const ownership = resolveDispatcherBrowserControlOwnership(url);
-  const operatorHint = resolveBrowserFetchOperatorHint(url, { ownership });
+  const operatorHint =
+    sessionReset && kind === "timeout"
+      ? SESSION_RESET_HINT
+      : resolveBrowserFetchOperatorHint(url, { ownership });
   const suffix =
     kind === "persistent" ? `${operatorHint} ${BROWSER_TOOL_MODEL_HINT}` : operatorHint;
   const normalized = msg.endsWith(".") ? msg : `${msg}.`;
@@ -372,7 +457,11 @@ export async function fetchBrowserJson<T>(
     // Dispatcher-path failures are service-operation failures, not network
     // reachability failures. Keep the original context, but retain anti-retry hints.
     if (isDispatcherPath) {
-      throw enhanceDispatcherPathError(url, err);
+      const sessionReset =
+        classifyBrowserFetchFailure(err) === "timeout"
+          ? await resetStuckExistingSession(url, timeoutMs, init?.body)
+          : false;
+      throw enhanceDispatcherPathError(url, err, sessionReset);
     }
     throw enhanceBrowserFetchError(url, err, timeoutMs);
   }

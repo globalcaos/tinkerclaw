@@ -282,7 +282,7 @@ describe("createModelSelectionState THALAMUS routing", () => {
   });
 });
 
-// the architect, 2026-10-02 (full deploy): his picks are suggestions, and a limit cools its supply.
+// The owner, 2026-10-02 (full deploy): his picks are suggestions, and a limit cools its supply.
 describe("createModelSelectionState THALAMUS suggestions and cooling", () => {
   function writeSuggestions(content: unknown): void {
     const file = process.env.OPENCLAW_THALAMUS_DEFAULTS_FILE!;

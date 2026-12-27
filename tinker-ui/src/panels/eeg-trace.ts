@@ -14,7 +14,7 @@
 // style), never right-angle jumps. Color = provider brand, width = ESTIMATED
 // relative cost of (model × effort). The line sits at the effort the model
 // ACTUALLY ran at (the executed level) — no "requested vs actual" halo overlay
-// and no "forced" dashing: the EEG shows what happened (the architect 2026-06-18).
+// and no "forced" dashing: the EEG shows what happened (2026-06-18).
 
 import { EFFORT_COST_MULT } from "../../../src/shared/effort-cost-mult.js";
 import { DEFAULT_REL_COST, REL_COST_TABLE } from "../../../src/shared/rel-cost-table.js";
@@ -26,7 +26,7 @@ import { vendorOfModel } from "./vendor-marks.js";
 // `short` = the compact tick label printed under the slider AND above the
 // seismograph column (full labels collide at 8 stops in a ~280px panel).
 export const EEG_STOPS: { lvl: string; label: string; short: string }[] = [
-  // lvl "" = the uncapped/"Auto" column. Auto is NOT an effort (the architect 2026-06-25)
+  // lvl "" = the uncapped/"Auto" column. Auto is NOT an effort (2026-06-25)
   // — so its tick text is blank. The COLUMN stays: it reserves the left-hand space
   // that overflow `minimal` strands fan into (min→auto) when many run concurrently.
   { lvl: "", label: "Auto", short: "" },
@@ -44,11 +44,11 @@ export interface EegSample {
   provider: string;
   chosenLevel: string; // one of EEG_STOPS lvl values ("" = Auto/uncapped)
   subagent: boolean;
-  // FORK 2026-06-25 (the architect scope C): a TOOL CALL (not an LLM run) — drawn as a
+  // FORK 2026-06-25 (the owner scope C): a TOOL CALL (not an LLM run) — drawn as a
   // branch off the trunk like a subagent, but colored/weighted by the PROVIDER it
   // drives (eegToolIdentity). nano-banana → gemini rainbow; grep/read → thin gray.
   // The point is to SEE a turn branch into providers + thicknesses, not to meter
-  // cost precisely (the architect: €/token is already orientative). Excluded from `mains`
+  // cost precisely (the owner: €/token is already orientative). Excluded from `mains`
   // (never a trunk segment) and from the subagent ×N gauge (tools aren't fan-out).
   tool?: boolean;
   parentRunId?: string;
@@ -79,17 +79,17 @@ export interface EegTurnEnd {
   promptText?: string; // trimmed prompt text for the marker tooltip
 }
 
-// ─── Provider brand palette (bible §5.8h, the architect's q6 full-palette pick) ───
+// ─── Provider brand palette (bible §5.8h, the owner's q6 full-palette pick) ───
 // google is NOT here — it is special-cased as the rainbow gradient below.
 export const EEG_PROVIDER_COLORS: Record<string, string> = {
   anthropic: "#E8702A",
   openai: "#10A37F",
-  // FORK 2026-08-04 (the architect): Copilot EEG = pink. Exact value from the OKLab
+  // FORK 2026-08-04: Copilot EEG = pink. Exact value from the OKLab
   // farthest-point sampler (scripts/pick-trace-colors.mjs) — h=337, separation
   // 0.255 from every other point on the paper including the #2a2318 background.
   "github-copilot": "#BF09A3",
   deepseek: "#4D6BFE",
-  // FORK 2026-08-04 (the architect): the OpenRouter vendors. Values are NOT the brand
+  // FORK 2026-08-04: the OpenRouter vendors. Values are NOT the brand
   // colours — Kimi #1783FF, GLM #3859FF, Qwen #6336E7 and DeepSeek #4D6BFE are
   // four blue-indigo brands that would paint four indistinguishable traces. See
   // ./vendor-marks.ts and scripts/pick-trace-colors.mjs.
@@ -314,7 +314,7 @@ function eegBasePaint(
       muted: false,
     };
   }
-  // FORK 2026-07-30 (the architect): GitHub Copilot BEFORE the claude/gpt regexes — otherwise
+  // FORK 2026-07-30: GitHub Copilot BEFORE the claude/gpt regexes — otherwise
   // a full "github-copilot/claude-…" id would paint Anthropic orange, and gpt twins
   // would paint OpenAI green. Copilot is its own Windows-blue lane.
   if (
@@ -325,7 +325,7 @@ function eegBasePaint(
   ) {
     return fam("github-copilot", EEG_PROVIDER_COLORS["github-copilot"]);
   }
-  // FORK 2026-08-04 (the architect): the OpenRouter vendors resolve by MODEL id, not by
+  // FORK 2026-08-04: the OpenRouter vendors resolve by MODEL id, not by
   // provider — every one of them reports provider "openrouter", so a provider-key
   // lookup painted them all the neutral gray. Must sit ABOVE the generic branches:
   // 'glm' would otherwise never be reached, and a bare 'qwen3.8-max' has no other
@@ -395,7 +395,7 @@ export function eegProviderPaint(
   return { stroke: eegShadeHex(base.stroke, step ?? 0.5, base.muted), isRainbow: false };
 }
 
-// FORK 2026-06-25 (the architect scope C): a tool call branches off the trunk colored +
+// FORK 2026-06-25 (the owner scope C): a tool call branches off the trunk colored +
 // weighted by the PROVIDER it drives. Most skills shell out to a CLI/script, so we
 // infer the provider from the tool name + (for Bash) the command string. A call that
 // drives an EXTERNAL model (nano-banana → Gemini image, codex → OpenAI) gets that
@@ -458,14 +458,14 @@ export function eegToolIdentity(toolName: string, command?: string): EegToolIden
   return { provider: "tool", model: "tool:local" };
 }
 
-// ─── Cost model: thickness = the architect's REAL per-use cost (€/Mtok output) ───
-// relCost values ARE effective €/Mtok-output under the architect's actual billing,
+// ─── Cost model: thickness = the owner's REAL per-use cost (€/Mtok output) ───
+// relCost values ARE effective €/Mtok-output under the owner's actual billing,
 // NOT API sticker.
 //
-// FORK 2026-07-22 15:48 (the architect, REAL INVOICES — supersedes the same-day 50%
+// FORK 2026-07-22 15:48 (REAL INVOICES — supersedes the same-day 50%
 // blanket model): effective €/Mtok per model from the four actual bills:
-//   · Anthropic: Max 20x €217.80/mo + €46.28 metered OVERAGE (the architect pays) = €264.08.
-//     FORK 2026-08-11 (the architect, after a $146 OpenRouter bill that this table argued
+//   · Anthropic: Max 20x €217.80/mo + €46.28 metered OVERAGE (the owner pays) = €264.08.
+//     FORK 2026-08-11 (after a $146 OpenRouter bill that this table argued
 //     FOR): the denominator was the ASSUMED ~124 Mtok-sonnet-eq × 1.21 ≈ 150, giving
 //     €1.76 per sonnet-eq Mtok. That constant only ages one way — a flat fee's
 //     per-token cost DIVIDES by usage — and burn has grown ~20× since it was written
@@ -489,13 +489,13 @@ export function eegToolIdentity(toolName: string, command?: string): EegToolIden
 //     to the denominator problem documented at the gpt-5.6 rows below. Our
 //     path burns one seat. No token data → uniform 9.3× price→API-value quota
 //     at 50% use = API output price ÷ 4.65 (Sol $30 / Terra $15 / Luna $6).
-//   · Google: the architect ATTRIBUTES his €21.99/mo Google One AI to Gemini (his call
+//   · Google: The owner ATTRIBUTES his €21.99/mo Google One AI to Gemini (his call
 //     2026-07-22 16:17, though the CLI tokens come from the free Code Assist
 //     tier) → same uniform amortization: API output ÷ 4.65 (3.1-pro $12 →
 //     2.58; flash $9 → 1.94).
 //   · xAI: SuperGrok (company seat, $9.90 promo → $30 steady-state; widths use $30):
 //     grok-4.5 $6 ÷ 4.65.
-//   · GitHub Copilot Pro+ (the architect 2026-07-30): $39/mo → 7,000 AI credits
+//   · GitHub Copilot Pro+ (2026-07-30): $39/mo → 7,000 AI credits
 //     (1 credit = $0.01 ⇒ $70 included). Token burn is metered at GitHub's
 //     sticker rates (docs.github.com/copilot models-and-pricing). Amortize
 //     like other subscriptions: API output $/Mtok ÷ 4.65. Copilot-path models
@@ -531,7 +531,7 @@ const EEG_DEFAULT_REL_COST = DEFAULT_REL_COST;
 // rungs from the same table). Re-exported under the panel's historical name.
 export const EEG_EFFORT_MULT: Record<string, number> = EFFORT_COST_MULT;
 
-// FORK 2026-06-20 (the architect): the model's effective €/Mtok-output (EEG_COST_TABLE
+// FORK 2026-06-20: the model's effective €/Mtok-output (EEG_COST_TABLE
 // value, or the default for an unrecognized model). Shared by BOTH the stroke
 // WIDTH (cost-per-token identity) and the segment LENGTH (euro cost = the §1 grid).
 // Pass FULL model refs when available ("github-copilot/gpt-5.5") so Pro+ pricing
@@ -545,15 +545,20 @@ export function eegCostKey(model: string, provider?: string): string {
   return p ? `${p}/${m}` : m;
 }
 
+// A panel row asks for the same static price for its label, two widths and comparison.
+// Keep just the last route so the four reads scan the table once, even on the first paint.
+let lastCost: { key: string; value: number } | undefined;
+
 export function eegRelCost(model: string, provider?: string): number {
   const key = eegCostKey(model, provider);
-  for (const row of EEG_COST_TABLE) {
-    if (row.modelMatch.test(key)) return row.relCost;
-  }
-  return EEG_DEFAULT_REL_COST;
+  if (lastCost?.key === key) return lastCost.value;
+  const value =
+    EEG_COST_TABLE.find((row) => row.modelMatch.test(key))?.relCost ?? EEG_DEFAULT_REL_COST;
+  lastCost = { key, value };
+  return value;
 }
 
-// Pixel + comparison unit are BOTH Luna (the architect 2026-07-30 20:56:
+// Pixel + comparison unit are BOTH Luna (2026-07-30 20:56:
 // "using Luna as reference, with one pixel wide"). Sol=5px, Terra=2.5px, Luna=1px.
 //
 // SINGLE SOURCE for all three surfaces (FORK 2026-08-28: two SCALES, still one file
@@ -652,25 +657,25 @@ export const EEG_COST_COMPARE_LABEL = "Grok";
  */
 export const EEG_COST_LADDER_DOC: readonly (readonly [string, number])[] = [
   ["codex/gpt-5.6-luna", 0.35], // re-priced 2026-12-11: the ChatGPT seat's first measured Pro week (rel-cost-table SEAT_MEASURED; was 0.48px)
-  ["z-ai/glm-5.3-flash", 0.46], // re-priced 2026-11-20 live endpoints (was 0.41px; Relace $0.0784, +11.8%). re-priced 2026-10-27 live endpoints (was 0.44px). re-priced 2026-10-26 live endpoints (was 0.41px). 0.0698 (OpenInference, -18%; was Relace $0.0852) — re-checked 2026-10-25 live endpoints (was 0.5px)
   ["claude-haiku-4-5", 0.57], // 2026-10-10 seat re-measurement (was 0.66); off the floor since the 2026-09-23 measured-seat re-base
   ["xai/grok-4.5", 0.68], // 2026-10-10 seat re-measurement (was 0.79); off the floor since the 2026-09-23 measured-seat re-base
-  ["deepseek/deepseek-v4-flash-0731", 1.05], // re-priced 2026-12-08 live endpoints (was 0.77px). 0.18 DeepInfra, +36%. Earlier: re-priced 2026-11-21 live endpoints (was 0.87px). 0.132 (Baidu, -12%; was Sail Research $0.15). Earlier: re-priced 2026-10-26 live endpoints (was 0.78px). 0.1333 (Baidu fp8, -11%; was Sail Research $0.15) — re-checked 2026-10-24 live endpoints (was 0.87px)
+  ["z-ai/glm-5.3-flash", 0.73], // re-priced 2026-12-18 live endpoints (was 0.46px). 0.125 Fireworks, +59%. Earlier: re-priced 2026-11-20 live endpoints (was 0.41px; Relace $0.0784, +11.8%). re-priced 2026-10-27 live endpoints (was 0.44px). re-priced 2026-10-26 live endpoints (was 0.41px). 0.0698 (OpenInference, -18%; was Relace $0.0852) — re-checked 2026-10-25 live endpoints (was 0.5px)
+  ["deepseek/deepseek-v4-flash-0731", 0.81], // re-priced 2026-12-18 live endpoints (was 1.05px). 0.14 Relace fp4, -22%. Earlier: re-priced 2026-12-08 live endpoints (was 0.77px). 0.18 DeepInfra, +36%. Earlier: re-priced 2026-11-21 live endpoints (was 0.87px). 0.132 (Baidu, -12%; was Sail Research $0.15). Earlier: re-priced 2026-10-26 live endpoints (was 0.78px). 0.1333 (Baidu fp8, -11%; was Sail Research $0.15) — re-checked 2026-10-24 live endpoints (was 0.87px)
   ["claude-sonnet-5", 1.14], // 2026-10-10 seat re-measurement (was 1.32); 2026-09-23 measured-seat re-base
-  ["deepseek/deepseek-v4.1-flash", 1.95], // re-priced 2026-11-26 live endpoints (was 1.18px). Earlier: re-priced 2026-11-21 live endpoints (was 1.95px). 0.2028 (Baidu fp8 is listed again, -39.6%; was DeepInfra $0.336). Earlier: 0.336 (DeepInfra, our route; Baidu seat gone, +66%) — re-checked 2026-11-20 live endpoints. Was 1.18px at 0.2028 (Baidu fp8) on 2026-11-14
+  ["deepseek/deepseek-v4.1-flash", 1.16], // re-priced 2026-12-20 live endpoints (was 1.95px). 0.2 Relace, -40%. Earlier: re-priced 2026-11-26 live endpoints (was 1.18px). Earlier: re-priced 2026-11-21 live endpoints (was 1.95px). 0.2028 (Baidu fp8 is listed again, -39.6%; was DeepInfra $0.336). Earlier: 0.336 (DeepInfra, our route; Baidu seat gone, +66%) — re-checked 2026-11-20 live endpoints. Was 1.18px at 0.2028 (Baidu fp8) on 2026-11-14
   ["claude-opus-4-8", 2.84], // 2026-10-10 seat re-measurement (was 3.31); 2026-09-23 measured-seat re-base
-  ["codex/gpt-5.6-terra", 2.95], // re-priced 2026-12-11: the ChatGPT seat's first measured Pro week (rel-cost-table SEAT_MEASURED; was 4.77px)
   ["deepseek/deepseek-v4-flash-vision-exp", 3.01], // re-priced 2026-11-19 (was 3.76px): 0.5174 DeepInfra cheapest. Earlier: 0.66 — re-checked 2026-09-02 live (−50%; Fireworks cheapest, DeepSeek still 1.32) · 2026-09-23: now read from the shared table (the eeg copy had drifted)
+  ["codex/gpt-5.6-terra", 3.02], // 2026-12-26 Pro subscription measurement (was 2.95px).
   ["tencent/hy3", 3.07], // 0.528 — re-checked 2026-09-19 live (Tencent took cheapest back; DeepInfra $0.435 gone)
   ["xiaomi/mimo-v2.6-pro", 4.3], // 0.7395 (GMICloud bf16, −5.6%; was 0.783 DeepInfra via OR) — re-checked 2026-10-28 live endpoints
+  ["z-ai/glm-5.3", 4.65], // re-priced 2026-12-25 live endpoints (was 6.4px). 0.8 (Tenstorrent fp8, -27%). Earlier: 1.1 (Fireworks, was 8.14px at Wafer fp4 $1.40, -21%) — re-checked 2026-12-09 live endpoints
   ["minimax/minimax-m3", 5.12], // re-priced 2026-10-27 live endpoints (was 5.58px). 0.96 (CoreWeave, −20% vs the OR list the table carried) — re-checked 2026-10-01 live endpoints
   ["claude-fable-5", 5.68], // 2026-10-10 seat re-measurement (was 6.62); 2026-09-23 measured-seat re-base
   ["qwen/qwen3.8-27b", 6.1], // re-priced 2026-11-19 (was 7.27px): 1.05 StreamLake cheapest, was Chutes $1.25. Earlier: re-priced 2026-10-26 live endpoints (was 2.91px). 0.5 (Tenstorrent fp4, -60%; was Chutes $1.25) — re-checked 2026-10-16 live endpoints
-  ["z-ai/glm-5.3", 6.4], // 1.1 (Fireworks, was 8.14px at Wafer fp4 $1.40, -21%) — re-checked 2026-12-09 live endpoints
-  ["openai-codex/gpt-5.5", 7.38], // re-priced 2026-12-11: the ChatGPT seat's first measured Pro week (rel-cost-table SEAT_MEASURED; was 11.93px)
+  ["openai-codex/gpt-5.5", 7.54], // 2026-12-26 Pro subscription measurement (was 7.38px).
   ["z-ai/glm-5.2", 8.37], // re-priced 2026-11-26 live endpoints (was 3.45px). Earlier: re-priced 2026-11-22 live endpoints (was 5.53px). 0.594 (Baidu fp8, -37%; was StreamLake 0.9504). Earlier: re-priced 2026-11-21 live endpoints (was 8.37px). 0.9504 (StreamLake, -34%; was DeepInfra $1.44). Earlier: re-priced 2026-10-26 live endpoints (was 3.45px). 0.594 (Baidu fp8, -59%; was DeepInfra, our route, $1.44) — re-checked 2026-10-24 live endpoints (was 8.37px)
-  ["deepseek/deepseek-v4-pro-0813", 11.51], // re-priced 2026-11-26 live endpoints (was 2.3px). Earlier: re-priced 2026-11-21 live endpoints (was 11.51px). 0.396 (Baidu fp8, -80%; was StreamLake and DeepSeek $1.98). Earlier: re-priced 2026-11-04 live endpoints (was 4.65px). 1.98 (StreamLake and DeepSeek, +147%; Sail Research now $2.40 out, was $0.80)
-  ["moonshotai/kimi-k2.6", 13.26], // re-priced 2026-12-08 live endpoints (was 10.47px). 2.28 Chutes, +27%. Earlier: re-priced 2026-10-27 live endpoints (was 11.34px). re-priced 2026-10-26 live endpoints (was 11.0px). 1.892 (Baidu, -3%; was Chutes $1.95) — re-checked 2026-10-25 live endpoints (was 11.34px). Earlier: 1.95 (Chutes, -19%; was DigitalOcean $2.40) — re-checked 2026-10-14 live endpoints
+  ["deepseek/deepseek-v4-pro-0813", 10.13], // 2026-12-26 OpenRouter seller price (was 11.51px).
+  ["moonshotai/kimi-k2.6", 13.95], // 2026-12-26 OpenRouter seller price (was 13.26px).
   ["google/gemini-3.8-flash", 21.8], // $3.75 promo, same as 3.7
   ["google/gemini-3.7-flash", 21.8],
   ["qwen/qwen3.7-max", 25.73],
@@ -697,7 +702,7 @@ export const EEG_COST_PX_FLOOR = 0.35; // tool:local hairline
 export function eegCostWidthPx(model: string, level: string, provider?: string): number {
   const rel = eegRelCost(model, provider);
   void level; // effort no longer scales thickness — it is the X column (below)
-  // LINEAR width (the architect 2026-08-04, reaffirmed 2026-08-12): rel / luna(0.258) × 1.5.
+  // LINEAR width (2026-08-04, reaffirmed 2026-08-12): rel / luna(0.258) × 1.5.
   // The drawn ratio IS the cost ratio — that is the whole reason to stay linear.
   // The ladder USED to be pasted here as a comment. It rotted three times — the
   // 2026-08-13 copy still claimed luna 1.50 / terra 15.00 / sol 37.50 / grok-4.5 7.50 /
@@ -796,29 +801,29 @@ export const EEG_COST_LOG_PX_FLOOR = 0.375; // tool:local + anything under the r
  */
 export const EEG_COST_LOG_LADDER_DOC: readonly (readonly [string, number])[] = [
   ["tool:local", 0.38],
-  ["codex/gpt-5.6-luna", 6.16], // re-priced 2026-12-11: the ChatGPT seat's first measured Pro week (rel-cost-table SEAT_MEASURED; was 7.75px)
-  ["z-ai/glm-5.3-flash", 7.6], // re-priced 2026-11-20 live endpoints (was 7.23px; Relace $0.0784, +11.8%). re-priced 2026-10-27 live endpoints (was 7.49px). re-priced 2026-10-26 live endpoints (was 7.21px). 0.0698 (OpenInference, -18%; was Relace $0.0852) — re-checked 2026-10-25 live endpoints (was 7.87px). Earlier: 0.16 (OpenInference, −20%; was $0.20) — re-checked 2026-10-24 live endpoints
+  ["codex/gpt-5.6-luna", 6.23], // 2026-12-26 Pro subscription measurement (was 6.16px).
   ["claude-haiku-4-5", 8.33], // 2026-10-10 seat re-measurement (was 8.83); 2026-09-23 measured-seat re-base
   ["xai/grok-4.5", 8.93], // 2026-10-10 seat re-measurement (was 9.44); 2026-09-23 measured-seat re-base
-  ["deepseek/deepseek-v4-flash-0731", 10.35], // re-priced 2026-12-08 live endpoints (was 9.32px). 0.18 DeepInfra, +36%. Earlier: re-priced 2026-11-21 live endpoints (was 9.75px). 0.132 (Baidu, -12%; was Sail Research $0.15). Earlier: re-priced 2026-10-26 live endpoints (was 9.35px). 0.15 (Sail Research fp4, -17%; was DeepInfra, our route, $0.18) — re-checked 2026-10-24 live endpoints
+  ["z-ai/glm-5.3-flash", 9.14], // re-priced 2026-12-18 live endpoints (was 7.6px). 0.125 Fireworks, +59%. Earlier: re-priced 2026-11-20 live endpoints (was 7.23px; Relace $0.0784, +11.8%). re-priced 2026-10-27 live endpoints (was 7.49px). re-priced 2026-10-26 live endpoints (was 7.21px). 0.0698 (OpenInference, -18%; was Relace $0.0852) — re-checked 2026-10-25 live endpoints (was 7.87px). Earlier: 0.16 (OpenInference, −20%; was $0.20) — re-checked 2026-10-24 live endpoints
+  ["deepseek/deepseek-v4-flash-0731", 9.52], // re-priced 2026-12-18 live endpoints (was 10.35px). 0.14 Relace fp4, -22%. Earlier: re-priced 2026-12-08 live endpoints (was 9.32px). 0.18 DeepInfra, +36%. Earlier: re-priced 2026-11-21 live endpoints (was 9.75px). 0.132 (Baidu, -12%; was Sail Research $0.15). Earlier: re-priced 2026-10-26 live endpoints (was 9.35px). 0.15 (Sail Research fp4, -17%; was DeepInfra, our route, $0.18) — re-checked 2026-10-24 live endpoints
   ["claude-sonnet-5", 10.62], // 2026-10-10 seat re-measurement (was 11.13); 2026-09-23 measured-seat re-base
-  ["deepseek/deepseek-v4.1-flash", 12.42], // re-priced 2026-11-26 live endpoints (was 10.74px). Earlier: re-priced 2026-11-21 live endpoints (was 12.42px). 0.2028 (Baidu fp8 is listed again, -39.6%; was DeepInfra $0.336). Earlier: 0.336 (DeepInfra, our route; Baidu seat gone, +66%) — re-checked 2026-11-20 live endpoints. Was 10.74px at 0.2028 (Baidu fp8) on 2026-11-14
+  ["deepseek/deepseek-v4.1-flash", 10.7], // re-priced 2026-12-20 live endpoints (was 12.42px). 0.2 Relace, -40%. Earlier: re-priced 2026-11-26 live endpoints (was 10.74px). Earlier: re-priced 2026-11-21 live endpoints (was 12.42px). 0.2028 (Baidu fp8 is listed again, -39.6%; was DeepInfra $0.336). Earlier: 0.336 (DeepInfra, our route; Baidu seat gone, +66%) — re-checked 2026-11-20 live endpoints. Was 10.74px at 0.2028 (Baidu fp8) on 2026-11-14
   ["claude-opus-4-8", 13.66], // 2026-10-10 seat re-measurement (was 14.16); 2026-09-23 measured-seat re-base
-  ["codex/gpt-5.6-terra", 13.78], // re-priced 2026-12-11: the ChatGPT seat's first measured Pro week (rel-cost-table SEAT_MEASURED; was 15.38px)
   ["deepseek/deepseek-v4-flash-vision-exp", 13.85], // re-priced 2026-11-19 (was 14.59px): 0.5174 DeepInfra cheapest. Earlier: 0.66 — re-checked 2026-09-02 live (−50%; Fireworks cheapest) · 2026-09-23: now read from the shared table (the eeg copy had drifted)
+  ["codex/gpt-5.6-terra", 13.86], // 2026-12-26 Pro subscription measurement (was 13.78px).
   ["tencent/hy3", 13.91], // 0.528 — re-checked 2026-09-19 live (Tencent took cheapest back; DeepInfra $0.435 gone)
   ["xiaomi/mimo-v2.6-pro", 15.03], // 0.7395 (GMICloud bf16, −5.6%; was 0.783 DeepInfra via OR) — re-checked 2026-10-28 live endpoints
+  ["z-ai/glm-5.3", 15.29], // re-priced 2026-12-25 live endpoints (was 16.35px). 0.8 (Tenstorrent fp8, -27%). Earlier: 1.1 (Fireworks, was 17.14px at Wafer fp4 $1.40) — re-checked 2026-12-09 live endpoints
   ["minimax/minimax-m3", 15.61], // re-priced 2026-10-27 live endpoints (was 15.89px). 0.96 (CoreWeave, −20% vs the OR list the table carried) — re-checked 2026-10-01 live endpoints
   ["claude-fable-5", 15.95], // 2026-10-10 seat re-measurement (was 16.46); 2026-09-23 measured-seat re-base
   ["qwen/qwen3.8-27b", 16.19], // re-priced 2026-11-19 (was 16.77px): 1.05 StreamLake cheapest, was Chutes $1.25. Earlier: re-priced 2026-10-26 live endpoints (was 13.73px). 0.5 (Tenstorrent fp4, -60%; was Chutes $1.25) — re-checked 2026-10-16 live endpoints
-  ["z-ai/glm-5.3", 16.35], // 1.1 (Fireworks, was 17.14px at Wafer fp4 $1.40) — re-checked 2026-12-09 live endpoints
-  ["openai-codex/gpt-5.5", 16.82], // re-priced 2026-12-11: the ChatGPT seat's first measured Pro week (rel-cost-table SEAT_MEASURED; was 18.41px)
+  ["openai-codex/gpt-5.5", 16.89], // 2026-12-26 Pro subscription measurement (was 16.82px).
   ["z-ai/glm-5.2", 17.24], // re-priced 2026-11-26 live endpoints (was 14.3px). Earlier: re-priced 2026-11-22 live endpoints (was 15.86px). 0.594 (Baidu fp8, -37%; was StreamLake 0.9504). Earlier: re-priced 2026-11-21 live endpoints (was 17.24px). 0.9504 (StreamLake, -34%; was DeepInfra $1.44). Earlier: re-priced 2026-10-26 live endpoints (was 14.3px). 1.44 (DeepInfra, our route, -20%; was $1.80) — re-checked 2026-10-24 live endpoints
-  ["deepseek/deepseek-v4-pro", 17.37], // re-priced 2026-10-26 live endpoints (was 13.12px). 0.4157 (Baidu, -78%; was StreamLake $1.8966) — re-checked 2026-10-25 live endpoints (was 18.15px). Earlier: 1.8966 (StreamLake still cheapest, +126% vs $0.8376; GMICloud $1.914 next) — re-checked 2026-10-10 live endpoints
-  ["deepseek/deepseek-v4-pro-0813", 18.29], // re-priced 2026-11-26 live endpoints (was 12.96px). Earlier: re-priced 2026-11-21 live endpoints (was 18.29px). 0.396 (Baidu fp8, -80%; was StreamLake and DeepSeek $1.98). Earlier: re-priced 2026-11-04 live endpoints (was 15.29px). 1.98 (StreamLake and DeepSeek, +147%; Sail Research now $2.40 out, was $0.80)
-  ["moonshotai/kimi-k2.6", 18.76], // re-priced 2026-12-08 live endpoints (was 17.98px). 2.28 Chutes, +27%. Earlier: re-priced 2026-10-27 live endpoints (was 18.24px). re-priced 2026-10-26 live endpoints (was 18.14px). 1.892 (Baidu, -3%; was Chutes $1.95) — re-checked 2026-10-25 live endpoints (was 18.24px). Earlier: 1.95 (Chutes, -19%; was DigitalOcean $2.40) — re-checked 2026-10-14 live endpoints
-  ["z-ai/glm-5.1", 19.56], // re-priced 2026-10-27 live endpoints (was 19.71px). 3.036 — re-checked 2026-09-10 live (StreamLake still cheapest)
+  ["deepseek/deepseek-v4-pro", 17.39], // 2026-12-26 OpenRouter seller price (was 17.37px).
+  ["deepseek/deepseek-v4-pro-0813", 17.87], // 2026-12-26 OpenRouter seller price (was 18.29px).
+  ["moonshotai/kimi-k2.6", 18.93], // 2026-12-26 OpenRouter seller price (was 18.76px).
   ["moonshotai/kimi-k2.7-code", 19.67], // 3.0 (StreamLake, was the $3.50 list) — re-checked 2026-10-01 live endpoints
+  ["z-ai/glm-5.1", 19.71], // 2026-12-26 OpenRouter seller price (was 19.56px).
   ["google/gemini-3.8-flash", 20.41], // $3.75 promo, same as 3.7
   ["google/gemini-3.7-flash", 20.41],
   ["meta/muse-spark-1.2", 20.82],
@@ -849,7 +854,7 @@ export function eegCostLunaMult(model: string, provider?: string): number {
   return eegRelCost(model, provider) / EEG_COST_COMPARE_REL;
 }
 
-// ─── THE central paint resolution (the architect 2026-08-06) ───
+// ─── THE central paint resolution (2026-08-06) ───
 // FORK 2026-08-06: one central place defines EEG colour and thickness, and every
 // other piece of code looks there; which model runs at which effort travels as one
 // JSON object.
@@ -949,7 +954,7 @@ export function resolveEegGlowColor(run: EegRun): string {
 // badge. Replaces the old wide lateral fan. `step` is small so the band reads as a
 // stack, not separate lanes.
 export const EEG_STRAND_DEPTH_STEP = 1.4;
-// FORK 2026-06-25 (the architect): lateral gap between distinct (model,effort) LANES that
+// FORK 2026-06-25: lateral gap between distinct (model,effort) LANES that
 // share one effort column. Different models at the same effort stand side by side,
 // each keeping its own brand color; whitening only stacks WITHIN one model's lane.
 export const EEG_LANE_GAP = 6;
@@ -969,7 +974,7 @@ function eegLightenHex(hex: string, t: number): string {
 // idx 0 = bottom/back of the pile (WHITEST), idx n-1 = top/front (full brand
 // color). When runs overlap they pile up; the buried tracks whiten toward
 // white so each track's edge stays identifiable under the stack, while the
-// front (latest, drawn on top) keeps the pure provider color (the architect
+// front (latest, drawn on top) keeps the pure provider color (the owner
 // 2026-07-20, bible §5.8h — INVERTED from the original front-lightest ramp).
 // The rainbow gradient can't be tinted, so it fades by opacity instead
 // (bottom faintest).
@@ -1009,13 +1014,13 @@ export function eegStopX(lvl: string, width: number): number {
   return EEG_PAD_LEFT + (idx * inner) / (EEG_STOPS.length - 1);
 }
 
-// FORK 2026-06-26 (the architect): thinkingChars→effort-bucket was REMOVED. The EEG column
+// FORK 2026-06-26: thinkingChars→effort-bucket was REMOVED. The EEG column
 // is now the allocator's REQUESTED level (eegEffectiveLevel below), never a bucket
 // derived from observed reasoning length — char-bucketing produced the bogus weave.
 // thinkingChars stays on EegSample (for future tooltip/measured-reality use) but no
 // longer drives any column position.
 
-// FORK 2026-06-26 (the architect): the EEG is the oscilloscope for AUEFALAL (the automatic
+// FORK 2026-06-26: the EEG is the oscilloscope for AUEFALAL (the automatic
 // effort allocator) — so the effort COLUMN is the level the allocator REQUESTED for
 // this call (s.chosenLevel), graphed DIRECTLY. It is NEVER re-derived from
 // thinkingChars: that char-bucketing was the bogus minimal↔medium "weave" (it
@@ -1060,12 +1065,12 @@ export function eegTrunkClearance(trunkWidth: number, branchWidth: number): numb
 }
 
 // ─── Render constants ───
-// PERMANENT retention (the architect 2026-06-13): keep the WHOLE session so all activity
+// PERMANENT retention (2026-06-13): keep the WHOLE session so all activity
 // is visible by scrolling — no drop-oldest. The high guard only backstops a
 // pathological runaway; a normal session never reaches it.
 const EEG_MAX_SAMPLES = 100000;
 const ROW_H = 24; // px per EMPTY-paper placeholder row (real rows are token-sized)
-// FORK 2026-06-22 (the architect): the per-prompt boundary rule color. YELLOW (was blue #4DA3FF,
+// FORK 2026-06-22: the per-prompt boundary rule color. YELLOW (was blue #4DA3FF,
 // originally faint gray #C9CDD4) — single source so the populated AND empty-paper render
 // paths can never disagree.
 export const EEG_TURN_COLOR = "#FFD23F";
@@ -1073,7 +1078,7 @@ const TOP_PAD = 26; // room for the stop labels above the paper
 const BOTTOM_PAD = 14;
 const ARC_HALF = 7; // bezier vertical half-span → ~14px of curve per column hop
 // FORK 2026-06-19: half-gap each side of a prompt rule so the trunk visibly FINISHES
-// then RESTARTS across the boundary, the two ends nearly touching (the architect).
+// then RESTARTS across the boundary, the two ends nearly touching.
 const EEG_TURN_GAP = 5;
 // FORK 2026-06-20: half-gap each side of EVERY LLM call so consecutive calls read as
 // DISTINCT segments, never one continuous spline (calls must read as visibly
@@ -1089,7 +1094,7 @@ const STRAND_CAP = 10; // bible §5.8h invariant 4: cap rendered strands per gro
 // measured against the §1 horizontal grid (EEG_PX_PER_EURO px = €1, drawn in
 // renderSvg), reads as how many euros that prompt cost. width still = the model's
 // cost-PER-token identity (thick = an expensive model), so a thin-but-tall line =
-// a cheap model that ran a LOT and still cost real money — exactly the signal the architect
+// a cheap model that ran a LOT and still cost real money — exactly the signal the owner
 // wants. euros = relCost(€/Mtok-output) × weightedMtok, where the weighted token
 // blend counts output ~5× input (the typical price ratio): weighted = output + 0.2·input.
 // MIN floor keeps tiny (sub-€0.2) turns clickable + fits the column-hop bezier
@@ -1166,12 +1171,12 @@ export function eegTokensFromAnatomy(ev: {
 function eegWeightedTokens(s: EegSample): number {
   return (s.outputTokens ?? 0) + EEG_INPUT_COST_RATIO * (s.inputTokens ?? 0);
 }
-// FORK 2026-06-20 (the architect): estimated euro cost of one sample. relCost is €/Mtok-output
+// FORK 2026-06-20: estimated euro cost of one sample. relCost is €/Mtok-output
 // (subscription-amortized for Anthropic, metered for API providers — see EEG_COST_TABLE).
 export function eegSampleEuros(s: EegSample): number {
   return (eegRelCost(s.model, s.provider) * eegWeightedTokens(s)) / 1_000_000;
 }
-// ─── THE SCALE ADAPTS TO THE TAB (FORK 2026-10-01, the architect) ───
+// ─── THE SCALE ADAPTS TO THE TAB (FORK 2026-10-01) ───
 //
 // `eegClampEuros` lived here and was fed to the SPEND CLOCK, flooring every sample at
 // EEG_MIN_LEN / EEG_PX_PER_EURO = €0.1778 before the ledger summed it. The review measured the
@@ -1400,12 +1405,12 @@ function eegStrandGroupKey(s: EegSample): string {
 /**
  * Which strands STRAND_CAP drops — FINDING 2 (review 2026-10-01).
  *
- * The cap exists "so a big fan-out doesn't overwhelm the paper" (the architect 2026-06-19), and a fan-out
+ * The cap exists "so a big fan-out doesn't overwhelm the paper" (2026-06-19), and a fan-out
  * is a CONCURRENT burst. It was being applied to a lifetime-wide bucket instead — every sample ever
  * recorded for one (tool/sub, model, effort) — sorted oldest-first and truncated at index 10. Two
  * defects followed. Forty strictly sequential tool calls, with a true concurrency of one, lost
  * thirty of themselves. And because the paper puts the newest at the TOP, the ten survivors were
- * the OLDEST: the region the architect looks at for what just happened was the emptiest part of the paper.
+ * the OLDEST: the region the owner looks at for what just happened was the emptiest part of the paper.
  *
  * So the rule is per-peer, not per-index: a strand is dropped only when STRAND_CAP or more of its
  * genuinely OVERLAPPING peers started after it. Sequential work is never touched, and what survives
@@ -1584,7 +1589,7 @@ export class EegTraceStore {
     const all = cappedOut.size ? everySample.filter((s) => !cappedOut.has(s.runId)) : everySample;
 
     const width = Math.max(120, opts.width || 320);
-    // vertical SCALE (the architect 2026-06-13): the secondary-button wheel zooms the
+    // vertical SCALE (2026-06-13): the secondary-button wheel zooms the
     // whole length axis. Re-floor each row at 2·ARC_HALF so the column-hop bezier
     // still fits even when zoomed all the way out.
     const zoom = Math.min(20, Math.max(0.03, opts.zoom ?? 1));
@@ -1615,7 +1620,7 @@ export class EegTraceStore {
     // money was being spent alongside. Idle advances nothing, so the paper still stops and resumes.
     // With one session and no concurrency this is arithmetically identical to the old stacking —
     // pinned by eeg-spend-clock.test.ts "reproduces plain cumulative stacking".
-    // THE LEDGER IS EXACT (FORK 2026-10-01, the architect). The clock is fed eegSampleEuros, never a floor:
+    // THE LEDGER IS EXACT (FORK 2026-10-01). The clock is fed eegSampleEuros, never a floor:
     // the grid therefore reads real euros of this tab. The legibility floor survives below, on the
     // DRAWN length only. That does desynchronise length from position for a sub-floor strand — two
     // near-free calls sit ~1px apart on the exact ledger yet each draw 16px, so they overlap — and
@@ -1646,7 +1651,7 @@ export class EegTraceStore {
       // The legibility floor lives HERE and only here: keep a near-free call clickable and tall
       // enough for the column-hop bezier, without it ever reaching the ledger. There is no maximum:
       // capping a strand below its own span would leave euros of axis advance with no ink on them,
-      // which is the emptiness the architect reported.
+      // which is the emptiness the owner reported.
       lengths[c] = Math.max(2 * arc, EEG_MIN_LEN * Math.min(1, zoom), (yEnd - yStart) * pxPerEuro);
     }
     // The paper is as tall as the ledger, but never shorter than a floored strand sticking out.
@@ -1717,7 +1722,7 @@ export class EegTraceStore {
         ` font-size="8" fill="#8A8F98">${esc(stop.short)}</text>`;
     }
 
-    // ── horizontal €-grid: one rule per grid STEP of spend (the architect 2026-06-20, rescaled 2026-10-01).
+    // ── horizontal €-grid: one rule per grid STEP of spend (2026-06-20, rescaled 2026-10-01).
     // Anchored at the bottom (oldest = session start) and counting UP, so a prompt's trace HEIGHT
     // reads as its euro cost and the gutter labels read as cumulative spend FOR THIS TAB. The step
     // is no longer hardcoded at €1: it comes from the tab's own pitch via the 1-2-5 series, so the
@@ -1750,7 +1755,7 @@ export class EegTraceStore {
         `<text class="eeg-empty-hint" x="${fx(width / 2)}"` +
         ` y="${fx(TOP_PAD + (EMPTY_ROWS * ROW_H) / 2)}" text-anchor="middle"` +
         ` font-size="9" fill="#8A8F98">waiting for model activity…</text>`;
-      // FORK 2026-06-22 (the architect): even with NO samples yet, draw the prompt-boundary
+      // FORK 2026-06-22: even with NO samples yet, draw the prompt-boundary
       // rule(s) so a turn sent into a fresh session is delimited the instant it is sent
       // (was the no-line bug: the old early-return skipped ALL markers when n===0).
       // timeToY is NaN-unsafe here (empty arrays), so stack them at fixed y instead.
@@ -1781,7 +1786,7 @@ export class EegTraceStore {
     // lower) main sample + its own vertical run; column hops are cubic beziers
     // spanning ~14px (ARC_HALF each side of the row boundary).
     // One session, so one continuous line: the per-session grouping the all-scope overlay needed
-    // went with it (the architect 2026-10-01).
+    // went with it (2026-10-01).
     let trace = "";
     {
       const group = mains;
@@ -1806,7 +1811,7 @@ export class EegTraceStore {
         const next = m + 1 < group.length ? group[m + 1] : undefined;
         // FORK 2026-06-19: BREAK the trunk at each prompt boundary so the line
         // visibly FINISHES at a turn end and RESTARTS in the next turn, the two ends
-        // nearly touching across the prompt rule (the architect). startsTurn = a boundary
+        // nearly touching across the prompt rule. startsTurn = a boundary
         // sits just before this sample (begins a new turn) → start EEG_TURN_GAP above
         // its bottom; endsTurn = one sits just after (this sample ends a turn) → stop
         // EEG_TURN_GAP below the marker instead of leaving a connector arc. Only the
@@ -1832,14 +1837,14 @@ export class EegTraceStore {
         const gapAbove = !next ? 0 : endsTurn ? turnGap : callGap;
         d = `M ${fx(x)} ${fx(yB - gapBelow)} L ${fx(x)} ${fx(yT + gapAbove)}`;
         // tag each trunk segment with the PROMPT (turn) it belongs to, so hovering the
-        // line highlights the whole prompt + clicking it scrolls the chat (the architect 2026-06-19).
+        // line highlights the whole prompt + clicking it scrolls the chat (2026-06-19).
         const mainTurn = this.turnEnds.filter((t) => t.endedAt <= s.startedAt).length;
         const mainTE = this.turnEnds[mainTurn];
         const mainIdxAttr =
           mainTE && typeof mainTE.promptIndex === "number"
             ? ` data-eeg-prompt-index="${mainTE.promptIndex}"`
             : "";
-        // FORK 2026-06-26 (the architect): every LLM-call trace must read its model/effort on
+        // FORK 2026-06-26: every LLM-call trace must read its model/effort on
         // hover. The branches already carried a <title>; the main trunk did not — so a
         // mouse-over of a trunk call said nothing. Same tip shape as the branch path:
         // model · effort · tokens (effort falls back to "auto" when unpinned).
@@ -1854,7 +1859,7 @@ export class EegTraceStore {
             .join(" · "),
         );
         trace +=
-          // FORK 2026-07-22 (the architect): FLAT start/finish, not round — a thick trace
+          // FORK 2026-07-22: FLAT start/finish, not round — a thick trace
           // (e.g. fable 33px) with a round cap bulges into a half-circle at each
           // end. `butt` squares the ends; `round` linejoin keeps the mid-path
           // effort bends smooth (joins are unaffected by the cap).
@@ -1897,11 +1902,11 @@ export class EegTraceStore {
     }
     // run interval of a strand; a still-running (un-ended) strand stays open.
     const endOf = (x: EegSample): number => (typeof x.endedAt === "number" ? x.endedAt : Infinity);
-    // FORK 2026-06-25 (the architect): LANES. Distinct (T/S,model,effort) groups that land
+    // FORK 2026-06-25: LANES. Distinct (T/S,model,effort) groups that land
     // on the SAME effort column must stand SIDE BY SIDE, not pile onto each other —
     // opus-low and sonnet-low at the same instant are two lanes, each its own brand
     // color; whitening (depth-shade) only ever stacks WITHIN one group.
-    // FORK 2026-07-28 (the architect): …and groups that are merely SEQUENTIAL must SHARE lane 0
+    // FORK 2026-07-28: …and groups that are merely SEQUENTIAL must SHARE lane 0
     // — a lane index is now earned by real temporal overlap, keyed on the EFFECTIVE
     // column the strand is actually drawn in. See eegAssignLanes for the two defects
     // this replaced ("lines dancing laterally within Min").
@@ -1922,7 +1927,7 @@ export class EegTraceStore {
       // peers, which is what makes the depth/shade arithmetic below bounded without clamping.
       for (let i = 0; i < items.length; i++) {
         const s = items[i];
-        // TRUE temporal overlap within THIS (model,effort) group (the architect 2026-06-25:
+        // TRUE temporal overlap within THIS (model,effort) group (2026-06-25:
         // "whiten only when threads ACTUALLY overlap"). depthIdx = overlapping peers
         // that started before s (its rank in the live stack); groupConcurrent =
         // overlapping peers + self. The OLD code counted `endedAt ?? Infinity`, so a
@@ -1969,7 +1974,7 @@ export class EegTraceStore {
             : 0;
         // FORK 2026-06-19/25: fan LEFT into the unused Auto columns — first by LANE
         // (model separation, side by side), then by depthIdx (the within-model
-        // overlap stack). Clamp so strands never cross the left gutter (the architect).
+        // overlap stack). Clamp so strands never cross the left gutter.
         const col = Math.max(
           EEG_PAD_LEFT,
           colX(level) - clearance - lane * EEG_LANE_GAP - depthIdx * EEG_STRAND_DEPTH_STEP,
@@ -2006,7 +2011,7 @@ export class EegTraceStore {
         }
         const joinX = ended ? mainColAt(joinClampT) : col;
         // FORK 2026-06-19: how many strands run in parallel at this spawn — shown on
-        // hover so mousing over the bunch reads the multiplicity at that moment (the architect).
+        // hover so mousing over the bunch reads the multiplicity at that moment.
         // the TRUE multiplicity at this instant, counted over every strand including the ones the
         // cap declined to draw — the tip is the affordance that reports what the paper cannot show.
         const concurrentAtSpawn = allSubs.filter(
@@ -2114,14 +2119,14 @@ export class EegTraceStore {
 
     // ── PROMPT separators: a CLEAR solid rule per turn = one prompt (clickable →
     // app.ts scrolls the chat to that prompt + highlights it). The "t N" label is
-    // dropped (the architect 2026-06-19: meaningless); the full-width transparent rect is the
+    // dropped (2026-06-19: meaningless); the full-width transparent rect is the
     // generous hit target. Internal LLM-call boundaries get only a SUBTLE tick (below).
     let markers = "";
     for (const t of this.turnEnds) {
       const y = timeToY(t.endedAt);
       const idxAttr =
         typeof t.promptIndex === "number" ? ` data-eeg-prompt-index="${t.promptIndex}"` : "";
-      // FORK 2026-06-22 (the architect): carry the prompt text as a data-attr so app.ts can
+      // FORK 2026-06-22: carry the prompt text as a data-attr so app.ts can
       // render its OWN styled hover overlay (the native <title> is slow + unstyleable);
       // the <title> stays as a no-JS fallback.
       const txtAttr = t.promptText ? ` data-eeg-prompt-text="${esc(t.promptText)}"` : "";
@@ -2129,7 +2134,7 @@ export class EegTraceStore {
         `class="eeg-marker" data-eeg-turn="${esc(String(t.turn))}" data-eeg-run="${esc(t.runId)}"${idxAttr}${txtAttr}` +
         ` style="cursor:pointer"`;
       const pTip = t.promptText ? `<title>${esc(t.promptText)}</title>` : "";
-      // FORK 2026-06-22 (the architect): the prompt boundary is a clear YELLOW rule. CSS
+      // FORK 2026-06-22: the prompt boundary is a clear YELLOW rule. CSS
       // .eeg-marker brightens it further on hover.
       markers +=
         `<line ${attrs} x1="0" y1="${fx(y)}" x2="${width}" y2="${fx(y)}"` +
@@ -2144,7 +2149,7 @@ export class EegTraceStore {
 
     // ── SUBTLE internal LLM-call separators: a faint short tick at each viewed
     // main-sample (LLM-call) boundary — the within-a-prompt rhythm, distinct from the
-    // bold prompt rules above (the architect 2026-06-19).
+    // bold prompt rules above (2026-06-19).
     let callTicks = "";
     for (const s of mains) {
       const c = rowOf.get(s.runId);
@@ -2174,7 +2179,7 @@ export class EegTraceStore {
         ` x="0" y="${fx(topY)}" width="${width}" height="${fx(botY - topY)}" fill="transparent">${zTip}</rect>`;
     }
 
-    // FORK 2026-09-06 (the architect) — HIT PRECEDENCE REVERSED. The prompt hit-band used to paint
+    // FORK 2026-09-06 — HIT PRECEDENCE REVERSED. The prompt hit-band used to paint
     // LAST, so a full-width rect spanning the whole turn's time-slice sat on top of every trace
     // and stole its hover: "when I mouseover an LLM thread, sometimes it does not show me info
     // about the model used". SVG hit-testing is paint order, so the fix is the order itself.

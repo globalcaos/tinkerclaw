@@ -715,6 +715,10 @@ const front = createServer(async (req, res) => {
   if (url.pathname === "/api/chain/requests") {
     return json(res, 200, { requests: [] });
   }
+  // FORK 2026-12-17 (mega-chat subjects): the board, only while the subject steps run (before them: as it always was).
+  if (url.pathname === "/api/tasks" && subjectFeed) {
+    return json(res, 200, subjectFeed);
+  }
   if (url.pathname === "/api/longjob/list") {
     return json(res, 200, { jobs: [] });
   }
@@ -785,6 +789,8 @@ for (let i = 0; i < 50; i++) {
 
 // ── the chats, between each page and the stand-in ──
 const sends = []; // every chat.send: { page, ...params }
+/** FORK 2026-12-17 (mega-chat subjects): the board GET /api/tasks answers with; null = not answered here. */
+let subjectFeed = null;
 const sockets = new Set();
 const lastAt = (key) => Math.max(0, ...(HIST.get(key) ?? []).map((m) => Number(m.timestamp) || 0));
 const sessionRows = () =>
@@ -4319,6 +4325,463 @@ await step("receipts-offline", async () => {
   }
   RD = null;
   RQ = null;
+});
+
+// ══ mega-chat subjects (FORK 2026-12-17, tinker-ui.md §5.8CA) ══
+// Area one's mega-chat becomes one subject's story: his ask, the butler's "on it", an answer about another subject, a
+// rework wake, then (step subject-final) the wake that brings the result. The butler ends each answer with its subject
+// marker. Steps: subject-before (chips, no marker), subject-final (his prompt, one bar, the final), subject-bar-open,
+// subject-dismissed (one faint line, the message above it last), subject-faint-open. Pictures report-<desktop|phone>-
+// subject-<before|final|bar-open|dismissed|faint-open>.png.
+const SJ = { id: "t-mxparts0001", other: "t-mxlunch0001" };
+const SUBJ_ASK = "Order the bolts and washers for the new shelves, please.";
+const SUBJ_ON_IT = "On it. A worker has the order and checks both suppliers.";
+const SUBJ_LUNCH_ASK = "What is on the lunch menu on Friday?";
+const SUBJ_LUNCH = "Pasta with tomato and a green salad.";
+const SUBJ_REWORK =
+  "The worker stopped short: it priced the bolts but forgot the washers. I sent it back for rework.";
+const SUBJ_FINAL =
+  "The bolts and washers are ordered from the second supplier; they arrive on Tuesday.";
+const subjectRows = (withFinal) => [
+  row("user", SUBJ_ASK, ago(30)),
+  row(
+    "assistant",
+    `**Atlas:** ${SUBJ_ON_IT}\n\n${fence("points", ["Bolt order taken on"])}\n\n⟦subject:${SJ.id}⟧`,
+    ago(29),
+  ),
+  row("user", SUBJ_LUNCH_ASK, ago(26)),
+  row(
+    "assistant",
+    `**Atlas:** ${SUBJ_LUNCH}\n\n${fence("points", ["Friday lunch: pasta"])}\n\n⟦subject:${SJ.other}⟧`,
+    ago(25),
+  ),
+  row("user", "⟦AGENT:🔩 the parts list⟧ The ticket the parts list finished its turn.", ago(20)),
+  row(
+    "assistant",
+    `**Atlas:** ${SUBJ_REWORK}\n\n${fence("points", ["Bolt order sent back for rework"])}\n⟦subject:${SJ.id}⟧\n`,
+    ago(19),
+  ),
+  ...(withFinal
+    ? [
+        row(
+          "user",
+          "⟦AGENT:🔩 the parts list⟧ The ticket the parts list finished its turn again.",
+          ago(8),
+        ),
+        row(
+          "assistant",
+          `**Atlas:** ${SUBJ_FINAL}\n\n${fence("points", ["Bolts and washers ordered", "Delivery on Tuesday"])}\n\n   ⟦subject:${SJ.id} final⟧  `,
+          ago(7),
+        ),
+      ]
+    : []),
+];
+const subjectCard = (id, title, icon, color, state) => ({
+  id,
+  area: "area-one",
+  title,
+  state,
+  line: "",
+  steps: [],
+  icon,
+  color,
+  createdAt: ago(30),
+  changedAt: ago(7),
+});
+function subjectScene(withFinal) {
+  HIST.set(ROOT1, subjectRows(withFinal));
+  subjectFeed = {
+    v: 1,
+    now: Date.now(),
+    seenAt: Date.now(),
+    areas: [{ id: "area-one", name: "Area one" }],
+    families: [],
+    cards: [
+      subjectCard(SJ.id, "Bolts and washers order", "🔩", "#2e7d6b", "going"),
+      subjectCard(SJ.other, "Friday lunch", "🍝", "#b5651d", "done"),
+    ],
+  };
+}
+/** Area one's mega-chat on screen, showing `last` (words of its last answer). */
+async function toSubjects(X, last) {
+  await X.page.evaluate(() =>
+    document.querySelector('#tab-bar-scroll .area-tab[data-area-id="area-one"]')?.click(),
+  );
+  const r = await until(
+    () =>
+      X.page.evaluate(
+        (w) =>
+          [...document.querySelectorAll("#messages .msg")].some((m) => m.textContent.includes(w)),
+        last,
+      ),
+    15_000,
+    200,
+  );
+  if (!r.v) {
+    throw new Error(`${X.name}: the subject feed never showed "${last}"`);
+  }
+  await ensurePanel(X, false);
+  // the board's read (names and icons) lands a moment after the chat
+  await until(
+    () =>
+      X.page.evaluate(
+        () =>
+          !!document
+            .querySelector("#messages [data-subject] .subject-name")
+            ?.textContent?.includes("Bolts"),
+      ),
+    8_000,
+    200,
+  );
+  await X.page.waitForTimeout(600);
+}
+/** What the subject steps read in the page, in one pass. */
+const subjectProbe = (X) =>
+  X.page.evaluate(
+    ({ ask, onIt, lunch, rework, fin }) => {
+      const pane = document.getElementById("messages");
+      const kids = [...pane.children];
+      const top = (el) => {
+        while (el && el.parentElement && el.parentElement !== pane) {
+          el = el.parentElement;
+        }
+        return el;
+      };
+      const shown = (el) => !!el && el.checkVisibility();
+      const msgOf = (t) =>
+        [...pane.querySelectorAll(".msg")].find(
+          (m) => m.textContent.includes(t) && !m.closest(".subject-bar-body, .report-body"),
+        ) ?? [...pane.querySelectorAll(".msg")].find((m) => m.textContent.includes(t));
+      const at = (el) => (el ? kids.indexOf(top(el)) : -1);
+      const box = (el) => {
+        const r = el?.getBoundingClientRect();
+        return r ? { l: r.left, t: r.top, w: r.width, h: r.height } : null;
+      };
+      const bars = [...pane.querySelectorAll(".subject-bar")];
+      const faints = [...pane.querySelectorAll(".subject-faint")];
+      const chips = [...pane.querySelectorAll(".subject-chip")].filter(shown);
+      const visibleMsgs = [...pane.querySelectorAll(".msg")].filter(shown);
+      const ends = [...pane.querySelectorAll(".report-end")].filter(
+        (n) => !n.closest(".subject-bar-body, .report-body"),
+      );
+      const els = {
+        ask: msgOf(ask),
+        onIt: msgOf(onIt),
+        lunch: msgOf(lunch),
+        rework: msgOf(rework),
+        fin: msgOf(fin),
+      };
+      return {
+        marker: pane.textContent.includes("⟦subject"),
+        chips: chips.map((c) => ({
+          name: c.querySelector(".subject-name")?.textContent ?? "",
+          icon: c.querySelector(".subject-icon")?.textContent ?? "",
+          subject: c.dataset.subject,
+          kind: c.classList.contains("subject-chip--prompt") ? "prompt" : "answer",
+          box: box(c),
+          oneLine: c.getBoundingClientRect().height < 32,
+          cut:
+            c.querySelector(".subject-name").scrollWidth >
+            c.querySelector(".subject-name").clientWidth,
+        })),
+        bars: bars.map((b) => ({
+          text: b.textContent.replace(/\s+/g, " ").trim(),
+          open: b.getAttribute("aria-expanded") === "true",
+          at: at(b),
+          box: box(b),
+          bodyShown: shown(b.parentElement.querySelector(".subject-bar-body")),
+        })),
+        faints: faints.map((f) => {
+          const line = f.querySelector(".subject-faint-line");
+          return {
+            text: line.textContent.replace(/\s+/g, " ").trim(),
+            opacity: Number(getComputedStyle(line).opacity),
+            border: getComputedStyle(line).borderTopStyle,
+            bg: getComputedStyle(line).backgroundColor,
+            box: box(line),
+            at: at(f),
+          };
+        }),
+        pos: Object.fromEntries(Object.entries(els).map(([k, el]) => [k, at(el)])),
+        vis: Object.fromEntries(Object.entries(els).map(([k, el]) => [k, shown(el)])),
+        lastVisible: visibleMsgs.at(-1)?.textContent.slice(0, 80) ?? "",
+        finalActs: ends.length,
+        width: innerWidth,
+      };
+    },
+    { ask: SUBJ_ASK, onIt: SUBJ_ON_IT, lunch: SUBJ_LUNCH, rework: SUBJ_REWORK, fin: SUBJ_FINAL },
+  );
+let SD = null; // the subject steps' desktop page
+let SPh = null; // and their phone
+async function subjectPages(last) {
+  for (const X of [SD, SPh]) {
+    await X?.ctx.close();
+  }
+  SD = await openPage("subjects-desktop", DESKTOP);
+  SPh = await openPage("subjects-phone", PHONE);
+  for (const X of [SD, SPh]) {
+    await toSubjects(X, last);
+  }
+}
+async function scrollToBottom(X) {
+  await X.page.evaluate(() => {
+    const p = document.getElementById("messages");
+    p.scrollTop = p.scrollHeight;
+  });
+  await X.page.waitForTimeout(500);
+}
+
+await step("subject-before", async () => {
+  subjectScene(false);
+  await subjectPages(SUBJ_REWORK);
+  for (const X of [SD, SPh]) {
+    const s = await subjectProbe(X);
+    check(!s.marker, `${X.name}: no ⟦subject marker anywhere in the feed`);
+    check(
+      s.bars.length === 0 && s.faints.length === 0,
+      `${X.name}: no bar and no faint line before the final`,
+    );
+    const parts = s.chips.filter((c) => c.subject === SJ.id);
+    check(
+      parts.length === 4 && parts.filter((c) => c.kind === "prompt").length === 2,
+      `${X.name}: the subject's chip on his prompt, the wake and both answers`,
+      JSON.stringify(parts.map((c) => c.kind)),
+    );
+    check(
+      parts.every((c) => c.name === "Bolts and washers order" && c.icon === "🔩"),
+      `${X.name}: the chip shows the card's icon and title from the board`,
+      JSON.stringify(parts[0]),
+    );
+    check(
+      s.chips.some((c) => c.subject === SJ.other && c.name === "Friday lunch"),
+      `${X.name}: the other subject has its own chip`,
+    );
+    check(
+      s.pos.ask < s.pos.onIt && s.pos.onIt < s.pos.lunch && s.pos.lunch < s.pos.rework,
+      `${X.name}: every message where it was written`,
+      JSON.stringify(s.pos),
+    );
+    if (X.phone) {
+      check(
+        s.chips.every((c) => c.oneLine && c.box.l >= 0 && c.box.l + c.box.w <= s.width),
+        "phone: every chip is one line inside the screen",
+        JSON.stringify(s.chips.map((c) => c.box)),
+      );
+    }
+    await scrollToBottom(X);
+    await shot(X, "subject-before");
+  }
+});
+
+await step("subject-final", async () => {
+  subjectScene(true);
+  await subjectPages(SUBJ_FINAL);
+  for (const X of [SD, SPh]) {
+    const s = await subjectProbe(X);
+    check(!s.marker, `${X.name}: no ⟦subject marker, the final's included`);
+    check(s.bars.length === 1, `${X.name}: one bar`, String(s.bars.length));
+    const bar = s.bars[0] ?? { text: "", at: -1 };
+    check(
+      /Bolts and washers order/.test(bar.text) &&
+        /4 earlier messages/.test(bar.text) &&
+        bar.text.includes("🔩"),
+      `${X.name}: the bar reads "▸ 🔩 <name> · 4 earlier messages"`,
+      bar.text,
+    );
+    check(
+      s.pos.lunch < s.pos.ask && s.pos.ask === bar.at - 1 && bar.at < s.pos.fin,
+      `${X.name}: the other subject above; then his prompt, the bar, the final`,
+      JSON.stringify({ ...s.pos, bar: bar.at }),
+    );
+    check(
+      !s.vis.onIt && !s.vis.rework && s.vis.ask && s.vis.fin && !bar.bodyShown,
+      `${X.name}: the interim answers and the wakes are inside the closed bar`,
+      JSON.stringify(s.vis),
+    );
+    check(
+      s.finalActs >= 2,
+      `${X.name}: the final keeps its Dismiss / Discuss row (and lunch its own)`,
+      String(s.finalActs),
+    );
+    if (X.phone) {
+      check(
+        bar.box && bar.box.h >= 40 && bar.box.l >= 0 && bar.box.l + bar.box.w <= s.width,
+        "phone: the bar is a 40 px target inside the screen",
+        JSON.stringify(bar.box),
+      );
+    }
+    await scrollToBottom(X);
+    await shot(X, "subject-final");
+  }
+});
+
+await step("subject-bar-open", async () => {
+  for (const X of [SD, SPh]) {
+    if (!X) {
+      throw new Error("subject-final did not run");
+    }
+    const bar = X.page.locator("#messages .subject-bar").first();
+    await bar.scrollIntoViewIfNeeded();
+    await (X.phone ? bar.tap() : bar.click());
+    await X.page.waitForTimeout(700);
+    let s = await subjectProbe(X);
+    check(
+      s.bars[0]?.open === true && s.bars[0]?.bodyShown && s.vis.onIt && s.vis.rework,
+      `${X.name}: a tap opens the bar in place; the interim answers show`,
+      JSON.stringify({ bar: s.bars[0], vis: s.vis }),
+    );
+    await X.page.evaluate(() =>
+      document.querySelector("#messages .subject-bar")?.scrollIntoView({ block: "start" }),
+    );
+    await X.page.waitForTimeout(400);
+    await shot(X, "subject-bar-open");
+    await (X.phone ? bar.tap() : bar.click());
+    await X.page.waitForTimeout(700);
+    s = await subjectProbe(X);
+    check(s.bars[0]?.open === false && !s.vis.rework, `${X.name}: a second tap closes it`);
+  }
+});
+
+/** The checks of a dismissed cycle on page X. */
+async function checkFaint(X, how) {
+  const s = await subjectProbe(X);
+  check(
+    s.faints.length === 1 && s.bars.length === 0,
+    `${X.name}: ${how}: prompt, bar and final are one faint line`,
+    String(s.faints.length),
+  );
+  const f = s.faints[0] ?? {};
+  check(
+    /Bolts and washers order/.test(f.text ?? "") &&
+      /Bolts and washers ordered/.test(f.text ?? "") &&
+      (f.text ?? "").includes("🔩"),
+    `${X.name}: the line reads "🔩 <name> · <the final's gist>"`,
+    f.text,
+  );
+  check(
+    f.opacity < 0.5 && f.border === "none" && /rgba\(0, 0, 0, 0\)|transparent/.test(f.bg ?? ""),
+    `${X.name}: faint, no box`,
+    JSON.stringify({ o: f.opacity, b: f.border, bg: f.bg }),
+  );
+  check(
+    f.box && f.box.h >= 40 && f.box.l >= 0 && f.box.l + f.box.w <= s.width,
+    `${X.name}: still a 40 px tap target on screen`,
+    JSON.stringify(f.box),
+  );
+  check(
+    s.lastVisible.includes(SUBJ_LUNCH) && !s.vis.ask && !s.vis.fin,
+    `${X.name}: the message above it reads as the last thing`,
+    s.lastVisible,
+  );
+}
+/** The checks of an open cycle (prompt, closed bar, final) on page X. */
+async function checkGroup(X, how) {
+  const s = await subjectProbe(X);
+  check(
+    s.faints.length === 0 && s.bars.length === 1 && s.vis.ask && s.vis.fin && !s.vis.rework,
+    `${X.name}: ${how}: the group is back (prompt, closed bar, final)`,
+    JSON.stringify({ f: s.faints.length, b: s.bars.length, vis: s.vis }),
+  );
+}
+const finalDismiss = (X) =>
+  X.page
+    .locator("#messages .report-end:not(.subject-bar-body .report-end) button[data-report-read]")
+    .last();
+
+await step("subject-dismissed", async () => {
+  if (!SD || !SPh) {
+    throw new Error("subject-final did not run");
+  }
+  await scrollToBottom(SD);
+  const n0 = readPosts.length;
+  await finalDismiss(SD).click();
+  await until(
+    () => SD.page.evaluate(() => !!document.querySelector("#messages .subject-faint")),
+    6_000,
+    150,
+  );
+  await SD.page.waitForTimeout(700);
+  check(
+    readPosts.length === n0 + 1,
+    "desktop: Dismiss posts one read mark",
+    String(readPosts.length - n0),
+  );
+  await checkFaint(SD, "his Dismiss");
+  await scrollToBottom(SD);
+  await shot(SD, "subject-dismissed");
+  // the mark travels: the phone shows the same faint line with no tap of its own
+  const r = await until(
+    () => SPh.page.evaluate(() => !!document.querySelector("#messages .subject-faint")),
+    8_000,
+    150,
+  );
+  check(r.v === true, "phone: the Dismiss travels to the other page", `${r.ms} ms`);
+  await SPh.page.waitForTimeout(500);
+  await checkFaint(SPh, "travelled");
+  await scrollToBottom(SPh);
+  await shot(SPh, "subject-dismissed");
+});
+
+await step("subject-faint-open", async () => {
+  if (!SD || !SPh) {
+    throw new Error("subject-final did not run");
+  }
+  // the phone's own tap on the faint line opens the group; the desktop follows
+  let n0 = readPosts.length;
+  await SPh.page.locator("#messages .subject-faint-line").first().tap();
+  await until(
+    () => SPh.page.evaluate(() => !!document.querySelector("#messages .subject-bar")),
+    6_000,
+    150,
+  );
+  await SPh.page.waitForTimeout(700);
+  check(
+    readPosts.length === n0 + 1,
+    "phone: the tap posts the open, as a folded report's line does",
+    String(readPosts.length - n0),
+  );
+  await checkGroup(SPh, "one tap on the faint line");
+  await scrollToBottom(SPh);
+  await shot(SPh, "subject-faint-open");
+  const r = await until(
+    () => SD.page.evaluate(() => !!document.querySelector("#messages .subject-bar")),
+    8_000,
+    150,
+  );
+  check(r.v === true, "desktop: the open travels too", `${r.ms} ms`);
+  await SD.page.waitForTimeout(500);
+  await checkGroup(SD, "travelled");
+  await scrollToBottom(SD);
+  await shot(SD, "subject-faint-open");
+  // and the phone's own Dismiss tap folds it again, its own open opens it again
+  n0 = readPosts.length;
+  await scrollToBottom(SPh);
+  await finalDismiss(SPh).tap();
+  await until(
+    () => SPh.page.evaluate(() => !!document.querySelector("#messages .subject-faint")),
+    6_000,
+    150,
+  );
+  await SPh.page.waitForTimeout(500);
+  check(
+    readPosts.length === n0 + 1,
+    "phone: its own Dismiss tap posts one read mark",
+    String(readPosts.length - n0),
+  );
+  await checkFaint(SPh, "its own Dismiss");
+  await SPh.page.locator("#messages .subject-faint-line").first().tap();
+  await until(
+    () => SPh.page.evaluate(() => !!document.querySelector("#messages .subject-bar")),
+    6_000,
+    150,
+  );
+  await SPh.page.waitForTimeout(500);
+  await checkGroup(SPh, "its own open");
+  for (const X of [SD, SPh]) {
+    await X?.ctx.close();
+  }
+  SD = null;
+  SPh = null;
 });
 
 // ── the end ──

@@ -6,6 +6,7 @@ import type { SessionEntry } from "../../../config/sessions.js";
 import type { OpenClawConfig } from "../../../config/types.openclaw.js";
 import type { PromptImageOrderEntry } from "../../../media/prompt-image-order.js";
 import type { InputProvenance } from "../../../sessions/input-provenance.js";
+import type { DeliveryContext } from "../../../utils/delivery-context.types.js";
 import type { SourceReplyDeliveryMode } from "../../get-reply-options.types.js";
 import type { OriginatingChannelType } from "../../templating.js";
 import type { ElevatedLevel, ReasoningLevel, ThinkLevel, VerboseLevel } from "../directives.js";
@@ -40,6 +41,8 @@ export type FollowupRun = {
    * Not a dedupe key: enqueue.ts keeps deduplicating on `messageId`.
    */
   promptKeys?: string[];
+  /** Only a direct ticket completion, identified before queueing (never a buffered steer). */
+  ticketWakeSource?: string;
   summaryLine?: string;
   enqueuedAt: number;
   images?: Array<{ type: "image"; data: string; mimeType: string }>;
@@ -61,6 +64,8 @@ export type FollowupRun = {
   originatingThreadId?: string | number;
   /** Chat type for context-aware threading (e.g., DM vs channel). */
   originatingChatType?: string;
+  /** Where this run is answered by itself (GetReplyOptions.answerTo); absent when it is not. */
+  answerTo?: DeliveryContext;
   run: {
     agentId: string;
     agentDir: string;
@@ -96,6 +101,8 @@ export type FollowupRun = {
     thalamusChain?: readonly string[];
     /** Role-routed Auto may only retry on the exact subscription peer, if any. */
     thalamusStrictFallback?: boolean;
+    /** The pinned local model's computer is down and another model answers this turn (model-selection.ts). */
+    localStandInNotice?: string;
     thalamusAutoChat?: boolean;
     authProfileId?: string;
     authProfileIdSource?: "auto" | "user";

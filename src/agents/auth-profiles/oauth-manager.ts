@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+import { resolveStateDir } from "../../config/paths.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 import { withFileLock } from "../../infra/file-lock.js";
 import {
@@ -6,7 +9,11 @@ import {
   OAUTH_REFRESH_LOCK_OPTIONS,
   log,
 } from "./constants.js";
-import { shouldMirrorRefreshedOAuthCredential } from "./oauth-identity.js";
+import {
+  isSafeToCopyOAuthIdentity,
+  shouldMirrorRefreshedOAuthCredential,
+} from "./oauth-identity.js";
+import { classifyOAuthRefreshFailureReason } from "./oauth-refresh-failure.js";
 import {
   buildRefreshContentionError,
   isGlobalRefreshLockTimeoutError,
@@ -24,13 +31,20 @@ import {
   type RuntimeExternalOAuthProfile,
 } from "./oauth-shared.js";
 import { ensureAuthStoreFile, resolveAuthStorePath, resolveOAuthRefreshLockPath } from "./paths.js";
+import { loadPersistedAuthProfileStore } from "./persisted.js";
+import { listRuntimeAuthProfileStorePaths } from "./runtime-snapshots.js";
 import {
   ensureAuthProfileStore,
   loadAuthProfileStoreForSecretsRuntime,
   saveAuthProfileStore,
   updateAuthProfileStoreWithLock,
 } from "./store.js";
-import type { AuthProfileStore, OAuthCredential, OAuthCredentials } from "./types.js";
+import type {
+  AuthProfileCredential,
+  AuthProfileStore,
+  OAuthCredential,
+  OAuthCredentials,
+} from "./types.js";
 
 export type OAuthManagerAdapter = {
   buildApiKey: (provider: string, credentials: OAuthCredential) => Promise<string>;
@@ -209,6 +223,25 @@ export function resolveEffectiveOAuthCredential(params: {
   return params.credential;
 }
 
+/** FORK 2026-12-22: false when the agent's own file cannot be written. The main agent's login serves the request then too. */
+function saveLoginOfMainAgent(
+  store: AuthProfileStore,
+  profileId: string,
+  agentDir: string,
+): boolean {
+  try {
+    saveAuthProfileStore(store, agentDir);
+    return true;
+  } catch (err) {
+    log.warn("the main agent's login is used, but was not saved in the agent's own login file", {
+      profileId,
+      agentDir,
+      reason: formatErrorMessage(err),
+    });
+    return false;
+  }
+}
+
 export function createOAuthManager(adapter: OAuthManagerAdapter) {
   function adoptNewerMainOAuthCredential(params: {
     store: AuthProfileStore;
@@ -232,12 +265,13 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
         isSafeToAdoptMainStoreOAuthIdentity(params.credential, mainCred)
       ) {
         params.store.profiles[params.profileId] = { ...mainCred };
-        saveAuthProfileStore(params.store, params.agentDir);
-        log.info("adopted newer OAuth credentials from main agent", {
-          profileId: params.profileId,
-          agentDir: params.agentDir,
-          expires: new Date(mainCred.expires).toISOString(),
-        });
+        if (saveLoginOfMainAgent(params.store, params.profileId, params.agentDir)) {
+          log.info("adopted newer OAuth credentials from main agent", {
+            profileId: params.profileId,
+            agentDir: params.agentDir,
+            expires: new Date(mainCred.expires).toISOString(),
+          });
+        }
         return mainCred;
       }
     } catch (err) {
@@ -275,22 +309,36 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
     }
   }
 
+  /**
+   * `mayAdd`: also when the main agent has no login of that name. True when the other agents can take a working login
+   * from the main agent now: this one, or another of the same account.
+   */
   async function mirrorRefreshedCredentialIntoMainStore(params: {
     profileId: string;
     refreshed: OAuthCredential;
-  }): Promise<void> {
+    mayAdd: boolean;
+  }): Promise<boolean> {
+    let hasOne = false;
     try {
       const mainPath = resolveAuthStorePath(undefined);
       ensureAuthStoreFile(mainPath);
-      await updateAuthProfileStoreWithLock({
+      const saved = await updateAuthProfileStoreWithLock({
         agentDir: undefined,
         updater: (store) => {
           const existing = store.profiles[params.profileId];
+          if (!existing && !params.mayAdd) {
+            return false;
+          }
           const decision = shouldMirrorRefreshedOAuthCredential({
             existing,
             refreshed: params.refreshed,
           });
-          if (!decision.shouldMirror) {
+          // FORK 2026-12-22: a login that works there is another one, say of a person who has just signed in again.
+          const working =
+            existing?.type === "oauth" && hasUsableOAuthCredential(existing) ? existing : null;
+          if (working || !decision.shouldMirror) {
+            hasOne =
+              working !== null && isSafeToAdoptMainStoreOAuthIdentity(params.refreshed, working);
             if (decision.reason === "identity-mismatch-or-regression") {
               log.warn("refused to mirror OAuth credential: identity mismatch or regression", {
                 profileId: params.profileId,
@@ -299,6 +347,7 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
             return false;
           }
           store.profiles[params.profileId] = { ...params.refreshed };
+          hasOne = true;
           log.debug("mirrored refreshed OAuth credential to main agent store", {
             profileId: params.profileId,
             expires: Number.isFinite(params.refreshed.expires)
@@ -308,10 +357,52 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
           return true;
         },
       });
+      return hasOne && saved !== null;
     } catch (err) {
       log.debug("mirrorRefreshedCredentialIntoMainStore failed", {
         profileId: params.profileId,
         error: formatErrorMessage(err),
+      });
+      return false;
+    }
+  }
+
+  /**
+   * FORK 2026-12-22 (bug-log `renewed-login-lost`): for a renewed login that the others cannot take from the main agent.
+   * Every copy of the old one is dead now. The request that renewed it goes on also when this fails.
+   */
+  async function giveRenewedCredentialToOtherAgents(params: {
+    profileId: string;
+    refreshed: OAuthCredential;
+    isDeadCopy: (login: AuthProfileCredential | undefined) => boolean;
+  }): Promise<void> {
+    const { profileId, refreshed, isDeadCopy } = params;
+    try {
+      const agents = path.join(resolveStateDir(), "agents");
+      const usual = (fs.existsSync(agents) ? fs.readdirSync(agents) : []).map((id) =>
+        path.join(agents, id, "agent"),
+      );
+      // `agents.list[].agentDir` can name a folder elsewhere.
+      const known = listRuntimeAuthProfileStorePaths().map((file) => path.dirname(file));
+      for (const agentDir of new Set([...usual, ...known])) {
+        if (!isDeadCopy(loadPersistedAuthProfileStore(agentDir)?.profiles[profileId])) {
+          continue;
+        }
+        await updateAuthProfileStoreWithLock({
+          agentDir,
+          updater: ({ profiles }) => {
+            if (!isDeadCopy(profiles[profileId])) {
+              return false;
+            }
+            profiles[profileId] = { ...refreshed };
+            return true;
+          },
+        });
+      }
+    } catch (err) {
+      log.warn("a renewed login did not reach the other agents", {
+        profileId,
+        reason: formatErrorMessage(err),
       });
     }
   }
@@ -334,6 +425,7 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
             return null;
           }
           let credentialToRefresh = cred;
+          let newerOfMain: OAuthCredential | null = null;
 
           if (hasUsableOAuthCredential(cred)) {
             return {
@@ -373,6 +465,16 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
                   profileId: params.profileId,
                   agentDir: params.agentDir,
                 });
+              } else if (
+                mainCred?.type === "oauth" &&
+                mainCred.provider === cred.provider &&
+                mainCred.expires > cred.expires &&
+                isSafeToAdoptMainStoreOAuthIdentity(cred, mainCred)
+              ) {
+                // FORK 2026-12-22 (bug-log `seldom-used-agent-logged-out`): both have run out, and the main agent's is the
+                // newer copy. When that one was made, the key of this agent's was used up.
+                newerOfMain = mainCred;
+                credentialToRefresh = mainCred;
               }
             } catch (err) {
               log.debug("inside-lock main-store adoption failed; proceeding to refresh", {
@@ -418,44 +520,104 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
             }
           }
 
-          const refreshedCredentials = await withRefreshCallTimeout(
-            `refreshOAuthCredential(${cred.provider})`,
-            OAUTH_REFRESH_CALL_TIMEOUT_MS,
-            async () => {
-              const refreshed = await adapter.refreshCredential(credentialToRefresh);
-              return refreshed
-                ? ({
-                    ...credentialToRefresh,
-                    ...refreshed,
-                    type: "oauth",
-                  } satisfies OAuthCredential)
-                : null;
+          const isMain = !params.agentDir || resolveAuthStorePath(undefined) === authPath;
+          const mainHadOne =
+            !isMain && loadPersistedAuthProfileStore()?.profiles[params.profileId] !== undefined;
+          const startedAt = Date.now();
+          const renew = async (login: OAuthCredential, timeoutMs = OAUTH_REFRESH_CALL_TIMEOUT_MS) =>
+            await withRefreshCallTimeout(
+              `refreshOAuthCredential(${cred.provider})`,
+              timeoutMs,
+              async () => {
+                const refreshed = await adapter.refreshCredential(login);
+                return refreshed
+                  ? ({ ...login, ...refreshed, type: "oauth" } satisfies OAuthCredential)
+                  : null;
+              },
+            );
+          const refreshedCredentials = await renew(credentialToRefresh).catch(
+            async (err: unknown) => {
+              // The agent's own can be another login of the same account instead of an older copy. Then its key is good.
+              // It goes out only when the main agent's login has ended: a provider that sees the used-up key of a copy may
+              // end the login for every agent.
+              const refused = classifyOAuthRefreshFailureReason(formatErrorMessage(err)) !== null;
+              const left = startedAt + OAUTH_REFRESH_CALL_TIMEOUT_MS - Date.now(); // the lock allows for one call
+              if (credentialToRefresh !== newerOfMain || !refused || left <= 0) {
+                throw err;
+              }
+              return await renew(cred, left);
             },
           );
           if (!refreshedCredentials) {
             return null;
           }
+          // FORK 2026-12-22: the provider takes each key once, so every copy of the login that was renewed is dead now.
+          // The answer takes the place of exactly that login: in this agent's file, in the main agent's, from which the
+          // others take it, and when that one cannot have it, in the others' own files. The provider can take seconds to
+          // answer, and the lock lets in every task of this process: what a person saved in that time stays, for this
+          // profile and the others, and what was taken out stays out.
+          const isRenewedOne = (login: AuthProfileCredential | undefined) =>
+            login?.type === "oauth" &&
+            [cred, credentialToRefresh].some((from) => !hasOAuthCredentialChanged(from, login));
+          const isDeadCopy = (login: AuthProfileCredential | undefined) =>
+            isRenewedOne(login) ||
+            // A copy from before an earlier renewal, in an agent that was not used since.
+            (login?.type === "oauth" &&
+              login.provider === refreshedCredentials.provider &&
+              login.expires <= credentialToRefresh.expires &&
+              isSafeToCopyOAuthIdentity(login, refreshedCredentials));
+          const latest = loadAuthProfileStoreForSecretsRuntime(params.agentDir);
+          const current = latest.profiles[params.profileId];
+          const isStillThere = isRenewedOne(current);
+          const newer =
+            current?.type === "oauth" && !isStillThere && hasUsableOAuthCredential(current)
+              ? current
+              : null;
           // Write back first: the save below then sees the CLI file holding this
           // key and drops the gateway's own copy instead of persisting it.
           const wroteBack =
-            adapter.writeBackCredential?.({
+            !newer &&
+            (adapter.writeBackCredential?.({
               profileId: params.profileId,
               credential: refreshedCredentials,
-            }) ?? false;
-          store.profiles[params.profileId] = refreshedCredentials;
-          saveAuthProfileStore(store, params.agentDir);
-          if (params.agentDir && !wroteBack) {
-            const mainPath = resolveAuthStorePath(undefined);
-            if (mainPath !== authPath) {
-              await mirrorRefreshedCredentialIntoMainStore({
+            }) ??
+              false);
+          let saveError: unknown;
+          if (isStillThere) {
+            latest.profiles[params.profileId] = refreshedCredentials;
+            try {
+              saveAuthProfileStore(latest, params.agentDir);
+            } catch (err) {
+              saveError = err;
+              log.warn("a renewed login was not saved in the agent's own login file", {
                 profileId: params.profileId,
-                refreshed: refreshedCredentials,
+                reason: formatErrorMessage(err),
               });
             }
           }
+          if (!wroteBack) {
+            const mainHasOne = isMain
+              ? isStillThere && !saveError
+              : await mirrorRefreshedCredentialIntoMainStore({
+                  profileId: params.profileId,
+                  refreshed: refreshedCredentials,
+                  mayAdd: isStillThere && !mainHadOne,
+                });
+            if (!mainHasOne) {
+              await giveRenewedCredentialToOtherAgents({
+                profileId: params.profileId,
+                refreshed: refreshedCredentials,
+                isDeadCopy,
+              });
+            }
+          }
+          if (isMain && saveError) {
+            throw saveError;
+          }
+          const credential = newer ?? refreshedCredentials;
           return {
-            apiKey: await adapter.buildApiKey(cred.provider, refreshedCredentials),
-            credential: refreshedCredentials,
+            apiKey: await adapter.buildApiKey(credential.provider, credential),
+            credential,
           };
         }),
       );
@@ -580,12 +742,13 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
             isSafeToAdoptMainStoreOAuthIdentity(params.credential, mainCred)
           ) {
             refreshedStore.profiles[params.profileId] = { ...mainCred };
-            saveAuthProfileStore(refreshedStore, params.agentDir);
-            log.info("inherited fresh OAuth credentials from main agent", {
-              profileId: params.profileId,
-              agentDir: params.agentDir,
-              expires: new Date(mainCred.expires).toISOString(),
-            });
+            if (saveLoginOfMainAgent(refreshedStore, params.profileId, params.agentDir)) {
+              log.info("inherited fresh OAuth credentials from main agent", {
+                profileId: params.profileId,
+                agentDir: params.agentDir,
+                expires: new Date(mainCred.expires).toISOString(),
+              });
+            }
             return {
               apiKey: await adapter.buildApiKey(mainCred.provider, mainCred),
               credential: mainCred,

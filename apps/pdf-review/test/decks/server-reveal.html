@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Signal flags</title></head>
+<body><div class="reveal"><div class="slides">
+  <section><h2>At anchor</h2><p>The yellow flag is square.</p></section>
+  <section hidden><h2>Under sail</h2><p>Raise the <b>blue</b> pennant.</p></section>
+</div></div>
+<script>
+  const slides = [...document.querySelectorAll(".slides > section")];
+  const listeners = [];
+  let h = 0;
+  function slide(i) {
+    const next = Math.max(0, Math.min(i, slides.length - 1));
+    if (h === next) return;
+    slides[h].hidden = true;
+    h = next;
+    slides[h].hidden = false;
+    listeners.forEach(fn => fn({ indexh: h, indexv: 0, currentSlide: slides[h] }));
+  }
+  window.Reveal = {
+    getSlides: () => slides, getIndices: () => ({ h, v: 0 }), slide,
+    next: () => slide(h + 1), prev: () => slide(h - 1),
+    on: (event, fn) => { if (event === "slidechanged") listeners.push(fn); }
+  };
+</script></body></html>

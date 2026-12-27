@@ -10,6 +10,7 @@ function createRun(params: {
   originatingTo?: string;
   originatingAccountId?: string;
   originatingThreadId?: number;
+  answerTo?: FollowupRun["answerTo"];
 }): FollowupRun {
   return {
     prompt: params.prompt,
@@ -19,6 +20,7 @@ function createRun(params: {
     originatingTo: params.originatingTo,
     originatingAccountId: params.originatingAccountId,
     originatingThreadId: params.originatingThreadId,
+    answerTo: params.answerTo,
     run: {
       agentId: "agent",
       agentDir: "/tmp",
@@ -282,5 +284,35 @@ describe("followup queue collect routing", () => {
     expect(calls[0]?.prompt).toContain("[Queued messages while agent was busy]");
     expect(calls[0]?.originatingChannel).toBe("slack");
     expect(calls[0]?.originatingTo).toBe("channel:A");
+  });
+
+  // FORK 2026-12-22 (bug-log `phone-answer-lost-at-restart`)
+  it.each([
+    ["when each of its prompts had it", true],
+    ["not when one of them was not to be answered by itself", false],
+  ])("a batch keeps the address of its answer (%s)", async (_name, both) => {
+    const key = `test-collect-answer-to-${both}-${Date.now()}`;
+    const calls: FollowupRun[] = [];
+    const settings: QueueSettings = {
+      mode: "collect",
+      debounceMs: 0,
+      cap: 50,
+      dropPolicy: "summarize",
+    };
+    const answerTo = { channel: "whatsapp", to: "+15550001111" };
+    const from = { originatingChannel: "whatsapp", originatingTo: "+15550001111" } as const;
+
+    enqueueFollowupRun(key, createRun({ prompt: "one", ...from, answerTo }), settings);
+    enqueueFollowupRun(
+      key,
+      createRun({ prompt: "two", ...from, ...(both ? { answerTo } : {}) }),
+      settings,
+    );
+    scheduleFollowupDrain(key, async (run) => {
+      calls.push(run);
+    });
+
+    await expect.poll(() => calls.length).toBe(1);
+    expect(calls[0]?.answerTo).toEqual(both ? answerTo : undefined);
   });
 });

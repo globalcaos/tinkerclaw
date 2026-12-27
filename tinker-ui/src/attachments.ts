@@ -64,7 +64,7 @@ export function liveAgeMs(
 }
 
 /**
- * Human age for one row. Three bands, matching the mock the architect approved:
+ * Human age for one row. Three bands, matching the mock the owner approved:
  *   >= 1h  -> "13h55m"   minutes zero-padded so a ticking readout keeps a constant width
  *   >= 1m  -> "12m 37s"  seconds zero-padded for the same reason
  *   <  1m  -> "45s"

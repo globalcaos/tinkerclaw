@@ -8,6 +8,7 @@ import {
   renderHoldCard,
   renderMarker,
   renderRefusalStrip,
+  renderRerunCard,
   renderRewoundMarker,
 } from "./amygdala-cards.js";
 import type { ChangeView, InterventionView, MarkerView } from "./amygdala-types.js";
@@ -171,35 +172,30 @@ describe("renderRefusalStrip", () => {
     expect(el.querySelector('[data-amy-act="rewind"]')).toBeNull();
     expect(el.querySelector('[data-amy-act="refusal-keep"]')).not.toBeNull();
   });
-  it("a retry pick adds the second button, named, with the logo; the label is escaped", () => {
-    const el = dom(
-      renderRefusalStrip("t1", iv({ kind: "refusal" }), true, undefined, {
-        label: EVIL,
-        chipHtml: '<span class="model-provider-icon"><svg></svg></span>',
-        reason: "best at code",
-      }),
-    );
+  it("rerun adds ⏪ Rewind and rerun between Rewind and Keep (2026-12-20)", () => {
+    const el = dom(renderRefusalStrip("t1", iv({ kind: "refusal" }), true, undefined, true));
     const acts = [...el.querySelectorAll("button")].map((b) => b.getAttribute("data-amy-act"));
-    expect(acts).toEqual(["rewind", "rewind-retry", "refusal-keep"]);
-    const b = el.querySelector('[data-amy-act="rewind-retry"]')!;
-    expect(b.textContent).toContain("Rewind and retry with");
-    expect(b.querySelector(".model-provider-icon svg")).not.toBeNull();
-    expect(b.getAttribute("title")).toBe("best at code");
-    expect(el.querySelector("img")).toBeNull();
+    expect(acts).toEqual(["rewind", "refusal-rerun", "refusal-keep"]);
+    expect(el.querySelector('[data-amy-act="refusal-rerun"]')!.textContent).toBe(
+      "⏪ Rewind and rerun",
+    );
   });
-  it("no retry button without a pick, or on an older exchange that cannot be rewound", () => {
+  it("no ⏪ without the flag, or on an older exchange that cannot be rewound", () => {
     expect(
-      dom(renderRefusalStrip("t1", iv({ kind: "refusal" }), true, undefined, null)).querySelector(
-        '[data-amy-act="rewind-retry"]',
+      dom(renderRefusalStrip("t1", iv({ kind: "refusal" }), true, undefined, false)).querySelector(
+        '[data-amy-act="refusal-rerun"]',
       ),
     ).toBeNull();
     const old = dom(
-      renderRefusalStrip("t1", iv({ kind: "refusal" }), false, "Rewind the newer exchange first", {
-        label: "Grok 4.7",
-        chipHtml: "",
-      }),
+      renderRefusalStrip(
+        "t1",
+        iv({ kind: "refusal" }),
+        false,
+        "Rewind the newer exchange first",
+        true,
+      ),
     );
-    expect(old.querySelector('[data-amy-act="rewind-retry"]')).toBeNull();
+    expect(old.querySelector('[data-amy-act="refusal-rerun"]')).toBeNull();
   });
   it("escapes the turn id", () => {
     const el = dom(renderRefusalStrip(EVIL, iv({ kind: "refusal" }), true));
@@ -446,5 +442,34 @@ describe("effect cards (2026-11-08)", () => {
   });
   it("nothing to show is an empty string", () => {
     expect(renderEffectCards([])).toBe("");
+  });
+});
+
+describe("renderRerunCard (2026-12-20)", () => {
+  it("escapes every field and offers Hide only when the rerun has ended", () => {
+    const EVIL = '<img src=x onerror="alert(1)">';
+    const base = {
+      id: "rr_1",
+      status: "rerunning",
+      step: EVIL,
+      model: EVIL,
+      original: EVIL,
+      clarified: EVIL,
+      answer: EVIL,
+      diagnosis: EVIL,
+    };
+    const running = document.createRange().createContextualFragment(renderRerunCard(base));
+    expect(running.querySelector("img")).toBeNull();
+    expect(running.querySelector('[data-amy-act="rerun-dismiss"]')).toBeNull();
+    const ended = document
+      .createRange()
+      .createContextualFragment(renderRerunCard({ ...base, status: "answered", endedAt: 1 }));
+    expect(ended.querySelector('[data-amy-act="rerun-dismiss"]')).not.toBeNull();
+    expect(ended.querySelector('[data-amy-act="rerun-retry"]')).toBeNull();
+    const busy = document
+      .createRange()
+      .createContextualFragment(renderRerunCard({ ...base, status: "qwen-busy", endedAt: 1 }));
+    expect(busy.querySelector('[data-amy-act="rerun-retry"]')?.textContent).toBe("⏪ Try again");
+    expect(busy.querySelector(".amy-rr-bad")).toBeNull();
   });
 });

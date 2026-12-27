@@ -114,7 +114,7 @@ export function thinkLevelToMaxThinkingTokens(
   }
   // Defensive: legacy 'adaptive' level (removed from the table) maps to medium.
   const key = raw === "adaptive" ? "medium" : raw;
-  const base = THINK_LEVEL_BUDGET[key];
+  const base = Object.hasOwn(THINK_LEVEL_BUDGET, key) ? THINK_LEVEL_BUDGET[key] : undefined;
   if (base === undefined) {
     return undefined;
   }

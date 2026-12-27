@@ -3,10 +3,20 @@ import type {
   RouteSuggestion,
   ThalamusBoardLike,
 } from "openclaw/plugin-sdk/fork-thalamus";
-import { describe, expect, it } from "vitest";
+import { beforeAll, afterAll, describe, expect, it } from "vitest";
 import { architectNote, builderBoard, workhorses } from "../src/architect.js";
 import { parseConfig } from "../src/config.js";
 import { createLeafResolver } from "../src/leaf-resolver.js";
+
+// The five-hour reserve (src/infra/thalamus-reserve.ts) has its own tests; these cases test routing without it.
+const reserveBefore = process.env.OPENCLAW_THALAMUS_FIVEH_RESERVE;
+beforeAll(() => {
+  process.env.OPENCLAW_THALAMUS_FIVEH_RESERVE = "off";
+});
+afterAll(() => {
+  if (reserveBefore === undefined) delete process.env.OPENCLAW_THALAMUS_FIVEH_RESERVE;
+  else process.env.OPENCLAW_THALAMUS_FIVEH_RESERVE = reserveBefore;
+});
 
 const FABLE = "claude-code/claude-fable-5-2";
 const OPUS = "claude-code/claude-opus-5-5";
@@ -70,8 +80,10 @@ describe("a helper is never priced onto the reserved model by itself", () => {
     });
     const sites: ModelChoiceSite[] = ["subagent", "orchestrate-default"];
     for (const site of sites) {
-      expect(resolver.resolve({ prompt: "implement the parser", site })?.model).toBe(OPUS);
+      // Not code work: the code rule answers that one before any pricing.
+      expect(resolver.resolve({ prompt: "summarise the meeting notes", site })?.model).toBe(OPUS);
     }
+    expect(seen).toHaveLength(sites.length);
     expect(seen.every((b) => b.rungs.every((r) => r.key !== FABLE))).toBe(true);
   });
 });

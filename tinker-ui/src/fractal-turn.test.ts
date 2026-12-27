@@ -14,6 +14,7 @@ import {
   fractalTriggersLine,
   gateTrailOf,
   parseFractalGateResult,
+  parseFractalOverlays,
   replyTextOf,
   fractalParentOf,
   fractalParentRunOfSessionKey,
@@ -266,6 +267,43 @@ describe("fractal turn — the message", () => {
   });
 });
 
+describe("fractal turn — a mega-chat root's subject arc (2026-12-17)", () => {
+  const base = {
+    ordinal: 3,
+    digest: ["- 2 model calls"],
+    parentSessionKey: "agent:main:tinker:root1",
+    core: "CORE",
+    triggers: ["delivery"] as const,
+    reasons: ["result delivered"],
+  };
+  it("carries the arc marker on its tag line, the arc before the doctrine, and no sessions_history fallback", () => {
+    const msg = buildFractalTurnMessage({
+      ...base,
+      arc: { subject: "t-aaaa1", lines: ["Subject t-aaaa1: 2 messages", "  [p1] HE WROTE:"] },
+    });
+    const first = msg.split("\n")[0];
+    expect(first.startsWith("⟦AGENT:🌿 Fractal · prompt 3⟧ ⟦fractal-arc⟧ Subject t-aaaa1")).toBe(
+      true,
+    );
+    expect(msg).toContain("in a FRESH session");
+    expect(msg).toContain("Do not read sessions_history on agent:main:tinker:root1");
+    expect(msg).not.toContain("read it first with sessions_history");
+    const arcAt = msg.indexOf(
+      "The arc of subject t-aaaa1:\nSubject t-aaaa1: 2 messages\n  [p1] HE WROTE:",
+    );
+    expect(arcAt).toBeGreaterThan(msg.indexOf("- 2 model calls"));
+    expect(arcAt).toBeGreaterThan(msg.indexOf("Triggers: delivery"));
+    expect(msg.indexOf(FRACTAL_TURN_SEAM)).toBeGreaterThan(arcAt);
+    expect(msg.endsWith("CORE")).toBe(true);
+  });
+  it("an ordinary chat's message is unchanged: no marker, the copy and its fallback", () => {
+    const msg = buildFractalTurnMessage(base);
+    expect(msg).not.toContain("⟦fractal-arc⟧");
+    expect(msg).toContain("running in the BACKGROUND on a copy of that conversation");
+    expect(msg).toContain("read it first with sessions_history on agent:main:tinker:root1");
+  });
+});
+
 describe("fractal turn — the gate (charter C1)", () => {
   function storeWithTurn(): CallTimelineStore {
     const store = new CallTimelineStore();
@@ -431,5 +469,16 @@ describe("fractal turn — its own session", () => {
     expect(fractalParentRunOfSessionKey("agent:main:tinker:abc")).toBeNull();
     expect(fractalParentRunOfSessionKey("agent:main:fractal:")).toBeNull();
     expect(fractalParentRunOfSessionKey(undefined)).toBeNull();
+  });
+});
+
+describe("parseFractalOverlays (2026-12-26)", () => {
+  it("keeps string sections with a valid name; anything else, or no answer, is {}", () => {
+    expect(
+      parseFractalOverlays({ overlays: { "lab-wiki": "## Own", Bad: "x", "n-2": 3 } }),
+    ).toEqual({ "lab-wiki": "## Own" });
+    expect(parseFractalOverlays(null)).toEqual({});
+    expect(parseFractalOverlays({ overlays: ["x"] })).toEqual({});
+    expect(parseFractalOverlays({})).toEqual({});
   });
 });

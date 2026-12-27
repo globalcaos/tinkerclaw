@@ -223,22 +223,36 @@ export function extractMentionedJids(rawMessage: proto.IMessage | undefined): st
     return undefined;
   }
 
-  const candidates: Array<string[] | null | undefined> = [
-    message.extendedTextMessage?.contextInfo?.mentionedJid,
-    message.imageMessage?.contextInfo?.mentionedJid,
-    message.videoMessage?.contextInfo?.mentionedJid,
-    message.documentMessage?.contextInfo?.mentionedJid,
-    message.audioMessage?.contextInfo?.mentionedJid,
-    message.stickerMessage?.contextInfo?.mentionedJid,
-    message.buttonsResponseMessage?.contextInfo?.mentionedJid,
-    message.listResponseMessage?.contextInfo?.mentionedJid,
-  ];
-
-  const flattened = candidates.flatMap((arr) => arr ?? []).filter(Boolean);
+  // Every content type carries its mentions in its own contextInfo.
+  const flattened = Object.values(message)
+    .flatMap(
+      (content: { contextInfo?: proto.IContextInfo | null } | null | undefined) =>
+        content?.contextInfo?.mentionedJid ?? [],
+    )
+    .filter(Boolean);
   if (flattened.length === 0) {
     return undefined;
   }
   return Array.from(new Set(flattened));
+}
+
+/** The text of a tapped button, a picked list row or a filled form, and of the messages offering them. */
+function extractInteractiveText(message: proto.IMessage): string | undefined {
+  const candidates = [
+    message.buttonsResponseMessage?.selectedDisplayText,
+    message.buttonsResponseMessage?.selectedButtonId,
+    message.templateButtonReplyMessage?.selectedDisplayText,
+    message.templateButtonReplyMessage?.selectedId,
+    message.listResponseMessage?.title,
+    message.listResponseMessage?.singleSelectReply?.selectedRowId,
+    message.interactiveResponseMessage?.body?.text,
+    message.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson,
+    message.buttonsMessage?.contentText,
+    message.interactiveMessage?.body?.text,
+    message.listMessage?.description,
+    message.listMessage?.title,
+  ];
+  return candidates.map((text) => text?.trim()).find(Boolean);
 }
 
 export function extractText(rawMessage: proto.IMessage | undefined): string | undefined {
@@ -265,6 +279,10 @@ export function extractText(rawMessage: proto.IMessage | undefined): string | un
       candidate.documentMessage?.caption;
     if (caption?.trim()) {
       return caption.trim();
+    }
+    const interactive = extractInteractiveText(candidate);
+    if (interactive) {
+      return interactive;
     }
   }
   const contactPlaceholder =

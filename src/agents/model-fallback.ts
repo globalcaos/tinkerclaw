@@ -9,8 +9,10 @@ import { declareInstrument, noteInstrumentFired } from "../infra/instrument-live
 import { thalamusRouteUnavailable } from "../infra/thalamus-billing.js";
 import { recordSupplyLimit } from "../infra/thalamus-cooling.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
+import { toGptBoardKey } from "../shared/gpt-runtime.js";
 import { normalizeOptionalString } from "../shared/string-coerce.js";
 import { isManualOnlyThalamusModel } from "../shared/thalamus-frontier.js";
+import { mayUseClaudeExtra } from "../shared/thalamus-role-routing.js";
 import { sanitizeForLog } from "../terminal/ansi.js";
 import { hasAnyAuthProfileStoreSource } from "./auth-profiles/source-check.js";
 import type { AuthProfileStore } from "./auth-profiles/types.js";
@@ -832,7 +834,7 @@ export async function runWithModelFallback<T>(params: {
     ? configuredCandidates.filter((candidate) => !isManualOnlyThalamusModel(candidate.model))
     : configuredCandidates;
   if (params.autoChat && configuredCandidates.length > 0 && resolvedCandidates.length === 0) {
-    throw new Error("No eligible Auto chat model. Fable requires explicit selection.");
+    throw new Error(`No eligible Auto chat model. ${params.model} requires explicit selection.`);
   }
   const primary = resolvedCandidates[0];
   const refusal = primary && paidModelRefusal(primary, params.approvedPaidModel);
@@ -859,10 +861,18 @@ export async function runWithModelFallback<T>(params: {
     const candidate = candidates[i];
     // FORK: billing gate — skip metered models that are over budget or when primary has headroom
     const _bKey = `${candidate.provider}/${candidate.model}`;
-    // 2026-12-13 (the architect): an Auto chat falls back only to a subscription model that can run now, whatever model
+    // 2026-12-13: an Auto chat falls back only to a subscription model that can run now, whatever model
     // its bias row names (was: only when the candidate was Opus). Never pay-per-token, never automatically.
     if (params.cfg && (params.strictSubscription || params.autoChat)) {
-      const blocked = thalamusRouteUnavailable(params.cfg, _bKey, true);
+      const blocked = thalamusRouteUnavailable(
+        params.cfg,
+        _bKey,
+        true,
+        Date.now(),
+        // A unit placed on Claude extra usage was put there because no model had subscription room (2026-12-21); only
+        // its first model may use it, never a fallback.
+        i === 0 && (params.autoChat === true || mayUseClaudeExtra(_bKey)),
+      );
       if (blocked) {
         attempts.push({ provider: candidate.provider, model: candidate.model, error: blocked });
         log.info(`[subscription-routing] skipped ${_bKey}: ${blocked}`);

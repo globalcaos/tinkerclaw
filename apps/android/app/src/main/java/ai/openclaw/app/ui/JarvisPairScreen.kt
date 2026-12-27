@@ -35,7 +35,7 @@ import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 
-// FORK 2026-10-19 (the architect: phone app) — first screen of an unpaired Jarvis app. The usual way in is
+// FORK 2026-10-19 (the owner: phone app) — first screen of an unpaired Jarvis app. The usual way in is
 // the door's pair page (its "Open in app" button fires jarvis://pair); this screen is the manual
 // route: paste that link, or scan it as a QR code with the same scanner onboarding uses.
 

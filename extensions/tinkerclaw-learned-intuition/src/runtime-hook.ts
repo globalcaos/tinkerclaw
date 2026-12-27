@@ -33,7 +33,7 @@ import type {
 
 /**
  * The agent's configured name as published by identity-persistence in its shared state, so the
- * nudges say "Stay Goku" on Goku and "Stay Jarvis" on Jarvis. Undefined when unpublished.
+ * nudges say "Stay <name>" with the agent's own published name. Undefined when unpublished.
  */
 function readSharedAgentName(): string | undefined {
   try {

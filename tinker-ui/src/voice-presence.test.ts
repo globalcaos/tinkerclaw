@@ -405,14 +405,16 @@ describe("the automatic queue with a presence gate", () => {
 describe("the page wiring (app.ts)", () => {
   const here = path.dirname(new URL(import.meta.url).pathname);
   const src = readFileSync(path.join(here, "app.ts"), "utf8");
-  it("both automatic players get the presence; nothing deliberate reads it", () => {
+  it("the shared automatic queue gets presence; nothing deliberate reads it", () => {
     expect(src).toMatch(/voicePresence = createPresence\(\);\s*const voiceQueue = \{/);
     const queue = src.slice(
       src.indexOf("const voiceQueue = {"),
       src.indexOf("restoreProviderErrors();", src.indexOf("const voiceQueue = {")),
     );
     expect(queue).toContain("presence: voicePresence,");
-    expect(queue.match(/startVoicePolling\(\{\s*\.\.\.voiceQueue,/g)).toHaveLength(2);
+    expect(queue.match(/startVoicePolling\(\{\s*\.\.\.voiceQueue,/g)).toHaveLength(1);
+    expect(queue).toContain("activeSession: automaticVoiceSession");
+    expect(queue).toContain("strictLine:");
     // The deliberate paths (▶ on a selection, the reader, ⏸/⏹) never consult presence.
     const reader = readFileSync(path.join(here, "voice-reader.ts"), "utf8");
     expect(reader).not.toMatch(/presence/i);

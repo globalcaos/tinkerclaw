@@ -49,6 +49,10 @@ type QueueEntry = {
   warnAfterMs: number;
   onWait?: (waitMs: number, queuedAhead: number) => void;
   priority: number;
+  /** FORK 2026-12-22: who the task is for (a run's session key), so a wait can be named. */
+  label?: string;
+  /** When the waiting line last named this entry (watchLane). */
+  reportedAt?: number;
 };
 
 type LaneState = {
@@ -62,6 +66,12 @@ type LaneState = {
   reserve: number;
   /** Priority of each active task, for the reserve check. */
   activePriority: Map<number, number>;
+  /** FORK 2026-12-22: label and start of each active task, for the waiting line. */
+  activeInfo: Map<number, { label?: string; since: number }>;
+  /** Pumps the lane when a waiting task ages into a reserved slot (time alone never pumps). */
+  wakeTimer?: ReturnType<typeof setTimeout>;
+  /** Names long waits while the queue is not empty. */
+  watchTimer?: ReturnType<typeof setInterval>;
 };
 
 type ActiveTaskWaiter = {
@@ -114,6 +124,7 @@ function getLaneState(lane: string): LaneState {
     // A lane made by an older build (SIGUSR1 in-process restart keeps the singleton) lacks the priority fields.
     existing.reserve ??= 0;
     existing.activePriority ??= new Map();
+    existing.activeInfo ??= new Map();
     return existing;
   }
   const created: LaneState = {
@@ -125,6 +136,7 @@ function getLaneState(lane: string): LaneState {
     generation: 0,
     reserve: 0,
     activePriority: new Map(),
+    activeInfo: new Map(),
   };
   queueState.lanes.set(lane, created);
   return created;
@@ -136,14 +148,20 @@ function completeTask(state: LaneState, taskId: number, taskGeneration: number):
   }
   state.activeTaskIds.delete(taskId);
   state.activePriority.delete(taskId);
+  state.activeInfo.delete(taskId);
   return true;
 }
 
 /**
  * Index of the queued task that should take the next free slot, or -1 when none may start now. Lowest class first;
  * a task's class drops by one per PRIORITY_AGE_MS waited (never below Owner). The queue is in enqueue order, so the
- * first entry with the lowest class is the oldest. Only a true Owner task may use the reserved slots: aging changes
- * the order, never who may take a reserved slot. With every task at Normal and no reserve this is FIFO.
+ * first entry with the lowest class is the oldest. With every task at Normal and no reserve this is FIFO.
+ *
+ * FORK 2026-12-22 (bug-log `sessions-lane-reserve-starves-aged-tickets`): a task that has aged to the Owner class may
+ * take ONE reserved slot; the last reserved slot stays for a true Owner task. Before, aging changed only the order:
+ * on 2026-12-22 08:50 six tickets filled the non-owner share, one reserved slot sat idle, and eleven tickets waited
+ * up to 22 minutes (43 of 193 turns waited over 3 min that day). A borrowed slot is held until its run ends, so a
+ * second owner prompt can wait behind a long ticket; the first owner prompt never does.
  */
 function pickNext(state: LaneState, now: number): number {
   if (state.activeTaskIds.size >= state.maxConcurrent || state.queue.length === 0) {
@@ -157,21 +175,27 @@ function pickNext(state: LaneState, now: number): number {
     }
   }
   const othersMayStart = othersActive < state.maxConcurrent - reserve;
+  const agedMayStart = othersActive < state.maxConcurrent - Math.min(reserve, 1);
   let best = -1;
   let bestRank = Number.POSITIVE_INFINITY;
   for (let i = 0; i < state.queue.length; i += 1) {
     const entry = state.queue[i];
-    if (entry.priority !== LanePriority.Owner && !othersMayStart) {
-      continue;
-    }
     const aged = Math.floor(Math.max(0, now - entry.enqueuedAt) / PRIORITY_AGE_MS);
     const rank = Math.max(LanePriority.Owner, entry.priority - aged);
+    if (entry.priority !== LanePriority.Owner && !othersMayStart) {
+      if (rank !== LanePriority.Owner || !agedMayStart) {
+        continue;
+      }
+    }
     if (rank < bestRank) {
       best = i;
       bestRank = rank;
-      if (rank === LanePriority.Owner) {
-        break;
-      }
+    }
+    // FORK 2026-12-22 (bug-log `aged-ticket-beats-owner-prompt`): a true Owner task wins a tie with a task that only
+    // aged into the Owner class. Before, the first rank-0 entry in queue order won, which on a full lane is almost
+    // always a ticket older than ten minutes: the owner's typed prompts waited 8–27 min in the shared lane (16:48–22:30).
+    if (entry.priority === LanePriority.Owner) {
+      return i;
     }
   }
   return best;
@@ -245,6 +269,7 @@ function drainLane(lane: string) {
         const taskGeneration = state.generation;
         state.activeTaskIds.add(taskId);
         state.activePriority.set(taskId, entry.priority);
+        state.activeInfo.set(taskId, { label: entry.label, since: Date.now() });
         void (async () => {
           const startTime = Date.now();
           try {
@@ -280,10 +305,118 @@ function drainLane(lane: string) {
       }
     } finally {
       state.draining = false;
+      armLaneTimers(state);
     }
   };
 
   pump();
+}
+
+/** A lane with no `minutes`-old entries logs nothing; one entry is named first at WAIT_NAME_AFTER_MS, then every WAIT_RENAME_MS. */
+const WAIT_NAME_AFTER_MS = 3 * 60_000;
+const WAIT_RENAME_MS = 5 * 60_000;
+const WAIT_WATCH_EVERY_MS = 60_000;
+
+/**
+ * FORK 2026-12-22: the two timers a waiting queue needs. `wakeTimer` pumps the lane at the moment the first blocked
+ * task ages into a reserved slot (pickNext runs only on an enqueue or a finished task, so time alone admitted
+ * nobody). `watchTimer` names every long wait with its holders, so a prompt that sits in the queue is never silent.
+ */
+function armLaneTimers(state: LaneState): void {
+  if (state.queue.length === 0) {
+    if (state.wakeTimer) {
+      clearTimeout(state.wakeTimer);
+      state.wakeTimer = undefined;
+    }
+    if (state.watchTimer) {
+      clearInterval(state.watchTimer);
+      state.watchTimer = undefined;
+    }
+    return;
+  }
+  if (!state.watchTimer) {
+    state.watchTimer = setInterval(() => watchLane(state.lane), WAIT_WATCH_EVERY_MS);
+    state.watchTimer.unref?.();
+  }
+  if (state.wakeTimer || state.activeTaskIds.size >= state.maxConcurrent || state.reserve <= 0) {
+    return;
+  }
+  const now = Date.now();
+  let soonest = Number.POSITIVE_INFINITY;
+  for (const entry of state.queue) {
+    if (entry.priority === LanePriority.Owner) {
+      continue;
+    }
+    const at = entry.enqueuedAt + (entry.priority - LanePriority.Owner) * PRIORITY_AGE_MS;
+    if (at > now && at < soonest) {
+      soonest = at;
+    }
+  }
+  if (!Number.isFinite(soonest)) {
+    return;
+  }
+  state.wakeTimer = setTimeout(
+    () => {
+      state.wakeTimer = undefined;
+      drainLane(state.lane);
+    },
+    soonest - now + 50,
+  );
+  state.wakeTimer.unref?.();
+}
+
+function watchLane(lane: string): void {
+  const state = getQueueState().lanes.get(lane);
+  if (!state) {
+    return;
+  }
+  if (state.queue.length === 0) {
+    armLaneTimers(state);
+    return;
+  }
+  const now = Date.now();
+  const due = state.queue.filter(
+    (e) =>
+      now - e.enqueuedAt >= WAIT_NAME_AFTER_MS &&
+      (e.reportedAt === undefined || now - e.reportedAt >= WAIT_RENAME_MS),
+  );
+  if (due.length === 0) {
+    return;
+  }
+  const holders = Array.from(state.activeInfo.values())
+    .map((h) => `${h.label ?? "?"}:${Math.round((now - h.since) / 60_000)}m`)
+    .join(",");
+  for (const entry of due) {
+    entry.reportedAt = now;
+    diag.warn(
+      `lane waiting: lane=${lane} for=${entry.label ?? "?"} waitedMs=${now - entry.enqueuedAt} position=${state.queue.indexOf(entry) + 1}/${state.queue.length} priority=${entry.priority} active=${state.activeTaskIds.size}/${state.maxConcurrent} reserve=${state.reserve} holders=[${holders}]`,
+    );
+  }
+}
+
+/**
+ * FORK 2026-12-22: why a session's prompt is not running yet, when it waits in a lane: `queued:<lane>:<position>/
+ * <length>:<seconds>s`, the global lane before its own session lane. The stuck-session line read `phase=running`
+ * for a prompt still in the queue (2026-12-22: 30 minutes, no reason shown). Undefined when nothing of it waits.
+ */
+export function describeQueuedSession(sessionKey: string | undefined): string | undefined {
+  if (!sessionKey) {
+    return undefined;
+  }
+  const now = Date.now();
+  let found: string | undefined;
+  for (const state of getQueueState().lanes.values()) {
+    const i = state.queue.findIndex((e) => e.label === sessionKey);
+    if (i < 0) {
+      continue;
+    }
+    const text = `queued:${state.lane}:${i + 1}/${state.queue.length}:${Math.round((now - state.queue[i].enqueuedAt) / 1000)}s`;
+    if (!state.lane.startsWith("session:")) {
+      return text;
+    }
+    found ??= text;
+  }
+  return found;
 }
 
 /**
@@ -292,6 +425,11 @@ function drainLane(lane: string) {
  */
 export function markGatewayDraining(): void {
   getQueueState().gatewayDraining = true;
+}
+
+/** Does this process take no more tasks, because a restart waits for the ones at work? */
+export function isGatewayDraining(): boolean {
+  return getQueueState().gatewayDraining;
 }
 
 export function setCommandLaneConcurrency(lane: string, maxConcurrent: number) {
@@ -317,6 +455,8 @@ export function enqueueCommandInLane<T>(
     onWait?: (waitMs: number, queuedAhead: number) => void;
     /** LanePriority; Normal when absent. */
     priority?: number;
+    /** Who the task is for (a run's session key); named while it waits. */
+    label?: string;
   },
 ): Promise<T> {
   const queueState = getQueueState();
@@ -338,6 +478,7 @@ export function enqueueCommandInLane<T>(
         typeof opts?.priority === "number" && Number.isFinite(opts.priority)
           ? Math.max(LanePriority.Owner, Math.min(LanePriority.Side, Math.floor(opts.priority)))
           : LanePriority.Normal,
+      label: opts?.label,
     });
     logLaneEnqueue(cleaned, getLaneDepth(state));
     drainLane(cleaned);
@@ -394,6 +535,10 @@ export function clearCommandLane(lane: string = CommandLane.Main) {
 export function resetCommandQueueStateForTest(): void {
   const queueState = getQueueState();
   queueState.gatewayDraining = false;
+  for (const state of queueState.lanes.values()) {
+    clearTimeout(state.wakeTimer);
+    clearInterval(state.watchTimer);
+  }
   queueState.lanes.clear();
   for (const waiter of Array.from(queueState.activeTaskWaiters)) {
     resolveActiveTaskWaiter(waiter, { drained: true });
@@ -424,6 +569,7 @@ export function resetAllLanes(): void {
     state.activeTaskIds.clear();
     // Older singleton lanes may lack it; getLaneState patches them on next use.
     state.activePriority?.clear();
+    state.activeInfo?.clear();
     state.draining = false;
     if (state.queue.length > 0) {
       lanesToDrain.push(state.lane);

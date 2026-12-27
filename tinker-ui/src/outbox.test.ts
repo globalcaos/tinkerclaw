@@ -30,6 +30,16 @@ import {
   dismissOutboxEntry,
   readJournal,
   JOURNAL_STORAGE_KEY,
+  JOURNAL_RECOVERY_MAX_AGE_MS,
+  JOURNAL_RECOVERY_MIN_AGE_MS,
+  journalRecoveryCandidates,
+  journalRowVerdict,
+  keyedProofRow,
+  recoverJournalPrompts,
+  rowHoldsPromptWords,
+  promptWordsOf,
+  stampJournal,
+  type JournalEntry,
   type HistoryUserMsg,
   type OutboxEntry,
   type OutboxStore,
@@ -240,7 +250,9 @@ describe("outboxEntriesNeedingBubble", () => {
 
 describe("historyMatchesEntry", () => {
   it("matches exactly on the idempotency key when the gateway stamps one", () => {
-    expect(historyMatchesEntry({ idempotencyKey: "id-1", text: "anything" }, entry())).toBe(true);
+    // FORK 2026-12-22 (ledger-borrowed-answer): the key AND the prompt's own words.
+    expect(historyMatchesEntry({ idempotencyKey: "id-1", text: "hello" }, entry())).toBe(true);
+    expect(historyMatchesEntry({ idempotencyKey: "id-1", text: "anything" }, entry())).toBe(false);
     expect(historyMatchesEntry({ idempotencyKey: "other", text: "hello" }, entry())).toBe(false);
   });
 
@@ -334,13 +346,16 @@ describe("reconcileWithHistory", () => {
     expect(r.delivered.map((x) => x.id)).toEqual(["new"]);
   });
 
-  it("still confirms on the exact key regardless of age — a key cannot collide", () => {
+  it("still confirms on the exact key regardless of age, when the row holds the words", () => {
     const fresh = entry({ id: "new", text: "x", ts: 10_000_000 });
-    const r = reconcileWithHistory(
+    const r = reconcileWithHistory([fresh], [{ idempotencyKey: "new", text: "x", ts: 1 }]);
+    expect(r.delivered.map((x) => x.id)).toEqual(["new"]);
+    // FORK 2026-12-22 (ledger-borrowed-answer): the key on a row with other words is not this prompt.
+    const other = reconcileWithHistory(
       [fresh],
       [{ idempotencyKey: "new", text: "totally different", ts: 1 }],
     );
-    expect(r.delivered.map((x) => x.id)).toEqual(["new"]);
+    expect(other.delivered).toEqual([]);
   });
 
   it("without timestamps, only the TAIL of history may confirm by text", () => {
@@ -1063,13 +1078,13 @@ describe("U4 — dismissOutboxEntry, the owner's journaled retirement (PQ-9)", (
     expect(readJournal(store)).toEqual([{ ...lost, dismissedAt: 3_000 }]);
   });
 
-  it("CONTROL — the proof retirement records nothing: only a Dismiss is journaled", () => {
+  it("CONTROL — the proof retirement is not a Dismiss: it stamps provenAt only (FORK 2026-12-22)", () => {
     const store = keyed();
     enqueueOutbox(store, lost);
     appendJournal(store, lost);
-    removeFromOutbox(store, lost.id);
+    removeFromOutbox(store, lost.id, 4_000);
     expect(readOutbox(store)).toEqual([]);
-    expect(readJournal(store)).toEqual([lost]);
+    expect(readJournal(store)).toEqual([{ ...lost, provenAt: 4_000 }]);
   });
 
   it("re-appends the text first when the journal no longer holds the row", () => {
@@ -1103,5 +1118,236 @@ describe("U4 — dismissOutboxEntry, the owner's journaled retirement (PQ-9)", (
     expect(readOutbox(store)[0].retryOf).toBe(lost.id);
     expect(enqueueOutbox(store, { ...lost, retryOf: lost.id })).toBe(false);
     expect(readOutbox(store).map((e) => e.id)).toEqual(["new-1"]);
+  });
+});
+
+// FORK 2026-12-22 — bug-log `ledger-borrowed-answer`, page half. All words below are made up.
+describe("a key is where a prompt's row can start, not which row it is (ledger-borrowed-answer)", () => {
+  const stamp = (h: string) => `[Tue 2026-12-22 ${h} GMT+1] `;
+  const contract = "\n\n<!-- TINKERCLAW chat-row contract -->\nBefore EVERY tool call ...";
+  const first = entry({
+    id: "m1",
+    text: "paint the shed blue",
+    ts: 1_000,
+    keyedProofExpected: true,
+  });
+  const second = entry({
+    id: "m2",
+    text: "then water the ferns",
+    ts: 2_000,
+    keyedProofExpected: true,
+  });
+  // [m1][m2] markers, then the row that ran first carries m2's key and gives up m1.
+  const stacked: HistoryUserMsg[] = [
+    {
+      idempotencyKey: "m2",
+      supersededIdempotencyKeys: ["m1"],
+      text: `${stamp("15:27")}paint the shed blue${contract}`,
+      ts: 3_000,
+    },
+  ];
+
+  it("the second prompt is NOT proven by the first prompt's row that carries its key", () => {
+    const r = reconcileWithHistory([second], stacked);
+    expect(r.delivered).toEqual([]);
+    expect(r.pending.map((e) => e.id)).toEqual(["m2"]);
+  });
+
+  it("CONTROL — the same row still proves the first prompt, whose words it holds", () => {
+    expect(reconcileWithHistory([first], stacked).delivered.map((e) => e.id)).toEqual(["m1"]);
+  });
+
+  it("the second prompt is proven by its own unkeyed row further down", () => {
+    const rows: HistoryUserMsg[] = [
+      ...stacked,
+      { text: "" },
+      { text: `${stamp("15:40")}then water the ferns${contract}`, ts: 4_000 },
+    ];
+    const r = reconcileWithHistory([first, second], rows);
+    expect(r.delivered.map((e) => e.id).sort()).toEqual(["m1", "m2"]);
+  });
+
+  it("a row is taken once: two prompts with the same words need two rows", () => {
+    const a = entry({ id: "a", text: "yes", ts: 1, keyedProofExpected: true });
+    const b = entry({ id: "b", text: "yes", ts: 2, keyedProofExpected: true });
+    // One row with b's key and no superseded list: only one of the two prompts is proven.
+    const rows: HistoryUserMsg[] = [{ idempotencyKey: "b", text: "yes" }];
+    const r = reconcileWithHistory([a, b], rows);
+    expect(r.delivered).toHaveLength(1);
+    expect(r.pending).toHaveLength(1);
+  });
+
+  it("words must start the row: 'go' is not held by 'going on'", () => {
+    expect(rowHoldsPromptWords(`${stamp("10:00")}going on`, promptWordsOf("go"))).toBe(false);
+    expect(rowHoldsPromptWords(`${stamp("10:00")}go${contract}`, promptWordsOf("go"))).toBe(true);
+  });
+
+  it("a row chat.history cut holds the words when what it kept is their start", () => {
+    const long = "word ".repeat(2_000).trim();
+    const served = `${stamp("10:00")}${long.slice(0, 7_950)}\n...(truncated)...`;
+    expect(rowHoldsPromptWords(served, promptWordsOf(long))).toBe(true);
+    expect(rowHoldsPromptWords(served, promptWordsOf(`other ${long}`))).toBe(false);
+  });
+
+  it("historyMatchesEntry: a row with the key and other words does not match", () => {
+    expect(historyMatchesEntry(stacked[0], second)).toBe(false);
+    expect(
+      historyMatchesEntry({ idempotencyKey: "m2", text: "then water the ferns" }, second),
+    ).toBe(true);
+  });
+
+  it("an entry with no words keeps the key-only rule on its own key", () => {
+    const pic = entry({ id: "p", text: "", keyedProofExpected: true });
+    expect(keyedProofRow([{ idempotencyKey: "p", text: "" }], pic)).toBe(0);
+    expect(
+      keyedProofRow([{ idempotencyKey: "x", supersededIdempotencyKeys: ["p"], text: "" }], pic),
+    ).toBe(-1);
+  });
+});
+
+describe("lost words back: the journal offers what no row holds (FORK 2026-12-22)", () => {
+  const keyed = (): OutboxStore & { raw: Map<string, string> } => {
+    const raw = new Map<string, string>();
+    return {
+      raw,
+      getItem: (k: string) => raw.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        raw.set(k, v);
+      },
+    };
+  };
+  const NOW = 10 * 60 * 60 * 1000;
+  const typed = (over: Partial<JournalEntry> = {}): JournalEntry => ({
+    id: "lost",
+    sessionKey: "agent:main:tinker:A",
+    text: "fold the maps before the trip",
+    ts: NOW - 60 * 60 * 1000,
+    ...over,
+  });
+  const before: HistoryUserMsg = {
+    idempotencyKey: "older",
+    text: "an earlier prompt",
+    ts: NOW - 2 * 60 * 60 * 1000,
+  };
+
+  it("candidates: this session, between the ages, not held, not closed by any fact", () => {
+    const journal = [
+      typed(),
+      typed({ id: "other-chat", sessionKey: "agent:main:tinker:B" }),
+      typed({ id: "fresh", ts: NOW - JOURNAL_RECOVERY_MIN_AGE_MS + 1 }),
+      typed({ id: "ancient", ts: NOW - JOURNAL_RECOVERY_MAX_AGE_MS - 1 }),
+      typed({ id: "held" }),
+      typed({ id: "cmd", text: "/compact" }),
+      typed({ id: "dismissed", dismissedAt: 1 }),
+      typed({ id: "resent", resentAs: "new" }),
+      typed({ id: "proven", provenAt: 1 }),
+      typed({ id: "stopped", cancelledAt: 1 }),
+      typed({ id: "answered", answeredAt: 1 }),
+      typed({ id: "back", recoveredAt: 1 }),
+    ];
+    const outbox = [entry({ id: "held", sessionKey: "agent:main:tinker:A" })];
+    const got = journalRecoveryCandidates(journal, outbox, "agent:main:tinker:A", matches, NOW);
+    expect(got.map((j) => j.id)).toEqual(["lost"]);
+  });
+
+  it("verdict: lost when rows reach back before it and none holds its words", () => {
+    const rows: HistoryUserMsg[] = [
+      before,
+      {
+        idempotencyKey: "lost",
+        supersededIdempotencyKeys: ["x"],
+        text: "somebody else's words",
+        ts: NOW - 50 * 60 * 1000,
+      },
+    ];
+    expect(journalRowVerdict(typed(), rows)).toBe("lost");
+  });
+
+  it("verdict: unknown when the rows start after it", () => {
+    expect(journalRowVerdict(typed(), [{ text: "later", ts: NOW }])).toBe("unknown");
+  });
+
+  it("verdict: proven by a later row that starts with its words, key or no key", () => {
+    const rows: HistoryUserMsg[] = [
+      before,
+      {
+        text: "[Tue 2026-12-22 15:40 GMT+1] fold the maps before the trip",
+        ts: NOW - 30 * 60 * 1000,
+      },
+    ];
+    expect(journalRowVerdict(typed(), rows)).toBe("proven");
+  });
+
+  it("verdict: short words inside another row do not prove it, long ones do (joined rows)", () => {
+    const short = typed({ text: "yes" });
+    expect(journalRowVerdict(short, [before, { text: "I said yes to that", ts: NOW }])).toBe(
+      "lost",
+    );
+    const long = typed({ text: "please check the second shelf in the garage for the blue box" });
+    expect(journalRowVerdict(long, [before, { text: `first thing\n${long.text}`, ts: NOW }])).toBe(
+      "proven",
+    );
+  });
+
+  it("recover: back in the outbox PARKED (never due for replay), journal stamped, reported queued", () => {
+    const store = keyed();
+    const seen: string[] = [];
+    store.onTransition = (t) => seen.push(`${t.id}:${t.from}->${t.to}`);
+    appendJournal(store, typed());
+    expect(recoverJournalPrompts(store, [typed()], NOW)).toEqual(["lost"]);
+    const [e] = readOutbox(store);
+    expect(e).toMatchObject({
+      id: "lost",
+      text: typed().text,
+      ackedAt: NOW,
+      recoveredAt: NOW,
+      keyedProofExpected: true,
+    });
+    expect(dueForReplay([e], NOW + 10 * 60 * 1000)).toEqual([]);
+    expect(readJournal(store)[0].recoveredAt).toBe(NOW);
+    expect(seen).toEqual(["lost:none->queued"]);
+    // once back, never offered again, and a second recover adds nothing
+    expect(
+      journalRecoveryCandidates(
+        readJournal(store),
+        readOutbox(store),
+        "agent:main:tinker:A",
+        matches,
+        NOW,
+      ),
+    ).toEqual([]);
+    expect(recoverJournalPrompts(store, [typed()], NOW)).toEqual([]);
+  });
+
+  it("his Dismiss of a recovered prompt stamps the journal, so it is not offered again", () => {
+    const store = keyed();
+    appendJournal(store, typed());
+    recoverJournalPrompts(store, [typed()], NOW);
+    expect(dismissOutboxEntry(store, "lost", NOW + 1)).toBe(true);
+    const j = readJournal(store)[0];
+    expect(j.dismissedAt).toBe(NOW + 1);
+    expect(readOutbox(store)).toEqual([]);
+  });
+
+  it("stop and answer stamp the journal row too", () => {
+    const store = keyed();
+    const a = { id: "a", sessionKey: "s", text: "one", ts: 1 };
+    const b = { id: "b", sessionKey: "s", text: "two", ts: 2 };
+    for (const x of [a, b]) {
+      enqueueOutbox(store, x);
+      appendJournal(store, x);
+    }
+    markCancelled(store, "a", 5);
+    markAnswered(store, "b", 6);
+    const j = readJournal(store);
+    expect(j.find((r) => r.id === "a")?.cancelledAt).toBe(5);
+    expect(j.find((r) => r.id === "b")?.answeredAt).toBe(6);
+  });
+
+  it("stampJournal never overwrites a store it did not write", () => {
+    const store = keyed();
+    store.setItem(JOURNAL_STORAGE_KEY, '{"not":"a journal"}');
+    stampJournal(store, ["x"], "provenAt", 1);
+    expect(store.getItem(JOURNAL_STORAGE_KEY)).toBe('{"not":"a journal"}');
   });
 });

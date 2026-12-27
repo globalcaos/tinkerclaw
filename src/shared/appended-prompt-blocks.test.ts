@@ -143,6 +143,27 @@ describe("LEADING_PROMPT_BLOCKS — the recall pack entry", () => {
     expect(withoutLeadingPromptBlocks(STAMPED)).toBe(STAMPED);
   });
 
+  // FORK 2026-12-22: with recall and the humor note off, one of the prefrontal plugin's notes opens the turn.
+  it.each([
+    "effort_adaptation",
+    "branch_decompose",
+    "active_recipe",
+    "recipe_gap",
+    "recipe_low_confidence",
+    "corf_debate",
+    "forcing_questions",
+  ])("takes a leading <%s> note off", (tag) => {
+    const note = `<${tag} level="deep">\nThink it through.\n</${tag}>`;
+    expect(withoutLeadingPromptBlocks(`${note}\n\n${STAMPED}`)).toBe(STAMPED);
+    expect(withoutLeadingPromptBlocks(`what does ${note} mean?`)).toBe(`what does ${note} mean?`);
+  });
+
+  it("takes the recipe advice off in front of such a note", () => {
+    const advice = '<recipe_advice v="1">Use: garden</recipe_advice>';
+    const questions = "<forcing_questions>\nWhat is asked?\n</forcing_questions>";
+    expect(withoutLeadingPromptBlocks(`${advice}\n\n${questions}\n\n${STAMPED}`)).toBe(STAMPED);
+  });
+
   it("takes a humour-only opener off a cron turn and a stamped turn, never off a text with no seam", () => {
     expect(withoutLeadingPromptBlocks(`${HUMOR}\n\n${CRON}`)).toBe(CRON);
     expect(withoutLeadingPromptBlocks(`${HUMOR}\n\n${STAMPED}`)).toBe(STAMPED);

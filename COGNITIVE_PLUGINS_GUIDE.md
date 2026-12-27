@@ -129,7 +129,7 @@ Start at phase 1 (observe-only). Review logs before promoting to phase 2.
       "antiGoldplating": true,
       "forcingQuestions": true,
       "effortRouting": true,
-      "corfTrigger": true,
+      "corfTrigger": false,
       "faarTracking": true,
       "permissionHooks": true
     }

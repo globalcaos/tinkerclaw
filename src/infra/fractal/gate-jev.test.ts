@@ -25,8 +25,8 @@ function params(over: Record<string, unknown> = {}) {
   return {
     sessionKey: "agent:main:tinker:secret-session",
     parentRunId: "run-xyz",
-    prompt: STAMP + "Book a table at 9, mail me at oscar@example.com",
-    reply: "Booked. Saved to /home/oscar/notes/booking.md",
+    prompt: STAMP + "Book a table at 9, mail me at user@example.com",
+    reply: "Booked. Saved to /home/user/notes/booking.md",
     trail: {
       calls: 40,
       toolCalls: 30,
@@ -99,7 +99,7 @@ describe("runFractalGate with Jev", () => {
     expect(Object.keys(calls[0].body.state).toSorted()).toEqual(["prompt", "reply", "trail"]);
     expect(sent).not.toContain("secret-session");
     expect(sent).not.toContain("run-xyz");
-    expect(sent).not.toContain("oscar@example.com");
+    expect(sent).not.toContain("user@example.com");
     expect(calls[0].body.state.prompt.startsWith("[Thu")).toBe(false);
   });
 
@@ -212,7 +212,7 @@ describe("buildFractalGateState", () => {
         reply: { value: "R".repeat(4500) + "tail" },
         trail: { value: { calls: 1, toolCalls: 1, toolErrors: 0, repeated: [], tools: [] } },
       },
-      "/home/oscar",
+      "/home/user",
     );
     expect((state.prompt as string).length).toBe(4000);
     expect((state.reply as string).endsWith("tail")).toBe(true);

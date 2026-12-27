@@ -122,10 +122,19 @@ describe("a night of the card loop", () => {
     expect(active).toMatchObject({ version: 2, origin: "nightly", alsoServed: [good.text] });
     expect(store.cardVersions("skill:b").map((c) => c.version)).toEqual([1, 2]);
     expect(store.cardVersions("skill:b")[0].alsoServed).toEqual([]);
-    // The writer saw the card and the redacted tasks, nothing more.
+    // The writer saw the card and half of the redacted tasks, nothing more.
     const arg = w.propose.mock.calls[0][0] as { card: EnhancementCard; examples: string[] };
     expect(arg.card.id).toBe("skill:b");
-    expect(arg.examples).toEqual([CLAUSE, CLAUSE, CLAUSE]);
+    expect(arg.examples).toEqual([CLAUSE, CLAUSE]);
+  });
+
+  it("an edit that only helps the tasks the writer saw is not kept", async () => {
+    const store = setup();
+    // The held-out third of the group is about something else, and the edit does nothing for it.
+    store.putReplayText("clause2", "proofread Dutch leaflets", NOW);
+    const r = (await loop(store, writerOf(good)).run({ dry: false }))!;
+    expect(r.attempts[0]).toMatchObject({ kept: false, why: "no-gain" });
+    expect(store.cardVersions("skill:b")).toHaveLength(1);
   });
 
   it("a dry run gives the same verdict and writes nothing: no version, no rates, no calibration, no proposals", async () => {
@@ -184,6 +193,46 @@ describe("a night of the card loop", () => {
     const r = (await loop(store, writerOf(good)).run({ dry: true }))!;
     expect(r.pinsWithoutText).toBe(1);
     expect(r.pinnedReplayable).toBe(0);
+  });
+
+  it("a pin does not take a private task into the replay: the ranker never sees its text", async () => {
+    const store = setup();
+    // A private source that Jev may read has its text on file; the second task is older than the ledger is read.
+    const tasks = { recent: NOW, old: NOW - 200 * 86_400_000 };
+    for (const [taskId, ts] of Object.entries(tasks)) {
+      store.upsertUse(use({ taskId, ts, source: "channel:sms", private: true }));
+      store.putReplayText(taskId, `a private thing, ${taskId}`, ts);
+      store.addPin({ id: taskId, taskId, cardId: "skill:a", by: "owner", createdAt: ts });
+    }
+    const seen = new Set<string>();
+    const watched: Ranker = (text, cards) => {
+      seen.add(text);
+      return rank(text, cards);
+    };
+    const r = (await createCardLoop({
+      store: () => store,
+      now: () => NOW + 1000,
+      writer: writerOf(good),
+      rank: watched,
+    }).run({ dry: true }))!;
+    expect([...seen]).toEqual([CLAUSE]);
+    expect(r).toMatchObject({ replaySet: 3, pinnedReplayable: 0, pinsWithoutText: 2 });
+  });
+
+  it("finds a pinned task's text behind five thousand newer ones", async () => {
+    const store = setup();
+    store.upsertUse(use({ taskId: "old-photos", ts: NOW - 10_000 }));
+    store.putReplayText("old-photos", PHOTOS, NOW - 10_000);
+    store.addPin({
+      id: "p4",
+      taskId: "old-photos",
+      cardId: "skill:a",
+      by: "owner",
+      createdAt: NOW,
+    });
+    for (let i = 0; i < 5000; i++) store.putReplayText(`newer${i}`, CLAUSE, NOW);
+    const r = (await loop(store).run({ dry: true }))!;
+    expect(r).toMatchObject({ pinsWithoutText: 0, pinnedReplayable: 1 });
   });
 
   it("a history where the agent only ever took the first entry moves no card and never calls the writer", async () => {
@@ -339,6 +388,31 @@ describe("the card writer", () => {
     ).toEqual(want);
   });
 
+  it("reads an edit whose text has braces in it", () => {
+    const text = "Fill in {task}, then check {context}";
+    const edit = JSON.stringify({ kind: "structure", text });
+    for (const reply of [
+      edit,
+      `\`\`\`json\n${edit}\n\`\`\``,
+      `My edit: ${edit} It keeps {task}.`,
+    ]) {
+      expect(parseEdit(reply, "skill:b"), reply).toEqual({
+        cardId: "skill:b",
+        kind: "structure",
+        text,
+      });
+    }
+  });
+
+  it("reads an edit after braces that are not JSON", () => {
+    const json = '{"kind":"structure","text":"fills {name} and {date} in"}';
+    expect(parseEdit(`The card uses {placeholders}, so: ${json}`, "skill:b")).toEqual({
+      cardId: "skill:b",
+      kind: "structure",
+      text: "fills {name} and {date} in",
+    });
+  });
+
   it("fails closed: none, a wrong kind, empty text, junk and no JSON are no edit", () => {
     for (const bad of [
       '{"kind":"none"}',
@@ -346,6 +420,10 @@ describe("the card writer", () => {
       '{"kind":"purpose","text":"  "}',
       '{"kind":"purpose"}',
       "{not json}",
+      "{ never closed",
+      // The first object is the answer: a refused one is not searched past.
+      '{"kind":"none"} or else {"kind":"purpose","text":"x"}',
+      '{"edit":{"kind":"purpose","text":"x"}}',
       "no json at all",
       "",
     ]) {
@@ -493,6 +571,23 @@ describe("trigger phrases from off-list uses", () => {
     ).toContain("indemnity redline");
   });
 
+  it("a pin on a task older than the window still refuses the edit that would drop it", async () => {
+    const store = fill();
+    const old = NOW - 100 * 86_400_000;
+    // Card a is right for this one and ranks first today; with the learned phrases card b would.
+    store.upsertUse(use({ taskId: "old", ts: old }));
+    store.putReplayText("old", "file the indemnity redline contract folders", old);
+    store.addPin({ id: "p", taskId: "old", cardId: "skill:a", by: "owner", createdAt: old });
+    const r = (await run(store, false))!;
+    expect(r.triggers!.attempts.find((x) => x.cardId === "skill:b")).toMatchObject({
+      kept: false,
+      why: "pinned-case-lost",
+    });
+    expect(r.triggers).toMatchObject({ kept: 0, hit3: { before: 0, after: 0 } });
+    expect(r.kept).toBe(0);
+    expect(store.cardVersions("skill:b")).toHaveLength(1);
+  });
+
   it("is bounded: at most three phrases of at most 48 characters in one line", async () => {
     const store = fill();
     await run(store, false);
@@ -535,5 +630,15 @@ describe("trigger phrases from off-list uses", () => {
     expect(r.triggers).toBeUndefined();
     expect(r.uses).toBe(6);
     expect(store.cardVersions("skill:b")).toHaveLength(1);
+  });
+});
+
+describe("the uses a night reads", () => {
+  it("over the limit the oldest are left out, not the newest, and what is read stays in time order", () => {
+    const store = new ThalamusStore(":memory:");
+    for (const n of [1, 2, 3]) {
+      store.upsertUse(use({ taskId: `t${n}`, ts: NOW + n }));
+    }
+    expect(store.listUses({ limit: 2 }).map((u) => u.taskId)).toEqual(["t2", "t3"]);
   });
 });

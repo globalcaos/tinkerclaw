@@ -1,5 +1,6 @@
 import { BASE } from "./base.js";
-import { pref, setPref, prefsReady } from "./prefs.js";
+import { prefsReady } from "./prefs.js";
+import { installSpeech, speechState } from "./reader-speech.js";
 import { writer } from "./writer.js";
 
 // pdf-review read-aloud. Speaks the document sentence by sentence with an offline voice (server.py
@@ -23,35 +24,15 @@ const isPageNo = (t) =>
 const MAX_CHUNK = 700; // longer "sentences" (tables, reference lists) are cut at a comma or space; Kokoro splits
 // long text itself, so a real sentence stays whole (380 split them, 2026-10-18)
 const segmenter = new Intl.Segmenter("en", { granularity: "sentence" });
-// Kokoro leaves ~0.33 s of silence before a sentence and ~0.5 s after it: that is the gap between
-// sentences, and it is right (the architect, 2026-10-18). A paragraph ends with 1.5x that, a title with 2 s.
-// All three shrink with the speed setting, like the voice's own silence does.
-const GAP = 0.85;
-const EXTRA = { para: 0.5 * GAP, head: 2 - GAP };
 
 const st = {
-  doc: null, // PDF fingerprint
+  ...speechState(),
   raw: new Map(), // page -> Promise<analysis of that page alone>
   rawReady: new Map(), // page -> resolved analysis, for drawing synchronously
-  pages: new Map(), // page -> Promise<{list}>: the reading list that starts on this page
-  ready: new Map(), // page -> resolved {list}
-  audio: new Audio(),
-  clips: new Map(), // "voice|page|idx" -> Promise<blob URL>
-  cur: null, // {page, idx} being read
-  playing: false,
-  gen: 0, // bumped on every jump; a stale reading loop sees the change and exits
-  wake: null,
-  mark: null, // saved place, from the server
-  ownFlip: false,
-  follow: true, // the view turns pages with the voice; false while you look at another page
   url: "", // the file the lists above were read from: a document loaded at the same url is its rebuilt PDF
-  alias: new Set(), // earlier fingerprints of this file (rebuilt PDFs): the phone app's list still names them
-  carry: Promise.resolve(), // a rebuilt PDF came in: the place being found in it again (onDocument)
   drawn: null, // what draw() last marked: {page, boxes, typed: boxes on a Write editor's words, moved: boxes moved by an edit above}
 };
 
-
-const speed = () => Number(pref("speed", "1")); // per device (prefs.js)
 const modeOf = (vals) => {
   const n = new Map();
   for (const [v, w] of vals) n.set(v, (n.get(v) || 0) + w);
@@ -59,322 +40,11 @@ const modeOf = (vals) => {
 };
 const openSentence = (x) => !/[.!?…:;]["”’)\]]*$/.test(x.text);
 const joinText = (a, b) => (/\p{L}-$/u.test(a) && /^\p{Ll}/u.test(b) ? a.slice(0, -1) + b : `${a} ${b}`);
-const voiceName = () => localStorage.getItem("reader.voice") || "";
-
-// 2026-10-21 (the architect: "make it read with a good voice"): inside the Jarvis phone app the reader can
-// speak with the phone's own engine (Google's neural voices) through the app's bridge, which lives
-// on the Tinker page around this frame. Each sentence goes out with an id and its "done" comes back
-// as a "jarvis-native" event there. The Pi's Piper stays the voice everywhere else.
-const NATIVE = (() => {
-  try {
-    const host = window.parent !== window ? window.parent : window;
-    return typeof host.JarvisNative?.speak === "function" ? host : null;
-  } catch {
-    return null; // a parent on another origin
-  }
-})();
-const PHONE_VOICE = "phone";
-const usePhone = () => Boolean(NATIVE) && (voiceName() === PHONE_VOICE || voiceName().startsWith("phone:"));
-// 2026-10-22 (the architect: find a phone voice that intonates): "phone:<name>" is one named voice of the phone.
-const phoneLang = () => (voiceName().startsWith("phone:") ? "voice:" + voiceName().slice(6) : docLang);
-// The paper's language for the phone voice: English unless its words are clearly Catalan or Spanish.
-function guessLang(text) {
-  const words = text.toLowerCase().match(/\p{L}+/gu) || [];
-  const n = (set) => words.filter((w) => set.has(w)).length;
-  const en = n(new Set(["the", "and", "of", "to", "is", "that", "with", "for"]));
-  const ca = n(new Set(["els", "amb", "per", "és", "una", "dels", "als", "i"]));
-  const es = n(new Set(["los", "con", "por", "es", "una", "del", "y", "las"]));
-  if (en >= ca && en >= es) return "en-GB"; // Jarvis is British (the architect 2026-10-22)
-  return ca >= es ? "ca-ES" : "es-ES";
-}
-
-// 2026-11-12 (need: listen with the screen locked, and control it from the headset and the cover
-// screen). A newer app reads by itself: readNative() hands it the reading list from the current
-// sentence to the end of the document, and the app speaks it from its own service, whether this page
-// is awake or not. The app reports each sentence as a {ev:"reader"} event; this page then only
-// highlights, turns the page and saves the place. `nat` is what the page knows of the app's reading.
-const QUEUE = Boolean(NATIVE && typeof NATIVE.JarvisNative.readQueue === "function");
-const useQueue = () => QUEUE && usePhone();
-const nat = { active: false, healed: false };
-let queueSeq = 0;
-// 2026-12-11 (need: the play button works again): a press that starts nothing left no trace in the client log but the press
-// itself. These lines say which way each ▶ press went (reader-press), how a reading started (reader-start), every NEW
-// state the phone's reading service reports (reader-app) and every error it shows (reader-error).
-const rlog = (ev, d = {}) => window.__clientLog?.(ev, { voice: voiceName(), ...d });
-const natState = () => ({ nat: QUEUE ? { active: nat.active, stale: Boolean(nat.stale), held: Boolean(nat.held) } : null });
-const docTitle = () => (document.title || fileName()).replace(/\.pdf$/i, "");
 // A long book: the lists of pages far from the place being read are dropped; they are rebuilt on demand.
 function forget(page) {
   if (st.cur && Math.abs(st.cur.page - page) <= 3) return;
   for (const m of [st.raw, st.rawReady, st.pages, st.ready, edgeCache]) m.delete(page);
 }
-// gate (holdQueue): the list is built from `pos` but its first part waits for the gate, and the page's place is
-// left to the app's events meanwhile.
-async function readNative(pos, gate = null, job = null) {
-  const gen = gate ? st.gen : ++st.gen;
-  if (!gate) rlog("reader-start", { via: "app", page: pos?.page, idx: pos?.idx, from: pos?.from ?? null, ...natState() });
-  if (!gate) {
-    nat.held?.cancel();
-    st.audio.pause();
-    st.wake?.();
-    st.cur = pos;
-    st.follow = true;
-    st.playing = true;
-    nat.active = true;
-    ui();
-  }
-  const first = (await sentences(pos.page)).list;
-  if (st.gen !== gen) return job?.cancel();
-  if (!docLang) docLang = guessLang(first.map((x) => x.text).join(" "));
-  if (!gate) { draw(); save(); }
-  const q = `${Date.now()}-${++queueSeq}`;
-  // "page|idx|from" of this list -> its words, and the rows in order: the app names its rows so, also after a swap.
-  const said = new Map(), order = [];
-  let rows = [];
-  let para = 0;
-  let sent = false;
-  const flush = (more) => {
-    const msg = JSON.stringify({ q, doc: st.doc, title: docTitle(), rate: speed(), lang: phoneLang(), items: rows, more });
-    if (!sent) { nat.stale = false; nat.said = said; nat.order = order; nat.listDoc = st.doc; } // the app's list from now on
-    if (sent) NATIVE.JarvisNative.readAppend(msg);
-    else NATIVE.JarvisNative.readQueue(msg);
-    sent = true;
-    rows = [];
-  };
-  const opened = async () => { // a held list: its first part goes when the gate opens, or never
-    job.ready = true;
-    job.check?.();
-    return (await gate) && st.gen === gen;
-  };
-  let lastPage = pos.page;
-  for (let p = pos; p && st.gen === gen; p = await after(p)) {
-    const e = (await sentences(p.page)).list[p.idx];
-    if (!e) break;
-    const words = spoken(p);
-    // [words, printed page, pause after it, paragraph number, then this sentence's place in the page's list]
-    if (words) rows.push([words, e.page, e.pause || "", para, p.page, p.idx, p.from ?? -1]);
-    if (words) { said.set(`${p.page}|${p.idx}|${p.from ?? -1}`, words); order.push(`${p.page}|${p.idx}|${p.from ?? -1}`); }
-    if (e.pause) para++;
-    if (p.page !== lastPage) {
-      forget(lastPage - 3);
-      lastPage = p.page;
-    }
-    // The first sentences go at once so the voice starts; the rest follows in larger parts.
-    if (rows.length >= (sent ? 120 : 6)) {
-      if (!sent && gate && !(await opened())) return;
-      flush(true);
-      await new Promise((r) => setTimeout(r, 0));
-    }
-  }
-  if (st.gen !== gen || (!sent && gate && !(await opened()))) return;
-  flush(false);
-}
-
-// A row of the app's list ("page|idx|from"), as a place in the file shown now: the same numbers while the list was
-// made from this file, else found by its words (a rebuilt PDF came in since).
-async function appPlace(key) {
-  if (!key) return null;
-  const [page, idx, from] = key.split("|").map(Number);
-  if (nat.listDoc === st.doc) return { page, idx, ...(from >= 0 ? { from } : {}) };
-  const words = nat.said?.get(key);
-  return words ? findSaid(words, page) : null;
-}
-
-// 2026-11-20. The app starts a new list from its first row at once (JarvisReader.kt `load`, QUEUE_FLUSH), so a list
-// sent while it speaks cuts the sentence. After an edit or a rebuilt PDF the app's list holds old words (or places in
-// the old file): a new one is built ahead, from the sentence after the one being spoken, and sent from the event
-// handler the moment the app says it has started that sentence (expect), so the app starts it again within a few ms.
-function holdQueue() {
-  nat.held?.cancel();
-  if (!useQueue() || !nat.active) return;
-  let open;
-  const gate = new Promise((r) => (open = r));
-  const job = {
-    ready: false, expect: null,
-    go() { if (!job.ready || nat.held !== job) return false; nat.held = null; open(true); return true; },
-    cancel() { if (nat.held === job) nat.held = null; open(false); },
-    // Built too late: the app has started that sentence, or gone past it. Build again from where it is now.
-    check() {
-      if (nat.held !== job || !job.ready || !job.expect) return;
-      const o = nat.order || [];
-      if (o.indexOf(nat.last) >= o.indexOf(job.expect)) { job.cancel(); holdQueue(); }
-    },
-  };
-  nat.held = job;
-  (async () => {
-    await st.carry;
-    const i = nat.order?.indexOf(nat.last) ?? -1;
-    job.expect = i >= 0 ? nat.order[i + 1] : null;
-    // From the app's own next row, not from the page's place: the page follows the app's events a moment late.
-    let from = await appPlace(job.expect);
-    if (!from && job.expect) { const here = await appPlace(nat.last); from = here ? await after(here) : null; }
-    if (!from || nat.held !== job) return job.cancel();
-    await readNative(from, gate, job);
-  })().catch((err) => { console.error("[reader] building the app's new list failed", err); job.cancel(); });
-}
-// After a long time behind the lock screen the events of every sentence read arrive together: only
-// the newest one is acted on, so the page saves the place once, not once per missed sentence.
-let newest = null;
-let following = false;
-NATIVE?.addEventListener("jarvis-native", async (ev) => {
-  if (ev.detail?.ev !== "reader") return;
-  const d = ev.detail;
-  if (Number.isInteger(d.page) && (d.doc === st.doc || st.alias.has(d.doc))) {
-    const key = `${d.page}|${d.idx}|${d.from ?? -1}`;
-    // The app has just started the sentence a list built ahead begins with: that list goes now, in this handler.
-    if (d.state === "at" && d.playing && key === nat.held?.expect) nat.held.go();
-    nat.last = key;
-    nat.held?.check();
-  }
-  newest = d;
-  if (following) return;
-  following = true;
-  try {
-    while (newest) {
-      const d = newest;
-      newest = null;
-      await onNative(d);
-    }
-  } catch (err) {
-    console.error("[reader] following the app's reading failed", err);
-  } finally {
-    following = false;
-  }
-});
-let lastApp = "";
-async function onNative(d) {
-  // Every NEW state the service reports, once (a long reading repeats "at" for each sentence).
-  const key = `${d.state}|${d.playing}|${d.active}|${d.doc === st.doc}|${d.message || ""}`;
-  if (key !== lastApp) {
-    lastApp = key;
-    rlog("reader-app", { state: d.state, playing: d.playing, active: d.active, page: d.page, idx: d.idx, sameDoc: d.doc === st.doc || st.alias.has(d.doc), message: d.message ? String(d.message).slice(0, 160) : undefined, ...natState() });
-  }
-  // Speed changed on the notification or the cover screen: the menu here shows it.
-  if (d.rate && d.rate !== String(speed())) {
-    setPref("speed", d.rate);
-    $("readerSpeed").value = d.rate;
-  }
-  if (!st.doc || (d.doc !== st.doc && !st.alias.has(d.doc))) {
-    if (d.active === false) nat.active = false;
-    return; // nothing kept, or the app is reading another document
-  }
-  await st.carry;
-  if (!d.active) {
-    // Only a kept place (the app was closed since): take it when it is newer than the saved one.
-    nat.active = false;
-    if (st.playing && !useQueue()) return;
-    if (st.mark && !(d.ts > Date.parse(st.mark.at))) {
-      if (useQueue()) { rlog("reader-kept-place", { wasPlaying: st.playing, state: d.state, ts: d.ts }); st.playing = false; ui(); }
-      return;
-    }
-  } else nat.active = true;
-  const gen = st.gen;
-  if (Number.isInteger(d.page)) {
-    let pos = { page: d.page, idx: d.idx, ...(d.from >= 0 ? { from: d.from } : {}) };
-    // A row of a list made before a rebuilt PDF came in: its place there, found again in the file shown by its words.
-    if (d.doc !== st.doc) {
-      const words = nat.said?.get(`${d.page}|${d.idx}|${d.from ?? -1}`);
-      pos = (words && (await findSaid(words, d.page))) || (st.cur && d.state === "at" ? await after(st.cur) : st.cur) || pos;
-    }
-    await sentences(pos.page);
-    if (st.gen !== gen) return;
-    // The app's list holds old words and no list is being built ahead (holdQueue): a new list from the sentence the app
-    // has just started.
-    if (nat.stale && !nat.held && d.playing && d.state === "at" && useQueue()) return readNative(pos);
-    const e = entry(pos);
-    if (e) {
-      const moved = !st.cur || st.cur.page !== pos.page || st.cur.idx !== pos.idx;
-      st.cur = pos;
-      if (d.playing && st.follow && app.page !== e.page) {
-        st.ownFlip = true;
-        app.page = e.page;
-        st.ownFlip = false;
-      }
-      draw();
-      if (moved) save();
-    }
-  }
-  st.playing = Boolean(d.playing);
-  ui();
-  if (d.playing && d.state === "at") nat.healed = false; // reading: the next failure may be healed again
-  if (d.state === "error") {
-    showError(new Error(d.message || "the phone voice failed"));
-    if (useQueue() && !nat.healed) healApp();
-  }
-}
-
-// 2026-12-11 (need: the play button works again): the phone's reading service keeps the speech engine that failed, and when
-// that engine had died (the phone's speech service updated or restarted under it) every later ▶ failed the same way,
-// the button flipping back to ▶ Read with nothing said, until the app was restarted: his presses at 06:00-06:04 and
-// 14:43 all did, and the service still held the list at its first sentence. Its stop command makes it build a new
-// engine, so after an error the page stops it and starts the list again from the sentence that failed, once per press.
-function healApp() {
-  nat.healed = true;
-  const at = st.cur;
-  rlog("reader-heal", { at: at ? `${at.page}:${at.idx}` : null, ...natState() });
-  NATIVE.JarvisNative.readCtl("stop", "");
-  nat.active = false;
-  if (!at) return;
-  const gen = st.gen;
-  setTimeout(() => { if (st.gen === gen && !st.playing) read(at); }, 500);
-}
-// The page slept behind the lock screen while the app read on: ask where it is now.
-if (QUEUE) document.addEventListener("visibilitychange", () => !document.hidden && NATIVE.JarvisNative.readCtl("state", ""));
-
-// The phone voice's sentence in flight: its id and how to finish it.
-let saying = null;
-let sayId = 0;
-NATIVE?.addEventListener("jarvis-native", (ev) => {
-  const d = ev.detail;
-  if (d?.ev !== "tts" || !saying || d.id !== saying.id) return;
-  const s0 = saying;
-  saying = null;
-  if (d.state === "done") s0.resolve();
-  else s0.reject(new Error(d.message || "the phone voice failed"));
-});
-let docLang = "";
-// Readable names for Google's phone voices (2026-10-22, the architect: "prettier names than 3 letters").
-// Google publishes no gender for these codes; this table is the community-reported one, so the menu
-// marks it with "?" until he has heard them.
-const ACCENT = { "en-GB": "British", "en-US": "American", "en-AU": "Australian", "en-IN": "Indian", "es-ES": "Spanish", "es-US": "Latin American", "ca-ES": "Catalan" };
-const MALE = new Set(["gbb", "gbd", "rjs", "iol", "iom", "tpd", "eed", "eef", "esd", "esf", "bmj", "rjm"]);
-const FEMALE = new Set(["gba", "gbc", "gbg", "fis", "iob", "iog", "sfg", "tpc", "tpf", "eea", "eec", "eee", "esc", "ese", "caf", "bmh"]);
-function prettyVoice(v) {
-  const code = (v.name.match(/-x-([a-z]{3})/) || [])[1] || "";
-  const who = MALE.has(code) ? "Male" : FEMALE.has(code) ? "Female" : "Voice";
-  const accent = ACCENT[v.locale] || v.locale;
-  return `📱 ${accent} ${who}${code ? " · " + code.toUpperCase() : ""}${v.network ? " (online)" : ""}`;
-}
-// 2026-10-22 (the architect 05:59): GBD is the reader's default inside the app, online when it exists.
-const DEFAULT_PHONE = /-x-gbd-/;
-// The phone's voices, English, Spanish and Catalan only, appended to the voice menu.
-NATIVE?.addEventListener("jarvis-native", (ev) => {
-  const d = ev.detail;
-  if (d?.ev !== "voices" || !Array.isArray(d.list)) return;
-  const sel = $("readerVoice");
-  sel.querySelectorAll("option[data-phone]").forEach((o) => o.remove());
-  // Men first, then by accent: the voice he is looking for is near the top.
-  const rank = (v) => (MALE.has((v.name.match(/-x-([a-z]{3})/) || [])[1]) ? 0 : 1);
-  for (const v of [...d.list].sort((a, b) => rank(a) - rank(b) || a.locale.localeCompare(b.locale))) {
-    if (!/^(en|es|ca)\b/.test(v.locale) || !v.installed && !v.network) continue;
-    const o = document.createElement("option");
-    o.value = "phone:" + v.name;
-    o.dataset.phone = "1";
-    o.textContent = prettyVoice(v);
-    sel.append(o);
-  }
-  // 2026-11-08 (need: no clipped first words, short gaps): the offline copy of the voice first. The
-  // network copy fetches every sentence before speaking it. The flag was renamed so phones pick again once.
-  if (voiceName() === PHONE_VOICE || !localStorage.getItem("reader.gbdLocal")) {
-    const gbd = d.list.filter((v) => DEFAULT_PHONE.test(v.name)).sort((a, b) => b.installed - a.installed || a.network - b.network)[0];
-    if (gbd) {
-      localStorage.setItem("reader.voice", "phone:" + gbd.name);
-      localStorage.setItem("reader.gbdLocal", "1");
-    }
-  }
-  sel.value = voiceName();
-});
-
 
 // Split a page into lines, then into blocks: titles (bigger, or a whole line in bold) and
 // paragraphs (a blank gap, a first-line indent, or a short last line ending a sentence). Sentences
@@ -512,7 +182,7 @@ function analyse(page) {
         }
         return boldFont.get(fn);
       };
-      // Print that is not part of the text (2026-12-04: the book's grey lines for the illustrator, figure and scene
+      // Print that is not part of the text (2026-12-04: a book's grey lines for the illustrator, figure and scene
       // numbers). The book sets it in Latin Modern Sans Quotation, a typeface nothing else here uses, and the voice
       // leaves it out. Left out here, it also never joins or cuts the sentences around it.
       const silentFont = new Map();
@@ -717,27 +387,6 @@ function sentences(page) {
   return st.pages.get(page);
 }
 
-async function firstFrom(page) {
-  for (let p = page; p <= app.pagesCount; p++) {
-    if ((await sentences(p)).list.length) return { page: p, idx: 0 };
-  }
-  return null;
-}
-
-async function after(pos) {
-  const d = await sentences(pos.page);
-  const cur = d.list[pos.idx];
-  let n = pos.idx + 1 < d.list.length ? { page: pos.page, idx: pos.idx + 1 }
-    : pos.page < app.pagesCount ? await firstFrom(pos.page + 1) : null;
-  if (n && cur?.cont) {
-    const e = (await sentences(n.page)).list[n.idx];
-    if (e && e.page === cur.cont.page && e.start === cur.cont.start) n = await after(n); // its end, already read
-  }
-  return n;
-}
-
-// The stretch of text a position covers: its sentence, or from `pos.from` to the sentence end.
-const entry = (pos) => st.ready.get(pos.page)?.list[pos.idx];
 function piece(e, from) {
   if (!(from > e.start)) return e;
   const own = st.rawReady.get(e.page).speakable(from, e.end);
@@ -763,10 +412,7 @@ window.addEventListener("pdfreview:edited", (ev) => {
   const k = typedEdits.findIndex((x) => x.page === page && x.was === acc);
   const rec = { page, was: acc, starts, now: splitSentences(now) };
   if (k >= 0) typedEdits[k] = rec; else typedEdits.push(rec);
-  // Speech made of the old words, ahead of the voice: made again when reached. The sentence being spoken goes on.
-  const playing = st.cur && `${voiceName()}|${st.cur.page}|${st.cur.idx}|${st.cur.from ?? ""}`;
-  for (const key of [...st.clips.keys()]) if (key !== playing) { st.clips.get(key)?.then((u) => URL.revokeObjectURL(u)).catch(() => {}); st.clips.delete(key); }
-  if (useQueue() && nat.active) { nat.stale = true; holdQueue(); } // the app holds the old words: a new list at its next sentence
+  invalidateSpeech();
   window.__clientLog?.("reader-edit-seen", { page, sentences: old.length, now: rec.now.length });
   draw(); // the mark goes on the new words
 });
@@ -775,23 +421,6 @@ window.addEventListener("pdfreview:writer-layout", (ev) => {
   const e = st.cur && entry(st.cur);
   if (e && (e.page === ev.detail?.page || e.cont?.page === ev.detail?.page)) draw();
 });
-// A word in capitals is said as a word, in small letters, by every voice (the phone's own engine too, which never
-// passes server.py's same rule): "CHARACTER CARD" was spelled out letter by letter (2026-11-13, again 2026-11-21).
-function smallCaps(t) {
-  return t.replace(/(?<![\p{L}\p{N}])\p{Lu}[\p{Lu}'’]+(?![\p{L}\p{N}])/gu, (w) => w.toLowerCase());
-}
-// An emoji before a name ("🧵 Tom") is not said by any voice (2026-11-22): pictographs,
-// flags, keycaps, skin tones, joiners and variation selectors leave the spoken words only, and so do private-use
-// characters (pdf.js gives a keycap or a flag from the emoji font as one). The mark is drawn from the
-// PDF's own offsets (draw), so it stays on the printed words, emoji included.
-const EMOJI = /[#*0-9]\uFE0F?\u20E3|\p{Extended_Pictographic}|\p{Regional_Indicator}|\p{Emoji_Modifier}|\p{Co}|[\uFE0E\uFE0F\u200D\u20E3\u{E0020}-\u{E007F}]/gu;
-function noEmoji(t) {
-  return t.replace(EMOJI, "").replace(/\s{2,}/g, " ").trim();
-}
-// Every voice gets its words here: the server's (clip), the phone's sentence (read) and the phone app's list (readNative).
-function spoken(pos) {
-  return smallCaps(noEmoji(spokenText(pos)));
-}
 // What is said for a position: its words, or the words typed over them.
 function spokenText(pos) {
   const e = entry(pos);
@@ -807,68 +436,6 @@ function spokenText(pos) {
     return i === ed.starts.length - 1 ? ed.now.slice(i).join(" ") : ed.now[i] ?? "";
   }
   return text;
-}
-
-// 2026-11-28 (need: a busy Pi made the voice slow on the Spark; the work moves to the reading machine
-// ): "browser:<piper voice>" is the same Piper voice made in this browser (localvoice-worker.js). The server's
-// /api/tts stays the fallback when the worker fails.
-const LOCAL = "browser:";
-let localWorker = null;
-let localSeq = 0;
-const localWait = new Map(); // id -> {resolve, reject}
-function localTts(text, voice) {
-  if (!localWorker) {
-    localWorker = new Worker(BASE + "/viewer/web/localvoice-worker.js");
-    localWorker.onmessage = ({ data }) => {
-      const w = localWait.get(data.id);
-      localWait.delete(data.id);
-      if (data.error) w?.reject(new Error(data.error));
-      else w?.resolve(new Blob([data.wav], { type: "audio/wav" }));
-    };
-    localWorker.onerror = (e) => {
-      console.error("[reader] the browser voice failed to start", e.message || e);
-      for (const w of localWait.values()) w.reject(new Error("browser voice worker failed"));
-      localWait.clear();
-      localWorker = null;
-    };
-  }
-  const id = ++localSeq;
-  return new Promise((resolve, reject) => {
-    localWait.set(id, { resolve, reject });
-    localWorker.postMessage({ id, text, voice });
-  });
-}
-function serverTts(text, voice) {
-  return fetch(BASE + "/api/tts", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text, voice }),
-  }).then((r) => {
-    if (!r.ok) throw new Error(`tts HTTP ${r.status}`);
-    return r.blob();
-  });
-}
-
-function clip(pos) {
-  const key = `${voiceName()}|${pos.page}|${pos.idx}|${pos.from ?? ""}`;
-  if (!st.clips.has(key)) {
-    const v = voiceName();
-    st.clips.set(key, sentences(pos.page).then(() => {
-      const text = spoken(pos);
-      if (!v.startsWith(LOCAL)) return serverTts(text, v);
-      return localTts(text, v.slice(LOCAL.length)).catch((err) => {
-        console.error("[reader] browser voice failed, asking the server", err);
-        return serverTts(text, v.slice(LOCAL.length));
-      });
-    }).then((b) => URL.createObjectURL(b)));
-  }
-  return st.clips.get(key);
-}
-
-function dropClip(pos) {
-  const key = `${voiceName()}|${pos.page}|${pos.idx}|${pos.from ?? ""}`;
-  st.clips.get(key)?.then((u) => URL.revokeObjectURL(u)).catch(() => {});
-  st.clips.delete(key);
 }
 
 // 2026-11-22 (need: while it reads, the sentence being spoken is marked on the words he sees, also in and below a
@@ -996,133 +563,6 @@ function save() {
   }
 }
 
-async function read(pos) {
-  if (pos && useQueue()) return readNative(pos);
-  if (pos) rlog("reader-start", { via: usePhone() ? "page-phone" : NATIVE ? "pi-in-app" : "pi", page: pos.page, idx: pos.idx, from: pos.from ?? null, ...natState() });
-  if (QUEUE && nat.active) { // another voice was picked: the app's own reading ends
-    nat.active = false;
-    NATIVE.JarvisNative.readCtl("stop", "");
-  }
-  const gen = ++st.gen;
-  st.audio.pause();
-  st.wake?.();
-  st.cur = pos;
-  st.follow = true;
-  st.playing = Boolean(pos);
-  ui();
-  while (st.cur && st.gen === gen) {
-    await st.carry;
-    if (st.gen !== gen || !st.cur) break;
-    const pos = st.cur;
-    const e = (await sentences(pos.page)).list[pos.idx];
-    if (!e) break;
-    if (st.cur !== pos) continue; // a rebuilt PDF came in meanwhile: its place is st.cur now
-    if (!spoken(pos)) { st.cur = await after(pos); continue; } // a sentence his edit took out
-    if (st.follow && app.page !== e.page) {
-      st.ownFlip = true;
-      app.page = e.page;
-      st.ownFlip = false;
-    }
-    draw();
-    save();
-    ui();
-    if (usePhone()) {
-      if (!docLang) docLang = guessLang((await sentences(pos.page)).list.map((x) => x.text).join(" "));
-      try {
-        await new Promise((resolve, reject) => {
-          const id = String(++sayId);
-          saying = { id, resolve, reject };
-          st.wake = () => { if (saying?.id === id) saying = null; resolve(); };
-          NATIVE.JarvisNative.speak(id, spoken(pos), String(speed()), phoneLang());
-        });
-      } catch (err) {
-        console.error("[reader] the phone voice failed", err);
-        showError(err);
-        break;
-      }
-      if (st.gen !== gen) return;
-      const extra = EXTRA[e.pause] || 0;
-      if (extra) {
-        await new Promise((resolve) => {
-          const t = setTimeout(resolve, (1000 * extra) / speed());
-          st.wake = () => { clearTimeout(t); resolve(); };
-        });
-        if (st.gen !== gen) return;
-      }
-      await st.carry;
-      st.cur = await after(st.cur);
-      continue;
-    }
-    let url;
-    try {
-      url = await clip(pos);
-    } catch (err) {
-      console.error("[reader] speech for this sentence failed", err);
-      showError(err);
-      break;
-    }
-    st.carry.then(() => (st.cur === pos ? after(pos) : null)).then((n) => n && (clip(n), after(n).then((m) => m && clip(m))));
-    if (st.gen !== gen) return;
-    const doc0 = st.doc;
-    st.audio.src = url;
-    st.audio.playbackRate = speed();
-    const done = new Promise((resolve) => {
-      st.wake = resolve;
-      st.audio.onended = resolve;
-    });
-    if (st.playing) await st.audio.play().catch((err) => console.error("[reader] audio play failed", err));
-    if (e.cont) {
-      // Turn the page about when the voice reaches the page break.
-      const share = (piece(e, pos.from).own || "").length / Math.max(1, piece(e, pos.from).text.length);
-      const flip = () => {
-        if (st.gen !== gen || st.cur !== pos || st.audio.paused || !st.follow || app.page === e.cont.page) return;
-        st.ownFlip = true;
-        app.page = e.cont.page;
-        st.ownFlip = false;
-      };
-      const later = () => setTimeout(flip, (1000 * share * st.audio.duration) / speed());
-      if (st.audio.duration) later(); else st.audio.addEventListener("loadedmetadata", later, { once: true });
-    }
-    await done;
-    if (st.doc === doc0) dropClip(pos); // after a swap the key names a place in the new file
-    if (st.gen !== gen) return;
-    const extra = EXTRA[e.pause] || 0;
-    if (extra) {
-      await new Promise((resolve) => {
-        const t = setTimeout(resolve, (1000 * extra) / speed());
-        st.wake = () => { clearTimeout(t); resolve(); };
-      });
-      if (st.gen !== gen) return;
-    }
-    // A rebuilt PDF that came in while this sentence was spoken has moved the place to the same sentence in it.
-    await st.carry;
-    if (st.gen !== gen) return;
-    st.cur = await after(st.cur);
-  }
-  if (st.gen === gen) {
-    st.playing = false;
-    ui();
-  }
-}
-
-function pause() {
-  rlog("reader-pause", natState());
-  st.playing = false;
-  st.audio.pause();
-  if (QUEUE && nat.active) {
-    NATIVE.JarvisNative.readCtl("pause", ""); // the app keeps the sentence; Read goes on with it
-    return ui();
-  }
-  if (NATIVE) {
-    // The phone voice cannot be paused mid-sentence: stop it and end this reading; ▶ Read starts
-    // again from the saved sentence.
-    NATIVE.JarvisNative.stopSpeaking();
-    st.gen++;
-    st.wake?.();
-  }
-  ui();
-}
-
 // 2026-11-09 (need: start from the selected word, even a word that appears twice on the page, and
 // even when tapping ▶ clears the selection first). The selection is read as: its page, its text, and
 // how many times that text already appears on the page before it.
@@ -1190,44 +630,6 @@ async function markPos() {
   return idx >= 0 ? { page: st.mark.page, idx } : firstFrom(st.mark.page);
 }
 
-async function toggle() {
-  // What the mark showed when ⏸/▶ was pressed, and whether Write was drawing over that page (2026-11-22: the mark was
-  // reported gone while he typed, and back after a pause and ▶).
-  window.__clientLog?.("reader-mark", { on: "toggle", playing: st.playing, ...st.drawn, write: Boolean(st.drawn && writer.shown(st.drawn.page, 0)) });
-  nat.healed = false; // every press gets one heal after an app error
-  const took = (path) => rlog("reader-press", { path, playing: st.playing, cur: st.cur ? `${st.cur.page}:${st.cur.idx}` : null, ...natState() });
-  // Selected words win even while it reads: Read jumps there instead of pausing.
-  const sel = await fromSelection();
-  if (sel) { took("selection"); return read(sel); }
-  if (st.playing) { took("pause"); return pause(); }
-  if (QUEUE && nat.active && st.cur && useQueue() && nat.stale) { took("new-list"); return read(st.cur); } // its list holds old words
-  if (QUEUE && nat.active && st.cur && useQueue()) { // the app paused on this sentence: it goes on
-    took("app-resume");
-    st.playing = true;
-    st.follow = true;
-    ui();
-    return NATIVE.JarvisNative.readCtl("resume", "");
-  }
-  // 2026-11-09 (need: after a pause, go on from the remembered sentence wherever the view is).
-  if (st.cur && !NATIVE && st.audio.src && !st.audio.ended) {
-    took("audio-resume");
-    st.playing = true;
-    st.follow = true;
-    const e = entry(st.cur);
-    if (e && app.page !== e.page) {
-      st.ownFlip = true;
-      app.page = e.page;
-      st.ownFlip = false;
-    }
-    ui();
-    return st.audio.play().catch((err) => console.error("[reader] audio play failed", err));
-  }
-  if (st.cur) { took("from-place"); return read(st.cur); }
-  if (st.mark) { took("from-saved"); return read(await markPos()); }
-  took("from-page");
-  return read(await firstFrom(app.page));
-}
-
 // ---- ⏮ ¶ and ¶ ⏭: move the reading by whole paragraphs (2026-11-14) -----------------------------
 // A paragraph (or a title) ends at the entry that carries `pause`; its first sentence is the entry
 // after that. A paragraph that runs over a page break has no `pause` at the end of the first page's
@@ -1290,7 +692,7 @@ function moveTo(to) {
 // voice goes on from there; paused or not started, only the place moves and ▶ Read starts at it.
 async function skip(dir) {
   // The app is doing the reading: its queue holds the paragraphs and its lock-screen keys use the same call.
-  if (QUEUE && nat.active && useQueue()) return NATIVE.JarvisNative.readCtl(dir > 0 ? "next" : "prev", "");
+  if (skipNative(dir)) return;
   const cur = st.cur || (st.mark ? await markPos() : await firstFrom(app.page));
   if (!cur) return;
   const p = await whole(cur);
@@ -1309,40 +711,29 @@ async function skip(dir) {
 let skipping = Promise.resolve(); // two quick presses go one after the other, the second from where the first landed
 const skipTo = (dir) => (skipping = skipping.then(() => skip(dir)).catch((err) => console.error("[reader] moving by paragraph failed", err)));
 
-// ---- toolbar -------------------------------------------------------------------------------
-const bar = document.createElement("div");
-bar.id = "readerControls";
-bar.innerHTML = `
+
+// PDF selection, bookmarks, cross-page text and edits stay with the PDF adapter.
+const $ = (id) => document.getElementById(id);
+const { read, toggle, firstFrom, after, entry, ui, skipNative, invalidateSpeech, resetLanguage, askNative } =
+  installSpeech({
+    app, st, sentences, draw, save, spokenText, piece, markPos, findSaid, forget, fileName,
+    fromSelection: () => {
+      window.__clientLog?.("reader-mark", { on: "toggle", playing: st.playing, ...st.drawn, write: Boolean(st.drawn && writer.shown(st.drawn.page, 0)) });
+      return fromSelection();
+    },
+    update: resumeUi,
+  });
+
+$("readerControls").insertAdjacentHTML("afterbegin", `
   <button id="readerResume" class="toolbarButton readerBtn" hidden></button>
   <button id="readerPrev" class="toolbarButton readerBtn" title="Back to the start of this paragraph; from its first sentence, to the one before" aria-label="Previous paragraph">⏮ ¶</button>
-  <button id="readerPlay" class="toolbarButton readerBtn" title="Read aloud from the selected text, your saved place, or the top of this page">▶ Read</button>
   <button id="readerNext" class="toolbarButton readerBtn" title="On to the start of the next paragraph" aria-label="Next paragraph">¶ ⏭</button>
-  <button id="readerSettings" class="toolbarButton readerBtn" title="Reading settings: speed and voice" aria-label="Reading settings">Settings</button>
-  <span id="readerError" hidden></span>`;
-document.getElementById("toolbarViewerRight").prepend(bar);
-const $ = (id) => document.getElementById(id);
-// Speed and voice change rarely, so they live in a pop-up (2026-11-10). A pick applies at once and is
-// remembered: the pop-up has no save button, it closes on ✕, Esc or a click outside.
-const settings = document.createElement("dialog");
-settings.id = "readerSettingsDialog";
-settings.innerHTML = `
-  <div class="recentHead"><b>Reading settings</b><button type="button" class="recentClose" aria-label="Close">✕</button></div>
-  <label class="setRow">Speed
-    <select id="readerSpeed">${[0.8, 0.9, 1, 1.1, 1.25, 1.4, 1.6, 1.8, 2].map((v) => `<option value="${v}">${v}×</option>`).join("")}</select>
-  </label>
-  <label class="setRow">Voice <select id="readerVoice"></select></label>
+`);
+$("readerSettingsDialog").insertAdjacentHTML("beforeend", `
   <label class="setRow">Look
     <select id="readerLook"><option value="auto">Automatic (as the device)</option><option value="light">Light</option><option value="dark">Dark</option></select>
-  </label>`;
-document.body.append(settings);
-$("readerSettings").addEventListener("click", () => settings.showModal());
-settings.querySelector(".recentClose").addEventListener("click", () => settings.close());
-settings.addEventListener("click", (e) => { if (e.target === settings) settings.close(); });
-$("readerSpeed").value = String(speed());
-
-function ui() {
-  $("readerPlay").textContent = st.playing ? "⏸ Pause" : "▶ Read";
-  $("readerPlay").classList.toggle("on", st.playing);
+  </label>`);
+function resumeUi() {
   const m = st.mark;
   const showResume = m && !st.playing && !(st.cur && st.cur.page === m.page && st.cur.idx === m.idx && st.audio.src);
   $("readerResume").hidden = !m;
@@ -1351,25 +742,7 @@ function ui() {
     $("readerResume").title = `Resume reading on page ${m.page}: “${m.text}…”`;
     $("readerResume").classList.toggle("dim", !showResume);
   }
-  $("readerError").hidden = true;
 }
-
-function showError(err) {
-  const msg = err instanceof Error ? err.message : String(err);
-  rlog("reader-error", { msg: msg.slice(0, 200) });
-  // The red line at the end of a phone's toolbar was easy to miss: a press that fails also says so in a note.
-  document.querySelector(".rdNote")?.remove();
-  const note = document.createElement("div");
-  note.className = "wrNote rdNote";
-  note.textContent = `Reading stopped: ${msg.slice(0, 120)}`;
-  document.body.append(note);
-  setTimeout(() => note.remove(), 6000);
-  $("readerError").textContent = `Reading stopped: ${msg} (devtools console has full error)`;
-  $("readerError").hidden = false;
-}
-
-$("readerPlay").addEventListener("pointerdown", (e) => e.preventDefault()); // keep the selection alive
-$("readerPlay").addEventListener("click", toggle);
 $("readerPrev").addEventListener("click", () => skipTo(-1));
 $("readerNext").addEventListener("click", () => skipTo(1));
 // Space plays and pauses anywhere in the document, like ▶ Read: from the selection, the marked
@@ -1408,49 +781,6 @@ $("readerLook").addEventListener("change", (e) => {
   else { localStorage.setItem("reader.look", v); document.documentElement.style.setProperty("color-scheme", v); }
   window.readerLookApply?.(); // the page itself, dark or light (defaults.js)
 });
-$("readerSpeed").addEventListener("change", (e) => {
-  setPref("speed", e.target.value);
-  st.audio.playbackRate = speed();
-  if (QUEUE && nat.active) NATIVE.JarvisNative.readCtl("rate", e.target.value);
-});
-$("readerVoice").addEventListener("change", (e) => {
-  localStorage.setItem("reader.voice", e.target.value);
-  if (st.playing && st.cur) read(st.cur); // restart the sentence in the new voice
-});
-
-fetch(BASE + "/api/voices").then((r) => r.json()).then(({ default: def, voices }) => {
-  // one-time move to Kokoro (2026-10-18); after that, his own pick sticks
-  // A voice this server does not have (Kokoro saved on the laptop, opened on the Pi) falls back too.
-  if (NATIVE) voices = [PHONE_VOICE, ...voices];
-  else voices = [...voices.filter((v) => !v.startsWith("kokoro:")).map((v) => LOCAL + v), ...voices];
-  if (NATIVE && !localStorage.getItem("reader.phoneVoice")) {
-    localStorage.setItem("reader.voice", PHONE_VOICE); // once: the app's own voice by default
-    localStorage.setItem("reader.phoneVoice", "1");
-    localStorage.setItem("reader.kokoro", "1");
-  }
-  const phoneNamed = NATIVE && voiceName().startsWith("phone:");
-  if (!voiceName() || !localStorage.getItem("reader.kokoro") || (!phoneNamed && !voices.includes(voiceName()))) {
-    localStorage.setItem("reader.voice", def);
-    localStorage.setItem("reader.kokoro", "1");
-  }
-  // Once (2026-11-28): a browser moves to the voice made on its own machine, unless the server speaks Kokoro on a GPU.
-  if (!NATIVE && !localStorage.getItem("reader.guestVoice")) {
-    localStorage.setItem("reader.guestVoice", "1");
-    const v = voiceName();
-    if (!def.startsWith("kokoro:") && voices.includes(LOCAL + v)) localStorage.setItem("reader.voice", LOCAL + v);
-  }
-  const label = (v) => v === PHONE_VOICE ? "📱 Phone (automatic)"
-    : v.startsWith(LOCAL) ? `💻 ${v.slice(LOCAL.length).replace(/-(medium|high|low|x_low)$/, "")} (this computer)`
-    : v.replace(/-(medium|high|low|x_low)$/, "");
-  $("readerVoice").innerHTML = voices.map((v) => `<option value="${v}">${label(v)}</option>`).join("");
-  $("readerVoice").value = voiceName();
-  NATIVE?.JarvisNative.voices?.(); // older apps have no voice list; the answer arrives as an event
-}).catch((err) => console.error("[reader] voice list failed", err));
-
-if ("mediaSession" in navigator) {
-  navigator.mediaSession.setActionHandler("play", () => !st.playing && toggle());
-  navigator.mediaSession.setActionHandler("pause", () => st.playing && pause());
-}
 
 // ---- ▶ in the toolbar that pops up under selected text, next to Comment and Highlight -------
 function addPlayHere(buttons) {
@@ -1512,17 +842,12 @@ async function carryOver() {
   st.pages.clear();
   st.ready.clear();
   edgeCache.clear();
-  // The speech of sentences ahead was made from the old file; the one being spoken stays in the audio element.
-  const playingKey = was && `${voiceName()}|${was.page}|${was.idx}|${was.from ?? ""}`;
-  for (const [key, u] of st.clips) if (key !== playingKey) u.then((x) => URL.revokeObjectURL(x)).catch(() => {});
-  st.clips.clear();
+  invalidateSpeech({ rebuilt: true });
   typedEdits.length = 0; // the rebuilt PDF prints them
   if (oldDoc) st.alias.add(oldDoc);
   st.doc = app.pdfDocument.fingerprints[0];
   st.alias.delete(st.doc);
-  if (useQueue() && nat.active) nat.stale = true; // the app's list names places in the old file
   if (!was) return;
-  if (nat.stale) setTimeout(holdQueue, 0); // after this carry is over (holdQueue waits for st.carry)
   // The pages the place and the next sentences are read from, asked of pdf.js together rather than one after another.
   for (let p = was.page - 2; p <= was.page + 2; p++) if (p >= 1 && p <= app.pagesCount) analyse(p);
   let pos = null;
@@ -1560,7 +885,7 @@ async function onDocument() {
   typedEdits.length = 0;
   // 2026-11-09 (need: a rebuilt PDF that reloads under the voice does not stop the reading).
   const wasPlaying = st.playing;
-  docLang = "";
+  resetLanguage();
   st.gen++;
   st.audio.pause();
   st.wake?.();
@@ -1585,7 +910,7 @@ async function onDocument() {
   }
   ui();
   if (wasPlaying && st.mark) return read(await markPos());
-  if (QUEUE) NATIVE.JarvisNative.readCtl("state", ""); // the app may hold a newer place, or be reading this very document
+  askNative(); // the app may hold a newer place, or be reading this very document
   // Reopened: show the saved page with the next sentence to read marked, ready for ▶ Read.
   if (st.mark) {
     const gen = st.gen;

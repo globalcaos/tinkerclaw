@@ -71,6 +71,8 @@ This directory IS the bible. The monolithic `TINKER_UI_DESIGN_BIBLE.md` was spli
    - "why are recall and Auto-remind one switch, where is its on/off stored, why does the mega-chat head show only an icon, a number and a toggle, and where did the ⏰ go (long press)?" → `tinker-ui.md` §5.8BT
    - "where does an area's hourly job live now that no cron job may post into a mega-chat, what happens on a pay-per-token pin, and why did cron turns draw as long green blocks twice?" → `tinker-ui.md` §5.8BU
    - "why does a claimed step no longer turn Dropped, who wakes a ticket that stopped with its step going, what resumes a ticket that failed, why did a silent root get a 🤖 line, and how do I sweep another area now?" → `tinker-ui.md` §5.8BV
+   - "what is a subject's look (colour, icon, title, texture), what does tapping a subject badge do, why are tickets called Workers and the Tasks view the Docket, and how do the Docket and the Gantt share one pane?" → `tinker-ui.md` §5.8BX
+   - "why did a card leave the Docket, how do I put it back, which cards does the clearing pass never touch, and why does the Docket open on seven cards?" → `tinker-ui.md` §5.8CB
    - "why does the chat open where it does / when does it follow the last line / where does a tab, a reload or a restart put me / why did an opened fold close?" → `tinker-ui.md` §5.20 (the viewport map)
    - "which panel is visible when / how do tabs and Dev↔Exec interact / what hides what?" → `panels.md`
    - "how does a panel/tab/button remember its collapsed or pressed state across a reload?" → `ui-persistence.md`

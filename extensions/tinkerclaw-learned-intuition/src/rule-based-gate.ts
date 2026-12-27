@@ -116,7 +116,7 @@ export const AEGIS_RULES: AegisRule[] = [
   {
     // 2026-10-13: password access gets the same treatment as deletion, enforced by the
     // amygdala and allowed only on explicit wording. Reading or using a stored password, key file or .env needs his own words,
-    // checked by the hook exactly like a deletion (ownerIntent:"secret"). SSH keys used by
+    // checked by the hook exactly like a deletion (ownerIntent: 'secret'). SSH keys used by
     // ssh -i are not in scope: they authenticate, nobody reads them.
     pattern:
       /[\w.-]+\.secret\b|\.config\/(?:orbisvision|jarvis)\/|\.openclaw\/(?:[\w.-]+\/)?\.env\b|\.openclaw\/credentials\/|\bsecret-tool\s+lookup\b|\bpass\s+show\b/,

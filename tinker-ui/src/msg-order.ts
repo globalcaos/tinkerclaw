@@ -24,7 +24,7 @@
 // the array can move it. A message that lands mid-array (the `splice`) therefore renders at the
 // TAIL — which is correct: it was written to the screen NOW, not then.
 //
-// ── "TIMESTAMPS OF WHEN WE GET THE MESSAGES AS THEIR ID" (the architect) ───────────────────────────────
+// ── "TIMESTAMPS OF WHEN WE GET THE MESSAGES AS THEIR ID" ───────────────────────────────
 // Right instinct, and `_seq` already IS it: arrival time is the natural chronological key, and
 // `_seq` is stamped by the RECEIVER, on receipt, in arrival order. What cannot be the key is the
 // wall-clock READING of that moment, for two reasons:

@@ -83,6 +83,27 @@ describe("runEmbeddedPiAgent cron before_agent_reply seam", () => {
     expect(mockedRunEmbeddedAttempt).toHaveBeenCalledTimes(1);
   });
 
+  it("tells before_model_resolve who put the prompt in the chat", async () => {
+    mockedGlobalHookRunner.hasHooks.mockImplementation(
+      (hookName: string) => hookName === "before_model_resolve",
+    );
+    mockedRunEmbeddedAttempt.mockResolvedValueOnce(makeAttemptResult({ promptError: null }));
+
+    const { withPaidModelAdmission } = await import("../paid-model-admission.js");
+    await withPaidModelAdmission(overflowBaseRunParams.runId, "anthropic/test-model", () =>
+      runEmbeddedPiAgent({
+        ...overflowBaseRunParams,
+        trigger: "user",
+        inputProvenance: { kind: "inter_session" },
+      }),
+    );
+
+    expect(mockedGlobalHookRunner.runBeforeModelResolve).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ trigger: "user", inputProvenanceKind: "inter_session" }),
+    );
+  });
+
   it("forwards one-shot model-run flags into the embedded attempt", async () => {
     mockedRunEmbeddedAttempt.mockResolvedValueOnce(makeAttemptResult({ promptError: null }));
 

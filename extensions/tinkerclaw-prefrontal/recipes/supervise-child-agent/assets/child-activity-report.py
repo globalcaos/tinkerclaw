@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Supervise a child agent: how much a human uses it, what the child did for them, where effort leaks.
 
-  child-activity-report.py --host <ssh-alias|local> --since 2026-09-15 [--until 2026-09-19]
+  child-activity-report.py --host <ssh-alias|local> --since 2026-09-15 [--until 2026-09-19]   (both days included)
       [--human-label "the operator"] [--rules rules.json] [--narrative narrative.json]
       --out report.html [--data data.json]
 
@@ -21,7 +21,7 @@ narrative.json (written by the supervising agent after reading the human session
   {"working_on": "<html>", "needs": "<html>", "our_side": "<html>", "reading": "<html>"}
 Values about a specific host or person belong in the caller's private memory, never in this file.
 """
-import argparse, collections, datetime, html, json, re, subprocess, sys
+import argparse, collections, datetime, html, json, os, re, shlex, subprocess, sys, tempfile
 
 COLLECT = r'''
 import json, glob, os, datetime, re, sys
@@ -33,6 +33,7 @@ def clean(t):
     t = re.sub(r"^Sender \(untrusted metadata\):\s*```.*?```\s*", "", t, flags=re.S)
     m = STAMP.match(t.strip())
     return (m.group(1), m.group(2)) if m else (None, t)
+def when(v): return v[:19] if isinstance(v, str) else ""  # no usable time: the row is left out, the rest is kept
 out = []
 for f in glob.glob(home + "/.claude/projects/*/*.jsonl"):
     if os.path.getmtime(f) < since: continue
@@ -44,12 +45,14 @@ for f in glob.glob(home + "/.claude/projects/*/*.jsonl"):
             prompts.append((o.get("timestamp", ""), o["message"]["content"]))
         elif o.get("type") == "assistant":
             model = model or o["message"].get("model")
-            for x in o["message"].get("content", []):
+            c = o["message"].get("content")
+            if isinstance(c, str): chars += len(c)  # a plain-text reply is stored as one string
+            for x in c if isinstance(c, list) else []:
                 if x.get("type") == "tool_use": tools += 1
                 if x.get("type") == "text": chars += len(x.get("text", ""))
     for ts, p in prompts:
         stamp, text = clean(p)
-        out.append({"src": "cli", "unit": os.path.basename(f)[:8], "sent": ts[:19], "stamp": stamp,
+        out.append({"src": "cli", "unit": os.path.basename(f)[:8], "sent": when(ts), "stamp": stamp,
                     "text": text[:4000], "len": len(p), "tools": tools, "replyChars": chars, "model": model})
 AGENT_KINDS = {"subagent", "fractal-reflection", "cron", "explicit"}
 agent_files = set()
@@ -74,7 +77,7 @@ for f in glob.glob(home + "/.openclaw/agents/*/sessions/*.jsonl*"):
         if m.get("role") == "user":
             txt = c if isinstance(c, str) else " ".join(x.get("text", "") for x in c or [] if isinstance(x, dict) and x.get("type") == "text")
             stamp, text = clean(txt)
-            cur = {"src": "gateway", "unit": os.path.basename(f)[:8] + ":" + str(o.get("id")), "sent": o.get("timestamp", "")[:19],
+            cur = {"src": "gateway", "unit": os.path.basename(f)[:8] + ":" + str(o.get("id")), "sent": when(o.get("timestamp")),
                    "stamp": stamp, "text": text[:4000], "len": len(txt), "tools": 0, "replyChars": 0, "model": None}
             out.append(cur)
         elif m.get("role") == "assistant" and cur is not None:
@@ -91,7 +94,7 @@ BUILTIN_REDACT = [r"[\w.+-]+@[\w-]+\.[\w.]+", r"\b[0-9a-fA-F]{32,}\b"]
 
 
 def collect(host, since):
-    cmd = ["python3", "-", since] if host == "local" else ["ssh", "-o", "BatchMode=yes", host, "nice -n19 python3 - " + since]
+    cmd = ["python3", "-", since] if host == "local" else ["ssh", "-o", "BatchMode=yes", host, "nice -n19 python3 - " + shlex.quote(since)]
     r = subprocess.run(cmd, input=COLLECT, capture_output=True, text=True, timeout=300)
     if r.returncode:
         sys.exit(f"collect failed on {host}: {r.stderr.strip()[:400]}")
@@ -115,17 +118,24 @@ def rule_match(r, p):
 
 def classify(prompts, rules, since, until):
     norm = lambda t: re.sub(r"\s+", " ", t).strip()[:600]
-    seen, rows = {}, []
+    if until and "T" not in until: until += "T24"  # a bare date takes in that whole day, as --since does
+    stored, single, rows = {}, collections.defaultdict(list), []
     for p in sorted(prompts, key=lambda x: (x["sent"], x["src"] != "cli")):
         if not p["sent"] or p["sent"] < since or (until and p["sent"] >= until):
             continue
-        key = (p["stamp"] or p["sent"][:16], norm(p["text"]))
-        if key in seen:  # same prompt stored by both the CLI bridge and the gateway
-            s = seen[key]
+        # One turn can be stored twice: again in the same store with the same second (a transcript kept under another
+        # name), or by both the CLI bridge and the gateway. A turn has one such twin; the same words sent again are a turn.
+        same, key = (p["src"], p["sent"], norm(p["text"])), (p["stamp"] or p["sent"][:16], norm(p["text"]))
+        s = stored.get(same)
+        if s is None:
+            s = next((r for r in single[key] if r["src"] != p["src"]), None)
+            if s: single[key].remove(s)
+        stored[same] = s or p
+        if s:
             if p["src"] == "cli":  # the CLI turn file is the unit of work; count its effort once
                 s["unit"], s["tools"], s["replyChars"] = p["unit"], p["tools"], p["replyChars"]
             continue
-        seen[key] = p; rows.append(p)
+        single[key].append(p); rows.append(p)
     stamp_groups = collections.defaultdict(set)
     for p in rows:
         if p["stamp"]:
@@ -206,6 +216,16 @@ table{{border-collapse:collapse;width:100%;font-size:13px}}td,th{{border-bottom:
 <h2>How this was measured</h2><p class="note">Prompts from the child's CLI-bridge turns and gateway transcripts, deduplicated. "Repeat" = identical to an earlier typed prompt, or several distinct prompts sharing one client timestamp (a UI outbox flush, not typing). {"Per-person driver attribution is available on this host in <code>~/.openclaw/forensic/llm-ledger.sqlite</code>; prefer it over these heuristics." if ledger else "This host has no LLM ledger yet, so who typed what is inferred from rules and timing, not recorded."}</p></html>'''
 
 
+def write_private(path, rows):
+    """The rows hold what people typed, credentials included: readable by the owner only from the first byte."""
+    fd, tmp = tempfile.mkstemp(prefix=".rows-", dir=os.path.dirname(os.path.abspath(path)))  # mode 600
+    try:
+        with os.fdopen(fd, "w") as f: json.dump(rows, f, indent=1)
+        os.replace(tmp, path)  # also replaces a link or a readable file left at that path
+    except BaseException:
+        os.unlink(tmp); raise
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", required=True); ap.add_argument("--since", required=True); ap.add_argument("--until")
@@ -217,7 +237,7 @@ def main():
     rows = classify(got["prompts"], rules, a.since, a.until)
     narrative = json.load(open(a.narrative)) if a.narrative else {}
     open(a.out, "w").write(render(rows, a, rules, got["ledger"], narrative))
-    if a.data: json.dump(rows, open(a.data, "w"), indent=1)
+    if a.data: write_private(a.data, rows)
     c = collections.Counter(r["cat"] for r in rows)
     print(json.dumps({"out": a.out, "prompts": len(rows), "by_class": c, "ledger_on_host": got["ledger"]}))
 

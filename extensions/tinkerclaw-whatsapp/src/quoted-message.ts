@@ -41,13 +41,14 @@ export function cacheInboundMessageMeta(
   if (!accountId || !messageId || !remoteJid) {
     return;
   }
-  if (cache.size >= MAX_ENTRIES) {
+  const cacheKey = makeCacheKey(accountId, remoteJid, messageId);
+  if (cache.size >= MAX_ENTRIES && !cache.has(cacheKey)) {
     const oldest = cache.keys().next().value;
     if (oldest) {
       cache.delete(oldest);
     }
   }
-  cache.set(makeCacheKey(accountId, remoteJid, messageId), { ...meta, ts: Date.now() });
+  cache.set(cacheKey, { ...meta, ts: Date.now() });
 }
 
 export function lookupInboundMessageMeta(

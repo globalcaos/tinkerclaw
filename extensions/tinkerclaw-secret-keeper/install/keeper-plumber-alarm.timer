@@ -1,0 +1,9 @@
+[Unit]
+Description=Secret Keeper: morning check that last night's secret scan finished
+
+[Timer]
+OnCalendar=*-*-* 10:15:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

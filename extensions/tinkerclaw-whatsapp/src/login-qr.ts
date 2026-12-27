@@ -53,6 +53,8 @@ function waitForNextTask(): Promise<void> {
 
 const ACTIVE_LOGIN_TTL_MS = 3 * 60_000;
 const activeLogins = new Map<string, ActiveLogin>();
+/** Starts still waiting for their first QR, per account. */
+const startsInFlight = new Map<string, Promise<StartWebLoginWithQrResult>>();
 
 function closeSocket(sock: WaSocket) {
   closeWaSocket(sock);
@@ -186,6 +188,23 @@ export async function startWebLoginWithQr(
     };
   }
 
+  // Join a start that has no QR yet: starting again would close its socket under the first caller.
+  const pending = startsInFlight.get(account.accountId);
+  if (pending) {
+    return await pending;
+  }
+  const start = startLogin(account, opts, runtime).finally(() => {
+    startsInFlight.delete(account.accountId);
+  });
+  startsInFlight.set(account.accountId, start);
+  return await start;
+}
+
+async function startLogin(
+  account: ReturnType<typeof resolveWhatsAppAccount>,
+  opts: { verbose?: boolean; timeoutMs?: number },
+  runtime: RuntimeEnv,
+): Promise<StartWebLoginWithQrResult> {
   const existing = activeLogins.get(account.accountId);
   if (existing && isLoginFresh(existing)) {
     // If the login already errored (e.g. 408 QR timeout), tear it down and start fresh
@@ -194,8 +213,7 @@ export async function startWebLoginWithQr(
     } else {
       // If we have a current QR but stale data URL, regenerate it
       if (existing.qr && !existing.qrDataUrl) {
-        const base64 = await renderQrPngBase64(existing.qr);
-        existing.qrDataUrl = `data:image/png;base64,${base64}`;
+        existing.qrDataUrl = await renderQrPngDataUrl(existing.qr);
       }
       if (existing.qrDataUrl) {
         return {
@@ -231,8 +249,7 @@ export async function startWebLoginWithQr(
         pendingQr = qr;
         const current = activeLogins.get(account.accountId);
         if (current) {
-          current.qr = qr;
-          current.qrDataUrl = undefined; // will be regenerated on next request
+          current.qr = qr; // the previous image stays until the new one is rendered below
         }
         if (resolveQr) {
           // First QR resolves the initial promise
@@ -244,12 +261,16 @@ export async function startWebLoginWithQr(
           // Subsequent QRs (auto-refresh): update the login entry
           runtime.log(info("WhatsApp QR refreshed."));
           // Regenerate the data URL immediately for waiting clients
-          void renderQrPngBase64(qr).then((base64) => {
-            const refreshed = activeLogins.get(account.accountId);
-            if (refreshed && refreshed.qr === qr) {
-              refreshed.qrDataUrl = `data:image/png;base64,${base64}`;
-            }
-          });
+          void renderQrPngDataUrl(qr)
+            .then((qrDataUrl) => {
+              const refreshed = activeLogins.get(account.accountId);
+              if (refreshed && refreshed.qr === qr) {
+                refreshed.qrDataUrl = qrDataUrl;
+              }
+            })
+            .catch((err) => {
+              runtime.log(info(`WhatsApp QR image failed to render: ${String(err)}`));
+            });
         }
       },
     });

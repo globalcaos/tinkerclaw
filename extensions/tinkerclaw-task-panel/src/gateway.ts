@@ -12,7 +12,12 @@ import type { OpenClawPluginApi } from "../api.js";
 import type { ControlPanelResolvedConfig } from "./paths.js";
 import { addAxis, deleteAxis, listAxes, reorderAxes, updateAxis } from "./store/axes.js";
 import { syncGoogleCalendarRange } from "./store/calendar-sync.js";
-import { getCalendarDensity, listCalendarEvents, type CalendarSource } from "./store/calendar.js";
+import {
+  getCalendarDensity,
+  getCalendarReadAt,
+  listCalendarEvents,
+  type CalendarSource,
+} from "./store/calendar.js";
 import {
   addEstPreset,
   deleteEstPreset,
@@ -42,6 +47,15 @@ const WRITE_SCOPE = "operator.write" as const;
 type GatewayMethodHandlerArg = Parameters<
   Parameters<OpenClawPluginApi["registerGatewayMethod"]>[1]
 >[0];
+
+/** The gateway's own rule for a call that writes. Without a connection the gateway calls itself. */
+function mayWrite(client: GatewayMethodHandlerArg["client"]): boolean {
+  if (!client?.connect) {
+    return true;
+  }
+  const scopes: readonly string[] = client.connect.scopes ?? [];
+  return scopes.includes(WRITE_SCOPE) || scopes.includes("operator.admin");
+}
 
 function ok(handler: (p: GatewayMethodHandlerArg) => Promise<void> | void) {
   return async (arg: GatewayMethodHandlerArg) => {
@@ -285,7 +299,7 @@ export function registerTaskPanelMethods(params: {
   // ───────────────────────────────────────────────────── calendar
   register(
     ["taskpanel.calendar.list", "control-panel.calendar.list"],
-    ok(async ({ params: p, respond }) => {
+    ok(async ({ params: p, respond, client }) => {
       if (typeof p?.from !== "string" || typeof p?.to !== "string") {
         respond(false, undefined, {
           code: "invalid_argument",
@@ -295,10 +309,17 @@ export function registerTaskPanelMethods(params: {
       }
       // When refresh:true, the caller wants a fresh pull from Google before
       // reading the cache (used by the reschedule picker). Failure is logged
-      // but non-fatal: we still serve whatever is cached.
+      // but non-fatal: we still serve whatever is cached. A calendar that is
+      // switched off in the settings is not asked.
+      // FORK 2026-12-24: nor is it asked for a connection that may only read. A
+      // refresh starts a program and replaces the stored events.
       let syncInfo: { ok: boolean; synced: number; skipped: number; error?: string } | undefined;
-      if (p.refresh === true) {
-        syncInfo = await syncGoogleCalendarRange(cfg, { from: p.from, to: p.to });
+      if (p.refresh === true && cfg.calendarSync.enabled) {
+        syncInfo = mayWrite(client)
+          ? await syncGoogleCalendarRange(cfg, { from: p.from, to: p.to }).catch(
+              (err: unknown) => ({ ok: false, synced: 0, skipped: 0, error: String(err) }),
+            )
+          : { ok: false, synced: 0, skipped: 0, error: `a refresh needs ${WRITE_SCOPE}` };
         if (!syncInfo.ok) {
           // eslint-disable-next-line no-console
           console.warn(`[task-panel] calendar refresh failed: ${syncInfo.error}`);
@@ -309,7 +330,8 @@ export function registerTaskPanelMethods(params: {
         to: p.to,
         source: typeof p.source === "string" ? (p.source as CalendarSource) : undefined,
       });
-      respond(true, { events: rows, sync: syncInfo });
+      const read_at = cfg.calendarSync.enabled ? getCalendarReadAt(cfg) : undefined;
+      respond(true, { events: rows, sync: syncInfo, read_at });
     }),
     { scope: READ_SCOPE },
   );

@@ -13,6 +13,7 @@ import {
 } from "../../shared/string-coerce.js";
 import { formatExecDeniedUserMessage } from "../exec-approval-result.js";
 import { stripInternalRuntimeContext } from "../internal-runtime-context.js";
+import { isLocalModelHostDownError, LOCAL_MODEL_HOST_DOWN_COPY } from "../local-model-host.js";
 import { stableStringify } from "../stable-stringify.js";
 import {
   isBillingErrorMessage,
@@ -116,6 +117,10 @@ export function formatTransportErrorCopy(raw: string): string | undefined {
   }
 
   const lower = normalizeLowercaseStringOrEmpty(raw);
+
+  if (isLocalModelHostDownError(raw)) {
+    return `LLM request failed: ${LOCAL_MODEL_HOST_DOWN_COPY}.`;
+  }
 
   if (
     /\beconnrefused\b/i.test(raw) ||

@@ -31,7 +31,7 @@ This recipe is for:
 **Tools:** read, glob
 **Done when:** Paper classified `actionable` / `seed-only` / `cleared`; non-actionable papers exit here
 
-Before reading the whole paper, decide whether it even needs revising. Locate the improvement notes (`improvement_notes.md` in the folder, an `J-0XX-improvement-notes.md` sibling, or the `J-series-status` table's "Improvements Pending?" column). the architect's own marks on the PDF count as notes: if he saved an annotated copy, `~/src/pdf-review/pdf-comments.py <that PDF>` lists them (page, quoted text, note), and any line there makes the paper `actionable`. Classify:
+Before reading the whole paper, decide whether it even needs revising. Locate the improvement notes (`improvement_notes.md` in the folder, an `J-0XX-improvement-notes.md` sibling, or the `J-series-status` table's "Improvements Pending?" column). The owner's own marks on the PDF count as notes: if he saved an annotated copy, `~/src/pdf-review/pdf-comments.py <that PDF>` lists them (page, quoted text, note), and any line there makes the paper `actionable`. Classify:
 
 - **actionable** — concrete pending items NOT yet reflected in the latest version → proceed to Step 1.
 - **seed-only** — placeholder text, e.g. "none logged from a formal review pass yet" → STOP, report `skipped: no actionable notes`.
@@ -136,8 +136,8 @@ One final read-through for:
 
 The staleness chain treats a non-blank `improvement_notes.md` as proof the paper is stale, so if you incorporate the notes but leave them in place, the next Step-0 triage re-classifies the paper "actionable" and revises it **forever**. Once the notes are folded into the new version, reset them in the SAME pass:
 
-1. **Archive** the incorporated content → `improvement_notes.incorporated-<YYYY-MM-DD>.md`.
-2. **Replace** `improvement_notes.md` with a header only — `Incorporated into <new-version> on <YYYY-MM-DD>. Prior notes archived in improvement_notes.incorporated-<YYYY-MM-DD>.md.` — and no pending `###` entries.
+1. **Archive** the incorporated content → `improvement_notes.incorporated-<YYYY-MM-DD>-v<X.Y>.md`, with the NEW version in the name: two revisions on one day are two archives. Never write over an archive that exists.
+2. **Replace** `improvement_notes.md` with a header only — `Incorporated into <new-version> on <YYYY-MM-DD>. Prior notes archived in improvement_notes.incorporated-<YYYY-MM-DD>-v<X.Y>.md.` — and no pending `###` entries.
 3. **Keep deferrals explicit:** anything you deliberately did NOT incorporate stays as a pending entry — clear only what actually landed.
 4. **Gate on success, and it's reversible:** only reset once the revised version is confirmed good — written, and (if a PDF is part of the deliverable) built with every figure present. A failed or half-done revision KEEPS its notes so the next pass retries it. The reset is a file move + stub rewrite, never a delete.
 

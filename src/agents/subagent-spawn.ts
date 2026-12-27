@@ -11,6 +11,8 @@ import { listRegisteredPluginAgentPromptGuidance } from "../plugins/command-regi
 import type { SubagentLifecycleHookRunner } from "../plugins/hooks.js";
 import { isValidAgentId, normalizeAgentId, parseAgentSessionKey } from "../routing/session-key.js";
 import { normalizeOptionalString } from "../shared/string-coerce.js";
+import { isReadOnlyToolSet } from "../shared/thalamus-advisor.js";
+import { markCodeSession } from "../shared/thalamus-code-rule.js";
 import { isPayPerTokenModel } from "../shared/thalamus-supply.js";
 import type { DeliveryContext } from "../utils/delivery-context.types.js";
 import type { BootstrapContextMode } from "./bootstrap-files.js";
@@ -270,6 +272,7 @@ function buildDirectChildSessionPatch(patch: Record<string, unknown>): Partial<S
       entry.model = model;
       entry.modelOverride = model;
       entry.modelOverrideSource = patch.modelOverrideSource === "auto" ? "auto" : "user";
+      if (patch.modelOverrideBy === "agent") entry.modelOverrideBy = "agent";
       if (provider) {
         entry.modelProvider = provider;
         entry.providerOverride = provider;
@@ -858,6 +861,7 @@ export async function spawnSubagentDirect(
     role: callerDepth === 0 ? "worker" : "slave",
     routedModel: ctx.routedModel,
     ...(label ? { label } : {}),
+    ...(params.allowTools ? { allowTools: params.allowTools } : {}),
   });
   if (plan.status === "error") {
     return {
@@ -866,15 +870,18 @@ export async function spawnSubagentDirect(
     };
   }
   const { resolvedModel, thinkingOverride } = plan;
+  const codeRule = "codeRule" in plan && plan.codeRule === true;
   // A worker Thalamus placed by pace: its own model calls are recorded as `pace-auto` with this reason (2026-12-13).
+  // A child the quota share placed is recorded as `quota-share` (2026-12-21); a code task marks its session code.
   if (plan.autoReason && resolvedModel) {
     noteCronAutoPick(childSessionKey, {
       key: resolvedModel,
       effort: thinkingOverride ?? "",
       reason: plan.autoReason,
-      kind: "pace-auto",
+      kind: "quotaShare" in plan && plan.quotaShare === true ? "quota-share" : "pace-auto",
     });
   }
+  if (codeRule) markCodeSession(childSessionKey);
   const providerDefault = resolveDefaultModelForAgent({ cfg, agentId: targetAgentId }).provider;
   const ref = parseModelRef(resolvedModel, providerDefault);
   const approvedPaidModel =
@@ -1324,6 +1331,15 @@ export async function spawnSubagentDirect(
     } catch {
       // Spawn should still return accepted if spawn lifecycle hooks fail.
     }
+  }
+
+  // FORK 2026-12-18 (src/shared/thalamus-advisor.ts): one journal line per sparring helper, so uptake and the
+  // requested effort can be proved from the gateway, not from the asking chat's word.
+  if (isReadOnlyToolSet(params.allowTools)) {
+    console.log(
+      `[astra-spar] spawn requester=${requesterInternalKey} chat=${ctx.chatSessionKey ?? "(none)"} child=${childSessionKey}` +
+        ` run=${childRunId} model=${resolvedModel ?? "(default)"} thinking=${thinkingOverride ?? "(default)"} label=${label || "(none)"}`,
+    );
   }
 
   // Emit lifecycle event so the gateway can broadcast sessions.changed to SSE subscribers.

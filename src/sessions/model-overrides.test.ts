@@ -167,7 +167,7 @@ describe("applyModelOverrideToSessionEntry", () => {
         provider: "openai",
         model: "gpt-5.4",
       },
-      markLiveSwitchPending: true,
+      liveSwitchSource: "test",
     });
     expect(withFlag.updated).toBe(true);
     expect(withFlagEntry.liveModelSwitchPending).toBe(true);

@@ -3,6 +3,7 @@ import path from "node:path";
 import "./monitor-inbox.test-harness.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { WhatsAppRetryableInboundError } from "./inbound/dedupe.js";
+import { lookupInboundMessageMetaForTarget } from "./quoted-message.js";
 
 // 2026-09-17: the inbound pipeline refuses to auto-reply to messages older than
 // 12h (inbound/monitor.ts), so a fixture frozen at a 2023 epoch now models a
@@ -10,6 +11,7 @@ import { WhatsAppRetryableInboundError } from "./inbound/dedupe.js";
 const FIXTURE_TS = Math.floor(Date.now() / 1000);
 
 import {
+  DEFAULT_ACCOUNT_ID,
   type InboxMonitorOptions,
   InboxOnMessage,
   buildNotifyMessageUpsert,
@@ -667,6 +669,34 @@ describe("web monitor inbox", () => {
     expect(onMessage).toHaveBeenCalledTimes(2);
 
     (resolveFirst as (() => void) | null)?.();
+    await listener.close();
+  });
+
+  it("remembers who sent a group message and what it said, for quoted sends", async () => {
+    const onMessage = vi.fn(async () => {});
+    const { listener, sock } = await startInboxMonitor(onMessage as InboxOnMessage);
+    const id = nextMessageId("quotable");
+
+    sock.ev.emit(
+      "messages.upsert",
+      buildNotifyMessageUpsert({
+        id,
+        remoteJid: "120363400000000002@g.us",
+        participant: "15557654321@s.whatsapp.net",
+        text: "original text",
+        timestamp: FIXTURE_TS,
+      }),
+    );
+    await waitForMessageCalls(onMessage, 1);
+
+    expect(
+      lookupInboundMessageMetaForTarget(DEFAULT_ACCOUNT_ID, "120363400000000002@g.us", id),
+    ).toMatchObject({
+      participant: "15557654321@s.whatsapp.net",
+      body: "original text",
+      fromMe: false,
+    });
+
     await listener.close();
   });
 

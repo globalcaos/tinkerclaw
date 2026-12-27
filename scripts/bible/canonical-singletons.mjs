@@ -23,6 +23,9 @@ import { fileURLToPath } from "node:url";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const PRUNE = new Set(["node_modules", "dist", "dist-runtime", "coverage", ".git", ".claude"]); // .claude: git-ignored agent scratch/worktrees; a scratch clone of the repo would otherwise register as a duplicate of every singleton
+// dist.bak-<stamp>: a rebuild copies the old dist/ aside before it swaps; that copy is a build output like dist/, not a second source tree.
+// 2026-12-24: three of them made the chrome-extension check count 4 trees in the live checkout.
+const PRUNED = (name) => PRUNE.has(name) || name.startsWith("dist.bak-");
 
 /** Depth-first over real directories only — a symlinked dist/node_modules must not be followed. */
 function walk(dir, visit) {
@@ -35,7 +38,7 @@ function walk(dir, visit) {
   for (const e of entries) {
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
-      if (!PRUNE.has(e.name)) walk(full, visit);
+      if (!PRUNED(e.name)) walk(full, visit);
     } else if (e.isFile()) {
       visit(full);
     }

@@ -22,7 +22,7 @@
  *      its first turn, still within the same tick: from memory, and after a restart from the
  *      seed on disk. With no bank, or a seed more than a day old, nothing is served.
  */
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
@@ -31,7 +31,7 @@ import {
   assembleRetrievalPackAsync,
   createEventStore,
 } from "openclaw/plugin-sdk/memory-engram";
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { afterEach, describe, it, expect, beforeEach, vi } from "vitest";
 
 // test/setup.extensions.ts installs an isolated HOME before this module is imported, so this
 // is a temp dir — never the architect's real 15MB store.
@@ -47,14 +47,14 @@ const BANK_HEADING = "## From the Shared Memory Bank";
 const SEED_FILE = join(ENGRAM_BASE_DIR, "packs", "_shared-bank.json");
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-function seedStoreFile(sessionKey: string, count: number): void {
+function seedStoreFile(sessionKey: string, count: number, about = "budget"): void {
   const dir = join(ENGRAM_BASE_DIR, "events");
   mkdirSync(dir, { recursive: true });
   const lines: string[] = [];
   for (let i = 0; i < count; i++) {
     const content =
       `turn ${i}: retrieval pack assembly walked the engram corpus and ranked ` +
-      `candidate events against the system prompt injection budget`;
+      `candidate events against the system prompt injection ${about}`;
     lines.push(
       JSON.stringify({
         id: `evt-${String(i).padStart(6, "0")}`,
@@ -151,71 +151,102 @@ describe("assembleRetrievalPackAsync", () => {
 
 // ─── the hook ───────────────────────────────────────────────────────────────
 
+type GatewayMethod = (call: { params: unknown; respond: (ok: boolean) => void }) => void;
 type HookResult = { prependContext?: string; prependSystemContext?: string } | undefined;
 type Hook = (
   payload: { userMessage?: string },
   context: { sessionKey?: string; runId?: string },
 ) => Promise<HookResult>;
 
-describe("before_prompt_build on a cold session", () => {
-  beforeEach(() => {
-    vi.resetModules();
-    // The isolated HOME survives between runs, and a cold session is only cold if no pack
-    // was persisted for it. Without this, the first run of this file passes and every run
-    // after it fails -- the plugin correctly serves the pack its predecessor left behind.
-    rmSync(join(ENGRAM_BASE_DIR, "packs"), { recursive: true, force: true });
-    // FORK 2026-10-09 — the shared bank too, for the same reason: a bank store an earlier run
-    // or test left behind would hand every "new" session in this file a bank section.
-    rmSync(join(ENGRAM_BASE_DIR, "events", `${BANK_KEY}.jsonl`), { force: true });
-  });
+function resetColdStart(): void {
+  vi.resetModules();
+  // The isolated HOME survives between runs, and a cold session is only cold if no pack
+  // was persisted for it. Without this, the first run of this file passes and every run
+  // after it fails -- the plugin correctly serves the pack its predecessor left behind.
+  rmSync(join(ENGRAM_BASE_DIR, "packs"), { recursive: true, force: true });
+  // FORK 2026-10-09 — the shared bank too, for the same reason: a bank store an earlier run
+  // or test left behind would hand every "new" session in this file a bank section.
+  rmSync(join(ENGRAM_BASE_DIR, "events", `${BANK_KEY}.jsonl`), { force: true });
+}
 
-  async function mountHook(): Promise<{ handler: Hook; info: string[]; warn: string[] }> {
-    const hooks = new Map<string, Array<(...args: never[]) => unknown>>();
-    const info: string[] = [];
-    const warn: string[] = [];
-    const noop = () => {};
-    const api = {
-      logger: {
-        info: (m: string) => {
-          info.push(m);
-        },
-        warn: (m: string) => {
-          warn.push(m);
-        },
-        error: noop,
-        debug: noop,
+async function mountHook(): Promise<{
+  handler: Hook;
+  info: string[];
+  warn: string[];
+  methods: Map<string, GatewayMethod>;
+}> {
+  const hooks = new Map<string, Array<(...args: never[]) => unknown>>();
+  const methods = new Map<string, GatewayMethod>();
+  const info: string[] = [];
+  const warn: string[] = [];
+  const noop = () => {};
+  const api = {
+    logger: {
+      info: (m: string) => {
+        info.push(m);
       },
-      pluginConfig: { budgetTokens: 2000 },
-      rootDir: ".",
-      registerTool: noop,
-      registerGatewayMethod: noop,
-      registerHook: noop,
-      registerHttpRoute: noop,
-      registerChannel: noop,
-      registerCli: noop,
-      registerService: noop,
-      registerProvider: noop,
-      registerCommand: noop,
-      registerContextEngine: noop,
-      resolvePath: (p: string) => p,
-      on: (event: string, handler: (...args: never[]) => unknown) => {
-        const list = hooks.get(event) ?? [];
-        list.push(handler);
-        hooks.set(event, list);
+      warn: (m: string) => {
+        warn.push(m);
       },
-      config: {},
-      id: "tinkerclaw-total-recall",
-      name: "Total Recall",
-      source: "local" as const,
-      runtime: {},
+      error: noop,
+      debug: noop,
+    },
+    pluginConfig: { budgetTokens: 2000 },
+    rootDir: ".",
+    registerTool: noop,
+    registerGatewayMethod: (name: string, method: GatewayMethod) => {
+      methods.set(name, method);
+    },
+    registerHook: noop,
+    registerHttpRoute: noop,
+    registerChannel: noop,
+    registerCli: noop,
+    registerService: noop,
+    registerProvider: noop,
+    registerCommand: noop,
+    registerContextEngine: noop,
+    resolvePath: (p: string) => p,
+    on: (event: string, handler: (...args: never[]) => unknown) => {
+      const list = hooks.get(event) ?? [];
+      list.push(handler);
+      hooks.set(event, list);
+    },
+    config: {},
+    id: "tinkerclaw-total-recall",
+    name: "Total Recall",
+    source: "local" as const,
+    runtime: {},
+  };
+
+  const mod = await import("../index.js");
+  mod.default.register(api as unknown as Parameters<typeof mod.default.register>[0]);
+  const handler = hooks.get("before_prompt_build")?.[0] as unknown as Hook;
+  expect(handler, "before_prompt_build must be registered").toBeTypeOf("function");
+  return { handler, info, warn, methods };
+}
+
+const ENGRAM_SDK = "openclaw/plugin-sdk/memory-engram";
+const packFile = (sessionKey: string) => join(ENGRAM_BASE_DIR, "packs", `${sessionKey}.json`);
+
+/** Calls `then` each time a refresh has searched its stores, before it writes what it found. */
+function onSearched(then: () => void): void {
+  vi.doMock(ENGRAM_SDK, async (importOriginal) => {
+    const actual = await importOriginal<typeof import("openclaw/plugin-sdk/memory-engram")>();
+    return {
+      ...actual,
+      assembleRetrievalPackAsync: async (
+        ...args: Parameters<typeof actual.assembleRetrievalPackAsync>
+      ) => {
+        const pack = await actual.assembleRetrievalPackAsync(...args);
+        then();
+        return pack;
+      },
     };
+  });
+}
 
-    const mod = await import("../index.js");
-    mod.default.register(api as unknown as Parameters<typeof mod.default.register>[0]);
-    const handler = hooks.get("before_prompt_build")?.[0] as unknown as Hook;
-    expect(handler, "before_prompt_build must be registered").toBeTypeOf("function");
-    return { handler, info, warn };
-  }
+describe("before_prompt_build on a cold session", () => {
+  beforeEach(resetColdStart);
 
   it("returns within the same tick, schedules the rebuild, and the NEXT turn is warm", async () => {
     const sessionKey = "cold-pack-hook-first";
@@ -419,5 +450,135 @@ describe("before_prompt_build on a cold session", () => {
       ),
     ).toBe(true);
     await waitForLog(info, `pack refreshed OFF-PATH session=${sessionKey} `);
+  });
+});
+
+// ─── recall switched off ────────────────────────────────────────────────────
+
+describe("a refresh that waits while recall is switched off", () => {
+  beforeEach(resetColdStart);
+
+  it("rebuilds nothing, and the first turn after it is on again asks for the pack", async () => {
+    const sessionKey = "cold-pack-switched-off";
+    const other = "cold-pack-switched-on";
+    seedStoreFile(sessionKey, 50);
+    seedStoreFile(other, 50);
+    const { handler, info } = await mountHook();
+    const { setRecallSwitch } = await import("../index.js");
+    const rebuilt = (key: string) => info.some((m) => m.includes(`OFF-PATH session=${key} `));
+
+    await handler({ userMessage: QUERY }, { sessionKey }); // queued: it starts on a later tick
+    setRecallSwitch({ scope: "chat", sessionKey, on: false });
+    try {
+      // The queue is first in, first out: once the chat after it has its pack, its own turn is over.
+      await handler({ userMessage: QUERY }, { sessionKey: other });
+      await waitForLog(info, `pack refreshed OFF-PATH session=${other} `);
+      expect(rebuilt(sessionKey)).toBe(false);
+      expect(existsSync(packFile(sessionKey))).toBe(false);
+    } finally {
+      setRecallSwitch({ scope: "chat", sessionKey, on: true });
+    }
+    await handler({ userMessage: QUERY }, { sessionKey });
+    await waitForLog(info, `pack refreshed OFF-PATH session=${sessionKey} `);
+  });
+});
+
+// ─── a forget ───────────────────────────────────────────────────────────────
+
+describe("packs after a forget", () => {
+  const EPOCH = Symbol.for("openclaw.memory.forget-epoch");
+  const g = globalThis as Record<symbol, number | undefined>;
+  const before = g[EPOCH];
+
+  /** What an apply that rewrote files does last (tinkerclaw-forget). */
+  function finishForget(): void {
+    g[EPOCH] = (g[EPOCH] ?? 0) + 1;
+  }
+
+  beforeEach(resetColdStart);
+  afterEach(() => {
+    g[EPOCH] = before;
+    vi.doUnmock(ENGRAM_SDK);
+  });
+
+  it("what was saved before it is not served, what is built after it is", async () => {
+    // A refresh can save both files behind the forget's sweep: they are on disk, and not cleaned yet.
+    seedStoreFile(BANK_KEY, 50);
+    const sessionA = "cold-pack-forget-a";
+    const sessionB = "cold-pack-forget-b";
+    seedStoreFile(sessionA, 50);
+    const { handler, info } = await mountHook();
+    await handler({ userMessage: QUERY }, { sessionKey: sessionA });
+    await waitForLog(info, `pack refreshed OFF-PATH session=${sessionA} `);
+    expect(existsSync(packFile(sessionA)) && existsSync(SEED_FILE)).toBe(true);
+
+    finishForget();
+    info.length = 0;
+    expect(await handler({ userMessage: QUERY }, { sessionKey: sessionA })).toBeUndefined();
+    expect(await handler({ userMessage: QUERY }, { sessionKey: sessionB })).toBeUndefined();
+
+    await waitForLog(info, `pack refreshed OFF-PATH session=${sessionA} `);
+    const served = await handler({ userMessage: QUERY }, { sessionKey: sessionA });
+    expect(served?.prependContext).toContain("## Retrieved Memory Context");
+    expect(served?.prependContext).toContain(BANK_HEADING);
+    await waitForLog(info, `pack refreshed OFF-PATH session=${sessionB} `);
+  });
+
+  it("a refresh that searched while the forget finished writes nothing, the next one does", async () => {
+    let searched: () => void = finishForget;
+    onSearched(() => searched());
+    const sessionKey = "cold-pack-forget-refresh";
+    seedStoreFile(sessionKey, 50);
+    const { handler, info } = await mountHook();
+
+    await handler({ userMessage: QUERY }, { sessionKey });
+    await waitForLog(info, `pack refresh NOT written session=${sessionKey}`);
+    expect(existsSync(packFile(sessionKey))).toBe(false);
+
+    searched = () => {};
+    expect(await handler({ userMessage: QUERY }, { sessionKey })).toBeUndefined();
+    await waitForLog(info, `pack refreshed OFF-PATH session=${sessionKey} `);
+    const served = await handler({ userMessage: QUERY }, { sessionKey });
+    expect(served?.prependContext).toContain("## Retrieved Memory Context");
+    expect(existsSync(packFile(sessionKey))).toBe(true);
+  });
+});
+
+// ─── a /clear ───────────────────────────────────────────────────────────────
+
+describe("packs after a /clear", () => {
+  beforeEach(resetColdStart);
+  afterEach(() => {
+    vi.doUnmock(ENGRAM_SDK);
+  });
+
+  it("a refresh that searched the cleared chat writes nothing, however much the new chat holds", async () => {
+    const sessionKey = "cold-pack-clear-refresh";
+    seedStoreFile(sessionKey, 50, "BEFORE");
+    let searched = () => {};
+    onSearched(() => searched());
+    const { handler, info, methods } = await mountHook();
+    const answered = vi.fn();
+    searched = () => {
+      searched = () => {};
+      methods.get("engram.clearSession")?.({ params: { sessionKey }, respond: answered });
+      // The chat goes on: its next turn opens the new store, which holds as many events as the old one.
+      seedStoreFile(sessionKey, 50, "AFTER");
+      void handler({ userMessage: QUERY }, { sessionKey });
+    };
+
+    await handler({ userMessage: QUERY }, { sessionKey });
+    await waitForLog(info, "pack refresh"); // written or not
+    expect(answered).toHaveBeenCalledWith(true, expect.anything());
+    const saved = existsSync(packFile(sessionKey))
+      ? readFileSync(packFile(sessionKey), "utf-8")
+      : "";
+    expect(saved).not.toContain("BEFORE");
+
+    await handler({ userMessage: QUERY }, { sessionKey });
+    await waitForLog(info, `pack refreshed OFF-PATH session=${sessionKey} `);
+    const served = await handler({ userMessage: QUERY }, { sessionKey });
+    expect(served?.prependContext).toContain("AFTER");
+    expect(served?.prependContext).not.toContain("BEFORE");
   });
 });

@@ -5,8 +5,8 @@
  * subagents) and parent-child `PrefrontalEdge` connections. Nodes are created on
  * subagent spawn or main session LLM activation, enriched with model/provider/token
  * data from gateway session polling, and removed on subagent end. Tracks per-node
- * phase, tool call counts, and staleness detection (marks nodes "stuck" when their
- * `updatedAt` timestamp stops advancing). Exports `TopologySnapshot` for
+ * phase, tool call counts, and staleness detection (marks a running node "stuck" when
+ * nothing happened in it for the threshold). Exports `TopologySnapshot` for
  * serialization by the persistence layer and for the `prefrontal.topology` gateway
  * method. Heartbeat sessions are excluded via the static `isHeartbeat()` guard.
  *
@@ -38,8 +38,6 @@ export interface PrefrontalNode {
   depth: number;
   spawnedAt: number;
   updatedAt: number;
-  lastSeenUpdatedAt: number;
-  stalenessCount: number;
   /** Number of tool calls in the current run */
   toolCalls: number;
   /** Whether this is the main/root agent node */
@@ -83,13 +81,13 @@ export class TopologyStore {
       depth,
       spawnedAt: Date.now(),
       updatedAt: Date.now(),
-      lastSeenUpdatedAt: 0,
-      stalenessCount: 0,
       toolCalls: 0,
       isMain: false,
     };
 
     this.nodes.set(event.childSessionKey, node);
+    // A child spawned again under the same key keeps one edge, to its newest parent.
+    this.edges = this.edges.filter((e) => e.target !== event.childSessionKey);
     if (parentKey) {
       this.edges.push({ source: parentKey, target: event.childSessionKey });
     }
@@ -102,6 +100,10 @@ export class TopologyStore {
       return undefined;
     }
     this.nodes.delete(event.targetSessionKey);
+    const parent = node.parentKey ? this.nodes.get(node.parentKey) : undefined;
+    if (parent) {
+      parent.updatedAt = Date.now(); // its wait is over: the staleness clock starts again
+    }
     this.edges = this.edges.filter(
       (e) => e.source !== event.targetSessionKey && e.target !== event.targetSessionKey,
     );
@@ -146,22 +148,37 @@ export class TopologyStore {
     }
   }
 
+  /**
+   * Marks a running node "stuck" when nothing happened in it for `thresholdMs`, and "working" again when something does.
+   * Returns the nodes that became stuck. An ended node stays idle.
+   */
   detectStaleness(thresholdMs: number): string[] {
+    const now = Date.now();
+    // FORK 2026-12-22: a parent waits for the agents below it. While one of them has not ended, that one is checked and
+    // the parent is not; the end of the last one restarts the parent's clock.
+    const signBelow = new Map<string, number>();
+    for (const node of this.nodes.values()) {
+      const sign = node.status === "idle" ? node.updatedAt : now;
+      let key = node.parentKey;
+      while (key && (signBelow.get(key) ?? 0) < sign) {
+        signBelow.set(key, sign);
+        key = this.nodes.get(key)?.parentKey ?? null;
+      }
+    }
     const stuckKeys: string[] = [];
     for (const [key, node] of this.nodes) {
-      if (node.updatedAt === node.lastSeenUpdatedAt) {
-        node.stalenessCount++;
-      } else {
-        node.stalenessCount = 0;
-        node.lastSeenUpdatedAt = node.updatedAt;
+      if (node.status === "idle") {
+        continue;
       }
-      if (node.stalenessCount * thresholdMs > thresholdMs && node.status !== "stuck") {
-        node.status = "stuck";
+      const lastSign = Math.max(node.updatedAt, signBelow.get(key) ?? 0);
+      const status = now - lastSign > thresholdMs ? "stuck" : "working";
+      if (node.status === status) {
+        continue;
+      }
+      node.status = status;
+      this.changeCount++;
+      if (status === "stuck") {
         stuckKeys.push(key);
-        this.changeCount++;
-      } else if (node.stalenessCount === 0 && node.status === "stuck") {
-        node.status = "working";
-        this.changeCount++;
       }
     }
     return stuckKeys;
@@ -187,9 +204,15 @@ export class TopologyStore {
       if (n.label === "Jarvis") {
         n.label = "Main";
       }
+      // FORK 2026-12-22: no run survives a restart, and its old `updatedAt` would read as stuck. A run that is resumed
+      // reports its next LLM call and is working again.
+      n.status = "idle";
       this.nodes.set(n.sessionKey, n);
     }
-    this.edges = snap.edges;
+    // An edge's parent may have no node of its own, so only the heartbeats' edges go.
+    this.edges = snap.edges.filter(
+      (e) => !TopologyStore.isHeartbeat(e.source) && !TopologyStore.isHeartbeat(e.target),
+    );
   }
 
   get size(): number {
@@ -232,7 +255,6 @@ export class TopologyStore {
       node.phase = "";
       node.toolCalls = 0;
       node.updatedAt = Date.now();
-      node.stalenessCount = 0;
     } else {
       node = {
         sessionKey: info.sessionKey,
@@ -250,8 +272,6 @@ export class TopologyStore {
         depth: 0,
         spawnedAt: Date.now(),
         updatedAt: Date.now(),
-        lastSeenUpdatedAt: 0,
-        stalenessCount: 0,
         toolCalls: 0,
         isMain: true,
       };

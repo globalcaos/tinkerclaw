@@ -38,6 +38,7 @@ import {
   type NativeHookRelayEvent,
   type NativeHookRelayRegistrationHandle,
 } from "openclaw/plugin-sdk/agent-harness-runtime";
+import { isAdvisorToolSet } from "./advisor-tools.js";
 import { handleCodexAppServerApprovalRequest } from "./approval-bridge.js";
 import { refreshCodexAppServerAuthTokens } from "./auth-bridge.js";
 import {
@@ -145,7 +146,15 @@ export async function runCodexAppServerAttempt(
   const attemptStartedAt = Date.now();
   const paidModelApproved =
     currentPaidModelAdmission(params.runId) === paidModelKey(params.provider, params.modelId);
-  const appServer = resolveCodexAppServerRuntimeOptions({ pluginConfig: options.pluginConfig });
+  const configuredAppServer = resolveCodexAppServerRuntimeOptions({
+    pluginConfig: options.pluginConfig,
+  });
+  // FORK 2026-12-18 (src/shared/thalamus-advisor.ts): a turn whose tools are read-only is an ADVISOR. Codex's own
+  // shell would still write under the configured sandbox (default danger-full-access), so the advisor runs read-only.
+  const advisorTurn = isAdvisorToolSet(params.toolsAllow);
+  const appServer = advisorTurn
+    ? { ...configuredAppServer, sandbox: "read-only" as const }
+    : configuredAppServer;
   const resolvedWorkspace = resolveUserPath(params.workspaceDir);
   await fs.mkdir(resolvedWorkspace, { recursive: true });
   const sandboxSessionKey = params.sessionKey?.trim() || params.sessionId;
@@ -223,6 +232,7 @@ export async function runCodexAppServerAttempt(
     messageProvider: params.messageProvider ?? undefined,
     trigger: params.trigger,
     channelId: params.messageChannel ?? params.messageProvider ?? undefined,
+    inputProvenanceKind: params.inputProvenance?.kind,
   };
   if (activeContextEngine) {
     await bootstrapHarnessContextEngine({
@@ -314,6 +324,7 @@ export async function runCodexAppServerAttempt(
   let client: CodexAppServerClient;
   let thread: CodexAppServerThreadBinding;
   let trajectoryEndRecorded = false;
+  let startingTurn: Promise<CodexTurnStartResponse> | undefined;
   let nativeHookRelay: NativeHookRelayRegistrationHandle | undefined;
   try {
     emitCodexAppServerEvent(params, {
@@ -322,6 +333,7 @@ export async function runCodexAppServerAttempt(
     });
     nativeHookRelay = createCodexNativeHookRelay({
       options: options.nativeHookRelay,
+      currentTurnId: async () => (await startingTurn)?.turn.id,
       agentId: sessionAgentId,
       sessionId: params.sessionId,
       sessionKey: sandboxSessionKey,
@@ -410,6 +422,7 @@ export async function runCodexAppServerAttempt(
   let lifecycleStarted = false;
   let lifecycleTerminalEmitted = false;
   let resolveCompletion: (() => void) | undefined;
+  let unregisterActiveTurn: (() => void) | undefined;
   const completion = new Promise<void>((resolve) => {
     resolveCompletion = resolve;
   });
@@ -418,7 +431,13 @@ export async function runCodexAppServerAttempt(
   const emitLifecycleStart = () => {
     emitCodexAppServerEvent(params, {
       stream: "lifecycle",
-      data: { phase: "start", startedAt: attemptStartedAt },
+      // FORK 2026-12-25 (bug-log `resume-on-another-model`): the session stores what a run started on, for a restart to go on with.
+      data: {
+        phase: "start",
+        startedAt: attemptStartedAt,
+        model: params.modelId,
+        modelProvider: params.provider,
+      },
     });
     lifecycleStarted = true;
   };
@@ -450,6 +469,9 @@ export async function runCodexAppServerAttempt(
     const isTurnCompletion =
       notification.method === "turn/completed" &&
       isTurnNotification(notification.params, thread.threadId, turnId);
+    if (isTurnCompletion) {
+      nativeHookRelay?.unregister();
+    }
     try {
       await projector.handleNotification(notification);
     } catch (error) {
@@ -460,6 +482,7 @@ export async function runCodexAppServerAttempt(
     } finally {
       if (isTurnCompletion) {
         completed = true;
+        unregisterActiveTurn?.();
         resolveCompletion?.();
       }
     }
@@ -478,9 +501,11 @@ export async function runCodexAppServerAttempt(
   // timeout. It now ends at once with an error; the thread lives on in codex's rollout files and
   // the next turn resumes it on a new connection.
   const closeCleanup = onClientClose(client, () => {
+    unregisterActiveTurn?.();
     if (completed) {
       return;
     }
+    nativeHookRelay?.unregister();
     transportClosed = true;
     resolveCompletion?.();
   });
@@ -610,22 +635,39 @@ export async function runCodexAppServerAttempt(
       stream: "codex_app_server.lifecycle",
       data: { phase: "turn_starting", threadId: thread.threadId },
     });
-    turn = assertCodexTurnStartResponse(
-      await client.request(
-        "turn/start",
-        buildTurnStartParams(params, {
-          threadId: thread.threadId,
-          cwd: effectiveWorkspace,
-          appServer,
-          promptText: turnPromptText,
-        }),
-        {
-          timeoutMs: params.timeoutMs,
-          signal: runAbortController.signal,
-          ...(paidModelApproved ? { paidModelApproved } : {}),
-        },
-      ),
+    const turnStartParams = buildTurnStartParams(params, {
+      threadId: thread.threadId,
+      cwd: effectiveWorkspace,
+      appServer,
+      promptText: turnPromptText,
+    });
+    // FORK 2026-12-18: what this turn really asked the app-server for, so "ran at max" is a journal fact.
+    embeddedAgentLog.info(
+      `[codex-turn] session=${params.sessionKey ?? params.sessionId} model=${params.modelId} thinkLevel=${params.thinkLevel ?? "(none)"} effort=${turnStartParams.effort ?? "(model default)"} sandbox=${appServer.sandbox}${advisorTurn ? " advisor=yes" : ""}`,
     );
+    // FORK 2026-12-23 (owner, worker cards): the effort this turn really asks the app-server for, at its START,
+    // on the `stream:"effort"` contract (src/infra/effort-telemetry.ts). This harness sent no effort event at all,
+    // so its worker card stayed blank for the whole turn. No level is named when the model's default runs.
+    emitCodexAppServerEvent(params, {
+      stream: "effort",
+      data: {
+        phase: "live",
+        model: params.modelId,
+        provider: params.provider,
+        thinkLevel: turnStartParams.effort ?? "",
+      },
+    });
+    startingTurn = client
+      .request("turn/start", turnStartParams, {
+        timeoutMs: params.timeoutMs,
+        signal: runAbortController.signal,
+        ...(paidModelApproved ? { paidModelApproved } : {}),
+      })
+      .then(assertCodexTurnStartResponse);
+    turn = await startingTurn;
+    if (isTerminalTurnStatus(turn.turn.status)) {
+      nativeHookRelay?.unregister();
+    }
     await commitHistorySync().catch((error: unknown) => {
       embeddedAgentLog.warn("codex thread history cursor write failed", {
         error: formatErrorMessage(error),
@@ -678,6 +720,13 @@ export async function runCodexAppServerAttempt(
   }
   turnId = turn.turn.id;
   const activeTurnId = turn.turn.id;
+  if (!completed) {
+    unregisterActiveTurn = registerActiveCodexTurn({
+      client,
+      threadId: thread.threadId,
+      turnId: activeTurnId,
+    });
+  }
   userInputBridge = createCodexUserInputBridge({
     paramsForRun: params,
     threadId: thread.threadId,
@@ -736,6 +785,7 @@ export async function runCodexAppServerAttempt(
   );
 
   const abortListener = () => {
+    unregisterActiveTurn?.();
     interruptCodexTurnBestEffort(client, {
       threadId: thread.threadId,
       turnId: activeTurnId,
@@ -748,7 +798,7 @@ export async function runCodexAppServerAttempt(
   }
 
   try {
-    await completion;
+    await waitForCodexTurn(completion, nativeHookRelay);
     const result = activeProjector.buildResult(toolBridge.telemetry, { yieldDetected });
     const finalAborted = result.aborted || runAbortController.signal.aborted;
     const closedMidTurn = transportClosed && !completed && !timedOut && !finalAborted;
@@ -799,6 +849,8 @@ export async function runCodexAppServerAttempt(
       emitLifecycleTerminal({
         phase: "end",
         ...(finalAborted ? { aborted: true } : {}),
+        // FORK 2026-12-23: a gateway that is on its way out stores every end without this as cut.
+        ...(terminalAssistantText && !finalAborted ? { answered: true } : {}),
       });
     }
     if (activeContextEngine) {
@@ -876,6 +928,7 @@ export async function runCodexAppServerAttempt(
         aborted: runAbortController.signal.aborted,
       });
     }
+    unregisterActiveTurn?.();
     await trajectoryRecorder?.flush();
     userInputBridge?.cancelPending();
     clearTimeout(timeout);
@@ -889,7 +942,32 @@ export async function runCodexAppServerAttempt(
   }
 }
 
+// Only the attempt waiting for completion renews. Its timeout aborts the same signal.
+// Incoming hook traffic can never extend a lease or recover an expired registration.
+async function waitForCodexTurn(
+  completion: Promise<void>,
+  relay: NativeHookRelayRegistrationHandle | undefined,
+): Promise<void> {
+  if (!relay || !relay.renew()) {
+    return completion;
+  }
+  const intervalMs = Math.max(1, Math.floor((relay.expiresAtMs - Date.now()) / 3));
+  const timer = setInterval(() => {
+    if (!relay.renew()) {
+      clearInterval(timer);
+    }
+  }, intervalMs);
+  timer.unref();
+  try {
+    await completion;
+  } finally {
+    clearInterval(timer);
+    relay.unregister();
+  }
+}
+
 function createCodexNativeHookRelay(params: {
+  currentTurnId: () => Promise<string | undefined>;
   options:
     | {
         enabled?: boolean;
@@ -915,6 +993,7 @@ function createCodexNativeHookRelay(params: {
     runId: params.runId,
     allowedEvents: params.options?.events ?? CODEX_NATIVE_HOOK_RELAY_EVENTS,
     ttlMs: params.options?.ttlMs,
+    currentTurnId: params.currentTurnId,
     signal: params.signal,
     // FORK 2026-12-08 (offload v2, G2): one relay id per session. A loaded codex thread keeps the
     // hook commands of its first turn on a connection (codex 0.172: a thread/resume with new hooks
@@ -937,6 +1016,69 @@ function onClientClose(client: CodexAppServerClient, handler: () => void): () =>
   return () => {
     remove();
   };
+}
+
+type ActiveCodexTurn = {
+  client: CodexAppServerClient;
+  threadId: string;
+  turnId: string;
+};
+
+// FORK 2026-12-22: the codex app-server is its own systemd unit, so a turn outlives a gateway
+// restart there, and every hook call it makes names the old gateway's relay socket and is refused
+// until the turn ends. Turns in flight are kept here so gateway_stop can interrupt them.
+const activeCodexTurns = new Set<ActiveCodexTurn>();
+const CODEX_STOP_INTERRUPT_WAIT_MS = 3_000;
+
+function registerActiveCodexTurn(turn: ActiveCodexTurn): () => void {
+  const entry = { ...turn };
+  activeCodexTurns.add(entry);
+  const removeCloseHandler = onClientClose(turn.client, () => activeCodexTurns.delete(entry));
+  return () => {
+    activeCodexTurns.delete(entry);
+    removeCloseHandler();
+  };
+}
+
+/** Sends turn/interrupt to every active turn and waits for the answers, at most `timeoutMs` in all. */
+export async function interruptActiveCodexTurnsAtGatewayStop(
+  timeoutMs = CODEX_STOP_INTERRUPT_WAIT_MS,
+): Promise<{ interrupted: number; answered: number }> {
+  const turns = [...activeCodexTurns];
+  activeCodexTurns.clear();
+  if (turns.length === 0) {
+    return { interrupted: 0, answered: 0 };
+  }
+  let answered = 0;
+  const requests = turns.map((turn) =>
+    Promise.resolve()
+      .then(() =>
+        turn.client.request("turn/interrupt", { threadId: turn.threadId, turnId: turn.turnId }),
+      )
+      .then(
+        () => {
+          answered += 1;
+        },
+        (error: unknown) => {
+          embeddedAgentLog.debug("codex app-server turn interrupt failed at gateway stop", {
+            error,
+          });
+        },
+      ),
+  );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    Promise.all(requests),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, Math.max(0, timeoutMs));
+      timer.unref?.();
+    }),
+  ]);
+  clearTimeout(timer);
+  embeddedAgentLog.info(
+    `codex: interrupted ${turns.length} active turn(s) at gateway stop (${answered} answered)`,
+  );
+  return { interrupted: turns.length, answered };
 }
 
 function interruptCodexTurnBestEffort(
@@ -1217,6 +1359,8 @@ function handleApprovalRequest(params: {
 }
 
 export const __testing = {
+  activeCodexTurns,
+  registerActiveCodexTurn,
   filterToolsForVisionInputs,
   ...createCodexAppServerClientFactoryTestHooks((factory) => {
     clientFactory = factory;

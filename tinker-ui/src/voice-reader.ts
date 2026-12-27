@@ -36,7 +36,7 @@ export function readingBlocks(answer: Element): HTMLElement[] {
 /** The assistant answer that holds a node, or null (a prompt, a thinking row, outside the chat). */
 export function answerOf(node: Node | null): HTMLElement | null {
   const el = node instanceof Element ? node : (node?.parentElement ?? null);
-  // FORK 2026-12-01 (the architect: no ▶ on selected text in the book tab): an answer pinned in the dock and a job's
+  // FORK 2026-12-01 (the owner: no ▶ on selected text in the book's tab): an answer pinned in the dock and a job's
   // report row (round results, Apply comments) are read too, not only the chat's own answers.
   const pinned = el?.closest<HTMLElement>("#pin-dock .pd-body");
   if (pinned) return pinned;
@@ -82,7 +82,7 @@ type Mode = "queue" | "reader" | null;
 let keyHandler: ((ev: KeyboardEvent) => void) | null = null;
 let keysWired = false;
 
-/** FORK 2026-12-01 (no ▶ in the book tab, cause unseen): the last selection's decision, kept for the snapshot. */
+/** FORK 2026-12-01 (no ▶ in the book's tab, cause unseen): the last selection's decision, kept for the snapshot. */
 export type SelDecision = { at: string; shown: boolean; reason: string; where: string };
 
 const READING = "voice-reading-para";
@@ -170,7 +170,7 @@ export function initVoiceReader(opts: {
 
   const paint = () => {
     if (!ctl) return;
-    // FORK 2026-12-01 (the architect: the play controls belong to each tab): a reading's buttons show on its own chat only.
+    // FORK 2026-12-01 (the owner: the play controls belong to each tab): a reading's buttons show on its own chat only.
     ctl.hidden = mode === null || (mode === "reader" && !home() && !otherLine);
     const reader = mode === "reader" && home();
     for (const b of [prevBtn, nextBtn]) if (b) b.hidden = !reader;
@@ -285,7 +285,7 @@ export function initVoiceReader(opts: {
     paint();
   };
   /**
-   * FORK 2026-12-01 (the architect: play goes on exactly where it stopped, a word or two back). Hold the sound in place;
+   * FORK 2026-12-01 (the owner: play goes on exactly where it stopped, a word or two back). Hold the sound in place;
    * while the voice is still being made there is nothing to hold, so the paragraph is stopped instead.
    */
   const hold = () => {
@@ -445,7 +445,7 @@ export function initVoiceReader(opts: {
     stop();
   });
 
-  // FORK 2026-12-01 (the architect): keys while the voice reads. Space pauses or plays, ↑/↓ go to the previous/next
+  // FORK 2026-12-01: keys while the voice reads. Space pauses or plays, ↑/↓ go to the previous/next
   // paragraph, ←/→ make the voice slower/faster (also on a purple line). Never while he types in a box.
   let rateEl: HTMLElement | null = null;
   let rateTimer: ReturnType<typeof setTimeout> | null = null;
@@ -475,7 +475,7 @@ export function initVoiceReader(opts: {
     if (!speaking) return;
     let used = true;
     const space = ev.key === " " || ev.code === "Space";
-    // A purple line: space pauses and goes on; it always plays at normal speed (the architect, 2026-12-01).
+    // A purple line: space pauses and goes on; it always plays at normal speed (2026-12-01).
     if (!reading) {
       if (space) toggleQueue();
       else used = false;

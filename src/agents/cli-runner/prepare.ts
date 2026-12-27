@@ -357,6 +357,7 @@ export async function prepareCliRunContext(
         messageProvider: params.messageProvider,
         trigger: params.trigger,
         channelId: params.messageChannel ?? params.messageProvider,
+        inputProvenanceKind: params.inputProvenance?.kind,
       },
       hookRunner,
     });

@@ -213,6 +213,30 @@ describe("renderTokenBurnerTab", () => {
     });
   });
 
+  it("Enter in the name field waits while a Chinese or Japanese input method is composing", async () => {
+    const req = fakeReq();
+    await renderTokenBurnerTab(body, sub, req, { now: () => NOW });
+    const radio = body.querySelector('input[value="custom"]') as HTMLInputElement;
+    radio.checked = true;
+    radio.dispatchEvent(new Event("change", { bubbles: true }));
+    await flush();
+    const name = body.querySelector(".tb-custom-name") as HTMLInputElement;
+    name.focus();
+    const composing = new KeyboardEvent("keydown", {
+      key: "Enter",
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    name.dispatchEvent(composing);
+    expect(composing.defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(name);
+    const done = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    name.dispatchEvent(done);
+    expect(done.defaultPrevented).toBe(true);
+    expect(document.activeElement).not.toBe(name);
+  });
+
   it("saves the strategy with Save", async () => {
     const req = fakeReq();
     await renderTokenBurnerTab(body, sub, req, { now: () => NOW });

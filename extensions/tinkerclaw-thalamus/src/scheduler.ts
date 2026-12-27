@@ -471,20 +471,30 @@ export function createScheduler(d: SchedulerDeps) {
     const unplaced = new Map<string, string>();
     /** Units whose hedge was due but could not be placed (no other provider with room). The clock stops waiting on them. */
     const hedgeTried = new Set<string>();
-    const runningByProvider = (): Record<string, number> => {
+    /** Calls in flight per provider, with the ones about to start (`starting`) counted as well. */
+    const runningByProvider = (starting: readonly Placement[] = []): Record<string, number> => {
       const out: Record<string, number> = {};
-      for (const r of running.values()) {
-        for (const c of r.copies)
-          out[providerOf(c.routeKey)] = (out[providerOf(c.routeKey)] ?? 0) + 1;
-      }
+      for (const c of [...[...running.values()].flatMap((r) => r.copies), ...starting])
+        out[providerOf(c.routeKey)] = (out[providerOf(c.routeKey)] ?? 0) + 1;
       return out;
     };
-    const fullProviders = (): string[] => {
-      const inFlight = runningByProvider();
+    const fullProviders = (starting: readonly Placement[] = []): string[] => {
+      const inFlight = runningByProvider(starting);
       return Object.entries(cfg.scheduler.providerCaps)
         .filter(([p, cap]) => (inFlight[p] ?? 0) >= cap)
         .map(([p]) => p);
     };
+    /** Whether a hedge copy of the unit is due once its original has run this long. */
+    const dueAfter = (id: string, original: Placement, elapsedSec: number): boolean =>
+      hedgeDue({
+        onCritical: original.onCritical,
+        hedged: hedges.some((h) => h.unitId === id),
+        elapsedSec,
+        usualSec: original.usualSec,
+        margin: cfg.hedge.margin,
+        hedgedSoFar: hedges.length,
+        planUnits: graph.units.length,
+      });
     const coolingOf = (providers: string[]): ReadonlySet<SupplyId> =>
       new Set(providers.map((p) => supplyOfKey(`${p}/x`)));
 
@@ -699,20 +709,9 @@ export function createScheduler(d: SchedulerDeps) {
         for (const [id, r] of running) {
           if (r.copies.length > 1) continue;
           const original = r.copies[0];
-          if (
-            !hedgeDue({
-              onCritical: original.onCritical,
-              hedged: hedges.some((h) => h.unitId === id),
-              elapsedSec: tSec - r.startedSec,
-              usualSec: original.usualSec,
-              margin: cfg.hedge.margin,
-              hedgedSoFar: hedges.length,
-              planUnits: graph.units.length,
-            })
-          )
-            continue;
+          if (!dueAfter(id, original, tSec - r.startedSec)) continue;
           const unit = byId.get(id) as Unit;
-          const avoid = [providerOf(original.routeKey), ...fullProviders()];
+          const avoid = [providerOf(original.routeKey), ...fullProviders(out)];
           const dec = priceUnit(
             req,
             unit,
@@ -776,14 +775,12 @@ export function createScheduler(d: SchedulerDeps) {
         return units.every((u) => done.has(u.id) || unplaced.has(u.id));
       },
       runningCount: (): number => running.size,
-      /** Nothing runs and nothing can start: what is left is waiting on units that were never placed. */
+      /**
+       * Nothing runs after `next`, so nothing will free a provider or hand on an output: what is left waits on a unit
+       * that was never placed, or for room that never comes.
+       */
       stuck(): boolean {
-        return (
-          !api.finished() &&
-          running.size === 0 &&
-          ready(graph, { done, running: new Set() }, slack).filter((id) => !unplaced.has(id))
-            .length === 0
-        );
+        return !api.finished() && running.size === 0;
       },
       /** Give up on every unit not done: each is reported as unplaced with this reason; the one that failed, if any, as `failed`. */
       abort(why: string, failedUnit?: string): void {
@@ -795,10 +792,9 @@ export function createScheduler(d: SchedulerDeps) {
       nextHedgeAt(): number | undefined {
         let at: number | undefined;
         for (const [id, r] of running) {
-          if (r.copies.length > 1 || hedges.some((h) => h.unitId === id) || hedgeTried.has(id))
-            continue;
           const original = r.copies[0];
-          if (!original.onCritical) continue;
+          if (r.copies.length > 1 || hedgeTried.has(id) || !dueAfter(id, original, Infinity))
+            continue;
           const t = r.startedSec + original.usualSec * cfg.hedge.margin + EXPECTED_TICK_SEC / 100;
           if (at === undefined || t < at) at = t;
         }
@@ -876,7 +872,9 @@ export function createScheduler(d: SchedulerDeps) {
       }
       const due = pending.filter((e) => e.at <= t).sort((a, b) => a.at - b.at);
       for (const e of due) {
-        pending.splice(pending.indexOf(e), 1);
+        const at = pending.indexOf(e);
+        if (at < 0) continue; // its other copy ended in the same moment and took it off the timeline
+        pending.splice(at, 1);
         const loser = run.complete(e.unitId, e.at, e.copy);
         if (loser) {
           const i = pending.findIndex((x) => x.unitId === loser.unitId && x.copy === loser.copy);
@@ -995,13 +993,13 @@ export function createScheduler(d: SchedulerDeps) {
     const at = d.now();
     defer(() => {
       try {
-        const store = d.store?.();
+        const rows: PlanUnitRow[] = [];
         const hedged = new Set(dec.hedges.map((h) => h.unitId));
         const unitOf = new Map(dec.graph.units.map((u) => [u.id, u]));
         for (const p of dec.placements) {
           const u = unitOf.get(p.unitId);
           const h = dec.hedges.find((x) => x.unitId === p.unitId);
-          const row: PlanUnitRow = {
+          rows.push({
             planId: dec.planId,
             unitId: p.unitId,
             copy: p.copy,
@@ -1029,11 +1027,10 @@ export function createScheduler(d: SchedulerDeps) {
               ...(p.spilledFrom ? { spilledFrom: p.spilledFrom } : {}),
               ...(h ? { hedgeSent: h.sent } : {}),
             },
-          };
-          store?.insertPlanUnit(row);
+          });
         }
         for (const x of dec.unplaced) {
-          store?.insertPlanUnit({
+          rows.push({
             planId: dec.planId,
             unitId: x.unitId,
             copy: 0,
@@ -1047,6 +1044,7 @@ export function createScheduler(d: SchedulerDeps) {
             detail: {},
           });
         }
+        d.store?.()?.replacePlan(dec.planId, rows);
         d.broadcast?.("thalamus.plan", {
           planId: dec.planId,
           mode: dec.mode,

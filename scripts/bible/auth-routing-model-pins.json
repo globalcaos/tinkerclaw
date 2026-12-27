@@ -1,0 +1,478 @@
+{
+  "_about": [
+    "FOR: the model choice sites that stay behind the rank table on purpose. auth-routing-model-choices.mjs (both of its checks in TINKER_UI_DESIGN_BIBLE/auth-routing.md) is green for a site here only while the site still names this model and today is on or before review.",
+    "FROM: 2026-12-26. The owner added Opus 5.6 for picking by hand on 2026-12-21 and kept 5.5 as the default (ticket mxxv7247). The rank refresh put 5.6 first and the checks went red on these 52 sites, exactly the ones listed.",
+    "CHANGE: when the owner moves a site to the best-ranked model, delete its pin in the same commit (a pin whose site no longer names its model is red). On the review date, renew each pin with his word or move the site.",
+    "site: <repo file>:<symbol> for a repo line (the symbol the check prints in brackets), or the config path in ~/.openclaw/openclaw.json for a live value."
+  ],
+  "pins": [
+    {
+      "site": "extensions/tinkerclaw-tinker-bridge/prompts/orchestration-disposition.md:§ Model × effort heuristic",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-tinker-bridge/src/defaults.ts:MODEL_ALIASES.opus",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-tinker-bridge/src/defaults.ts:MODEL_ALIASES.sonnet",
+      "model": "claude-sonnet-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "The house stays on the 5.5 pair, so Sonnet 5.6 is not a default either. The 2026-12-21 answer names Opus; the butler order of 2026-12-26 keeps Sonnet on 5.5 with it.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-tinker-bridge/crons/cleaning-lady/job.json:payload.fallbacks",
+      "model": "claude-sonnet-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "The house stays on the 5.5 pair, so Sonnet 5.6 is not a default either. The 2026-12-21 answer names Opus; the butler order of 2026-12-26 keeps Sonnet on 5.5 with it.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-tinker-bridge/crons/fork-scanner/job.json:payload.fallbacks",
+      "model": "claude-sonnet-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "The house stays on the 5.5 pair, so Sonnet 5.6 is not a default either. The 2026-12-21 answer names Opus; the butler order of 2026-12-26 keeps Sonnet on 5.5 with it.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-tinker-bridge/crons/memory-consolidation/job.json:payload.fallbacks",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-tinker-bridge/crons/model-rank-refresh/job.json:payload.fallbacks",
+      "model": "claude-sonnet-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "The house stays on the 5.5 pair, so Sonnet 5.6 is not a default either. The 2026-12-21 answer names Opus; the butler order of 2026-12-26 keeps Sonnet on 5.5 with it.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-tinker-bridge/crons/security-updates-check/job.json:payload.fallbacks",
+      "model": "claude-sonnet-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "The house stays on the 5.5 pair, so Sonnet 5.6 is not a default either. The 2026-12-21 answer names Opus; the butler order of 2026-12-26 keeps Sonnet on 5.5 with it.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-tinker-bridge/crons/self-evolution/job.json:payload.fallbacks",
+      "model": "claude-sonnet-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "The house stays on the 5.5 pair, so Sonnet 5.6 is not a default either. The 2026-12-21 answer names Opus; the butler order of 2026-12-26 keeps Sonnet on 5.5 with it.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-tinker-bridge/crons/wind-down/job.json:payload.fallbacks",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/prefrontal-types.ts:DEFAULT_PREFRONTAL_CONFIG.model",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/prefrontal-types.ts:DEFAULT_PREFRONTAL_CONFIG.summaryModel",
+      "model": "claude-sonnet-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "The house stays on the 5.5 pair, so Sonnet 5.6 is not a default either. The 2026-12-21 answer names Opus; the butler order of 2026-12-26 keeps Sonnet on 5.5 with it.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/prefrontal-types.ts:DEFAULT_PREFRONTAL_CONFIG.effortRouting.standard",
+      "model": "claude-sonnet-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "The house stays on the 5.5 pair, so Sonnet 5.6 is not a default either. The 2026-12-21 answer names Opus; the butler order of 2026-12-26 keeps Sonnet on 5.5 with it.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/prefrontal-types.ts:DEFAULT_PREFRONTAL_CONFIG.effortRouting.maximum",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/orchestration-deps.ts:DEFAULT_LEAF_MODEL",
+      "model": "claude-sonnet-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "The house stays on the 5.5 pair, so Sonnet 5.6 is not a default either. The 2026-12-21 answer names Opus; the butler order of 2026-12-26 keeps Sonnet on 5.5 with it.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/adversarial-verify/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/brainstorm/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/capability-survey/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/code-review/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/compile-paper/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/completeness-critic/kit.md:model.name",
+      "model": "claude-sonnet-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "The house stays on the 5.5 pair, so Sonnet 5.6 is not a default either. The 2026-12-21 answer names Opus; the butler order of 2026-12-26 keeps Sonnet on 5.5 with it.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/credential-rotation/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/daily-report/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/debug/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/dependency-analysis/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/deploy/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/feature/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/fork-patch/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/gateway-restart/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/incident-response/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/investigate/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/jarvis-report/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/judge-panel/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/loop-until-dry/kit.md:model.name",
+      "model": "claude-sonnet-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "The house stays on the 5.5 pair, so Sonnet 5.6 is not a default either. The 2026-12-21 answer names Opus; the butler order of 2026-12-26 keeps Sonnet on 5.5 with it.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/multi-modal-sweep/kit.md:model.name",
+      "model": "claude-sonnet-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "The house stays on the 5.5 pair, so Sonnet 5.6 is not a default either. The 2026-12-21 answer names Opus; the butler order of 2026-12-26 keeps Sonnet on 5.5 with it.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/overseer/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/refactor/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/revise-paper/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/security-audit/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/upstream-merge/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/write-paper/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/kits/write-plan/kit.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-prefrontal/recipes/interview-prep-test-printout/recipe.md:model.name",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-round-table/src/real-participant.ts:ROLE_MODEL.architect",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-round-table/src/real-participant.ts:ROLE_MODEL.synthesizer",
+      "model": "claude-sonnet-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "The house stays on the 5.5 pair, so Sonnet 5.6 is not a default either. The 2026-12-21 answer names Opus; the butler order of 2026-12-26 keeps Sonnet on 5.5 with it.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "extensions/tinkerclaw-round-table/src/real-participant.ts:FALLBACK_MODEL",
+      "model": "claude-sonnet-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "The house stays on the 5.5 pair, so Sonnet 5.6 is not a default either. The 2026-12-21 answer names Opus; the butler order of 2026-12-26 keeps Sonnet on 5.5 with it.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "agents.defaults.model.primary",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "agents.defaults.heartbeat.model",
+      "model": "claude-sonnet-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "The house stays on the 5.5 pair, so Sonnet 5.6 is not a default either. The 2026-12-21 answer names Opus; the butler order of 2026-12-26 keeps Sonnet on 5.5 with it.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "plugins.entries.tinkerclaw-prefrontal.config.model",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "plugins.entries.tinkerclaw-prefrontal.config.summaryModel",
+      "model": "claude-sonnet-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "The house stays on the 5.5 pair, so Sonnet 5.6 is not a default either. The 2026-12-21 answer names Opus; the butler order of 2026-12-26 keeps Sonnet on 5.5 with it.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "plugins.entries.tinkerclaw-prefrontal.config.effortRouting.standard",
+      "model": "claude-sonnet-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "The house stays on the 5.5 pair, so Sonnet 5.6 is not a default either. The 2026-12-21 answer names Opus; the butler order of 2026-12-26 keeps Sonnet on 5.5 with it.",
+      "review": "2027-01-31"
+    },
+    {
+      "site": "plugins.entries.tinkerclaw-prefrontal.config.effortRouting.maximum",
+      "model": "claude-opus-5-5",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-21",
+      "ticket": "mxxv7247",
+      "reason": "Opus 5.6 was added on 2026-12-21 for picking by hand only; Opus 5.5 stays the house default.",
+      "review": "2027-01-31"
+    }
+  ]
+}

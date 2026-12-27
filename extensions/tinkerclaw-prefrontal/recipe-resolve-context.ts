@@ -1,4 +1,4 @@
-import type { RecipeParamSpec } from "./recipe-author.js";
+import { numberValue, type RecipeParamSpec } from "./recipe-author.js";
 
 // ─── BROCA CONTEXT resolution tier (Seam 1 of the context-memory micro-design) ──
 //
@@ -79,6 +79,12 @@ function declConstraints(spec: RecipeParamSpec): string {
   }
   if (spec.type === "string" && typeof spec.pattern === "string" && spec.pattern.length > 0) {
     parts.push(`pattern: ${spec.pattern}`);
+  }
+  if (spec.min !== undefined) {
+    parts.push(`min: ${spec.min}`);
+  }
+  if (spec.max !== undefined) {
+    parts.push(`max: ${spec.max}`);
   }
   return parts.length > 0 ? `, ${parts.join(", ")}` : "";
 }
@@ -176,10 +182,9 @@ function validateExtracted(raw: string, spec: RecipeParamSpec): string | undefin
       }
       return raw;
     }
-    case "number": {
-      const n = Number(raw);
-      return Number.isFinite(n) ? String(n) : undefined;
-    }
+    case "number":
+    case "integer":
+      return numberValue(raw, spec);
     case "boolean": {
       const lc = raw.trim().toLowerCase();
       if (BOOL_TRUE.has(lc)) return "true";
@@ -202,13 +207,43 @@ function validateExtracted(raw: string, spec: RecipeParamSpec): string | undefin
   }
 }
 
+/** The object in a reply, given as an object or as JSON text; undefined for anything else. */
+function asMap(raw: unknown): Record<string, unknown> | undefined {
+  let value = raw;
+  if (typeof raw === "string") {
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return undefined;
+    }
+  }
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+/** The text of one extracted value; empty for an object, and for a list where one value was asked for. */
+function extractedText(value: unknown, spec: RecipeParamSpec): string {
+  if (Array.isArray(value)) {
+    const items: unknown[] = spec.type === "list<string>" ? value : [];
+    // A list is kept with commas between its items, so an item cannot hold one.
+    return items.every((item) => typeof item === "string" && !item.includes(","))
+      ? items.join(",")
+      : "";
+  }
+  const single =
+    typeof value === "string" || typeof value === "number" || typeof value === "boolean";
+  return single ? String(value).trim() : "";
+}
+
 /**
  * PURE. Parse a structured-extraction response into a validated `{name: value}`.
  *
  *  1. JSON.parse the raw payload (best-effort; a non-JSON / non-object raw → {}).
  *  2. DROP any key not in `missingDecls` (a foreign / hallucinated key).
- *  3. DROP any value that is "unknown" (case-insensitive) or empty.
- *  4. VALIDATE each survivor against its decl (type/number/boolean coercion,
+ *  3. DROP an object, and a list where one value was asked for.
+ *  4. DROP any value that is "unknown" (case-insensitive) or empty.
+ *  5. VALIDATE each survivor against its decl (type/number/boolean coercion,
  *     enum membership, pattern) — DROP on fail.
  *
  * The result therefore only ever contains values that BOTH were asked for AND
@@ -218,49 +253,43 @@ export function parseExtraction(
   raw: unknown,
   missingDecls: Record<string, RecipeParamSpec>,
 ): Record<string, string> {
-  let obj: unknown;
-  if (typeof raw === "string") {
-    try {
-      obj = JSON.parse(raw);
-    } catch {
-      return {};
-    }
-  } else {
-    obj = raw;
-  }
-  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return {};
-
   const out: Record<string, string> = {};
-  for (const [name, value] of Object.entries(obj as Record<string, unknown>)) {
+  for (const [name, value] of Object.entries(asMap(raw) ?? {})) {
     const spec = missingDecls[name];
     if (!spec) continue; // foreign key → drop
-    if (value === null || value === undefined) continue;
-    const str = typeof value === "string" ? value : String(value);
-    const trimmed = str.trim();
-    if (trimmed === "" || trimmed.toLowerCase() === "unknown") continue; // unknown/empty → drop
-    const validated = validateExtracted(str, spec);
+    const text = extractedText(value, spec);
+    if (text === "" || text.toLowerCase() === "unknown") {
+      continue; // off-shape/unknown/empty → drop
+    }
+    const validated = validateExtracted(text, spec);
     if (validated === undefined) continue; // off-type/off-enum/off-pattern → drop
     out[name] = validated;
   }
   return out;
 }
 
-/** Loosely pull the extraction payload out of whatever shape the loopback RPC returns. */
-function extractionPayload(resp: unknown): unknown {
-  if (resp == null) return undefined;
-  if (typeof resp === "string") return resp;
-  if (typeof resp === "object") {
-    const r = resp as Record<string, unknown>;
-    // common envelope shapes from a structured-extraction / do-task loopback
-    if (r.values !== undefined) return r.values;
-    if (r.extracted !== undefined) return r.extracted;
-    if (r.json !== undefined) return r.json;
-    if (typeof r.result === "string" || (r.result && typeof r.result === "object")) return r.result;
-    if (typeof r.text === "string") return r.text;
-    if (typeof r.output === "string") return r.output;
-    return r; // assume the response object IS the {name: value} map
+/** The fields in which a structured-extraction / do-task reply may wrap the {name: value} map. */
+const ENVELOPE_FIELDS = ["values", "extracted", "json", "result", "text", "output"];
+
+/**
+ * Loosely pull the extraction payload out of whatever shape the loopback RPC returns. A parameter may
+ * have the name of an envelope field ("output"), so a reply in which every key was asked for is the map
+ * itself, unless a map is inside.
+ */
+function extractionPayload(resp: unknown, decls: Record<string, RecipeParamSpec>): unknown {
+  if (!resp || typeof resp !== "object") {
+    return typeof resp === "string" ? resp : undefined;
   }
-  return undefined;
+  const reply = resp as Record<string, unknown>;
+  const envelopes = ENVELOPE_FIELDS.filter((field) => reply[field] !== undefined);
+  const wrapped = envelopes.find((field) => asMap(reply[field]));
+  if (wrapped) {
+    return reply[wrapped];
+  }
+  if (envelopes.length === 0 || Object.keys(reply).every((name) => Object.hasOwn(decls, name))) {
+    return reply;
+  }
+  return reply[envelopes[0]];
 }
 
 export interface ResolveFromContextArgs {
@@ -326,7 +355,7 @@ export async function resolveFromContext(
         params: { prompt, sessionKey, schema: "json-object" },
         timeoutMs,
       });
-      payload = extractionPayload(resp);
+      payload = extractionPayload(resp, missingDecls);
     } catch {
       payload = undefined; // structured-extract absent / errored → try the fallback
     }
@@ -342,7 +371,7 @@ export async function resolveFromContext(
           },
           timeoutMs,
         });
-        payload = extractionPayload(resp);
+        payload = extractionPayload(resp, missingDecls);
       } catch {
         return {};
       }

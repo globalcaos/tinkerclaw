@@ -24,7 +24,7 @@ describe("thalamusTierForBias", () => {
       "smart",
     ]);
   });
-  it("reads an unset dial as the middle stop, default (the architect, 2026-10-02)", () => {
+  it("reads an unset dial as the middle stop, default (2026-10-02)", () => {
     expect(thalamusTierForBias(undefined)).toBe("default");
   });
 });
@@ -158,7 +158,7 @@ describe("applyThalamusDefaultsRequest — what the picker's right-click sends",
     });
   });
 
-  it("gives a model newly assigned to a stop the effort low (the architect, 2026-10-02)", () => {
+  it("gives a model newly assigned to a stop the effort low (2026-10-02)", () => {
     const o = fresh("new");
     const out = applyThalamusDefaultsRequest(
       { tier: "default", model: "claude-code/claude-sonnet-5-5" },

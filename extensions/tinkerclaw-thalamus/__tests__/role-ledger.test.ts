@@ -1,5 +1,5 @@
 // FORK 2026-12-13 — the role ledger (role-ledger.ts, store role_calls / role_runs, runtime wiring, thalamus.roleLedger).
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,8 +26,11 @@ import {
   isCheckCall,
   parseDesk,
   sharedRootTotals,
+  ticketLinksOf,
   type Desk,
+  type RoleCallRow,
   type RoleReads,
+  type RoleRunRow,
   type SessionInfo,
 } from "../src/role-ledger.js";
 import { createRuntime, type RuntimeDeps } from "../src/runtime.js";
@@ -140,6 +143,20 @@ describe("role derivation, read the way model-selection and agent-command read i
     expect(r).toMatchObject({ role, source, parentSession: parent, ticket, area });
   });
 
+  it("keeps the ticket of a chat that is also chained under its own root", () => {
+    const chained: Desk = { ...desk, chains: [{ master: ROOT, slave: TK1 }] };
+    expect(deriveRole(TK1, chained, entryOf)).toMatchObject({
+      role: "slave",
+      source: "chain-slave",
+      parentSession: ROOT,
+      area: "research",
+      rootSession: ROOT,
+      ticket: TK1,
+    });
+    // What that chat spawns still serves the ticket.
+    expect(deriveRole(SUB1, chained, entryOf).ticket).toBe(TK1);
+  });
+
   it("keeps a sub-agent's unknown depth null and never guesses it", () => {
     expect(deriveRole(SUB3, desk, entryOf).spawnDepth).toBeNull();
     expect(deriveRole(SUB2, desk, entryOf).spawnDepth).toBe(2);
@@ -162,6 +179,16 @@ describe("role derivation, read the way model-selection and agent-command read i
 });
 
 describe("small readers", () => {
+  it("knows the ticket tool when its path is quoted for the shell", () => {
+    const tool = "node '/home/u/My files/openclaw-ticket.mjs'";
+    expect(ticketLinksOf({ command: `${tool} send tk1 /tmp/b.md --ask "go"` })).toEqual([
+      { key: "tk1", kind: "root-spec" },
+    ]);
+    expect(ticketLinksOf({ command: `${tool} read tk1 2` })).toEqual([
+      { key: "tk1", kind: "root-verify" },
+    ]);
+  });
+
   it("counts test, build and verify commands as checks, and nothing else", () => {
     expect(isCheckCall({ command: "cd x && pnpm vitest run a.test.ts" })).toBe(true);
     expect(isCheckCall({ command: "~/.local/bin/minion test -- pnpm build" })).toBe(true);
@@ -169,6 +196,28 @@ describe("small readers", () => {
     expect(isCheckCall({ command: "git status" })).toBe(false);
     expect(isCheckCall({ command: "cat latest.txt" })).toBe(false);
     expect(isCheckCall({ file_path: "/x/test.ts" })).toBe(false);
+  });
+
+  it.each([
+    "git add scripts/verify-live.sh",
+    'git commit -m "run && pnpm test "',
+    'echo "then; pnpm test"',
+    "chmod +x scripts/verify-live.sh",
+    "FOO=1 /bin/cat verify.log",
+    "pkill -f vitest",
+  ])("does not count a command that only names a check: %s", (command) => {
+    expect(isCheckCall({ command })).toBe(false);
+  });
+
+  it.each([
+    "git stash; pnpm test",
+    'echo "a; b" && pnpm test',
+    "(cd x && pnpm test)",
+    "FOO=1 pnpm test",
+    "ls *.test.ts | xargs pnpm vitest run",
+    "cat a.txt\npnpm tsgo",
+  ])("counts a check that runs beside one of those: %s", (command) => {
+    expect(isCheckCall({ command })).toBe(true);
   });
 
   it("takes the effective effort only from an applied or unchanged handshake", () => {
@@ -333,11 +382,135 @@ describe("the store", () => {
 
   it("drops role rows with the decisions they belong to", () => {
     const s = new ThalamusStore(":memory:");
-    s.setRoleRunGrade("early", "empty", "empty-final");
-    expect(s.listRoleRuns({ sinceTs: 0 })).toEqual([]); // no session yet: not a run the API shows
-    s.pruneDecisions(Date.now() + 60_000);
-    expect(s.roleFailedStreak("x", Date.now())).toBe(0);
+    let clock = NOW;
+    const rec = createRoleRecorder({
+      sink: () => s,
+      reads: reads(),
+      now: () => clock,
+      defer: (fn) => fn(),
+      onError: (e) => {
+        throw e;
+      },
+      gradable,
+    });
+    const turn = (runId: string, ts: number) => {
+      clock = ts;
+      rec.onRunStart(runId, ROOT, ts);
+      rec.onToolStart(runId, { command: "openclaw-ticket.mjs read tk1" }, "t");
+      rec.onCallEnd(
+        {
+          runId,
+          callIndex: 0,
+          input: 1,
+          cacheRead: 1,
+          cacheWrite: 1,
+          output: 1,
+          modelKey: OPUS,
+          endedAt: ts,
+        },
+        { id: `${runId}:0`, ts, session: ROOT, chosen: OPUS, chosenEffort: "high" },
+      );
+      rec.onRunEnd(runId, ROOT, "end");
+    };
+    turn("old", NOW);
+    turn("new", NOW + 10_000);
+    const kept = () =>
+      [
+        s.listRoleCalls({ sinceTs: 0 }),
+        s.listRoleRuns({ sinceTs: 0 }),
+        s.listRoleLinks({ sinceTs: 0 }),
+      ].map((rows) => rows.map((r) => r.runId));
+    expect(kept()).toEqual([
+      ["old", "new"],
+      ["old", "new"],
+      ["old", "new"],
+    ]);
+    s.pruneDecisions(NOW + 5_000);
+    expect(kept()).toEqual([["new"], ["new"], ["new"]]);
     s.close();
+  });
+
+  it("reads every call and run of its window, not only the first 50,000", () => {
+    const path = join(tmp(), "big.sqlite");
+    new ThalamusStore(path).close();
+    const n = 50_001;
+    const raw = new Database(path);
+    const many = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)";
+    raw
+      .prepare(
+        `${many} INSERT INTO role_calls(decision_id, ts, run_id, call_index, session, role, ticket)
+         SELECT 'r' || i || ':0', i, 'r' || i, 0, ?, 'worker', ? FROM n`,
+      )
+      .run(n, TK1, TK1);
+    raw
+      .prepare(
+        `${many} INSERT INTO role_runs(run_id, ts, session, role, ticket) SELECT 'r' || i, i, ?, 'worker', ? FROM n`,
+      )
+      .run(n, TK1, TK1);
+    raw.close();
+    const s = new ThalamusStore(path);
+    expect(s.listRoleCalls({ sinceTs: 0 }).at(-1)).toMatchObject({ runId: `r${n}` });
+    expect(s.listRoleRuns({ sinceTs: 0 }).at(-1)).toMatchObject({ runId: `r${n}` });
+    expect(s.listRoleCalls({ sinceTs: 0, limit: 2 })).toHaveLength(2);
+    s.close();
+  });
+
+  it("folds a ticket with more calls and runs than one function call can take", () => {
+    const place = {
+      role: "worker",
+      source: "ticket",
+      parentSession: ROOT,
+      spawnDepth: null,
+      area: "a1",
+      rootSession: ROOT,
+      ticket: TK1,
+      card: null,
+      step: null,
+      runId: "r1",
+      session: TK1,
+      parentRun: null,
+    } as const;
+    const call: RoleCallRow = {
+      ...place,
+      decisionId: "r1:0",
+      ts: NOW,
+      callIndex: 0,
+      requestedModel: OPUS,
+      requestedEffort: null,
+      effectiveModel: OPUS,
+      effectiveModelSource: "route",
+      effectiveEffort: null,
+      input: 1,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 1,
+      startedAt: NOW,
+      endedAt: NOW,
+      durationMs: 0,
+      durationSource: "route",
+    };
+    const run: RoleRunRow = {
+      ...place,
+      ts: NOW,
+      startTs: NOW,
+      endTs: NOW,
+      ended: "end",
+      outcome: null,
+      outcomeReason: null,
+      ownerCorrection: null,
+      gradeDueTs: null,
+      retries: 0,
+      toolCalls: null,
+      checks: null,
+      ownerPromptTs: NOW - 5,
+      ownerTurn: false,
+    };
+    // The main thread takes about 125,000 arguments; a test worker, with its larger stack, about 500,000.
+    const many = 600_000;
+    const answer = { session: ROOT, ownerPromptTs: NOW - 5, endTs: NOW + 10, ended: "end" };
+    expect(
+      assembleObjectives(Array(many).fill(call), Array(many).fill(run), [answer]),
+    ).toMatchObject([{ ticket: TK1, totals: { calls: many, runs: many }, elapsedMs: 15 }]);
   });
 });
 
@@ -947,6 +1120,238 @@ describe("review fixes", () => {
     store.close();
   });
 
+  it("keeps a grade that closed clean when the run's end is written again, but takes an error", () => {
+    const store = new ThalamusStore(":memory:");
+    const c = { t: NOW };
+    const rec = recorder(store, c);
+    rec.onRunStart("a", TK1, NOW);
+    c.t = NOW + 1_000;
+    rec.onRunEnd("a", TK1, "end");
+    c.t = NOW + 2_000;
+    rec.onOwnerPrompt(TK1, "b");
+    const closed = {
+      outcome: "ended-clean",
+      outcomeReason: "no-negative-verdict:next-owner-prompt",
+      ownerCorrection: false,
+      gradeDueTs: null,
+    };
+    expect(runsOf(store).a).toMatchObject(closed);
+    // Another process (after a restart) reports the same end.
+    recorder(store, c).onRunEnd("a", TK1, "end");
+    expect(runsOf(store).a).toMatchObject(closed);
+    recorder(store, c).onRunEnd("a", TK1, "error");
+    expect(runsOf(store).a).toMatchObject({
+      outcome: "error",
+      outcomeReason: "lifecycle-error",
+      gradeDueTs: null,
+    });
+    store.close();
+  });
+
+  it("keeps what an open run gathered while more than 512 other runs come and go", () => {
+    const store = new ThalamusStore(":memory:");
+    const c = { t: NOW };
+    const rec = recorder(store, c);
+    rec.onRunStart("long", TK1, NOW);
+    rec.onToolStart("long", { command: "pnpm test" }, "c1");
+    rec.onToolResult("long", "c1", false);
+    for (let i = 0; i < 600; i += 1) {
+      rec.onRunStart(`r${i}`, M1, NOW + i);
+      rec.onRunEnd(`r${i}`, M1, "end");
+    }
+    c.t = NOW + 5_000;
+    rec.onRunEnd("long", TK1, "end");
+    expect(runsOf(store).long).toMatchObject({ startTs: NOW, toolCalls: 1, checks: 1 });
+    expect(rec.trackedRuns()).toBeLessThanOrEqual(512);
+    store.close();
+  });
+
+  it("a run whose first attempt failed is written again when the next attempt ends", () => {
+    const store = new ThalamusStore(":memory:");
+    const c = { t: NOW };
+    const rec = recorder(store, c);
+    rec.onRunStart("a", TK1, NOW);
+    rec.onToolStart("a", { command: "ls" }, "t1");
+    rec.onToolResult("a", "t1", false);
+    c.t = NOW + 1_000;
+    rec.onRunEnd("a", TK1, "error");
+    expect(runsOf(store).a).toMatchObject({ ended: "error", outcome: "error", toolCalls: 1 });
+    rec.onRunStart("a", TK1, NOW + 2_000);
+    rec.onToolStart("a", { command: "pnpm test" }, "t2");
+    rec.onToolResult("a", "t2", false);
+    rec.onRunStart("child", SUB1, NOW + 3_000);
+    c.t = NOW + 4_000;
+    rec.onRunEnd("a", TK1, "end");
+    expect(runsOf(store)).toMatchObject({
+      a: {
+        startTs: NOW,
+        endTs: NOW + 4_000,
+        ended: "end",
+        outcome: null,
+        outcomeReason: null,
+        gradeDueTs: NOW + 4_000 + 6 * HOUR,
+        toolCalls: 2,
+        checks: 1,
+      },
+      child: { parentRun: "a" },
+    });
+    // An end nobody could file (no chat known) does not stop the next one from being filed.
+    rec.onRunEnd("b", undefined, "error");
+    rec.onRunEnd("b", TK1, "end");
+    expect(runsOf(store).b).toMatchObject({ ended: "end", outcome: null });
+    store.close();
+  });
+
+  it("counts a check whose result comes right behind the end", () => {
+    const store = new ThalamusStore(":memory:");
+    const queue: Array<() => void> = [];
+    const rec = createRoleRecorder({
+      sink: () => store,
+      reads: reads(),
+      now: () => NOW,
+      defer: (fn) => void queue.push(fn),
+      onError: (e) => {
+        throw e;
+      },
+      gradable,
+    });
+    rec.onRunStart("a", TK1, NOW);
+    rec.onToolStart("a", { command: "pnpm test" }, "t1");
+    rec.onRunEnd("a", TK1, "end");
+    rec.onToolResult("a", "t1", false);
+    for (const fn of queue.splice(0)) fn();
+    expect(runsOf(store).a).toMatchObject({ toolCalls: 1, checks: 1 });
+    store.close();
+  });
+
+  it("files a call under its run's session when the decision names none", () => {
+    const store = new ThalamusStore(":memory:");
+    const rec = recorder(store, { t: NOW });
+    rec.onRunStart("r", TK1, NOW);
+    rec.onCallEnd(
+      {
+        runId: "r",
+        callIndex: 0,
+        input: 1,
+        cacheRead: 1,
+        cacheWrite: 1,
+        output: 1,
+        modelKey: OPUS,
+        endedAt: NOW + 5,
+      },
+      { id: "r:0", ts: NOW + 1, session: null, chosen: OPUS, chosenEffort: "high" },
+    );
+    expect(store.listRoleCalls({ sinceTs: 0 })[0]).toMatchObject({
+      session: TK1,
+      role: "worker",
+      ticket: TK1,
+    });
+    store.close();
+  });
+
+  it("gives a chat its new place as soon as the desk changes", () => {
+    const store = new ThalamusStore(":memory:");
+    const c = { t: NOW };
+    let desk: Desk = { ...deskFixture(), bookTabs: {} };
+    const rec = createRoleRecorder({
+      sink: () => store,
+      reads: { ...reads(), desk: () => desk },
+      now: () => c.t,
+      defer: (fn) => fn(),
+      onError: (e) => {
+        throw e;
+      },
+      gradable,
+    });
+    callEnd(rec, "a", 0, TK1, NOW);
+    // Five seconds later the chat is filed in the area: a ticket from now on.
+    desk = deskFixture();
+    c.t = NOW + 5_000;
+    callEnd(rec, "b", 0, TK1, NOW + 5_000);
+    expect(store.listRoleCalls({ sinceTs: 0 }).map((x) => [x.runId, x.ticket])).toEqual([
+      ["a", null],
+      ["b", TK1],
+    ]);
+    store.close();
+  });
+
+  it("keeps the effort the handshake applied for the calls after a restart", () => {
+    const path = join(tmp(), "e.sqlite");
+    const c = { t: NOW };
+    const s1 = new ThalamusStore(path);
+    const rec1 = recorder(s1, c);
+    rec1.onRunStart("r", TK1, NOW);
+    rec1.onEffort(
+      effortEventOf("r", {
+        phase: "effort",
+        turnRunId: "r",
+        selected: { level: "high" },
+        sent: true,
+        applied: { effort: "high" },
+        outcome: "applied",
+      })!,
+    );
+    callEnd(rec1, "r", 0, TK1, NOW + 1);
+    s1.close();
+    const s2 = new ThalamusStore(path);
+    callEnd(recorder(s2, c), "r", 1, TK1, NOW + 2);
+    expect(s2.listRoleCalls({ sinceTs: 0 }).map((x) => x.effectiveEffort)).toEqual([
+      "high",
+      "high",
+    ]);
+    s2.close();
+  });
+
+  it("gives no wait while a run that began before the window is still working", () => {
+    const store = new ThalamusStore(":memory:");
+    const c = { t: NOW };
+    const rec = recorder(store, c);
+    rec.onOwnerPrompt(ROOT, "r");
+    rec.onRunStart("long", TK1, NOW + 1_000);
+    const sinceTs = NOW + 2_000;
+    rec.onRunStart("short", SUB1, NOW + 2_500);
+    callEnd(rec, "long", 0, TK1, NOW + 2_600);
+    callEnd(rec, "short", 0, SUB1, NOW + 2_600);
+    c.t = NOW + 3_000;
+    rec.onRunEnd("short", SUB1, "end");
+    c.t = NOW + 4_000;
+    rec.onRunEnd("r", ROOT, "end");
+    const elapsed = () =>
+      assembleObjectives(
+        store.listRoleCalls({ sinceTs }),
+        store.listRoleRuns({ sinceTs }),
+        store.listRootRuns([ROOT], 0),
+      ).find((o) => o.ticket === TK1)!.elapsedMs;
+    expect(elapsed()).toBeNull();
+    c.t = NOW + 5_000;
+    rec.onRunEnd("long", TK1, "end");
+    rec.onRunStart("r2", ROOT, NOW + 6_000);
+    c.t = NOW + 7_000;
+    rec.onRunEnd("r2", ROOT, "end");
+    expect(elapsed()).toBe(7_000);
+    store.close();
+  });
+
+  it("dates a ticket only its root has named by the prompt of the run that named it", () => {
+    const store = new ThalamusStore(":memory:");
+    const c = { t: NOW };
+    const rec = recorder(store, c);
+    rec.onOwnerPrompt(ROOT, "spec");
+    rec.onToolStart("spec", { command: "openclaw-ticket.mjs send tk1 /tmp/b.md" }, "t1");
+    c.t = NOW + 500;
+    rec.onRunEnd("spec", ROOT, "end");
+    c.t = NOW + 9_000;
+    rec.onOwnerPrompt(ROOT, "later");
+    c.t = NOW + 9_500;
+    rec.onRunEnd("later", ROOT, "end");
+    const [o] = assembleObjectives([], [], store.listRootRuns([ROOT], 0), {
+      links: store.listRoleLinks({ sinceTs: 0 }),
+      calls: [],
+    });
+    expect(o).toMatchObject({ ticket: TK1, ownerPromptTs: NOW, elapsedMs: null });
+    store.close();
+  });
+
   it("8: the feed keeps an unknown counter null, keeps a close-only end, and says where the model came from", () => {
     const got: CallEnd[] = [];
     const feed = createCacheFeed({ holder: newLedgerHolder(), onCallEnd: (e) => got.push(e) });
@@ -1045,6 +1450,37 @@ describe("review fixes through the runtime", () => {
     expect(out.sharedRoot).toMatchObject({ runs: 0, calls: 0 });
   });
 
+  it("counts the root's own run toward the one ticket it named, and another area's shared run nowhere", async () => {
+    const t = make();
+    await t.rt.start();
+    const turn = (runId: string, commands: string[], phase: "end" | "error") => {
+      t.emit({ runId, stream: "lifecycle", data: { phase: "start" }, sessionKey: ROOT });
+      commands.forEach((command, i) => {
+        const toolCallId = `${runId}-${i}`;
+        const tool = { name: "Bash", toolCallId };
+        t.emit({
+          runId,
+          stream: "tool",
+          data: { phase: "start", ...tool, args: { command } },
+        });
+        t.emit({ runId, stream: "tool", data: { phase: "result", ...tool } });
+      });
+      t.emit({ runId, stream: "lifecycle", data: { phase }, sessionKey: ROOT });
+    };
+    turn("verify", ["openclaw-ticket.mjs read tk1", "pnpm test"], "error");
+    turn("both", ["openclaw-ticket.mjs read tk1 && openclaw-ticket.mjs read tk2"], "end");
+    const out = t.rt.roleLedger({ sinceTs: 0, area: "research" });
+    expect(out.ok).toBe(true);
+    if (!out.ok) return;
+    const o = out.objectives.find((x) => x.ticket === TK1)!;
+    expect(o.totals).toMatchObject({ runs: 1, checks: 1, failedRuns: 1, outcomes: { error: 1 } });
+    expect(o.nodes).toEqual([expect.objectContaining({ session: ROOT, runs: 1, checks: 1 })]);
+    expect(out.sharedRoot).toMatchObject({ runs: 1, checks: 0 });
+    // The shared run sits in the research area: another area's report does not list it.
+    const other = t.rt.roleLedger({ sinceTs: 0, area: "main" });
+    expect(other.ok && other.sharedRoot.runs).toBe(0);
+  });
+
   it("12: reads spawn depth from the session store the gateway config names", async () => {
     const dir = tmp();
     writeFileSync(
@@ -1108,5 +1544,55 @@ describe("review fix 12: the desk reader", () => {
       if (before === undefined) delete process.env.TINKER_UI_STATE;
       else process.env.TINKER_UI_STATE = before;
     }
+  });
+});
+
+describe("the desk reader and a file caught half-written", () => {
+  const whole = JSON.stringify({
+    tabs: [{ id: "t-root", sessionKey: ROOT }],
+    choices: {
+      "areas:book": JSON.stringify({
+        on: true,
+        areas: [{ id: "main" }, { id: "research" }],
+        roots: { research: ROOT },
+        chats: { [TK1]: "research" },
+      }),
+    },
+  });
+
+  it("reads it again at the next call, and keeps the last desk meanwhile", () => {
+    const statePath = join(tmp(), "desk.json");
+    const at = new Date(NOW);
+    const write = (text: string) => {
+      writeFileSync(statePath, text);
+      utimesSync(statePath, at, at);
+    };
+    const read = createDeskReader(statePath, () => NOW);
+    const ticket = () => deriveRole(TK1, read(), entryOf).ticket;
+    write("x".repeat(whole.length));
+    expect(ticket()).toBeNull();
+    // The same size and time as the unreadable one: only a second read can see it.
+    write(whole);
+    expect(ticket()).toBe(TK1);
+    write(whole.slice(0, 40));
+    expect(ticket()).toBe(TK1);
+  });
+});
+
+describe("ticketLinksOf", () => {
+  it.each([
+    'echo "node openclaw-ticket.mjs read tk2 2"',
+    "grep -n openclaw-ticket.mjs send tk2",
+    "git commit -m 'openclaw-ticket.mjs send tk2 brief'",
+  ])("links nothing when the command only prints or names it: %s", (command) => {
+    expect(ticketLinksOf({ command })).toEqual([]);
+  });
+
+  it.each([
+    "node /srv/tools/openclaw-ticket.mjs send tk1 /tmp/b.md",
+    "node '/srv/My Tools/openclaw-ticket.mjs' send tk1 /tmp/b.md",
+    'node "/srv/My Tools/openclaw-ticket.mjs" send tk1 /tmp/b.md',
+  ])("reads the ticket of %s", (command) => {
+    expect(ticketLinksOf({ command })).toEqual([{ key: "tk1", kind: "root-spec" }]);
   });
 });

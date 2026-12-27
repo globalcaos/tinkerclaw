@@ -25,12 +25,12 @@ verify:
     cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && grep -qF 'CREATE INDEX IF NOT EXISTS s_turn ON situations(turn_id, ts)' extensions/tinkerclaw-amygdala/src/store.ts && grep -qF 'CREATE INDEX IF NOT EXISTS d_sit ON decisions(situation_id)' extensions/tinkerclaw-amygdala/src/store.ts && test -f extensions/tinkerclaw-amygdala/src/store.turn-index.test.ts
   - name: the J13 semantic lane's wait on a turn is bounded (§10) — the client times out at the per-turn budget plus 1 s, the gateway clamps an asked budget to its ceiling, and recipe vectors fill only through the background lane (2026-10-29; before, the default 10 s gateway timeout held weak-lexical turns)
     cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && grep -qF 'timeoutMs: budgetMs + SEMANTIC_LANE_ROUND_TRIP_MS,' extensions/tinkerclaw-prefrontal/index.ts && grep -qF 'Math.min(askedBudgetMs, EMBED_CEILINGS.laneBudgetMs)' src/fork/prefrontal-state-rpc.ts && grep -qF 'embedBatch(todo, { priority: "background" })' src/fork/prefrontal-state-rpc.ts
-  - name: sessions.usage cannot hold the loop or redo a week of folds (§11, 2026-12-08) — a finished answer is served again for 60 s, folds read 256 KiB slices and the session loop yields every 20 ms, the per-file fold memo holds 4,096 windows, and discovery opens no transcript for the RPC
-    cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && f=src/gateway/server-methods/usage.ts && grep -qF 'const SESSIONS_USAGE_ANSWER_TTL_MS = 60_000;' $f && grep -qF 'sliceBytes: 256 * 1024,' $f && grep -qF 'const SESSIONS_USAGE_YIELD_EVERY_MS = 20;' $f && grep -qF 'readFirstUserMessage: false,' $f && grep -qF 'const SESSION_COST_SUMMARY_CACHE_MAX = 4096;' src/infra/session-cost-usage.ts
+  - name: sessions.usage cannot hold the loop or read a week of transcripts again (§11, 2026-12-08 and 2026-12-23) — a finished answer is served again for 60 s, reads and folds pause after 20 ms of work, a transcript's cost rows serve every window (4,096 transcripts held), and discovery opens no transcript for the RPC
+    cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && f=src/gateway/server-methods/usage.ts && grep -qF 'const SESSIONS_USAGE_ANSWER_TTL_MS = 60_000;' $f && grep -qF 'const SESSIONS_USAGE_YIELD_EVERY_MS = 20;' $f && grep -qF 'sliceMs: SESSIONS_USAGE_YIELD_EVERY_MS,' $f && grep -qF 'readFirstUserMessage: false,' $f && grep -qF 'const HELD_MAX = 4096;' src/infra/session-cost-transcripts.ts && grep -qF 'function cuttingWindow(' src/infra/session-cost-usage.ts
   - name: the repeated read calls keep their §12 criteria (2026-12-08) — a chat.history tail projects a tail slice under its parity test, the attachments scan runs off the loop, and sessions.list reads runs.json once per call
     cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && grep -qF 'function projectChatHistoryWindow(' src/gateway/server-methods/chat.ts && test -f src/gateway/server-methods/chat.history-tail-slice.test.ts && grep -qF 'export function createProcessScanner(' src/sessions/session-attachments.ts && grep -qF 'withSubagentRunsReadScope(' src/gateway/session-utils.ts
-  - name: the wake watcher reads one session row, never the whole list (§13, 2026-12-08) — its run-state and label reads are sessions.list with search on the watched key, and its safety poll defaults to 20 s
-    cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && f=skills/conversation-loop/scripts/wake-on-finish.mjs && grep -qF 'req("sessions.list", { search: SLAVE })' $f && ! grep -qF 'req("sessions.list", {})' $f && grep -qF 'WOF_POLL_MS ?? 20000' $f
+  - name: the wake watcher reads one session row, never the whole list (§13, 2026-12-08) — its run-state and label reads are sessions.list with search on the watched key, and its safety poll defaults to 120 s (20 s until 2026-12-24)
+    cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && f=skills/conversation-loop/scripts/wake-on-finish.mjs && grep -qF 'req("sessions.list", { search: SLAVE })' $f && ! grep -qF 'req("sessions.list", {})' $f && grep -qF 'WOF_POLL_MS ?? 120_000' $f
   - name: a bridge session-map lookup is one stat (§14 R4, 2026-12-08) — the emptiness test is decided once per parse, the cache key carries the inode, and the count test pins 1 read, 1 parse and 1 key scan per 100 lookups
     cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && f=src/gateway/tinker-bridge-session-map.ts && grep -qF 'if (current.hasEntries) {' $f && grep -qF 'cached.ino === stat.ino' $f && grep -qF 'const RECHECK_WINDOW_MS = 1_000;' $f && grep -qF 'expect(cache.keyScans).toBe(1);' src/gateway/tinker-bridge-session-map.cache.test.ts
 ---
@@ -444,7 +444,8 @@ Measured after `d356577293c`, `spawning claude` / `turn start`:
 **It got worse, not better.** (The trend was already climbing — 72 / 79 / 91 / 95 / 94 / 96%
 across 08-12→08-18 — so the fix did not cause the rise; it simply did nothing for it.)
 
-**Why.** The worker key is `djb2(stableSystemPromptPrefix(systemPrompt) ⧵u0001 sessionId)`
+**Why.** The worker key hashes `stableSystemPromptPrefix(systemPrompt) ⧵u0001 sessionId`
+(djb2 then; 128 bits of SHA-256 since 2026-12-22, bug-log `pool-key-32-bit`)
 (`extensions/tinkerclaw-tinker-bridge/src/stream.ts:213`). `stableSystemPromptPrefix`
 (:207) slices at `SYSTEM_PROMPT_CACHE_BOUNDARY_MARKER` and, when the marker is absent,
 **falls back to the WHOLE prompt**:
@@ -516,8 +517,9 @@ only mechanism by which fresh memory reaches the model. Moving the pack below th
 worker reuse by serving stale memory forever.
 
 **Also do not trust these numbers' denominators.** `src/gateway/ws-log.ts` only logs an RPC
-when `durationMs >= 50` (`DEFAULT_WS_SLOW_MS`), so every `n=` in §1 is a count of SLOW calls,
-not of all calls. No total call counts exist for any method. The §1 baseline
+that failed or took 50 ms or more (`DEFAULT_WS_SLOW_MS`), so every `n=` in §1 is a count of SLOW or
+failed calls, not of all calls. No total call counts exist for those days (since 2026-09-25 the
+`rpc.minute` rows of the events store have them, per method). The §1 baseline
 "20.8 / 36.1 / 25.5 s" is **three hand-picked turns**; the same day on the same endpoints
 measures p50 34.5 s / p90 846 s (n=12).
 
@@ -627,7 +629,9 @@ diagnosis gets written down with confidence.
 ## 8. The 1s rule, and the two aggregates it immediately killed (2026-08-24)
 
 **The rule:** a stage that averages more than 1 second is decomposed further. Encoded in `tinker-ui/src/phase-group.ts` as `needsDecomposition`, so a childless row
-over 1s MARKS ITSELF in the timing block rather than waiting for someone to notice.
+over 1s inside a breakdown MARKS ITSELF in the timing block rather than waiting for someone to notice
+(a row of the first level has no mark). The mark reads that
+turn's own duration, never an average: the average ranks the work, the block explains one turn.
 
 **Which units tripped it.** Fourteen days of gateway journal, `[turn-span]` + `[hook-span]`:
 
@@ -660,10 +664,10 @@ expensive (our code — a loop over every tool, a truncation pass over every fil
 1ms and 4ms. Ranking work off an aggregate ranks the wrong thing; that is now the fourth time this
 file has recorded that error, after §6/§7, the `recalling memories` chain, and `tools-wrap`.
 
-**Still undecomposed:** `wrap-toolset` (5,950ms). It is the tool-array literal in
-`src/agents/pi-tools.ts`, which was under active edit by a parallel session on the same day
-(`e9df1abe35a` named `createImageGenerateTool` at 3.4s of it). Left alone deliberately to avoid a
-collision, not because it is finished.
+**Decomposed since, the same day:** `wrap-toolset` (5,950ms above) was the whole tool-array literal in
+`src/agents/pi-tools.ts` (`e9df1abe35a` named `createImageGenerateTool` at 3.4s of it). Its two costly
+parts have their own marks now, `wrap-channel-tools` (`listChannelAgentTools`) and `wrap-openclaw-tools`
+(`createOpenClawTools`); `wrap-toolset` times only what is left of the literal.
 
 ## 9. The holder-C window — `chat.send` ack → `runReplyAgent` (2026-09-25)
 
@@ -769,14 +773,15 @@ Not in this budget, though the same run changed them: the one-shot worker CPU we
 
 ## 11. No RPC holds the loop for more than a slice: `sessions.usage` (2026-12-08)
 
-**Why this is here.** A turn waits on anything that holds the gateway's one event loop. On 2026-12-08, 21:20-21:40, the reference Pi had 3-5 `sessions.usage` calls in flight for 444-1,422 s each, the main thread at 100 %, the loop blocked 51-74 %, and every Tinker chat minutes in `pre:session-init` and `pre:prepare-run` (bug-log `sessions-usage-window-thrash`). Three page callers ask it: the budget panel (7 days, 50 sessions, every 300 s), the tickets rail (the seat's week, `limit: 2000`, every 15 min) and the usage view (7-90 days, 50 sessions, `includeContextWeight`). Each call folds the usage of every transcript in its window.
+**Why this is here.** A turn waits on anything that holds the gateway's one event loop. On 2026-12-08, 21:20-21:40, the reference Pi had 3-5 `sessions.usage` calls in flight for 444-1,422 s each, the main thread at 100 %, the loop blocked 51-74 %, and every Tinker chat minutes in `pre:session-init` and `pre:prepare-run` (bug-log `sessions-usage-window-thrash`). Three page callers ask it: the budget panel (7 days, 50 sessions, every 300 s), the tickets rail (the seat's week, `limit: 2000`, every 15 min) and the usage view (7-90 days, 50 sessions, `includeContextWeight`). Each call folds the usage of every transcript in its window. On 2026-12-23 the same call took up to 31.7 min again, at the turn of the day; points 3 to 5 below are written for that repair (bug-log `sessions-usage-window-reread`).
 
 **Invariant.**
 
-1. A call never holds the loop for more than about 50 ms at a time. A fold reads 256 KiB slices and yields between them; the per-session loop yields every 20 ms, also when every session is a memo hit (a hit resolves in a microtask, which gives the loop nothing).
+1. A call never holds the loop for more than about 50 ms at a time. Finding the files, reading a transcript, folding it and walking the sessions each pause after 20 ms of work, also when every session is a memo hit (a hit resolves in a microtask, which gives the loop nothing).
 2. Identical reads coalesce: a call whose parameters equal a running call's joins it (2026-11-28), and a call within 60 s of a finished one gets that answer. A failure is never served again.
-3. A transcript is opened only when its bytes changed since its last fold, and then read from where that fold stopped when it only grew (2026-11-28). A transcript last written before the window starts is never opened: a line is written no later than the file's mtime, so such a file holds no entry in the window. Discovery opens no transcript for this RPC.
-4. The per-file fold memo holds every (file, window) pair the callers walk: 4,096 entries. An LRU walked in order over more keys than it holds hits nothing.
+3. A transcript is opened only when its bytes changed since it was last read, and then read from where that read stopped when it only grew (2026-11-28). The window asked for plays no part in this, and neither does a restart (2026-12-23): what is kept is the transcript as numbers (`session-cost-rows.ts`), in memory and as one small file each under `<state>/cache/session-cost`, and any window is folded from those. A transcript last written before the window starts is never opened: a line is written no later than the file's mtime, so such a file holds no entry in the window. Discovery opens no transcript for this RPC.
+4. Memory holds every transcript the callers walk: 4,096 of them, at most 128 MiB of rows (in the synthetic week measured below the rows are 1.6 % of the transcripts' size; at that rate 4 GB are some 65 MB). An LRU walked in order over more than it holds hits nothing. No key holds a bound of the window. The memo of 2026-12-08 was keyed by file and window, and every window ends today, so each midnight left it without one key that matched and the week was read again from byte 0.
+5. Waiting is counted in turns of the loop. An await on the disk, or a pause, costs one turn whatever was done between two of them; on the live gateway of 2026-12-23 a turn took some 58 ms (31.7 min over the two turns per 256 KiB that a slice then cost). So a read takes 4 MiB at once, a file with at most 256 KiB to read takes no turn, and nothing awaits per small batch. The sentence below that the repeat work and not the slice size counts was right for what it measured, a loop with nothing else to do.
 
 **Measured** on the Spark, on a copy of the owner's sessions folder (976 transcripts written in the last 9 days, 500 older; 752 in the tickets window), calling the real handler. Before is develop `e55c2460c323`. Files opened counts every transcript open, probes included.
 
@@ -792,14 +797,24 @@ Not in this budget, though the same run changed them: the one-shot worker CPU we
 
 The answers for all three parameter sets are byte-identical before and after (1,336,818, 494,692 and 130,993 bytes without `updatedAt`). The Spark folds the week in about 2.3 s; the loaded 4-core Pi took 444-1,422 s for the same work, so the repeat work, not the slice size, is what the fix removes. The memo's cost, measured on the same run: 802 entries held 2.9 MB of fold state on the heap (3.6 KiB each) plus two probe buffers of up to 4 KiB each off it; the summaries are the objects the answers already hold. At the 4,096 cap that is at most about 15 MB of heap and 32 MB of buffers.
 
+**Measured 2026-12-23** on a synthetic week (264 transcripts, 101.5 MB, 5,475 older files, 4 ms of other work per loop turn, a desktop). All 6 answers equal those of the code before it.
+
+| call                                               | before: time, event-loop turns, read     | after                                 |
+| -------------------------------------------------- | ---------------------------------------- | ------------------------------------- |
+| first call of the next day, tickets window         | 9.72 s, 2,034 turns, 240 files / 96 MB   | 0.02 s, 1 turn, 0 files / 0 MB        |
+| first call after a restart, tickets window         | 7.14 s, 1,552 turns, 240 files / 41 MB   | 0.07 s, 3 turns, 240 files / 3 MB     |
+| the same question again                            | 1.56 s, 360 turns, 0 files / 0 MB        | 0.03 s, 1 turn, 0 files / 0 MB        |
+| the budget panel's window                          | 3.25 s, 701 turns, 50 files / 19 MB      | 0.02 s, 1 turn, 0 files / 0 MB        |
+| every transcript read: nothing kept, nothing saved | 10.10 s, 2,197 turns, 264 files / 105 MB | 1.50 s, 305 turns, 264 files / 103 MB |
+
 **The first fold after a start still holds the loop.** Both cold calls above held it twice, 4.1 s and 6.9 s on the Spark. A CPU profile of the cold call puts 11.3 of its 14.4 s in one synchronous chain: `prepareTranscriptEntry` → `resolveModelCostConfig` → `getCachedGatewayModelPricing` → `normalizeProviderModelIdWithPlugin` → `resolvePluginProviders` → `loadOpenClawPlugins`, plugins compiled through jiti inside one fold slice. It happens once per process (no later call held the loop over 25 ms), so on the Pi it is a hold of tens of seconds after each restart, in whichever call first prices a provider. Not fixed here: the plugin registry's warm-up belongs to topology.md.
 
 **Rejected.**
 
-- One fold per file shared by every window. Fewer memo entries, but a fold's totals are filtered per entry against the window and its days are local-time keys; sharing needs per-entry storage or a re-filter, a larger change with a byte-identity risk, for memory the bigger cap does not need.
+- One fold per file shared by every window: rejected on 2026-12-08 as a larger change for memory the bigger cap did not need, and built on 2026-12-23 as per-entry rows. The point was never the memory: a window that moves needs them.
 - The fold in a worker thread. It takes the parse off the loop but keeps the repeat work; the memo removes the work. It stays the next step if a cold fold after a restart still shows in `pre:*`.
 - A longer answer TTL. Five or fifteen minutes would hide a running session's new usage from the panel that long; 60 s covers a second tab and the tickets rail's retry a minute after a timeout.
-- More persisted folds (128 today), so that the first call after a restart is warm. The persist is a synchronous `JSON.stringify` on the loop, at most every 10 s while folds change; 128 folds are about 1 MB.
+- More persisted folds in the one file of 2026-11-28 (128, about 1 MB, a synchronous `JSON.stringify` of all of them at most every 10 s). Since 2026-12-23 each transcript has its own file of rows, written one at a time after it was read, and no number of them is dropped.
 - Asking the page to stop re-sending. The page's callers belong to tinker-ui.md; the gateway must stay safe whatever a page sends.
 
 **Not fixed here.** `usage.cost` (`loadCostUsageSummary`) still reads every in-window transcript whole after its 30 s TTL, and the usage view calls it next to `sessions.usage`. Session-store saves of 12-26 s (`sessions.json`, 187 KB, 642 entries): the save's own phase log shows `stringify` 0 ms and `maintenance` a few ms, `write` 4-24 s and `sidecars` up to 11 s. The write is a temp file, two fsyncs and a rename; the time is waiting for disk and for the 4-thread libuv pool (the unit sets no `UV_THREADPOOL_SIZE`) behind the folds' reads, on a device that also serves swap, not CPU.
@@ -808,15 +823,16 @@ The answers for all three parameter sets are byte-identical before and after (1,
 
 **For.** A turn waits on the gateway's one event loop, and on 2026-12-08 the loop was blocked 52-62 % of the time with no GPT turn running. The time went to three read calls that every page and watcher repeats: `chat.history`, `sessions.attachments` and `sessions.list`. This section sets the criteria each of them must meet. **Derived** from the gateway journal of 2026-12-08 (20:00-22:00), the `history.minute` rows of the events DB, a bench of the real handler on two GPT transcripts of 18.4 and 14.1 MB (`src/gateway/server-methods/chat.history-cost.bench.test.ts`, on the Spark, never in CI), and a replica of both `/proc` scans run read-only on the 4-core reference Pi. **Changes when** a new caller polls one of these calls, when a display pass starts to look at earlier rows, or when a reading of a gateway running this code disagrees with the numbers below.
 
-**Who calls.** In the 10 minutes before 22:07, `sessions.list` was called 774 times: 739 from 14 wake-on-finish watchers (request ids `wof-…`, one unfiltered listing of all 642 sessions every 10 s each, p50 310 ms), 18 from Tinker pages and 16 from the ticket tool. In hour 20, `chat.history` ran 7,876 tails and 49 deltas: 301 s of handler time. The watchers ask `limit: 1` every 10 s, the tickets rail `limit: 40` once per run end (tinker-ui.md §5.8BF), and an open tab reads deltas (`afterSeq`). `sessions.attachments` was called 337 times between 20:00 and 21:30, from every open page every 5 s.
+**Who calls.** In the 10 minutes before 22:07, `sessions.list` was called 774 times: 739 from 14 wake-on-finish watchers (request ids `wof-…`, one unfiltered listing of all 642 sessions every 10 s each, p50 310 ms), 18 from Tinker pages and 16 from the ticket tool. In hour 20, `chat.history` ran 7,876 tails and 49 deltas: 301 s of handler time. The watchers ask `limit: 1` every 20 s (10 s until 2026-12-08), the tickets rail `limit: 40` once per run end (tinker-ui.md §5.8BF), and an open tab reads deltas (`afterSeq`). `sessions.attachments` was called 337 times between 20:00 and 21:30, from every open page every 5 s.
 
 **Criteria.**
 
-1. **A tail read projects its tail, not the transcript.** With no imported claude-cli row, a tail projects only the last 256 raw rows (a power of two of at least 2 × limit + 64) and doubles the slice while the projection holds no more rows than the limit. This is exact because every display pass decides a row from that row and the rows after it; the heartbeat pair looks one row back, but each half is also hidden on its own. A pass that looks further back breaks the rule. The parity test (`chat.history-tail-slice.test.ts`) and the bench's parity line then go red. Imported rows keep the whole projection, because LOCAL_TAIL_FLOOR and the cursor's cut-import count read the whole window.
-2. **One session's callers do not evict each other.** The projection memo is keyed by session and plan kind, so a page's delta and a watcher's tail of the same chat each stay warm.
-3. **A re-read after an append redoes only the new rows' work.** The tree projection keeps each message's stripped form and served row while its id and seq hold.
+1. **A tail read projects its tail, not the transcript.** The projection walks from the newest row back and stops when it holds what the limit needs: one row more than the limit, so that the cursor sees a cut where there is one, and the newest local rows that LOCAL_TAIL_FLOOR protects. This is exact because every display pass decides a row from that row and the rows after it; only an empty reply asks for the row before it, and the walk goes that one further. A pass that looks further back breaks the rule. The parity test (`chat.history-tail-slice.test.ts`) and the bench's parity line then go red. Until 2026-12-23 a chat with imported claude-cli rows kept the whole projection on every read, 23,700 rows to serve one (bug-log `chat-history-costs-whole-chat`).
+2. **One session's callers do not evict each other.** What the projection made of a row is remembered with that row (2026-12-23; a list per session and plan kind before), so a page's delta and a watcher's tail of the same chat share it.
+3. **A re-read after an append redoes only the new rows' work.** The tree projection keeps each message's stripped form and served row while its id and seq hold. Since 2026-12-23 its walk goes on from the last served prompt instead of the first row, and every other row it builds (a prompt with its marks, usage, compaction, a stranded prompt) stays the same object while it says the same. The merge and the display projection remember by object, so one row built anew is work for each of them again.
 4. **No `/proc` read runs on the loop.** `sessions.attachments` scans through libuv's pool, 8 reads at a time. Known kernel threads are skipped and re-checked every 60 s, stat and cgroup are read only for matching processes, and concurrent callers share one table for 2 s. A Stop always scans fresh. The desktop page asks every 25 s while nothing is attached and the chat is idle, and every 5 s while one of them holds.
 5. **A listing reads each shared file once.** `sessions.list` and a single row rebuild read `subagents/runs.json` once per call (`withSubagentRunsReadScope`), not several times per session row.
+6. **A wait on the loop is spent on work.** The merge's prewarm skips the rows it has seen and pauses after 20 ms of work. It used to pause after every 1,000 rows of every read, so a poll of an unchanged chat of 23,700 rows waited 23 turns of a busy loop for nothing (2026-12-23).
 
 **Measured.**
 
@@ -831,13 +847,29 @@ The answers for all three parameter sets are byte-identical before and after (1,
 | `sessions.attachments` scan, Pi, 3,344 pids                                                                   | 616-825 ms, all of it on the loop                           | about 200 ms of wall time; longest loop stall 32-70 ms                                                                                                                                              |
 | `sessions.list`, reads of `runs.json` per call                                                                | more than one per session row (44 rows: more than 44 reads) | 1                                                                                                                                                                                                   |
 
-The bench numbers come from the Spark (aarch64). The Pi is slower, and the ratio between the two was not measured. The live `chat.history` sync time on the Pi was p50 95 ms and max 2,497 ms. Most of that is not in this bench: the import merge of claude-cli sessions, and the stalls the other calls caused. **Read it with:** `history.minute` rows (`n4` = handler ms per plan kind) in `~/.openclaw/logs/events.sqlite`, the `res ✓ sessions.list|chat.history|sessions.attachments … ms` journal lines, and `gw.health.sample`. **Next target:** the re-read after an append on a transcript with many stranded prompts (`findStrandedPromptRows` and `readTranscriptFileMessages` lead the profile), and the watchers' one-row poll, which lane W owns.
+The bench numbers come from the Spark (aarch64). The Pi is slower, and the ratio between the two was not measured. The live `chat.history` sync time on the Pi was p50 95 ms and max 2,497 ms. Most of that is not in this bench: the import merge of claude-cli sessions, and the stalls the other calls caused. **Read it with:** `history.minute` rows (`n4` = handler ms per plan kind) in `~/.openclaw/logs/events.sqlite`, the `res ✓ sessions.list|chat.history|sessions.attachments … ms` journal lines, and `gw.health.sample`. The next target named here, the re-read after an append, was taken on 2026-12-23. **Measured 2026-12-23** on a synthetic chat (184 MB, 12,642 rows on the branch, 724 stranded prompts, a claude-cli transcript of 11,068 rows):
+
+| call                               | reply             | before: wait / longest block | after        | loop turns |
+| ---------------------------------- | ----------------- | ---------------------------- | ------------ | ---------- |
+| nothing new: tail 1                | 1 row, 3 kB       | 8.5 / 5.9 ms                 | 4.1 / 4.2 ms | 21 → 0     |
+| nothing new: tail 100              | 100 rows, 627 kB  | 11 / 9.5 ms                  | 5.2 / 6.7 ms | 21 → 0     |
+| nothing new: page delta            | 724 rows, 886 kB  | 11 / 8.3 ms                  | 5.0 / 6.9 ms | 21 → 0     |
+| row lands: page delta              | 725 rows, 889 kB  | 113 / 48 ms                  | 20 / 22 ms   | 21 → 0     |
+| row lands: tail 1                  | 1 row, 3 kB       | 423 / 339 ms                 | 28 / 28 ms   | 21 → 0     |
+| row lands: tail 100                | 100 rows, 606 kB  | 429 / 340 ms                 | 26 / 27 ms   | 21 → 0     |
+| claude-cli row lands: page delta   | 727 rows, 891 kB  | 42 / 33 ms                   | 15 / 17 ms   | 21 → 0     |
+| claude-cli row lands: tail 1       | 1 row, 3 kB       | 344 / 336 ms                 | 21 / 22 ms   | 21 → 0     |
+| claude tool step lands: page delta | 739 rows, 904 kB  | 127 / 55 ms                  | 18 / 20 ms   | 21 → 0     |
+| after a 429, unchanged: tail 1     | 1 row, 610 B      | 325 / 320 ms                 | 5.2 / 5.3 ms | 21 → 0     |
+| branch switches: page starts over  | 1000 rows, 4.9 MB | 467 / 372 ms                 | 27 / 36 ms   | 21 → 0     |
+
+**Next target:** the stranded prompts, which every delta still carries in full (724 rows, 886 KB in this chat), and the watchers' one-row poll, which lane W owns.
 
 ## 13. A watcher reads one row, never the whole session list (2026-12-08)
 
 **Why this is here.** The wake watcher (`skills/conversation-loop/scripts/wake-on-finish.mjs`, armed by `scripts/openclaw-ticket.mjs` as `ticket-wake-<id>` and by the workspace `slave-chat.py` from the workspace copy as `slave-wake-<id>`) polls the watched chat's run state. Until 2026-12-08 each poll was `sessions.list {}`: every visible row built (188 of the store's 642 entries, 214 KB of JSON) to read one row's `status`. Each call held the gateway's one thread 250-450 ms. At 21:50-22:00 on the reference Pi, 739 of the 774 `sessions.list` calls in 10 minutes came from 14 watchers, one every 10 s each, the biggest single load on a saturated loop (bug-log `wake-watchers-list-every-session`).
 
-**Invariant.** A process that watches one chat asks the gateway for that chat's row only: `sessions.list {search: <full key>}`, then the exact-key match on the rows that come back (`search` is a substring match on the display name, label, subject, session id and key, so a longer key that contains the watched one also comes back). The row is built by the same `buildGatewaySessionRow` as in the full list, so every field the watcher reads (`status`, `run`, `cookiePhrase`, `title`) is the same. The poll is 20 s (`WOF_POLL_MS`, was 10 s); a terminal chat event still triggers a check 3 s later.
+**Invariant.** A process that watches one chat asks the gateway for that chat's row only: `sessions.list {search: <full key>}`, then the exact-key match on the rows that come back (`search` is a substring match on the display name, label, subject, session id and key, so a longer key that contains the watched one also comes back). The row is built by the same `buildGatewaySessionRow` as in the full list, so every field the watcher reads (`status`, `run`, `cookiePhrase`, `title`) is the same. The poll is 120 s (`WOF_POLL_MS`; 10 s at first, 20 s from 2026-12-08, 120 s since `7ef826a8386` of 2026-12-24, because seven watchers at 20 s still made 293 of 888 `chat.history` calls in 26 minutes); a terminal chat event still triggers a check 3 s later. A lost event now costs up to two minutes.
 
 **Measured** on the live gateway, three real keys (one running, two done), one connection, the two calls back to back: the full list 350-443 ms in the handler (the gateway's own `⇄ res` line), 213,926 bytes; the search call under the 50 ms line threshold (no `⇄ res` line), 1,627-2,289 bytes, the row identical except `updatedAt`. After four watchers restarted onto the new code: one call of theirs over 50 ms in 3 minutes (848 ms, queued behind the loop), against 7-18 per watcher for the old code in the same window.
 

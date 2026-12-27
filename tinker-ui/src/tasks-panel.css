@@ -194,7 +194,7 @@
   margin-top: 12px;
 }
 
-/* ── a card: one accent (the state), the family a thin edge, depth not lines ── */
+/* ── a card (a subject's entry): one accent (the state), the subject a thin textured band, depth not lines ── */
 .tasks-board .tc {
   position: relative;
   display: flex;
@@ -202,8 +202,7 @@
   gap: 12px;
   min-width: 0;
   overflow: hidden;
-  padding: 16px 16px 12px 20px;
-  border-left: 4px solid var(--family, #b9ab92);
+  padding: 16px 16px 12px 22px;
   border-radius: var(--tk-radius);
   background: var(--tk-card);
   color: var(--tk-ink);
@@ -244,15 +243,6 @@
   background: var(--tk-state);
   color: var(--tk-on-state);
   font-size: 12px;
-}
-.tasks-board .tc--line .tc-out {
-  flex: 0 0 auto;
-}
-.tasks-board .tc-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
 }
 .tasks-board .tc-mark {
   flex: 0 0 auto;
@@ -333,36 +323,6 @@
   margin: 0;
   overflow-wrap: anywhere;
 }
-/* Repeat asks: done / total and a thin bar, then Remaining and Completed. */
-.tasks-board .tc-check {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-}
-.tasks-board .tc-check-bar {
-  flex: 1 1 auto;
-  height: 4px;
-  overflow: hidden;
-  border-radius: 999px;
-  background: var(--tk-control-on-card);
-}
-.tasks-board .tc-check-bar > span {
-  display: block;
-  height: 100%;
-  border-radius: inherit;
-  background: var(--tk-done);
-}
-.tasks-board .tc-group-title {
-  margin-bottom: -6px;
-  color: var(--tk-ink-soft);
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-}
 .tasks-board .tc-verified {
   margin-right: auto;
   color: var(--tk-done);
@@ -373,6 +333,89 @@
 .tasks-board .td-reason {
   margin-left: 24px;
   font-size: 12px;
+}
+
+/* ── FORK 2026-12-18 (subjects weave): the subject's band, badge, stacked bar, its tasks, focus ── */
+/* The band: the subject's colour with its texture (report-acts.css [data-texture] sets --subject-texture). */
+.tasks-board .tc-band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 6px;
+  background-color: var(--subject, #b9ab92);
+  background-image: var(--subject-texture, none);
+  background-size: var(--subject-texture-size, auto);
+}
+.tasks-board .tc-title.tc-subject {
+  display: flex;
+  min-width: 0;
+  overflow: visible;
+}
+.tasks-board .tc-subject .subject-badge {
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.tasks-board .tc-subject .subject-badge-count {
+  font-weight: 500;
+}
+/* Its tasks by state: done, going, parked, needs you, in the board's own state colours. */
+.tasks-board .tc-stack {
+  display: flex;
+  gap: 2px;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--tk-control-on-card);
+}
+.tasks-board .tc-stack > span {
+  flex: 1 1 0;
+  min-width: 4px;
+}
+.tasks-board .tc-stack-done {
+  background: var(--tk-done);
+}
+.tasks-board .tc-stack-going {
+  background: var(--tk-going);
+}
+.tasks-board .tc-stack-parked {
+  background: var(--tk-parked);
+}
+.tasks-board .tc-stack-needs {
+  background: var(--tk-needs);
+}
+/* Done tasks stay on the list, dim. */
+.tasks-board .tc-steps .ts--done {
+  opacity: 0.62;
+}
+.tasks-board .ts-proof,
+.tasks-board .ts-worker {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  color: var(--tk-ink-soft);
+  font-size: 12px;
+}
+.tasks-board .ts-proof {
+  color: color-mix(in srgb, var(--tk-done) 70%, var(--tk-ink));
+}
+.tasks-board .ts-worker::before {
+  content: "· ";
+}
+/* The subject in focus is lit; the others dim, never hidden. */
+.tasks-board .tc--focus {
+  box-shadow:
+    var(--tk-depth),
+    0 0 0 2px var(--subject, var(--tk-ring));
+}
+.tasks-board .tc--dim {
+  opacity: 0.45;
+  transition: opacity 0.2s;
+}
+.tasks-board .tc--dim:hover,
+.tasks-board .tc--dim:focus-within {
+  opacity: 0.85;
 }
 
 /* ── buttons: a filled surface, never a bare word ── */
@@ -584,34 +627,6 @@
   color: var(--tk-ink);
 }
 
-/* ── parked: one line until tapped ── */
-.tasks-board .tc--line {
-  padding-top: 8px;
-  padding-bottom: 8px;
-  background: var(--tk-card-quiet);
-  box-shadow: none;
-}
-.tasks-board .tc--line .tc-mark {
-  background: transparent;
-}
-.tasks-board .tc--line .tc-title {
-  display: block;
-  /* The title wins the line; what it waits for takes what is left. */
-  flex: 0 0 auto;
-  max-width: 60%;
-  font-size: 14px;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.tasks-board .tc-waits {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  color: var(--tk-ink-soft);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 /* ── details ── */
 .tasks-board .tc-details {
   display: flex;
@@ -736,6 +751,35 @@
   white-space: nowrap;
 }
 
+/* FORK 2026-12-22 (docket clearing): a line of "Cleared for you": title, why, the dated source, Undo. */
+.tasks-board .tc-cleared {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  grid-template-areas: "title undo" "why undo" "src undo";
+  row-gap: 2px;
+  padding: 8px 4px 8px 16px;
+}
+.tasks-board .tc-cleared .tc-gone-title {
+  grid-area: title;
+  color: var(--tk-ink);
+}
+.tasks-board .tc-cleared-why {
+  grid-area: why;
+  font-size: 13px;
+}
+.tasks-board .tc-cleared-src {
+  grid-area: src;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.8;
+}
+.tasks-board .tc-cleared .tc-btn {
+  grid-area: undo;
+  align-self: center;
+}
+
 /* ── phone: one column, 44 px targets ── */
 .tasks-board--phone {
   --tk-target: 44px;
@@ -764,6 +808,11 @@
 .tasks-board--phone .tp-grid {
   grid-template-columns: 1fr;
   gap: 12px;
+}
+.tasks-board--phone .ts-proof,
+.tasks-board--phone .ts-worker {
+  order: 2;
+  padding-left: 24px;
 }
 .tasks-board--phone .ts-extra {
   order: 2;
@@ -892,4 +941,70 @@
 }
 .reminder-step-link--red {
   border-color: color-mix(in srgb, var(--red) 55%, var(--border));
+}
+
+/* ── FORK 2026-12-18 (subjects weave §3): one pane, two faces. The Docket | Gantt switch at the top of either face
+   (tasks-panel.ts paneFacesHtml; app.ts swaps the faces). On the board it takes the skin; over the Gantt, the wood of
+   that pane's own Back button. ── */
+.pane-faces {
+  display: inline-flex;
+  flex: 0 0 auto;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--surface);
+}
+.pane-face {
+  min-height: 28px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.pane-face--on {
+  background: color-mix(in srgb, var(--text) 18%, var(--surface));
+  color: var(--text);
+}
+.pane-face:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.tasks-board .pane-face {
+  min-height: calc(var(--tk-target) - 4px);
+}
+.pane-faces-head {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6px;
+}
+.pane-faces-head .pane-faces {
+  border: 1px solid #aa8055;
+  background: #413023;
+}
+.pane-faces-head .pane-face {
+  color: #d9c2a0;
+}
+.pane-faces-head .pane-face--on {
+  background: #64472e;
+  color: #ffe1ac;
+}
+.pane-faces-head .desktop-area-chart-close {
+  align-self: auto;
+  margin: 0 0 0 auto;
+}
+body.phone .chat-area > #phone-area-chart:not([hidden]) {
+  flex-direction: column;
+}
+body.phone #phone-area-chart > .ag-chart {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+body.phone .pane-face {
+  min-height: 40px;
 }

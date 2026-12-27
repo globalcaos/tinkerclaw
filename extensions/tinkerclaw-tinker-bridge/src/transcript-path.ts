@@ -25,7 +25,13 @@ export function encodeProjectDir(absCwd: string): string {
  *  given cwd + sessionId. `cwd` is resolved to absolute first so a relative
  *  cwd encodes identically to how claude-cli (which runs --same-dir) sees it. */
 export function resolveTranscriptPath(cwd: string, sessionId: string): string {
-  const absCwd = path.resolve(cwd);
+  let absCwd = path.resolve(cwd);
+  try {
+    // FORK 2026-12-22: claude-cli names the folder after getcwd(), which never answers with a symlink.
+    absCwd = fs.realpathSync(absCwd);
+  } catch {
+    // no such directory: nothing to resolve
+  }
   const encoded = encodeProjectDir(absCwd);
   return path.join(os.homedir(), ".claude", "projects", encoded, `${sessionId}.jsonl`);
 }
@@ -54,15 +60,17 @@ export function isTranscriptOversized(filePath: string, maxBytes: number): boole
  * `agent:main:tinker:mqqfw691`, resume id 04f52934-…, transcript absent from
  * every ~/.claude/projects/* dir).
  *
- * Deliberately the inverse fail-direction of `isTranscriptOversized`: a stat
- * failure here returns FALSE (treat as missing → start fresh). Starting fresh
- * costs the claude-cli-side context; resuming a dead id costs the whole turn,
- * every turn, forever. Fresh is strictly the safer failure.
+ * FORK 2026-12-22: only a path that is not there, or not a file, counts as missing. The caller drops every binding of
+ * the id on `false`, so a stat that failed for another reason (EIO, EACCES, EMFILE) must not say it: one bad moment of
+ * the disk erased a chat that was still there. Such an id is resumed. If the CLI cannot read the transcript either, it
+ * gives the same "No conversation found" answer (CLI 2.1.355, file or folder without read permission), and the worker's
+ * exit handler then purges the id: that costs one turn, not every turn.
  */
 export function transcriptExists(filePath: string): boolean {
   try {
     return fs.statSync(filePath).isFile();
-  } catch {
-    return false;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code !== "ENOENT" && code !== "ENOTDIR";
   }
 }

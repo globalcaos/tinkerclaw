@@ -128,7 +128,7 @@ function renderAttribution(label: string, files: string[]): HTMLElement {
   return wrap;
 }
 
-// FORK 2026-08-11 (the architect) — LEVEL 3: the triage lane's OWN transcript, nested.
+// FORK 2026-08-11 — LEVEL 3: the triage lane's OWN transcript, nested.
 // Rationale (now FOUNDATION law, "Background lanes nest, they do not colonise"):
 // the reflection's full reasoning previously existed ONLY as its own session, so
 // reading it meant opening a separate tab and the lane's sessions accumulated in

@@ -3,6 +3,17 @@ import os from "node:os";
 import path from "node:path";
 import { CURRENT_SESSION_VERSION } from "@mariozechner/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { type SessionEntry, updateSessionStore } from "../../config/sessions.js";
+import {
+  __testing as bridgeReattach,
+  onSessionStop,
+  wasRunStopped,
+} from "../../infra/bridge-reattach.js";
+import { PromptLedger, setPromptLedgerForTest } from "../prompt-ledger.js";
+import {
+  forgetRunsAtWork,
+  persistGatewaySessionLifecycleEvent,
+} from "../session-lifecycle-state.js";
 import {
   createActiveRun,
   createChatAbortContext,
@@ -101,6 +112,7 @@ async function createTranscriptFixture(prefix: string) {
 }
 
 afterEach(() => {
+  bridgeReattach.reset();
   vi.restoreAllMocks();
 });
 
@@ -262,6 +274,170 @@ describe("chat abort transcript persistence", () => {
         runId: "run-stop-1",
       },
     });
+  });
+
+  // FORK 2026-12-22 (bug-log `stop-lost-at-restart`): right after a restart no run has taken the turn that the bridge holds.
+  it.each([
+    ["the Stop button", "chat.abort", {}],
+    ["a typed /stop", "chat.send", { message: "/stop", idempotencyKey: "idem-stop-held" }],
+  ] as const)("%s that finds no run is passed on to the bridge", async (_how, method, more) => {
+    await createTranscriptFixture("openclaw-chat-abort-held-");
+    const stopped: string[] = [];
+    bridgeReattach.setStop((sessionKey) => stopped.push(sessionKey));
+    const respond = vi.fn();
+    await chatHandlers[method]({
+      params: { sessionKey: "main", ...more },
+      respond,
+      context: createChatAbortContext({ dedupe: new Map() }) as never,
+      req: {} as never,
+      client: null,
+      isWebchatConnect: () => false,
+    });
+    expect(respond.mock.calls.at(-1)?.slice(0, 2)).toEqual([
+      true,
+      { ok: true, aborted: false, runIds: [] },
+    ]);
+    expect(stopped).toEqual(["main"]);
+  });
+
+  // The terminal and the phone apps name the run they know, and that one went with the last gateway.
+  it.each([
+    ["that a restart cut stops the turn the bridge holds", "pending", ["main"]],
+    ["that is over stops nothing", undefined, []],
+  ] as const)("a Stop that names a run %s", async (_which, held, expected) => {
+    await createTranscriptFixture("openclaw-chat-abort-named-");
+    const stopped: string[] = [];
+    bridgeReattach.setStop((sessionKey) => stopped.push(sessionKey));
+    if (held) {
+      bridgeReattach.set("main", { unit: "tinkerclaw-worker-x", state: held });
+    }
+    const respond = vi.fn();
+    await invokeChatAbortHandler({
+      handler: chatHandlers["chat.abort"],
+      context: createChatAbortContext({}),
+      request: { sessionKey: "main", runId: "run-from-before" },
+      respond,
+    });
+    expect(respond.mock.calls.at(-1)?.slice(0, 2)).toEqual([
+      true,
+      { ok: true, aborted: false, runIds: [] },
+    ]);
+    expect(stopped).toEqual(expected);
+  });
+
+  it.each([
+    ["stops the run that goes on with its turn", "main", true],
+    ["leaves the run of another prompt alone", "main", false],
+    ["leaves the run of another chat alone", "agent:main:other", true],
+  ])("a Stop that names a run from before the restart %s", async (_what, sessionKey, goesOn) => {
+    await createTranscriptFixture("openclaw-chat-abort-goes-on-");
+    const run = createActiveRun(sessionKey, { goesOn });
+    const context = createChatAbortContext({
+      chatAbortControllers: new Map([["run-of-recovery", run]]),
+    });
+    const respond = await invokeChatAbortHandler({
+      handler: chatHandlers["chat.abort"],
+      context,
+      request: { sessionKey: "main", runId: "run-from-before" },
+    });
+    const stops = sessionKey === "main" && goesOn;
+    expect(run.controller.signal.aborted).toBe(stops);
+    expect(respond.mock.calls.at(-1)?.slice(0, 2)).toEqual([
+      true,
+      { ok: true, aborted: stops, runIds: stops ? ["run-of-recovery"] : [] },
+    ]);
+  });
+
+  // bug-log `stop-lost-at-restart`: its claude can need seconds to end, and the gateway may go before that. The chat's entry is
+  // about the run at work, and the turn that the bridge holds belongs to recovery's run.
+  it.each([
+    ["at work stores the chat as stopped", "run-a", false, "run-a", "done", []],
+    ["that waits behind another leaves that one alone", "run-b", false, "run-a", "running", []],
+    ["of recovery stores it, too, before its start", "run-b", true, undefined, "done", ["main"]],
+    ["of recovery leaves a new prompt at work alone", "run-b", true, "run-a", "running", ["main"]],
+  ])("a Stop that names the run %s", async (_name, runId, goesOn, atWork, status, toldBridge) => {
+    await createTranscriptFixture("openclaw-chat-abort-stored-");
+    vi.mocked(updateSessionStore).mockClear();
+    const [stopped, ended]: string[][] = [[], []];
+    bridgeReattach.setStop((sessionKey) => stopped.push(sessionKey));
+    onSessionStop({ stopRuns: (sessionKey) => ended.push(sessionKey) }); // as agent.ts does for recovery's run
+    forgetRunsAtWork();
+    if (atWork) {
+      await persistGatewaySessionLifecycleEvent({
+        sessionKey: "main",
+        event: { runId: atWork, ts: 1, data: { phase: "start" } },
+      });
+    }
+    await invokeChatAbortHandler({
+      handler: chatHandlers["chat.abort"],
+      context: createChatAbortContext({
+        chatAbortControllers: new Map([[runId, createActiveRun("main", { goesOn })]]),
+      }),
+      request: { sessionKey: "main", runId },
+    });
+    const entry: SessionEntry = { sessionId: "sess-main", updatedAt: 1, status: "running" };
+    await vi.mocked(updateSessionStore).mock.calls.at(-1)?.[1]({ main: entry });
+    expect(entry.status).toBe(status);
+    expect(stopped).toEqual(toldBridge);
+    expect(ended).toEqual([]);
+    expect(wasRunStopped("main", 1)).toBe(false); // else the shutdown stores a run that it cuts as stopped
+  });
+
+  // bug-log `stopped-prompt-sent-again`: recovery's run goes on with the prompt that the restart has cut.
+  it("a Stop that names recovery's run settles the cut prompt, not one that waits behind it", async () => {
+    await createTranscriptFixture("openclaw-chat-abort-owed-");
+    const dir = path.join(path.dirname(sessionEntryState.transcriptPath), "prompt-ledger");
+    const log = { info: () => {}, warn: () => {} };
+    const before = new PromptLedger({ dir, bootId: "before", log });
+    for (const key of ["cut", "queued"]) {
+      before.accept({ key, sessionKey: "main", agentId: "main", params: { message: key } });
+    }
+    before.markStarted("cut", "cut");
+    before.markBacklogged("queued");
+    const ledger = new PromptLedger({ dir, bootId: "after", log });
+    setPromptLedgerForTest(ledger);
+    onSessionStop({ settlePrompts: (sessionKey) => ledger.ownerAbort({ sessionKey }) }); // as server.impl.ts does
+    await invokeChatAbortHandler({
+      handler: chatHandlers["chat.abort"],
+      context: createChatAbortContext({
+        chatAbortControllers: new Map([["of-recovery", createActiveRun("main", { goesOn: true })]]),
+      }),
+      request: { sessionKey: "main", runId: "of-recovery" },
+    });
+    setPromptLedgerForTest(undefined);
+    expect(ledger.list().map((entry) => entry.key)).toEqual(["queued"]);
+  });
+
+  // A compaction, a steer and the restore of a checkpoint end the run at work with the same call.
+  it.each([
+    ["chat.abort", ["kept"]],
+    ["sessions.compact", ["kept", "next-try"]],
+  ])("what waits for its next try goes with a Stop only: %s", async (method, left) => {
+    const { transcriptPath } = await createTranscriptFixture("openclaw-chat-abort-waits-");
+    const ledger = new PromptLedger({
+      dir: path.join(path.dirname(transcriptPath), "prompt-ledger"),
+      log: { info: () => {}, warn: () => {} },
+    });
+    for (const key of ["at-work", "kept", "next-try"]) {
+      ledger.accept({ key, sessionKey: "main", agentId: "main", params: { message: key } });
+    }
+    ledger.markStarted("at-work", "at-work");
+    ledger.refused("kept", "opus-sonnet");
+    ledger.markWaiting("next-try", "session-busy");
+    setPromptLedgerForTest(ledger);
+    onSessionStop({ settlePrompts: (sessionKey) => ledger.ownerAbort({ sessionKey }) }); // as server.impl.ts does
+    await chatHandlers["chat.abort"]({
+      req: { type: "req", id: "1", method },
+      params: { sessionKey: "main" },
+      respond: vi.fn(),
+      context: createChatAbortContext({
+        chatAbortControllers: new Map([["at-work", createActiveRun("main")]]),
+      }) as never,
+      client: null,
+      isWebchatConnect: () => false,
+    });
+    setPromptLedgerForTest(undefined);
+    expect(ledger.list().map((entry) => entry.key)).toEqual(left);
   });
 
   it("skips run-scoped transcript persistence when partial text is blank", async () => {

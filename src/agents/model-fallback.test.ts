@@ -328,27 +328,30 @@ const INSUFFICIENT_QUOTA_PAYLOAD =
   '{"type":"error","error":{"type":"insufficient_quota","message":"Your account has insufficient quota balance to run this request."}}';
 
 describe("runWithModelFallback", () => {
-  it("never attempts a configured Fable fallback on Auto, but permits explicit Fable", async () => {
-    const run = vi.fn().mockResolvedValue("ok");
-    await expect(
-      runWithModelFallback({
+  it.each(["claude-fable-5-2", "claude-opus-5-6"])(
+    "keeps %s manual even on fallback",
+    async (model) => {
+      const run = vi.fn().mockResolvedValue("ok");
+      await expect(
+        runWithModelFallback({
+          cfg: undefined,
+          provider: "claude-code",
+          model,
+          fallbacksOverride: ["claude-code/claude-fable-5-1"],
+          autoChat: true,
+          run,
+        }),
+      ).rejects.toThrow(`${model} requires explicit selection`);
+      expect(run).not.toHaveBeenCalled();
+      await runWithModelFallback({
         cfg: undefined,
         provider: "claude-code",
-        model: "claude-fable-5-2",
-        fallbacksOverride: ["claude-code/claude-fable-5-1"],
-        autoChat: true,
+        model,
         run,
-      }),
-    ).rejects.toThrow("Fable requires explicit selection");
-    expect(run).not.toHaveBeenCalled();
-    await runWithModelFallback({
-      cfg: undefined,
-      provider: "claude-code",
-      model: "claude-fable-5-2",
-      run,
-    });
-    expect(run).toHaveBeenCalledWith("claude-code", "claude-fable-5-2");
-  });
+      });
+      expect(run).toHaveBeenCalledWith("claude-code", model);
+    },
+  );
 
   it("skips auth store bootstrap when no auth profile sources exist", async () => {
     authSourceCheckMock.hasAnyAuthProfileStoreSource.mockReturnValue(false);
@@ -2229,7 +2232,7 @@ describe("runWithImageModelFallback", () => {
   });
 });
 
-// THALAMUS (the architect, 2026-10-02): a limit cools its supply, so the next turn's plan skips it.
+// THALAMUS (2026-10-02): a limit cools its supply, so the next turn's plan skips it.
 describe("runWithModelFallback — a limit cools its supply", () => {
   afterEach(() => {
     delete process.env.OPENCLAW_THALAMUS_COOLING_FILE;

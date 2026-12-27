@@ -4,7 +4,7 @@ import { join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { SCHEMA_VERSION } from "../src/schema.js";
-import { AmygdalaStore, OWNER_ORDERS_SQL } from "../src/store.js";
+import { AmygdalaStore, OWNER_CHAT_ORDERS_SQL, OWNER_ORDERS_SQL } from "../src/store.js";
 import type { Change, Decision, Field, Question, Situation, Verdict } from "../src/types.js";
 
 const miss = <T>(): Field<T> => ({ value: null, origin: "missing" });
@@ -65,16 +65,61 @@ describe("ownerOrders", () => {
     st.close();
   });
 
-  it("walks by time through d_ts, so a long session costs no more than a short one", () => {
+  // Golden, taken on the d_ts plan before d_prompt_ts existed (2026-12-24): prompts at the same millisecond come
+  // newest-saved first (d_ts read backwards gives ts DESC, rowid DESC), also at the edge of the four. The ids run
+  // against the save order, so an order by situation id would fail here.
+  it("breaks a tie in time by save order, newest saved first, also at the limit of four", () => {
+    const st = new AmygdalaStore(":memory:");
+    prompt(st, "z1", now - 6000, "oldest");
+    prompt(st, "y2", now - 5000, "tied, saved first");
+    prompt(st, "b3", now - 5000, "tied, saved second");
+    prompt(st, "a4", now - 5000, "tied, saved third");
+    prompt(st, "x5", now - 4000, "newer");
+    prompt(st, "c6", now - 4000, "newer, saved after", { session: "tab2" });
+    prompt(st, "a7", now - 4000, "newer too, saved last", { session: "tab2" });
+    expect(st.ownerOrders("tab", now)).toEqual([
+      "tied, saved first",
+      "tied, saved second",
+      "tied, saved third",
+      "newer",
+    ]);
+    expect(st.ownerOrders("tab", now - 4000)).toEqual([
+      "oldest",
+      "tied, saved first",
+      "tied, saved second",
+      "tied, saved third",
+    ]);
+    expect(st.ownerChatOrders(now, () => true)).toEqual([
+      "tied, saved third",
+      "newer",
+      "newer, saved after",
+      "newer too, saved last",
+    ]);
+    expect(st.ownerChatOrders(now, (k) => k === "tab")).toEqual([
+      "tied, saved first",
+      "tied, saved second",
+      "tied, saved third",
+      "newer",
+    ]);
+    st.close();
+  });
+
+  // FORK 2026-12-24 (stall repairs): d_ts made every call read all decisions of the day (55,426 on the live store,
+  // 2,534 of them prompts) to test their seam; a stop hook on a subagent turn blocked the event loop 1,439 ms on it.
+  // d_prompt_ts holds the prompts alone and carries situation_id, so no decision row is read at all.
+  it("walks the day's prompts through d_prompt_ts, by time, without reading decision rows", () => {
     const dir = mkdtempSync(join(tmpdir(), "amy-orders-"));
     try {
       const path = join(dir, "amygdala.sqlite");
       new AmygdalaStore(path).close();
       const db = new Database(path, { readonly: true });
-      const plan = db.prepare(`EXPLAIN QUERY PLAN ${OWNER_ORDERS_SQL}`).all(0, 1, "x") as Array<{
-        detail: string;
-      }>;
-      expect(plan[0].detail).toContain("d_ts");
+      for (const sql of [OWNER_ORDERS_SQL, OWNER_CHAT_ORDERS_SQL]) {
+        const params = sql === OWNER_ORDERS_SQL ? [0, 1, "x"] : [0, 1];
+        const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{
+          detail: string;
+        }>;
+        expect(plan[0].detail).toContain("COVERING INDEX d_prompt_ts");
+      }
       db.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });

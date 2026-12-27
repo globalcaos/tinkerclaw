@@ -645,39 +645,59 @@ class EquivalenceIndex {
   }
 }
 
+/** Rows prewarmMergeMemos has been through: a chat's rows are the same objects from read to read. */
+const prewarmedRows = new WeakSet<object>();
+/** What a slice of new rows may take before the event loop gets its turn. */
+const PREWARM_SLICE_MS = 20;
+
 /**
  * FORK 2026-11-28 — fill the per-message memos the merge reads (comparable text and role) ahead of
  * a merge, in slices that give the event loop back. Extracting the comparable text of 18k rows of
  * 12-15 KB each is the merge's cold cost (~230 ms on spark); after this the merge finds it memoised.
  * Pure: the memos hold what the merge would compute itself.
+ *
+ * FORK 2026-12-23 (bug-log `chat-history-costs-whole-chat`): only rows it has not seen, and the loop
+ * gets a turn after `sliceMs` of them. It went through every row at every read, 1,000 a turn: a poll
+ * of an unchanged chat of 23,700 rows waited for 23 turns of a busy event loop, and a slice of long
+ * new rows had no bound in time.
  */
 export async function prewarmMergeMemos(
   messages: readonly unknown[],
   opts: {
-    sliceRows?: number;
+    sliceMs?: number;
     pause?: () => Promise<void>;
     runSlice?: <T>(fn: () => T) => T;
   } = {},
 ): Promise<void> {
-  const slice = Math.max(1, opts.sliceRows ?? 1000);
+  const sliceMs = opts.sliceMs ?? PREWARM_SLICE_MS;
   const pause = opts.pause ?? (() => new Promise<void>((resolve) => setImmediate(resolve)));
   const runSlice = opts.runSlice ?? (<T>(fn: () => T): T => fn());
-  for (let start = 0; start < messages.length; start += slice) {
-    runSlice(() => {
-      const end = Math.min(messages.length, start + slice);
-      for (let i = start; i < end; i++) {
-        const message = messages[i];
-        const role = resolveComparableRole(message);
-        // FORK 2026-11-29: claude-cli imports are user and assistant rows, so only those roles'
-        // texts are ever compared (EquivalenceIndex.textRoles); another role's text would only be
-        // held. A merge that does need one extracts it itself.
-        if (role === "user" || role === "assistant") {
-          extractComparableText(message);
-        }
-        resolveEnvelopeChildSessionKey(message);
+  let next = 0;
+  const slice = (): void => {
+    const until = performance.now() + sliceMs;
+    while (next < messages.length) {
+      const message = messages[next];
+      next += 1;
+      if (!message || typeof message !== "object" || prewarmedRows.has(message)) {
+        continue;
       }
-    });
-    if (start + slice < messages.length) {
+      const role = resolveComparableRole(message);
+      // FORK 2026-11-29: claude-cli imports are user and assistant rows, so only those roles'
+      // texts are ever compared (EquivalenceIndex.textRoles); another role's text would only be
+      // held. A merge that does need one extracts it itself.
+      if (role === "user" || role === "assistant") {
+        extractComparableText(message);
+      }
+      resolveEnvelopeChildSessionKey(message);
+      prewarmedRows.add(message);
+      if (performance.now() >= until) {
+        return;
+      }
+    }
+  };
+  while (next < messages.length) {
+    runSlice(slice);
+    if (next < messages.length) {
       await pause();
     }
   }

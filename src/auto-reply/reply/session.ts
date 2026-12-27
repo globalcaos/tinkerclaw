@@ -22,6 +22,7 @@ import {
 } from "../../config/sessions/reset.js";
 import { resolveAndPersistSessionFile } from "../../config/sessions/session-file.js";
 import { resolveSessionKey } from "../../config/sessions/session-key.js";
+import { getSessionStoreUnread } from "../../config/sessions/store-layout.js";
 import { resolveMaintenanceConfigFromInput } from "../../config/sessions/store-maintenance.js";
 import { loadSessionStore, updateSessionStore } from "../../config/sessions/store.js";
 import { parseSessionThreadInfoFast } from "../../config/sessions/thread-info.js";
@@ -379,6 +380,12 @@ export async function initSessionState(params: {
     skipCache: true,
     clone: false,
   });
+  // FORK 2026-12-24: sessions.json is there but could not be read, so a chat missing here is not a
+  // new one. The save below reads the file again, and a new session id would replace the chat's.
+  const unread = getSessionStoreUnread(sessionStore);
+  if (unread?.hotError) {
+    throw unread.hotError;
+  }
   if (ingressTimingEnabled) {
     log.info(
       `session-init store-load agent=${agentId} session=${sessionCtxForState.SessionKey ?? "(no-session)"} ` +

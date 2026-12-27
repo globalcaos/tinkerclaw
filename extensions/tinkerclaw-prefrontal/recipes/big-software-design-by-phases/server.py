@@ -4,11 +4,13 @@
 Copy this file next to a project's index.html and run it as a user service.
 Stdlib only, loopback only. GET / -> index.html, GET /latest.json -> the last
 save, POST /save -> feedback/feedback-<stamp>.json plus feedback/latest.json.
+A save is accepted from this page or from a plain client, never from another site's page.
 
     python3 server.py --dir <folder with index.html> --port 18797
 """
-import argparse, datetime, json, os, sys
+import argparse, datetime, json, os, sys, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 MAX_BODY = 8 * 1024 * 1024
 ap = argparse.ArgumentParser()
@@ -18,6 +20,26 @@ ap.add_argument("--out", help="save folder (default <dir>/feedback); point a tes
 args = ap.parse_args()
 PAGE = os.path.join(args.dir, "index.html")
 OUT = args.out or os.path.join(args.dir, "feedback")
+SAVING = threading.Lock()
+
+
+def store(blob):
+    """One archive per save, then latest.json swapped in whole, so a page that loads now never reads half a file."""
+    with SAVING:
+        os.makedirs(OUT, exist_ok=True)
+        while True:
+            path = os.path.join(OUT, datetime.datetime.now().strftime("feedback-%Y%m%d-%H%M%S-%f.json"))
+            try:
+                with open(path, "x", encoding="utf-8") as fh:
+                    fh.write(blob)
+                break
+            except FileExistsError:
+                continue  # an earlier save has this name; the clock gives the next one
+        latest = os.path.join(OUT, "latest.json")
+        with open(latest + ".tmp", "w", encoding="utf-8") as fh:
+            fh.write(blob)
+        os.replace(latest + ".tmp", latest)
+    return path
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -34,6 +56,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+    def _foreign(self):
+        """Any page the reviewer has open can post here; the browser says which one in these headers."""
+        site = self.headers.get("Sec-Fetch-Site")
+        if site:
+            return site not in ("same-origin", "none")
+        origin = self.headers.get("Origin")
+        return bool(origin) and urlsplit(origin).netloc != self.headers.get("Host")
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
@@ -59,6 +89,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.split("?", 1)[0] != "/save":
             self._send(404, json.dumps({"error": "not found"}))
             return
+        if self._foreign():
+            print("[save] refused: sent by another site's page", file=sys.stderr)
+            self._send(403, json.dumps({"ok": False, "error": "another site's page cannot save here"}))
+            return
         try:
             n = int(self.headers.get("Content-Length") or 0)
             if n <= 0 or n > MAX_BODY:
@@ -67,13 +101,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
                 raise ValueError("payload needs a rows list")
             data.setdefault("saved_at", datetime.datetime.now().astimezone().isoformat())
-            os.makedirs(OUT, exist_ok=True)
-            stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-            path = os.path.join(OUT, "feedback-%s.json" % stamp)
-            blob = json.dumps(data, ensure_ascii=False, indent=1)
-            for p in (path, os.path.join(OUT, "latest.json")):
-                with open(p, "w", encoding="utf-8") as fh:
-                    fh.write(blob)
+            path = store(json.dumps(data, ensure_ascii=False, indent=1))
             print("[save] %d rows -> %s" % (len(data["rows"]), path), file=sys.stderr)
             self._send(200, json.dumps({"ok": True, "path": path, "rows": len(data["rows"])}))
         except Exception as err:

@@ -10,7 +10,7 @@ import {
   parseTriageVerdict,
   runTriage,
 } from "./fractal-run.js";
-import type { FractalConfig } from "./types.js";
+import type { FractalConfig, FractalRow } from "./types.js";
 
 const TRIAGE_PROMPT_FIXTURE = "# FRACTAL TRIAGE TEST PROMPT\nReturn one fenced json block.";
 
@@ -380,7 +380,7 @@ describe("runTriage", () => {
       order.push("spawn");
       return { runId: "triage-run-1" };
     });
-    const onPending = vi.fn(() => {
+    const onPending = vi.fn((_stub: FractalRow) => {
       order.push("pending");
     });
     await runTriage(makeDeps(subagent), makeInput("parent-order", onPending));

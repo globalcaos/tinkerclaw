@@ -411,7 +411,18 @@ export async function createWmClient(opts: CreateWmClientOptions = {}): Promise<
   // "connected" event listener which raced on some boots and left
   // sock.user.id=null. Stash on the client so the adapter can seed selfJid
   // from a known-non-null source.
-  const initResult = await client.init();
+  let initResult: Awaited<ReturnType<WhatsmeowClient["init"]>>;
+  try {
+    initResult = await client.init();
+  } catch (err) {
+    // The Go child already runs: end it, or it keeps the session store open with no owner.
+    try {
+      client.close?.();
+    } catch {
+      // best-effort
+    }
+    throw err;
+  }
   if (initResult?.jid) {
     (client as unknown as { __initJid?: string }).__initJid = initResult.jid;
     console.log(`[wm-session] init() returned jid=${initResult.jid}`);

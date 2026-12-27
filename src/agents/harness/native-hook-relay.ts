@@ -1,14 +1,17 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { redactIdentifier } from "../../logging/redact-identifier.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { PluginApprovalResolutions } from "../../plugins/types.js";
+import { withTimeout } from "../../utils/with-timeout.js";
 import { runBeforeToolCallHook } from "../pi-tools.before-tool-call.js";
 import { normalizeToolName } from "../tool-policy.js";
 import { callGatewayTool } from "../tools/gateway.js";
 import { runAgentHarnessAfterToolCallHook } from "./hook-helpers.js";
 import { runAgentHarnessBeforeAgentFinalizeHook } from "./lifecycle-hook-helpers.js";
 import {
+  type NativeHookRelaySocketServed,
   ensureNativeHookRelaySocket,
   nativeHookRelaySocketEnabled,
 } from "./native-hook-relay-socket.js";
@@ -75,6 +78,7 @@ export type NativeHookRelayRegistration = {
 
 export type NativeHookRelayRegistrationHandle = NativeHookRelayRegistration & {
   commandForEvent: (event: NativeHookRelayEvent) => string;
+  renew: () => boolean;
   unregister: () => void;
 };
 
@@ -86,6 +90,8 @@ export type RegisterNativeHookRelayParams = {
   runId: string;
   allowedEvents?: readonly NativeHookRelayEvent[];
   ttlMs?: number;
+  /** A cached command can only act for the Codex turn that owns it. */
+  currentTurnId?: () => Promise<string | undefined>;
   command?: NativeHookRelayCommandOptions;
   signal?: AbortSignal;
   /**
@@ -161,7 +167,13 @@ const MAX_APPROVAL_DESCRIPTION_LENGTH = 700;
 const MAX_PERMISSION_APPROVALS_PER_WINDOW = 12;
 const PERMISSION_APPROVAL_WINDOW_MS = 60_000;
 const ANSI_ESCAPE_PATTERN = new RegExp(`${String.fromCharCode(27)}\\[[0-?]*[ -/]*[@-~]`, "g");
-const relays = new Map<string, NativeHookRelayRegistration>();
+// Codex caches commands within a connection. A new gateway must reject the old commands.
+let gatewayEpoch = randomUUID();
+type RegisteredRelay = NativeHookRelayRegistration & {
+  currentTurnId?: RegisterNativeHookRelayParams["currentTurnId"];
+  unregister: () => void;
+};
+const relays = new Map<string, RegisteredRelay>();
 const invocations: NativeHookRelayInvocation[] = [];
 const pendingPermissionApprovals = new Map<
   string,
@@ -258,10 +270,19 @@ export function registerNativeHookRelay(
 ): NativeHookRelayRegistrationHandle {
   pruneExpiredNativeHookRelays();
   const relayId = params.relayIdKey
-    ? `${params.provider}-${createHash("sha256").update(`${params.provider}\0${params.relayIdKey}`).digest("hex").slice(0, 32)}`
+    ? `${params.provider}-${createHash("sha256").update(gatewayEpoch).update(`${params.provider}\0${params.relayIdKey}`).digest("hex").slice(0, 32)}`
     : randomUUID();
   const allowedEvents = normalizeAllowedEvents(params.allowedEvents);
-  const registration: NativeHookRelayRegistration = {
+  const ttlMs = normalizePositiveInteger(params.ttlMs, DEFAULT_RELAY_TTL_MS);
+  const unregister = () => {
+    // A previous attempt can finish after its replacement took over the same id.
+    if (relays.get(relayId) === registration) {
+      unregisterNativeHookRelay(relayId);
+    }
+  };
+  const registration: RegisteredRelay = {
+    unregister,
+    currentTurnId: params.currentTurnId,
     relayId,
     provider: params.provider,
     ...(params.agentId ? { agentId: params.agentId } : {}),
@@ -269,12 +290,32 @@ export function registerNativeHookRelay(
     ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
     runId: params.runId,
     allowedEvents,
-    expiresAtMs: Date.now() + normalizePositiveInteger(params.ttlMs, DEFAULT_RELAY_TTL_MS),
+    expiresAtMs: Date.now() + ttlMs,
     ...(params.signal ? { signal: params.signal } : {}),
   };
-  relays.set(relayId, registration);
+  if (!params.signal?.aborted) {
+    relays.get(relayId)?.unregister();
+    relays.set(relayId, registration);
+    params.signal?.addEventListener("abort", unregister, { once: true });
+  }
   return {
     ...registration,
+    get expiresAtMs() {
+      return registration.expiresAtMs;
+    },
+    renew: () => {
+      const now = Date.now();
+      if (
+        relays.get(relayId) !== registration ||
+        registration.signal?.aborted ||
+        now >= registration.expiresAtMs
+      ) {
+        unregister();
+        return false;
+      }
+      registration.expiresAtMs = now + ttlMs;
+      return true;
+    },
     commandForEvent: (event) => {
       // FORK 2026-12-08 (offload v2): the lean socket client unless a caller named its own
       // executable or OPENCLAW_NATIVE_HOOK_RELAY_TRANSPORT=cli asks for the CLI (native-hook-relay-socket.ts).
@@ -283,6 +324,7 @@ export function registerNativeHookRelay(
           ? ensureNativeHookRelaySocket({
               invoke: invokeNativeHookRelay,
               fallbacks: renderNativeHookRelayFallbacks(params.provider),
+              onServed: logNativeHookRelayServed,
             })
           : undefined;
       return socket
@@ -304,14 +346,33 @@ export function registerNativeHookRelay(
             nodeExecutable: params.command?.nodeExecutable,
           });
     },
-    // A stable id is shared by the runs of one session: an older run's late unregister must not
-    // drop the registration a newer run has put in its place.
-    unregister: () => {
-      if (relays.get(relayId) === registration) {
-        unregisterNativeHookRelay(relayId);
-      }
-    },
   };
+}
+
+/** An answer this slow is logged even when it was a pass: the client's deadline is not far behind. */
+export const NATIVE_HOOK_RELAY_LATE_ANSWER_MS = 4_000;
+
+/**
+ * FORK 2026-12-22: every refusal the socket sends, and every answer slower than
+ * NATIVE_HOOK_RELAY_LATE_ANSWER_MS, gets one line. Before this the gateway logged none of its
+ * seven refusal reasons, and 328 of 428 "relay unavailable" refusals in 12 h had no known cause.
+ * loopWaitMs is the time from the client's write to our handler running (event-loop stall);
+ * handlerMs is the hooks' own time; totalMs counts from the client's start, as its deadline does.
+ */
+export function logNativeHookRelayServed(served: NativeHookRelaySocketServed): string | undefined {
+  const origin = served.clientStartedAt ?? served.sentAt ?? served.receivedAt;
+  const totalMs = served.answeredAt - origin;
+  if (served.ok && totalMs < NATIVE_HOOK_RELAY_LATE_ANSWER_MS) {
+    return undefined;
+  }
+  const loopWaitMs = served.sentAt === undefined ? "?" : served.receivedAt - served.sentAt;
+  const line =
+    `native hook relay ${served.ok ? "late answer" : "refused"}: ` +
+    `provider=${String(served.provider)} event=${String(served.event)} relay=${redactIdentifier(String(served.relayId))} ` +
+    `totalMs=${totalMs} loopWaitMs=${loopWaitMs} handlerMs=${served.answeredAt - served.receivedAt}` +
+    (served.ok ? "" : ` reason="${served.error ?? "unknown"}"`);
+  log.warn(line);
+  return line;
 }
 
 /** What the lean client prints per event when the gateway cannot answer: the CLI's own answer. */
@@ -358,6 +419,8 @@ export function buildNativeHookRelaySocketCommand(params: {
 }
 
 export function unregisterNativeHookRelay(relayId: string): void {
+  const registration = relays.get(relayId);
+  registration?.signal?.removeEventListener("abort", registration.unregister);
   relays.delete(relayId);
   removeNativeHookRelayInvocations(relayId);
   removeNativeHookRelayPermissionState(relayId);
@@ -403,9 +466,8 @@ export async function invokeNativeHookRelay(
     pruneExpiredNativeHookRelays();
     throw new Error("native hook relay not found");
   }
-  if (Date.now() > registration.expiresAtMs) {
-    relays.delete(relayId);
-    removeNativeHookRelayInvocations(relayId);
+  if (Date.now() >= registration.expiresAtMs) {
+    registration.unregister();
     throw new Error("native hook relay expired");
   }
   if (registration.provider !== provider) {
@@ -423,12 +485,37 @@ export async function invokeNativeHookRelay(
     event,
     rawPayload: params.rawPayload,
   });
+  if (registration.currentTurnId) {
+    // The first hook can reach the socket before the turn/start response reaches its caller.
+    if (
+      !normalized.turnId ||
+      normalized.turnId !==
+        (await withTimeout(registration.currentTurnId(), DEFAULT_RELAY_TIMEOUT_MS))
+    ) {
+      throw new Error("native hook relay turn mismatch");
+    }
+    assertRelayActive(registration);
+  }
   recordNativeHookRelayInvocation(normalized);
-  return processNativeHookRelayInvocation({
+  const result = await processNativeHookRelayInvocation({
     registration,
     invocation: normalized,
     adapter: getNativeHookRelayProviderAdapter(provider),
   });
+  // An approval or plugin can finish after the turn was cancelled or replaced.
+  assertRelayActive(registration);
+  return result;
+}
+
+function assertRelayActive(registration: RegisteredRelay): void {
+  if (
+    relays.get(registration.relayId) !== registration ||
+    registration.signal?.aborted ||
+    Date.now() >= registration.expiresAtMs
+  ) {
+    registration.unregister();
+    throw new Error("native hook relay no longer active");
+  }
 }
 
 export function renderNativeHookRelayUnavailableResponse(params: {
@@ -468,10 +555,9 @@ function removeNativeHookRelayInvocations(relayId: string): void {
 }
 
 function pruneExpiredNativeHookRelays(now = Date.now()): void {
-  for (const [relayId, registration] of relays) {
-    if (now > registration.expiresAtMs) {
-      relays.delete(relayId);
-      removeNativeHookRelayInvocations(relayId);
+  for (const registration of relays.values()) {
+    if (now >= registration.expiresAtMs) {
+      registration.unregister();
     }
   }
 }
@@ -499,7 +585,11 @@ async function runNativeHookRelayPreToolUse(params: {
   adapter: NativeHookRelayProviderAdapter;
 }): Promise<NativeHookRelayProcessResponse> {
   const toolName = normalizeNativeHookToolName(params.invocation.toolName);
-  const toolInput = params.adapter.readToolInput(params.invocation.rawPayload);
+  const toolInput = withNativeShellCwd(
+    toolName,
+    params.adapter.readToolInput(params.invocation.rawPayload),
+    params.invocation.cwd,
+  );
   const outcome = await runBeforeToolCallHook({
     toolName,
     params: toolInput,
@@ -518,6 +608,25 @@ async function runNativeHookRelayPreToolUse(params: {
   // Codex PreToolUse supports block/allow, not argument mutation. If an
   // OpenClaw plugin returns adjusted params here, we intentionally ignore them.
   return params.adapter.renderNoopResponse(params.invocation.event);
+}
+
+/** Shell tools, whose before_tool_call plugins may need the folder the command runs in. */
+const NATIVE_SHELL_TOOLS = new Set(["exec", "exec_command", "shell", "local_shell"]);
+
+/**
+ * Codex sends the call's folder beside tool_input, not in it. A shell call without its own `cwd` gets it as
+ * `nativeCwd`, so a before_tool_call plugin can tell where the command runs. It is a hint, not a `cwd` the model
+ * gave: rules that read `cwd` see the call as before. Codex ignores changed params, so this only informs.
+ */
+function withNativeShellCwd(
+  toolName: string,
+  toolInput: Record<string, JsonValue>,
+  cwd: string | undefined,
+): Record<string, JsonValue> {
+  if (!cwd || !NATIVE_SHELL_TOOLS.has(toolName) || toolInput.cwd !== undefined) {
+    return toolInput;
+  }
+  return { ...toolInput, nativeCwd: cwd };
 }
 
 async function runNativeHookRelayPostToolUse(params: {
@@ -1243,8 +1352,12 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
 }
 
 export const __testing = {
+  invokeNativeHookRelay,
   clearNativeHookRelaysForTests(): void {
-    relays.clear();
+    for (const registration of relays.values()) {
+      registration.unregister();
+    }
+    gatewayEpoch = randomUUID();
     invocations.length = 0;
     pendingPermissionApprovals.clear();
     permissionApprovalWindows.clear();

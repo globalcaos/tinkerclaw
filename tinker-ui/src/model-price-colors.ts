@@ -3,7 +3,7 @@
 // the brand logo is hidden, and a legend heads the list. "brand" (the default) leaves the panel as it ships.
 // The rows say their list price and maker in data attributes of their cost column (app.ts renderCostCol); one pass
 // after the panel paints (paintModelPrices) cuts the tiers across every listed row. Styles: styles/model-price.css.
-import { lookText } from "./look-settings.js";
+import { type LookLang, lookText } from "./look-settings.js";
 
 export type ModelColors = "brand" | "price";
 export type PriceTier = "cheap" | "mid" | "expensive" | "none";
@@ -155,7 +155,7 @@ export const PRICE_LEGEND_ID = "model-price-legend";
 export function paintModelPrices(
   mode: ModelColors | undefined,
   root: ParentNode,
-  lang: "en" | "es",
+  lang: LookLang,
 ): void {
   if (mode !== "price") {
     return;

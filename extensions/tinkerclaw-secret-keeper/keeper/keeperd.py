@@ -857,7 +857,7 @@ class Keeper:
         if not self._format_ok(value, s):
             raise Refused(403, "the value does not pass this service's format check: attaching it needs a tap")
         # turn 14 (attack review): a service already bound to ANOTHER value is not rebound from the socket: uid 1000 could
-        # otherwise swap the architect's key for one of its own (an account it reads). The same value again is a no-op; a real
+        # otherwise swap the owner's key for one of its own (an account it reads). The same value again is a no-op; a real
         # change of key is root's (import_env.py). Compared before the lock (decrypt takes it), re-checked inside.
         old = self.vault.bindings().get(service)
         if old and old != hid and self.vault.decrypt(old) != value:

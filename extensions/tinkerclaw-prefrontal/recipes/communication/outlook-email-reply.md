@@ -52,12 +52,14 @@ A Graph PATCH returning 200 proves only that bytes were stored. It does not prov
 **Tools:** exec, read
 **Done when:** The latest live thread is loaded and the exact message being answered is named.
 
-Probe the token first: `timeout 30 node ~/.openclaw/workspace/skills/outlook-hack/scripts/outlook.mjs mail list --top 1`. On `AADSTS700084` (24 h SPA token) do NOT stop and ask: run `timeout 40 openclaw browser tabs`; a `teams.cloud.microsoft` tab listed means renew from it (skill outlook-hack § Renew the token, three calls) once his words say it is shared, and only ask him to share a tab when none is listed. Then run the Outlook incremental sync. Retrieve the complete conversation, not `bodyPreview`. Order it oldest-to-newest and distinguish:
+Probe the token first: `timeout 30 node ~/.openclaw/workspace/skills/outlook-hack/scripts/outlook.mjs mail list --top 1`. On `AADSTS700084` (24 h SPA token) do NOT stop and ask: run `timeout 40 openclaw browser tabs`; a `teams.cloud.microsoft` tab listed means renew from it (skill outlook-hack § Renew the token, three calls) once his words say it is shared, and only ask him to share a tab when none is listed. Then read the live thread in one call: `python3 -I ~/.openclaw/workspace/skills/outlook-hack/scripts/mail-find.py "<words, or from:domain>" --threads 2 [--since YYYY-MM-DD]`. It prints the newest conversations whole, oldest mail first, with unsent drafts marked and the command that answers each. A local copy (the mail-triage store, a saved export) finds a mail; it is never the text you answer from. Distinguish:
 
 - inbound human messages;
 - the configured sender's prior replies;
 - forwards or private commentary that must not become the reply anchor;
 - drafts and sent versions of the same proposed answer.
+
+When a mail answers a list of questions, check the list against it: each question answered, or named as still open in the reply.
 
 Use the latest relevant inbound message as the reply anchor. Before reply-all, explicitly list expected `To` and `Cc`; do not infer them from prose or from an older turn in the thread.
 
@@ -153,7 +155,7 @@ Then open the draft in Outlook and look at it. Verify paragraph spacing, the con
 
 ## Constraints
 
-- Never propose meeting days or time slots that were not read from the sender's calendar this turn. With no calendar read, give his mobile (<owner-mobile>) and ask them to call when they can, or ask him for his free slots first.
+- Never propose meeting days or time slots that were not read from the sender's calendar this turn. With no calendar read, give his verified mobile number (copy it from his own signature in this thread or from his own people file; never invent one and never use an example number) and ask them to call when they can, or ask him for his free slots first.
 
 - Draft only. Never send.
 - Never replace the entire raw body when a signature-bearing draft exists.
@@ -168,6 +170,7 @@ Then open the draft in Outlook and look at it. Verify paragraph spacing, the con
 
 ## Failures Overcome
 
+- **2026-12-22 — half of a supplier's answers unseen:** the reply was prepared from a local copy of the mail that ended in the middle of a word after 4,000 characters. The mail had 6,591, and answers 5 to 8 of 8 were in the rest, one of them with a question the supplier had left open. Cure: step 1 reads the live thread whole in one call, and stored mails now come whole or say where they were cut. The same reply reported a serial number as out of reach, while the note that gave the disc model named the read-only command for the serial two sentences later. Before a fact is called missing, open the note its neighbour came from.
 - **2026-12-13:** An earlier snapshot contained two drafts. Selecting the only draft failed; matching subjects could have selected another thread. Step 1 now checks live IDs. Step 3 also prevents a recorded vote becoming personal assent.
 - **2026-08-28 — anonymized compliance-thread case:** a Graph reply was patched at the first `<hr>`, preserving the quote but omitting the sender's Outlook signature. The HTML survived, yet the email was not correctly formatted. The sender repaired it before sending. The cure is a signature-bearing draft, semantic `id="Signature"` splice, CID attachment preservation and rendered Outlook verification.
 - **2026-10-09 — supplier RFQs and replies:** six new outbound mails and five replies were created through Graph with a typed sign-off block (name, title, company, address) in place of the sender's Outlook signature; the six RFQs were sent that way. This recipe was never opened, because the turn read only the Outlook skill. The signature came out wrong. Cure: the skill now points here, and `--signature` clones the real block with its logo in one call.

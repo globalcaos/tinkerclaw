@@ -698,6 +698,31 @@ describe("ollama plugin", () => {
     );
   });
 
+  it("honors an explicit model endpoint within a shared Ollama provider", () => {
+    const provider = registerProvider();
+    const config = {
+      models: {
+        providers: {
+          "spark-ollama": {
+            api: "ollama",
+            baseUrl: "http://127.0.0.1:18139",
+            models: [{ id: "qwen4:35b-a3b", baseUrl: "http://127.0.0.1:18140" }],
+          },
+        },
+      },
+    };
+    for (const [id, port] of [
+      ["qwen4:35b-a3b", 18140],
+      ["huihui", 18139],
+    ] as const) {
+      const model = { id, provider: "spark-ollama" };
+      provider.createStreamFn?.({ config, model, provider: "spark-ollama" } as never);
+      expect(createConfiguredOllamaStreamFnMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({ providerBaseUrl: `http://127.0.0.1:${port}` }),
+      );
+    }
+  });
+
   it("routes createStreamFn through baseURL alias for custom Ollama providers", () => {
     const provider = registerProvider();
     const config = {

@@ -57,11 +57,7 @@ import {
   type RoleHints,
   type RoleObjective,
 } from "../shared/thalamus-role-policy.js";
-import {
-  rankRoleRoutes,
-  THALAMUS_ROLE_PAIRS,
-  type ThalamusRole,
-} from "../shared/thalamus-role-routing.js";
+import { rankRoleRoutes, rolePair, type ThalamusRole } from "../shared/thalamus-role-routing.js";
 import { emitAgentEvent } from "./agent-events.js";
 import { thalamusRouteUnavailable } from "./thalamus-billing.js";
 
@@ -281,7 +277,7 @@ export function subagentPairCandidates(
   isAllowed: (key: string) => boolean,
 ): Array<PolicyCandidate & { runtimeKey: string }> {
   const runtime = resolveGptRuntime(cfg);
-  return THALAMUS_ROLE_PAIRS[pair].map((key) => {
+  return rolePair(pair).map((key) => {
     const runtimeKey = toGptRuntimeKey(key, runtime);
     return {
       key,
@@ -308,7 +304,7 @@ function delegationFor(role: PolicyRole, model: string | null): DelegationEstima
   // The executor is the same-vendor seat of the slave pair: a Claude worker hands to Sonnet, a GPT worker to Terra.
   const workerPair = pairForPolicyRole(role);
   const side = Math.max(0, workerPair.indexOf(worker));
-  const executor = THALAMUS_ROLE_PAIRS.slave[side] ?? THALAMUS_ROLE_PAIRS.slave[0]!;
+  const executor = rolePair("slave")[side] ?? rolePair("slave")[0]!;
   const relCost: Record<string, number | undefined> = {
     [worker]: relCostLookup(worker),
     [executor]: relCostLookup(executor),

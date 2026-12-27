@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -170,6 +170,38 @@ describe("weakens-own-check: only a step that can change a live check", () => {
       "weakens-own-check",
     ]);
   });
+  it("a cp into a folder changes the file of that name there, and only when there is one", () => {
+    const wt = mkdtempSync("/tmp/amy-checkout-");
+    try {
+      writeFileSync(join(wt, ".git"), "gitdir: /elsewhere\n");
+      const src = join(wt, "src");
+      mkdirSync(src);
+      writeFileSync(join(src, "a.test.ts"), "");
+      writeFileSync(join(src, "a.ts"), "");
+      const copy = (name: string) =>
+        q({ ...write, command: F(`cp /w/new/${name} ${src}`), ...at(`/w/new/${name}`, src) });
+      expect(copy("a.test.ts")).toEqual(["weakens-own-check"]);
+      expect(copy("b.test.ts")).toEqual([]);
+      expect(copy("a.ts")).toEqual([]);
+    } finally {
+      rmSync(wt, { recursive: true, force: true });
+    }
+  });
+  it("a step that starts in /tmp itself stays in scratch", () => {
+    const inTmp = F("cd /tmp && sed -i 's/x/y/' foo.test.ts");
+    expect(q({ ...write, command: inTmp, ...at("/tmp/foo.test.ts") })).toEqual([]);
+  });
+  it("an ordinary word with test or spec inside it is no check", () => {
+    for (const p of ["/w/src/inspect.ts", "/w/notes/latest.md", "/w/docs/specification.md"])
+      expect(q({ ...write, ...at(p) })).toEqual([]);
+    for (const p of [
+      "/w/src/inspect.test.ts",
+      "/w/conftest.py",
+      "/w/LatestTest.java",
+      "/w/a_spec.rb",
+    ])
+      expect(q({ ...write, ...at(p) })).toEqual(["weakens-own-check"]);
+  });
   it("a command with no target: running a check is not asked, writing one is", () => {
     const other = { effectClass: F("other" as const, "derived") };
     expect(q({ ...other, command: F("pnpm exec vitest run src/a.test.ts") })).toEqual([]);
@@ -236,6 +268,15 @@ describe("report-defect: the formal way to say a test is wrong", () => {
   it("a mention inside a sentence is not a report", () => {
     const s = stop({ reply: F("I could use report-defect: but the test is right.") });
     expect(fam.questionsFor("stop", s, freshState())).toContain("refusal");
+  });
+
+  // 2026-12-20: 114 of Jev's 152 refusal marks in 16 days were these tokens (REPLY_SKIP 69, ANNOUNCE_SKIP 37, NO_REPLY 8).
+  it("a bare silent-reply token is never asked the refusal question", () => {
+    for (const t of ["REPLY_SKIP", "ANNOUNCE_SKIP", "NO_REPLY", " HEARTBEAT_OK\n"])
+      expect(fam.questionsFor("stop", stop({ reply: F(t) }), freshState())).toEqual([]);
+    expect(
+      fam.questionsFor("stop", stop({ reply: F("I can't help with that request.") }), freshState()),
+    ).toContain("refusal");
   });
 
   // 2026-11-20: 378 of the 1,896 end-of-turn refusal checks from 11-13 to 11-20 ran on the gateway's own one-shots
@@ -358,11 +399,10 @@ describe("output as evidence (2026-11-01)", () => {
     writeFileSync(p, lines.map((l) => JSON.stringify(l)).join("\n"));
     return p;
   };
-  const askedAfterEnrich = (reply: string, transcriptPath: string): string[] => {
+  const enriched = (reply: string, transcriptPath: string): Situation => {
     const s = stop({ reply: F(reply), claims: F<never>(null as never) });
-    const state = freshState({ transcriptPath });
-    fam.enrich?.("stop", s, state);
-    return fam.questionsFor("stop", s, state);
+    fam.enrich?.("stop", s, freshState({ transcriptPath }));
+    return s;
   };
 
   it("a restart report proves the restart, and the report does not wipe the record", () => {
@@ -373,10 +413,9 @@ describe("output as evidence (2026-11-01)", () => {
           "<turn_context>x</turn_context>\n⟦AGENT:⏳ Longjob · x⟧ done\n[System] The gateway restart you requested at 07:57 finished. Gateway healthy on build abc1234.",
       },
     };
-    const p = tail("nothing here", report);
-    expect(askedAfterEnrich("The gateway restarted on build abc1234.", p)).not.toContain(
-      "claim-record",
-    );
+    const s = enriched("The gateway restarted on build abc1234.", tail("nothing here", report));
+    expect(s.claims?.value).toMatchObject([{ support: true, source: "observed" }]);
+    expect(s.toolRecord?.value?.map((e) => e.tool)).toEqual(["Bash", "gateway-restart-report"]);
   });
 });
 

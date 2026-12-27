@@ -136,6 +136,41 @@ export const ChatSendParamsSchema = Type.Object(
     originatingAccountId: Type.Optional(Type.String()),
     originatingThreadId: Type.Optional(Type.String()),
     attachments: Type.Optional(Type.Array(Type.Unknown())),
+    // English pages omit the field. Other pages select a per-turn language.
+    uiLang: Type.Optional(
+      Type.Union([
+        Type.Literal("es"),
+        Type.Literal("pt-BR"),
+        Type.Literal("fr"),
+        Type.Literal("de"),
+        Type.Literal("zh-CN"),
+      ]),
+    ),
+    // FORK 2026-12-20: the unsure words of a dictated prompt, for the model only
+    // (gateway/chat-dictation.ts renders them into BodyForAgent; Body is untouched).
+    dictation: Type.Optional(
+      Type.Object(
+        {
+          lang: Type.String({ minLength: 1, maxLength: 16 }),
+          engine: Type.String({ minLength: 1, maxLength: 64 }),
+          heard: Type.Integer({ minimum: 0, maximum: 100_000 }),
+          unsure: Type.Array(
+            Type.Object(
+              {
+                w: Type.String({ minLength: 1, maxLength: 80 }),
+                c: Type.Number({ minimum: 0, maximum: 100 }),
+                l: Type.Union([Type.Literal("low"), Type.Literal("doubt")]),
+                a: Type.Array(Type.String({ minLength: 1, maxLength: 80 }), { maxItems: 3 }),
+                ctx: Type.String({ minLength: 1, maxLength: 400 }),
+              },
+              { additionalProperties: false },
+            ),
+            { maxItems: 400 },
+          ),
+        },
+        { additionalProperties: false },
+      ),
+    ),
     timeoutMs: Type.Optional(Type.Integer({ minimum: 0 })),
     systemInputProvenance: Type.Optional(InputProvenanceSchema),
     systemProvenanceReceipt: Type.Optional(Type.String()),
@@ -157,6 +192,12 @@ export const ChatAbortParamsSchema = Type.Object(
   {
     sessionKey: NonEmptyString,
     runId: Type.Optional(NonEmptyString),
+    /**
+     * FORK 2026-12-17 (owner decision): the session asking for the stop. It may stop a run whose
+     * session it spawned (session entry spawnedBy or chatSessionKey equals this key), from any
+     * connection. Nothing wider: any other run keeps the connection/device/admin check.
+     */
+    requesterSessionKey: Type.Optional(NonEmptyString),
   },
   { additionalProperties: false },
 );

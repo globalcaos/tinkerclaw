@@ -10,6 +10,7 @@
  */
 import { describe, it, expect, vi } from "vitest";
 import type { Plan, PlanStep } from "../../../src/gateway/protocol/schema/prefrontal-plan.js";
+import { applyMutationProposal } from "../recipe-apply.js";
 import { optimizeRecipe, type OptimizeDeps } from "../recipe-optimize.js";
 
 function plan(
@@ -126,5 +127,62 @@ describe("optimizeRecipe", () => {
     const res = await optimizeRecipe(KIT, makeDeps({ readArchivedPlans: async () => [] }));
     expect(res.struggleBefore.steps).toEqual([]);
     expect(res.proposed).toEqual([]);
+  });
+});
+
+describe("optimizeRecipe with several struggling steps", () => {
+  it("still reports what it wrote when a later step's snapshot fails", async () => {
+    let text = `---
+slug: demo
+title: Demo
+summary: A demo recipe
+authoredBy: jarvis-on-the-fly
+tags: [demo]
+---
+
+### 1. Setup
+
+Prepare.
+
+### 2. Act
+
+Act.
+
+### 3. Check
+
+Look.
+`;
+    let snapshots = 0;
+    const res = await optimizeRecipe(
+      "demo",
+      makeDeps({
+        readArchivedPlans: async () =>
+          Array.from({ length: 10 }, (_, i) =>
+            plan("demo", `r${i}`, [ok("Setup"), err("Act", "timeout"), err("Check", "timeout")]),
+          ),
+        env: { RECIPE_AUTOAPPLY_ENABLED: "true" } as NodeJS.ProcessEnv,
+        applyProposal: (input) =>
+          applyMutationProposal(input, {
+            loadKitText: async () => ({ path: "/k/recipe.md", text }),
+            snapshot: async () => {
+              snapshots += 1;
+              if (snapshots === 2) {
+                throw new Error("ENOSPC: no space left on device");
+              }
+              return "/archive/demo-1.md";
+            },
+            rewrite: async () => undefined,
+            rewriteStep: async (prose) => `${prose} Retry once.`,
+            write: async (_path, next) => {
+              text = next;
+              return { ok: true };
+            },
+          }),
+      }),
+    );
+    expect(res.applied.map((a) => a.reason)).toEqual(["applied", "snapshot-failed"]);
+    expect(res.snapshots).toEqual(["/archive/demo-1.md"]);
+    expect(text).toContain("Act. Retry once.");
+    expect(text).toContain("\nLook.\n");
   });
 });

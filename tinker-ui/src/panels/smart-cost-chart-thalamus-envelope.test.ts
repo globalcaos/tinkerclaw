@@ -335,7 +335,7 @@ describe("thalamus envelope — membership is the FRONTIER's answer, never a lis
   });
 
   test("a BRAND-NEW frontier model appears in the envelope with no code change", () => {
-    // The whole point of the feature: the architect must be able to see whether thalamus
+    // The whole point of the feature: The owner must be able to see whether thalamus
     // reaches a model that did not exist when this file was written. No literal
     // list could ever contain this id.
     const brandNew: Fixture = {

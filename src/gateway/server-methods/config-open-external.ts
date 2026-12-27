@@ -33,6 +33,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { resolveAgentWorkspaceDir, resolveDefaultAgentId } from "../../agents/agent-scope.js";
+import { isTranslationLanguage } from "../chat-ui-lang.js";
+import { docTranslation } from "../doc-translate.js";
 import type { GatewayRequestHandlers } from "./types.js";
 
 type SpawnImpl = (cmd: string, args: string[]) => Pick<ChildProcess, "unref">;
@@ -93,7 +95,7 @@ function buildAllowlist(workspaceDir: string | undefined | null): string[] {
   list.push(path.resolve(home, "src/jarvis-icu"));
   // FORK 2026-07-08: the four roots above are code/workspace dirs, but the
   // user's REAL documents (drafts, PDFs, plans we point him at) live under the
-  // standard XDG home dirs. Every `.fs-link` to a real doc — e.g. an Townsville
+  // standard XDG home dirs. Every `.fs-link` to a real doc — e.g. a house
   // licence draft under ~/Documents — was rejected server-side with "outside
   // allowlist" even after the client matcher learned to render spaced/accented
   // paths as clickable. The client fix was necessary but not sufficient; the
@@ -212,7 +214,7 @@ const MIME_BY_EXT: Record<string, string> = {
 
 export const configOpenExternalHandlers: GatewayRequestHandlers = {
   /**
-   * FORK 2026-10-15 (the architect: the agent may run on another machine, e.g. the Pi): returns the file's
+   * FORK 2026-10-15 (the owner: the agent may run on another machine, e.g. the Pi): returns the file's
    * bytes so the BROWSER shows it, instead of a viewer opening on the gateway's own desktop. Same
    * allowlist and refusals as config.openExternalFile; ADMIN scope like it.
    */
@@ -242,6 +244,10 @@ export const configOpenExternalHandlers: GatewayRequestHandlers = {
         return;
       }
       const ext = path.extname(absPath).toLowerCase();
+      // Return the original while the reader's saved translation is pending.
+      const lang = (params as { lang?: unknown } | undefined)?.lang;
+      const tr = isTranslationLanguage(lang) ? docTranslation(absPath, { lang }) : null;
+      const shown = tr?.status === "ready" && tr.translatedPath ? tr.translatedPath : absPath;
       respond(
         true,
         {
@@ -250,12 +256,51 @@ export const configOpenExternalHandlers: GatewayRequestHandlers = {
           name: path.basename(absPath),
           mime: MIME_BY_EXT[ext] ?? "text/plain",
           size: st.size,
-          base64: fs.readFileSync(absPath).toString("base64"),
+          base64: fs.readFileSync(shown).toString("base64"),
+          ...(tr
+            ? {
+                translation: tr.status === "ready" ? "cache" : tr.status,
+                ...(tr.error ? { translationError: tr.error } : {}),
+              }
+            : {}),
         },
         undefined,
       );
     } catch (err) {
       respond(true, { ok: false, error: (err as Error).message, path: absPath }, undefined);
+    }
+  },
+  /**
+   * The saved translation of an English document for this turn.
+   * (gateway/chat-ui-lang.ts names this call). Starts the copy when there is none. Same allowlist as reading the file.
+   */
+  "docs.translation": async ({ params, context, respond }) => {
+    const { lang = "es" } = (params ?? {}) as { lang?: unknown };
+    if (!isTranslationLanguage(lang)) {
+      respond(true, { ok: false, error: "unsupported translation language" }, undefined);
+      return;
+    }
+    const cfg = context.getRuntimeConfig();
+    const checked = checkOpenablePath(
+      params && typeof params === "object" ? (params as { path?: unknown }).path : undefined,
+      resolveAgentWorkspaceDir(cfg, resolveDefaultAgentId(cfg)),
+    );
+    if ("error" in checked) {
+      respond(true, { ok: false, ...checked }, undefined);
+      return;
+    }
+    try {
+      if (!fs.statSync(checked.absPath).isFile()) {
+        respond(true, { ok: false, error: "not a file", path: checked.absPath }, undefined);
+        return;
+      }
+      respond(
+        true,
+        { ok: true, path: checked.absPath, ...docTranslation(checked.absPath, { lang }) },
+        undefined,
+      );
+    } catch (err) {
+      respond(true, { ok: false, error: (err as Error).message, path: checked.absPath }, undefined);
     }
   },
   "config.openExternalFile": async ({ params, context, respond }) => {

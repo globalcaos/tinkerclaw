@@ -168,7 +168,9 @@ export const SWITCH_WORDS: Readonly<Record<string, string>> = {
   "incumbent-vetoed": "the current model is ruled out",
   "kept-below-n-star": "a short run is not worth the move",
   "cron-auto": "a scheduled job on Auto: the plan furthest behind its pace took it",
-  "pace-auto": "a ticket or worker on Auto: the plan furthest behind its pace took it",
+  "pace-auto": "a worker or helper on Auto: the plan furthest behind its pace took it",
+  "code-opus": "code in a mega-chat: Opus leads it",
+  "quota-share": "shared by skill, what is left in each plan and the time to its reset",
 };
 
 /** The same reasons in a few words, for the one-line row; the full sentence is in the tooltip and the detail. */
@@ -184,6 +186,8 @@ export const SWITCH_SHORT: Readonly<Record<string, string>> = {
   "kept-below-n-star": "short run",
   "cron-auto": "cron pace",
   "pace-auto": "pace",
+  "code-opus": "code on Opus",
+  "quota-share": "quota share",
 };
 
 export const VETO_WORDS: Readonly<Record<string, string>> = {

@@ -1,4 +1,4 @@
-// FORK 2026-10-19 (the architect: phone app) — timezone helpers for the trip corner, Intl only (no deps).
+// FORK 2026-10-19 (the owner: phone app) — timezone helpers for the trip corner, Intl only (no deps).
 // trip.json stores wall-clock times ("2025-03-14T09:30") next to an IANA zone; everything that
 // compares or counts down needs the real instant, and every label needs the zone's own abbreviation.
 

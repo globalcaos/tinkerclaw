@@ -1,7 +1,13 @@
 import { resolveGlobalMap } from "../../../shared/global-singleton.js";
 import { normalizeOptionalString } from "../../../shared/string-coerce.js";
 import { applyQueueRuntimeSettings } from "../../../utils/queue-helpers.js";
-import type { FollowupRun, QueueDropPolicy, QueueMode, QueueSettings } from "./types.js";
+import {
+  resolveFollowupRunPromptKeys,
+  type FollowupRun,
+  type QueueDropPolicy,
+  type QueueMode,
+  type QueueSettings,
+} from "./types.js";
 
 export type FollowupQueueState = {
   items: FollowupRun[];
@@ -155,4 +161,45 @@ export function refreshQueuedFollowupSession(params: {
   for (const item of queue.items) {
     rewriteRun(item.run);
   }
+}
+
+/**
+ * FORK 2026-12-24 (s17 review round 2, §4): told when queued items leave the queue unanswered: evicted by the drop
+ * policy to make room (`old`, `summarize`; a summary line keeps no key, drain.ts). The prompt ledger sends such a
+ * prompt again later (prompt-ledger.ts followupPromptsDropped). A listener that throws is skipped.
+ */
+export type FollowupDropListener = (queueKey: string, items: readonly FollowupRun[]) => void;
+
+const DROP_LISTENERS = resolveGlobalMap<FollowupDropListener, true>(
+  Symbol.for("openclaw.followupDropListeners"),
+);
+
+export function onFollowupItemsDropped(listener: FollowupDropListener): () => void {
+  DROP_LISTENERS.set(listener, true);
+  return () => {
+    DROP_LISTENERS.delete(listener);
+  };
+}
+
+export function notifyFollowupItemsDropped(queueKey: string, items: readonly FollowupRun[]): void {
+  if (items.length === 0) {
+    return;
+  }
+  for (const listener of DROP_LISTENERS.keys()) {
+    try {
+      listener(queueKey, items);
+    } catch {
+      // The enqueue that evicted them must still go through.
+    }
+  }
+}
+
+/** FORK 2026-12-24 (s17): some follow-up queue still holds an item that answers `promptKey`. */
+export function isPromptKeyQueued(promptKey: string): boolean {
+  for (const queue of FOLLOWUP_QUEUES.values()) {
+    if (queue.items.some((item) => resolveFollowupRunPromptKeys(item).includes(promptKey))) {
+      return true;
+    }
+  }
+  return false;
 }

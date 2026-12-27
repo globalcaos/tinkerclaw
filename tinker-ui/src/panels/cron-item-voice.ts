@@ -1,4 +1,4 @@
-// FORK 2026-08-19 (the architect: classify items so a skim tells you if you must
+// FORK 2026-08-19 (the owner: classify items so a skim tells you if you must
 // answer, act, just read, or skip). The colored circle was a machine kind
 // (FLAG/CHANGED). The tag is a human verb. Display maps both the new tokens
 // and the leftover FLAG/CHANGED kinds sitting on tonight's boards.

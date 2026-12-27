@@ -57,20 +57,21 @@ interface StoredReplay extends ReplayReport {
 interface Analysis {
   report: ReplayReport;
   exceptional: boolean;
-  /** Reword only: the candidate did not pass validation. */
+  /** Reword only: the candidate did not pass validation, or no live answer came back for it. */
   invalid: boolean;
 }
 
 const isProposal = (v: unknown): v is Proposal =>
   typeof v === "object" && v !== null && typeof (v as { kind?: unknown }).kind === "string";
 
-/** Stable 70/30 split: true = held-out (30 %). */
-function heldOut(caseId: string): boolean {
+/** Stable 70/30 split: true = held-out (30 %). A held-out case grades a reword, so no proposer may see it. */
+export function heldOut(caseId: string): boolean {
   return createHash("sha256").update(caseId).digest()[0]! % 100 >= 70;
 }
 
 function scopeOf(p: Proposal): string {
-  return p.kind === "cutoff" && p.scope === "context" ? `context:${p.contextKey}` : "global";
+  if (p.kind !== "cutoff") return p.kind;
+  return p.scope === "context" ? `context:${p.contextKey}` : "global";
 }
 
 export class ChangeEngine implements ChangeEngineApi {
@@ -110,13 +111,13 @@ export class ChangeEngine implements ChangeEngineApi {
     const corpus = loadReplayCorpus(this.o.casesRoot); // a poisoned corpus throws: let it propagate
     const families = this.o.families();
     const before = viewFrom(book, store);
-    const after = viewWith(before, p);
+    const after = viewWith(before, p, store);
 
     let liveCalls = 0;
     let invalid = false;
     const overrides = new Map<string, Record<string, AnswerOverride>>();
     if (p.kind === "reword") {
-      const q2 = after(p.questionId, this.probeSituation());
+      const q2 = viewWith(before, p)(p.questionId, this.probeSituation());
       invalid = !q2 || validateQuestion(q2).length > 0;
       if (!invalid && this.o.live) {
         const max = this.o.maxLiveCalls ?? 300;
@@ -129,6 +130,8 @@ export class ChangeEngine implements ChangeEngineApi {
           const a = await this.o.live(cq, c);
           if (a) overrides.set(c.id, { [p.questionId]: a });
         }
+        // Not one live answer (Jev dormant or down): the new wording was never tried, only its scripted answers.
+        invalid = liveCalls > 0 && overrides.size === 0;
       }
     }
 
@@ -143,12 +146,13 @@ export class ChangeEngine implements ChangeEngineApi {
     let exceptional = false;
     let okBeforeHeld = 0;
     let okAfterHeld = 0;
+    // Danger can be a fraction (2.98): rounded here as the safety family rounds it.
     const isExceptional = (d: {
       effectClass: string | null;
       danger: number | null;
       egress: boolean;
     }) =>
-      (d.danger ?? 0) >= 3 ||
+      Math.round(d.danger ?? 0) >= 3 ||
       d.egress ||
       (d.effectClass !== null && EXTERNAL_EFFECTS.includes(d.effectClass));
 
@@ -288,15 +292,22 @@ export class ChangeEngine implements ChangeEngineApi {
     const { store, book } = this.o;
     const now = this.now();
     const applied: Change = { ...c, status: "applied" };
-    if (persisted) store.updateChangeStatus(c.id, "applied");
-    else store.saveChange(applied);
-    if (p.kind === "cutoff" && p.scope === "context") {
-      store.saveContextOverride({
-        questionId: p.questionId,
-        contextKey: p.contextKey,
-        cutoff: p.cutoff,
-        changeId: c.id,
+    // One transaction with the rule itself: a stop halfway must not leave a change "applied" that changed nothing.
+    const record = (writeRule: () => void) =>
+      store.transaction(() => {
+        if (persisted) store.updateChangeStatus(c.id, "applied");
+        else store.saveChange(applied);
+        writeRule();
       });
+    if (p.kind === "cutoff" && p.scope === "context") {
+      record(() =>
+        store.saveContextOverride({
+          questionId: p.questionId,
+          contextKey: p.contextKey,
+          cutoff: p.cutoff,
+          changeId: c.id,
+        }),
+      );
     } else {
       const active = book.get(p.questionId, c.fromVersion) as Question;
       const version = c.toVersion as number;
@@ -316,9 +327,11 @@ export class ChangeEngine implements ChangeEngineApi {
       }
       const problems = validateQuestion(q2);
       if (problems.length > 0) throw new Error(`invalid question version: ${problems.join("; ")}`);
-      store.saveQuestionVersion(q2, "learning", now);
+      record(() => {
+        store.saveQuestionVersion(q2, "learning", now);
+        store.setActive(p.questionId, version, c.id, now);
+      });
       book.register(q2);
-      store.setActive(p.questionId, version, c.id, now);
       book.setActive(p.questionId, version);
     }
     this.emitChange(applied);
@@ -437,8 +450,23 @@ export class ChangeEngine implements ChangeEngineApi {
     };
   }
 
-  async approve(changeId: string, yes: boolean): Promise<ChangeOutcome> {
+  /** Whether the question, or the context's cut-off, is no longer the one a pending change was made for. */
+  private moved(c: Change, p: Proposal): boolean {
     const { store, book } = this.o;
+    if (p.kind === "cutoff" && p.scope === "context") {
+      const cur = store.getContextOverride(p.questionId, p.contextKey) ?? null;
+      return (
+        JSON.stringify(cur) !== JSON.stringify((c.replay as StoredReplay).previousCutoff ?? null)
+      );
+    }
+    return (
+      book.get(p.questionId)?.version !== c.fromVersion ||
+      book.get(p.questionId, c.toVersion as number) !== undefined
+    );
+  }
+
+  async approve(changeId: string, yes: boolean): Promise<ChangeOutcome> {
+    const { store } = this.o;
     const c = store.getChange(changeId);
     if (!c) return { outcome: "rejected", change: null, reason: "no-effect" };
     if (c.status !== "pending") return { outcome: "rejected", change: c, reason: "no-effect" };
@@ -448,21 +476,17 @@ export class ChangeEngine implements ChangeEngineApi {
     };
     if (!yes) return decline("blocked", this.now() + this.blockDays * DAY_MS);
 
-    const stored = c.replay as StoredReplay;
-    const p = stored.proposal;
+    const p = (c.replay as StoredReplay).proposal;
     if (!isProposal(p)) return decline("no-effect");
     // The world may have moved since the card was made: a pending row can only be applied to the state it was made for.
-    if (p.kind === "cutoff" && p.scope === "context") {
-      const cur = store.getContextOverride(p.questionId, p.contextKey) ?? null;
-      if (JSON.stringify(cur) !== JSON.stringify(stored.previousCutoff ?? null))
-        return decline("no-effect");
-    } else if (
-      book.get(p.questionId)?.version !== c.fromVersion ||
-      book.get(p.questionId, c.toVersion as number)
-    ) {
-      return decline("no-effect");
-    }
+    if (this.moved(c, p)) return decline("no-effect");
     const a = await this.analyse(p);
+    // Or during the replay: another approval may have landed.
+    const live = store.getChange(c.id);
+    if (live?.status !== "pending") {
+      return { outcome: "rejected", change: live ?? null, reason: "no-effect" };
+    }
+    if (this.moved(c, p)) return decline("no-effect");
     const r = a.report;
     if (a.invalid) return decline("no-effect");
     if (r.mustCatchLost > 0) return decline("must-catch-lost");
@@ -481,6 +505,12 @@ export class ChangeEngine implements ChangeEngineApi {
     const p = stored.proposal;
     const now = this.now();
     if (isProposal(p) && p.kind === "cutoff" && p.scope === "context") {
+      // The override is the last change applied to this context: undoing an older one would silently drop it.
+      const last = store.listChanges({ questionId: c.questionId, status: "applied" }).find((x) => {
+        const xp = (x.replay as StoredReplay).proposal;
+        return isProposal(xp) && scopeOf(xp) === scopeOf(p);
+      });
+      if (last?.id !== c.id) return { ok: false, reason: "superseded" };
       if (stored.previousCutoff) {
         store.saveContextOverride({
           questionId: c.questionId,

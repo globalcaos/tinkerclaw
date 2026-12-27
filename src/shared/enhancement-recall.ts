@@ -30,7 +30,7 @@ export type RecallDoc = {
   /** The card id: `<kind>:<name>`. */
   id: string;
   kind: "skill" | "recipe" | "plugin";
-  /** The folder or file name a surface map points at (`youtube-ultimate`, `orbis-coding`). */
+  /** The folder or file name a surface map points at (`youtube-ultimate`, `feature`). */
   slug: string;
   title: string;
   summary: string;

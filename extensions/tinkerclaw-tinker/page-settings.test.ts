@@ -43,7 +43,8 @@ async function servedPage(pluginConfig: unknown, ui?: unknown): Promise<string> 
     { url: "/tinker/", method: "GET", headers: { host: "h", authorization: "Bearer t" } },
     { statusCode: 0, setHeader: () => {}, end: (b: string) => (body = b) },
   );
-  return body;
+  // The nonce of the config script is new at every load (page-csp.test.ts); the rest of the page is compared as it is.
+  return body.replace(/ nonce="[^"]+"/, "");
 }
 
 describe("the page's settings", () => {

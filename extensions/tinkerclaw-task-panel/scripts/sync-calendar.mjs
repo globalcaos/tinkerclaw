@@ -2,9 +2,10 @@
 /**
  * FORK: tinkerclaw-task-panel — one-shot Google Calendar sync.
  *
- * Reads events from `gog calendar events primary` for a date range and
- * upserts them into the calendar_event_cache table. Idempotent: re-running
- * just refreshes the cache. Intended to be called by:
+ * Reads events from `gog calendar events primary` for a date range and puts
+ * them in the place of that range in the calendar_event_cache table (the same
+ * rules as src/store/calendar-sync.ts). Idempotent: re-running just refreshes
+ * the cache. Intended to be called by:
  *   1. a manual run (now) to bootstrap the picker's heat bars,
  *   2. a 30-min cron entry (Phase E proper).
  *
@@ -16,11 +17,27 @@
 // interpolated form executed anything a caller put in a date argument. See
 // scripts/check-shell-interpolation.mjs for the incident this class caused on 2026-08-05.
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
+import JSON5 from "json5";
 
-const DB = path.join(os.homedir(), ".openclaw/data/control-panel/store.db");
+/**
+ * FORK 2026-12-24: the store that the gateway reads, which is in the `dataDir` of the plugin's settings when it has
+ * one (src/paths.ts). Settings that cannot be read stop the run: the events would go to a store that nobody reads.
+ */
+function storePath() {
+  const stateDir = process.env.OPENCLAW_STATE_DIR?.trim() || path.join(os.homedir(), ".openclaw");
+  const settings = process.env.OPENCLAW_CONFIG_PATH?.trim() || path.join(stateDir, "openclaw.json");
+  const { plugins } = fs.existsSync(settings) ? JSON5.parse(fs.readFileSync(settings, "utf8")) : {};
+  const dataDir =
+    plugins?.entries?.["tinkerclaw-task-panel"]?.config?.dataDir ||
+    "~/.openclaw/data/control-panel";
+  return path.resolve(dataDir.trim().replace(/^~(?=$|[\\/])/, os.homedir()), "store.db");
+}
+
+const DB = storePath();
 
 function isoToday() {
   const d = new Date();
@@ -41,17 +58,36 @@ let events = [];
 try {
   const out = execFileSync(
     "gog",
-    ["calendar", "events", "primary", "--from", FROM, "--to", TO, "--json"],
+    // By itself gog gives the first 10 events; 2500 is Google's largest page.
+    [
+      "calendar",
+      "events",
+      "primary",
+      "--from",
+      FROM,
+      "--to",
+      TO,
+      "--all-pages",
+      "--max",
+      "2500",
+      "--json",
+    ],
     {
       encoding: "utf8",
-      maxBuffer: 8 * 1024 * 1024,
+      maxBuffer: 64 * 1024 * 1024, // one byte too many loses the whole answer
       // gog waits forever on a locked "gogcli" keyring (no error, no prompt), and a new run
       // starts every half hour, so without a cap the hung processes pile up.
       timeout: 120_000,
     },
   );
   const parsed = JSON.parse(out);
-  events = parsed.events ?? parsed.items ?? (Array.isArray(parsed) ? parsed : []);
+  events = Array.isArray(parsed) ? parsed : (parsed.events ?? parsed.items);
+  if (!Array.isArray(events)) {
+    throw new Error("the answer holds no list of events");
+  }
+  if (parsed.nextPageToken) {
+    throw new Error("the answer is only the first page");
+  }
 } catch (err) {
   if (err.code === "ETIMEDOUT") {
     console.error(
@@ -87,15 +123,38 @@ const upsert = db.prepare(`
     synced_at = excluded.synced_at
 `);
 
+// The table is the gateway's (src/store/schema.ts); this script may run before the gateway was updated.
+db.exec(
+  "CREATE TABLE IF NOT EXISTS calendar_read (source TEXT PRIMARY KEY, read_at INTEGER NOT NULL)",
+);
+
 let synced = 0;
 let skipped = 0;
 const counts = { all_day: 0, timed: 0 };
 
-const upsertAll = db.transaction((rows) => {
+const replaceRange = db.transaction((rows) => {
+  db.prepare(
+    `DELETE FROM calendar_event_cache
+     WHERE source = 'google.primary' AND (date >= @from OR end_ts > @since) AND date <= @to`,
+  ).run({ from: FROM, to: TO, since: new Date(`${FROM}T00:00:00`).getTime() });
+  if (FROM <= isoToday() && isoToday() <= TO) {
+    db.prepare(
+      `INSERT INTO calendar_read (source, read_at) VALUES ('google.primary', ?)
+       ON CONFLICT(source) DO UPDATE SET read_at = excluded.read_at`,
+    ).run(now);
+  }
   for (const ev of rows) {
+    if (ev.status === "cancelled") {
+      skipped++;
+      continue;
+    }
     const allDay = !!(ev.start?.date && !ev.start?.dateTime);
-    if (allDay) counts.all_day++;
-    else counts.timed++;
+    // The cache is keyed by the id, and one row it refuses rolls the whole batch back.
+    const eventId = ev.id || ev.iCalUID;
+    if (!eventId) {
+      skipped++;
+      continue;
+    }
 
     const startStr = ev.start?.dateTime ?? (ev.start?.date ? `${ev.start.date}T00:00:00` : null);
     const endStr = ev.end?.dateTime ?? (ev.end?.date ? `${ev.end.date}T00:00:00` : null);
@@ -114,7 +173,7 @@ const upsertAll = db.transaction((rows) => {
     const dateIso = `${startDate.getFullYear()}-${String(startDate.getMonth() + 1).padStart(2, "0")}-${String(startDate.getDate()).padStart(2, "0")}`;
 
     upsert.run({
-      event_id: ev.id ?? ev.iCalUID,
+      event_id: eventId,
       date: dateIso,
       start_ts,
       end_ts,
@@ -131,11 +190,16 @@ const upsertAll = db.transaction((rows) => {
       }),
       synced_at: now,
     });
+    if (allDay) {
+      counts.all_day++;
+    } else {
+      counts.timed++;
+    }
     synced++;
   }
 });
 
-upsertAll(events);
+replaceRange(events);
 
 console.log(
   `  upserted ${synced} events (${counts.timed} timed, ${counts.all_day} all-day), skipped ${skipped}`,

@@ -75,3 +75,13 @@
 .amy-effect-reverted{opacity:.65}
 .amy-effect-reverted .amy-effect-what{text-decoration:line-through}
 .amy-effect-fail{margin-top:4px;font-size:12px;color:#8a2a12}
+/* FORK 2026-12-20: ⏪ rerun card (amygdala-cards.ts renderRerunCard): the two wordings side by side, the answer below. */
+.amy-card.amy-rerun{width:760px;border-left:3px solid #6b8fd6;margin:6px 0}
+.amy-card.amy-rerun.amy-rr-bad{border-left-color:#c0504d}
+.amy-card.amy-rerun.amy-rr-answered{border-left-color:#5a9a5a}
+.amy-rr-diag{font-size:12.5px;line-height:1.45;margin:4px 0 8px}
+.amy-rr-pair{display:flex;gap:10px;flex-wrap:wrap}
+.amy-rr-col{flex:1 1 300px;min-width:0}
+.amy-rr-text{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12.5px;line-height:1.45;max-height:22em;overflow:auto;padding:6px 8px;border-radius:6px;background:rgba(127,127,127,.08)}
+.amy-rr-answer{margin-top:8px}
+.amy-rr-answer summary{cursor:pointer;font-size:12.5px}

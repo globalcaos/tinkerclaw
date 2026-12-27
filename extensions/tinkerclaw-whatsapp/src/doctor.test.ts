@@ -1,3 +1,4 @@
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-types";
 import { describe, expect, it } from "vitest";
 import { normalizeCompatibilityConfig } from "./doctor.js";
 
@@ -14,6 +15,15 @@ describe("whatsapp doctor compatibility", () => {
 
     expect(result.config.channels?.whatsapp).toBeUndefined();
     expect(result.changes).toEqual([]);
+  });
+
+  it("leaves a channel that is set to false alone", () => {
+    const cfg = {
+      messages: { ackReaction: "👀" },
+      channels: { whatsapp: false },
+    } as unknown as OpenClawConfig;
+
+    expect(normalizeCompatibilityConfig({ cfg })).toEqual({ config: cfg, changes: [] });
   });
 
   it("copies legacy ack reaction into configured whatsapp channel", () => {

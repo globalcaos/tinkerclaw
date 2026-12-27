@@ -536,6 +536,8 @@ export async function tryDispatchAcpReply(params: {
         stream: "lifecycle",
         data: {
           phase: "end",
+          // FORK 2026-12-23: a gateway that is on its way out stores every end without this as cut.
+          ...(delivery.getAccumulatedBlockText() ? { answered: true } : {}),
           startedAt: acpDispatchStartedAt,
           endedAt: Date.now(),
         },

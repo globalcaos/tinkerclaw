@@ -513,7 +513,7 @@ class NodeRuntime(
       requestHeaders = ::jarvisDoorHeaders,
     )
 
-  // FORK 2026-10-19 (the architect: phone app) — once paired with a phone door, both gateway sockets go
+  // FORK 2026-10-19 (the owner: phone app) — once paired with a phone door, both gateway sockets go
   // through it and must carry the device token, but only to a door in this phone's list: a gateway
   // set up by hand on the Connect screen never sees it. No-op when not paired.
   private fun jarvisDoorHeaders(endpoint: GatewayEndpoint): Map<String, String> {
@@ -1172,8 +1172,8 @@ class NodeRuntime(
       scope.launch {
         // 2026-11-29 (battery A7): sent only when this gateway has not acknowledged this token, or a day ago; a
         // failed send is retried at the next connect. "Acknowledged" = the gateway answered. It saves the token
-        // before it replies, and today it replies with an error even then (push.fcm.register in
-        // src/gateway/server-node-events.ts logs through `info`, which its context lacks), so `ok` is not the test.
+        // before it replies, and gateways from 2026-10-22 to 2026-12-21 replied with an error even then (bug-log
+        // `fcm-register-log-throws`), so `ok` is not the test.
         // On screen it is always sent, as before 2026-11-29: if the gateway lost the token (a restore, a new
         // node id), opening the app heals it at once instead of up to a day later. The saving is off screen.
         val push = ai.openclaw.app.jarvis.JarvisPush

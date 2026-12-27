@@ -18,7 +18,9 @@
 // THE RUNG IS OBSERVED, NOT REMEMBERED. Each night the rung comes from where the rule text is found on disk, so a rule
 // the owner moved by hand is where he put it, and the ledger cannot drift from the files. "It was in view, clear and
 // unopposed when it slipped" is proved by the always-read files' mtimes: if none of them changed after the slip, what
-// they say tonight is what they said then. A file changed after the slip proves nothing, so the slip waits for the next.
+// they say tonight is what they said then. A file changed after the slip may have held its cause until then, so the slip
+// proves nothing and waits for the next one. But the memory index gets a line every evening. So the ledger keeps the
+// rule's clear lines and the files that changed after an earlier slip: while they all stand, those make no slip wait.
 //
 // HOW THE PROBES WERE DERIVED. Each class's `find` and `against` patterns were checked against the live always-read files
 // on 2026-10-25: reply_language finds SOUL.md's principle and AGENTS.md's pointer, and USER.md's "Reply in English even
@@ -88,8 +90,11 @@ export const LESSON_SPECS: Record<CorrectionClass, LessonSpec> = {
   purple_line: {
     title: "Open with the spoken line",
     rule: "Start every substantive Tinker reply with the spoken line `**Jarvis:** *…*` in italics.",
-    find: [/\bpurple (?:spoken )?(?:line|text)\b/i, /\bspoken line\b/i],
-    against: [/\b(?:skip|omit|drop) the (?:purple|spoken) (?:line|text)\b/i],
+    // Named as the thing to drop, it is not the rule; "never skip the spoken line" is.
+    find: [
+      /(?<!(?<!\b(?:never|not|don['’]?t) (?:ever )?)\b(?:skip|omit|drop) the (?:purple )?)\b(?:purple (?:spoken )?(?:line|text)|spoken line)\b/i,
+    ],
+    against: [/\b(?:skip|omit|drop) the (?:purple (?:spoken )?|spoken )(?:line|text)\b/i],
   },
   keep_going: {
     title: "Finish the work before ending the turn",
@@ -162,7 +167,9 @@ export type Located = {
   oppose: SourceLine[];
   /** Some line on the top rung is concrete enough to act on. */
   clear: boolean;
-  /** The newest mtime among the rung-3 files read: what they say tonight they have said at least since then. */
+  /** The files read on rungs 2-3, and when each last changed. */
+  view: { path: string; rung: 1 | 2 | 3; mtimeMs: number }[];
+  /** The newest change on rungs 2-3 (a skill can oppose the rule): since then they have said what they say tonight. */
   viewSince?: number;
 };
 
@@ -188,12 +195,15 @@ export function locate(spec: LessonSpec, files: readonly SourceFile[]): Located 
   affirm.sort((a, b) => b.rung - a.rung);
   const rung = (affirm[0]?.rung ?? 0) as Located["rung"];
   const top = affirm.filter((a) => a.rung === rung);
-  const view = files.filter((f) => f.rung === 3);
+  const view = files
+    .filter((f) => f.rung >= 2)
+    .map(({ path, rung: at, mtimeMs }) => ({ path, rung: at, mtimeMs }));
   return {
     rung,
     affirm,
     oppose,
     clear: top.some((a) => isClear(a.text)),
+    view,
     ...(view.length > 0 ? { viewSince: Math.max(...view.map((f) => f.mtimeMs)) } : {}),
   };
 }
@@ -225,6 +235,12 @@ export type LessonEntry = {
   rung: Rung;
   /** Since when the rule has been in view, clear and unopposed, as far as the files prove it. Absent: it is not. */
   cleanSince?: number;
+  /** The files in which the last pass found a line that says the opposite, until there is a date. */
+  opposedIn?: string[];
+  /** The clear lines of the rule on the last night. The date holds while one of them stands. */
+  cleanLines?: { path: string; text: string }[];
+  /** The always-read files that changed between a slip and the pass of its night, since that date. */
+  changedAfterSlip?: string[];
   cause?: LessonCause;
   /** Where the drafted check was written, and when. */
   check?: { path: string; at: number };
@@ -238,13 +254,31 @@ export const MAX_SLIPS = 20;
 
 export const emptyLedger = (): Ledger => ({ version: 1, lastRunTs: 0, lessons: {} });
 
-/** A ledger read from disk, or an empty one when the file is missing or not this shape. */
+/** A list that an entry may have. */
+const isList = (list: unknown): boolean =>
+  list === undefined || (Array.isArray(list) && list.every(Boolean));
+
+/** An entry the pass can work with: it says which lesson it is, and its slips are there, with their times and counted. */
+const isEntry = (id: string, e: LessonEntry | null | undefined): boolean =>
+  e?.id === id &&
+  Object.hasOwn(LESSON_SPECS, e.cls) &&
+  typeof e.title === "string" &&
+  Array.isArray(e.slips) &&
+  e.slips.every((s) => typeof s?.ts === "number") &&
+  typeof e.slipCount === "number" &&
+  [e.opposedIn, e.cleanLines, e.changedAfterSlip].every(isList);
+
+/**
+ * A ledger read from disk, or an empty one when the file is missing or not this shape. A broken entry is left out: it
+ * made every later pass throw, for all lessons (2026-12-22).
+ */
 export function parseLedger(raw: unknown): Ledger {
   const r = raw as Partial<Ledger> | null;
   if (!r || r.version !== 1 || typeof r.lessons !== "object" || r.lessons === null) {
     return emptyLedger();
   }
-  return { version: 1, lastRunTs: Number(r.lastRunTs) || 0, lessons: { ...r.lessons } };
+  const lessons = Object.fromEntries(Object.entries(r.lessons).filter(([id, e]) => isEntry(id, e)));
+  return { version: 1, lastRunTs: Number(r.lastRunTs) || 0, lessons };
 }
 
 /** Adds one slip to its lesson, creating the lesson on its first slip. A slip already recorded (same run) is skipped. */
@@ -253,7 +287,11 @@ export function addSlip(
   s: Slip & { cls: CorrectionClass; card?: { name: string; kind: string } },
   spec: LessonSpec,
 ): LessonEntry {
-  const id = lessonKey(s.cls, s.card?.name);
+  // A skill and a recipe can share a name: the first of them has the plain id, as on file; the other kind its own.
+  const plain = lessonKey(s.cls, s.card?.name);
+  const own = s.card ? `${plain}:${s.card.kind}` : plain;
+  const first = ledger.lessons[plain]?.card?.kind;
+  const id = ledger.lessons[own] || (first !== undefined && first !== s.card?.kind) ? own : plain;
   const e =
     ledger.lessons[id] ??
     (ledger.lessons[id] = {
@@ -318,6 +356,9 @@ export type LessonVerdict = {
 
 const where = (l: SourceLine): string => `${l.path}:${l.line}`;
 
+/** The memory index gets lines every evening, and old ones leave it. */
+const MEMORY_INDEX = /(?:^|[\\/])MEMORY\.md$/;
+
 /**
  * Tonight's decision for one lesson that slipped again. `minSlips` is how many corrections make a lesson (default 2:
  * "when you correct the agent twice about the same thing"). Updates `entry` in place (rung, cleanSince, cause, check).
@@ -338,17 +379,46 @@ export function decide(
   const drafted = entry.check !== undefined && o.checkExists;
   entry.rung = drafted ? 4 : located.rung;
   const clean = located.rung >= 3 && located.clear && located.oppose.length === 0;
+  let provesNothing = false;
   if (!drafted) {
     if (clean) {
-      const proof = located.viewSince ?? o.now;
-      // Clean on its last night too: it has been clean at least since then.
-      entry.cleanSince = entry.cleanSince === undefined ? proof : Math.min(entry.cleanSince, proof);
+      // FORK 2026-12-22: a date from an earlier night holds only while a line that was clear then still stands. Kept in
+      // every case, it also counted the slips from before a change, so a rule sharpened after a slip was called still
+      // broken that same night. Never kept, a file that changes every evening put the check off for good. Other lines
+      // may come and go: each note about a card names the card.
+      const lines = located.affirm.filter((l) => l.rung === 3 && isClear(l.text));
+      const stands = ({ text }: { text: string }) => lines.some((l) => l.text === text);
+      const before = entry.cleanLines ?? [];
+      if (entry.cleanSince === undefined || !before.some(stands)) {
+        // The date is that of the last change. But a line that said the opposite can have gone with its whole file: then no
+        // file tells when, and the date is tonight.
+        const isGone = entry.opposedIn?.some((path) => !located.view.some((f) => f.path === path));
+        entry.cleanSince = isGone ? o.now : (located.viewSince ?? o.now);
+        delete entry.opposedIn;
+        delete entry.changedAfterSlip;
+      }
+      // An always-read file that changed after the slip may have held its cause until then. One that also changed after an
+      // earlier slip says nothing, for the memory index does so every evening. But where a line of the rule is gone, it was
+      // rewritten, although another one stands: that makes one slip wait.
+      const known = entry.changedAfterSlip ?? [];
+      const slippedAt = entry.slips.at(-1)?.ts ?? 0;
+      const changed = located.view
+        .filter((f) => f.rung === 3 && f.mtimeMs >= slippedAt)
+        .map((f) => f.path);
+      const isRewritten = (path: string) =>
+        !MEMORY_INDEX.test(path) && before.some((l) => l.path === path && !stands(l));
+      provesNothing = changed.some((path) => !known.includes(path) || isRewritten(path));
+      entry.changedAfterSlip = [...new Set([...known, ...changed])];
+      entry.cleanLines = lines.map(({ path, text }) => ({ path, text }));
     } else {
+      entry.opposedIn = located.oppose.map((l) => l.path);
       delete entry.cleanSince;
+      delete entry.cleanLines;
+      delete entry.changedAfterSlip;
     }
   }
   const since = drafted ? entry.check!.at : (entry.cleanSince ?? Infinity);
-  const slipsAfter = entry.slips.filter((s) => s.ts > since).length;
+  const slipsAfter = provesNothing ? 0 : entry.slips.filter((s) => s.ts > since).length;
   const done = (v: Omit<LessonVerdict, keyof typeof base | "rungAfter">): LessonVerdict => {
     entry.cause = v.cause;
     return { ...base, rungAfter: entry.rung, ...v };

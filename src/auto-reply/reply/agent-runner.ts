@@ -60,6 +60,7 @@ import { resolveQueuedReplyExecutionConfig } from "./agent-runner-utils.js";
 import { createAudioAsVoiceBuffer, createBlockReplyPipeline } from "./block-reply-pipeline.js";
 import { resolveEffectiveBlockStreamingConfig } from "./block-streaming.js";
 import { createFollowupRunner } from "./followup-runner.js";
+import { isLedgerHandover } from "./ledger-handover.js";
 import { resolveOriginMessageProvider, resolveOriginMessageTo } from "./origin-routing.js";
 import { drainPendingToolTasks } from "./pending-tool-task-drain.js";
 import { readPostCompactionContext } from "./post-compaction-context.js";
@@ -67,6 +68,7 @@ import { notePreReplyPlaced } from "./pre-reply-stage.js";
 import { resolveActiveRunQueueAction } from "./queue-policy.js";
 import {
   enqueueFollowupRun,
+  getFollowupQueueDepth,
   refreshQueuedFollowupSession,
   type FollowupRun,
   type QueueSettings,
@@ -78,6 +80,7 @@ import {
   recordSteeredReplyPrompt,
   type ReplyOperation,
   ReplyRunAlreadyActiveError,
+  replyRunRegistry,
 } from "./reply-run-registry.js";
 import { createReplyToModeFilterForChannel, resolveReplyToMode } from "./reply-threading.js";
 import { incrementRunCompactionCount, persistRunSessionUsage } from "./session-run-accounting.js";
@@ -870,7 +873,6 @@ export async function runReplyAgent(params: {
     shouldFollowup,
     isActive,
     isRunActive,
-    isStreaming,
     opts,
     typing,
     sessionEntry,
@@ -954,15 +956,38 @@ export async function runReplyAgent(params: {
   // `promptKeys`.
   const turnPromptKeys = resolveFollowupRunPromptKeys(followupRun);
 
+  if (
+    opts?.abortSignal?.aborted &&
+    !providedReplyOperation &&
+    (isActive || replyRunRegistry.isActive(queueKey))
+  ) {
+    // Stopped before its turn began, and the next prompt was faster. That turn would take the text in.
+    typing.cleanup();
+    return undefined;
+  }
+
   // FORK 2026-09-06: `isActive`, not `isStreaming` — see runs.ts
   // queueEmbeddedPiMessage. A turn that is thinking or running tools is exactly
   // when the user types a correction, and claude-cli accepts stdin between tool
   // rounds. Gating on "currently emitting text" made the steer path unreachable
   // for most mid-turn prompts, which then came back as their own turn later.
-  if (shouldSteer && isActive) {
+  // FORK 2026-12-15: ticket completions can arrive between dispatch and the
+  // reply. Keep them on the existing follow-up path, with their own prompt
+  // keys. A typed correction or an ordinary conversation-loop prompt still steers.
+  const deferTicketWake =
+    shouldFollowup &&
+    sessionCtx.Provider === "webchat" &&
+    sessionCtx.SenderName === "wake-on-finish" &&
+    followupRun.messageId?.startsWith("wake-agent:") &&
+    sessionCtx.RawBody?.includes("turn finished, continue\n⟦FROM⟧ agent:");
+  // FORK 2026-12-24 (t-mxx0ssfqazlu s17, review round 2): an overdue agent wake the prompt ledger hands to a busy chat
+  // as itself (ledger-handover.ts) takes the same follow-up path: it waits for a turn of its own behind the running
+  // one, never steered into it.
+  const deferLedgerHandover = isLedgerHandover(followupRun.messageId);
+  if (shouldSteer && isActive && !deferTicketWake && !deferLedgerHandover) {
     // FORK 2026-08-28 — GIVE THE BUFFERED MESSAGE SOMEWHERE TO LAND.
     //
-    // MEASURED (the architect, 2026-08-28): with steer-backlog on webchat, a prompt typed mid-turn is
+    // MEASURED (2026-08-28): with steer-backlog on webchat, a prompt typed mid-turn is
     // delivered and answered when the running turn HAS further provider round-trips — the steer
     // folds in between tool rounds, exactly as intended. But when the running turn is a SINGLE-SHOT
     // generation there is no next round-trip to inject into, and the buffered text was DROPPED:
@@ -1079,7 +1104,7 @@ export async function runReplyAgent(params: {
       // client guess it. True here means ACCEPTED FOR DELIVERY into the running turn — which is
       // exactly what the §2 STEERED state claims — and the onDeliveryLost hook above corrects it to
       // "backlogged" if that delivery is later lost.
-      opts?.onPromptDisposition?.("steered");
+      opts?.onPromptDisposition?.("steered", followupRun.prompt);
       // FORK 2026-09-24 (prompt-queue.md §2 STEERED, §7 G5): and KEEP it where sessions.list can
       // read it. The running turn's reply operation is the one holder that lives exactly as long as
       // the STEERED state (it ends with the host turn), so each key is recorded on it; the steer
@@ -1101,8 +1126,22 @@ export async function runReplyAgent(params: {
     }
   }
 
+  // FORK: preflight can wait for a worker before an embedded run exists. Another
+  // wake must not replace that reply and queue a second compaction ahead of it.
+  // Keep later wakes behind that backlog while the model waits for its own slot.
+  const preparing =
+    !isActive && !resetTriggered && !providedReplyOperation
+      ? replyRunRegistry.get(queueKey)
+      : undefined;
+  const behindPreflight =
+    preparing !== undefined &&
+    preparing.sessionId === followupRun.run.sessionId &&
+    !preparing.abortSignal.aborted &&
+    (preparing.phase === "preflight_compacting" ||
+      ((preparing.phase === "memory_flushing" || preparing.phase === "running") &&
+        getFollowupQueueDepth(queueKey) > 0));
   const activeRunQueueAction = resolveActiveRunQueueAction({
-    isActive,
+    isActive: isActive || behindPreflight,
     isHeartbeat,
     shouldFollowup,
     queueMode: resolvedQueue.mode,
@@ -1128,20 +1167,48 @@ export async function runReplyAgent(params: {
     // forever and a wrong "dropped" would offer Resend for a prompt that is really queued.
     // Disambiguating needs enqueueFollowupRun to return a REASON (follow-up unit owning
     // src/auto-reply/reply/queue/enqueue.ts).
-    const enqueued = enqueueFollowupRun(
-      queueKey,
-      followupRun,
-      resolvedQueue,
-      "message-id",
-      queuedRunFollowupTurn,
-      false,
-    );
+    // Only this branch has both the original envelope and proof that this is not a
+    // lost steer. Never infer a ticket from a prefix in the model's decorated prompt.
+    if (deferTicketWake && !followupRun.promptKeys?.length) {
+      const body = sessionCtx.RawBody ?? "";
+      const source = /turn finished, continue\n⟦FROM⟧ (agent:[A-Za-z0-9:._-]{1,120})$/m.exec(
+        body,
+      )?.[1];
+      if (
+        source &&
+        body.indexOf("⟦FROM⟧") === body.lastIndexOf("⟦FROM⟧") &&
+        followupRun.messageId?.startsWith(`wake-${source}-`)
+      ) {
+        followupRun.ticketWakeSource = source;
+      }
+    }
+    // FORK 2026-12-24 (s17 review round 2, §4): a refusal is told, with its reason, to a caller that asks for it.
+    const onEnqueueRejected = opts?.onPromptEnqueueRejected;
+    const enqueued = onEnqueueRejected
+      ? enqueueFollowupRun(
+          queueKey,
+          followupRun,
+          resolvedQueue,
+          "message-id",
+          queuedRunFollowupTurn,
+          false,
+          onEnqueueRejected,
+        )
+      : enqueueFollowupRun(
+          queueKey,
+          followupRun,
+          resolvedQueue,
+          "message-id",
+          queuedRunFollowupTurn,
+          false,
+        );
     if (enqueued) {
       opts?.onPromptDisposition?.("backlogged");
     }
     // Re-check liveness after enqueue so a stale active snapshot cannot leave
     // the followup queue idle if the original run already finished.
-    if (!isRunActive?.()) {
+    // No await since the registry check. The preparing reply drains on return or error.
+    if (!behindPreflight && !isRunActive?.()) {
       finalizeWithFollowup(undefined, queueKey, queuedRunFollowupTurn);
     }
     await touchActiveSessionEntry();
@@ -1658,6 +1725,11 @@ export async function runReplyAgent(params: {
 
     if (verboseEnabled && activeIsNewSession) {
       verboseNotices.push({ text: `🧭 New session: ${followupRun.run.sessionId}` });
+    }
+
+    // FORK 2026-12-20: never verbose-gated, like the fallback notice below.
+    if (followupRun.run.localStandInNotice) {
+      verboseNotices.push({ text: followupRun.run.localStandInNotice });
     }
 
     // A substitution inside the SELECTED provider (a model-version slip) is

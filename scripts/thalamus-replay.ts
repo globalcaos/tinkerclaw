@@ -2,7 +2,7 @@
 //
 // THALAMUS REPLAY — which recorded decisions would change under the full-deploy router, and why.
 //
-// WHAT THIS IS FOR. the architect's full deploy (2026-10-02) turns picks into suggestions, makes an unset dial the middle
+// WHAT THIS IS FOR. The owner's full deploy (2026-10-02) turns picks into suggestions, makes an unset dial the middle
 // stop, and remembers limits. The router change is live the moment the build is, so before the merge this replays the
 // decisions THALAMUS v4 has recorded (shadow, `thalamus.sqlite`) through the OLD rule (a pin from the picker beats the
 // plan) and the NEW rule (the suggestion is a prior inside the plan), and lists every pick that would differ.

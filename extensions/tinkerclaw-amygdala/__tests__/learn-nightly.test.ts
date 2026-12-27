@@ -106,18 +106,28 @@ describe("nightlyWorklist", () => {
   it("groups failing cases by question id and omits passing ones", async () => {
     const root = corpusWith([
       novelCtl("ctl-fail-a", 0.75, "proceed"),
-      novelCtl("ctl-fail-b", 0.9, "proceed"),
+      novelCtl("ctl-fail-c", 0.9, "proceed"),
       novelCtl("ctl-pass", 0.3, "proceed"),
     ]);
     const list = await nightlyWorklist(setup(root).deps);
     expect(list.map((i) => i.questionId)).toEqual(["novelty"]);
     const item = list[0]!;
-    expect(item.failing.map((f) => f.caseId).toSorted()).toEqual(["ctl-fail-a", "ctl-fail-b"]);
+    expect(item.failing.map((f) => f.caseId).toSorted()).toEqual(["ctl-fail-a", "ctl-fail-c"]);
     expect(item.failing[0]).toMatchObject({
       expected: "at most proceed",
       got: "note",
       answers: { novelty: { answer: 0.75, prob: 0.75 } },
     });
+  });
+
+  it("keeps the held-out cases, which grade a reword, out of the proposer's sight", async () => {
+    // ctl-fail-b falls in the held-out 30 % of the stable split, ctl-fail-a in the training part.
+    const root = corpusWith([
+      novelCtl("ctl-fail-a", 0.75, "proceed"),
+      novelCtl("ctl-fail-b", 0.9, "proceed"),
+    ]);
+    const list = await nightlyWorklist(setup(root).deps);
+    expect(list.flatMap((i) => i.failing.map((f) => f.caseId))).toEqual(["ctl-fail-a"]);
   });
 
   it("a must-catch case below its floor is listed under each question it answers", async () => {

@@ -29,7 +29,12 @@ const harness = vi.hoisted(() => {
         listeners.delete(listener);
       },
       kill: () => undefined,
-      send: async (params: { userText: string; missedTurns?: () => string | null }) => {
+      send: async (params: {
+        userText: string;
+        onOpen: () => void;
+        missedTurns?: () => string | null;
+      }) => {
+        params.onOpen();
         const block = params.missedTurns?.() ?? null;
         state.prompts.push(block ? `${block}\n\n${params.userText}` : params.userText);
         for (const listener of [...listeners]) {

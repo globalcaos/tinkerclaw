@@ -97,7 +97,8 @@ Google Chrome has no arm64 Linux build: use Debian's `chromium`, loaded with
 
 - `Relay host`: defaults to `127.0.0.1`. Set it to the machine running the gateway when the
   browser lives elsewhere — a LAN address such as `192.168.1.100`, or `127.0.0.1` again if you
-  reach it through an SSH tunnel (`ssh -N -L 18792:127.0.0.1:18792 user@host`).
+  reach it through an SSH tunnel (`ssh -N -L 18792:127.0.0.1:18792 user@host`). An IPv6 address may
+  be written with or without brackets.
 - `Relay port`: defaults to `18792`.
 - `Gateway token`: paste `gateway.auth.token` from `~/.openclaw/openclaw.json`. Optional for a
   loopback relay, **required** for any other host — the relay only waives the token for a
@@ -129,8 +130,14 @@ Features that exist only here, and are documented in the bible (§5.81):
   only. After a browser restart, the tabs in the "Tinker Shared" group are shared again, but only
   in the first minute. Later, a tab that merely lands in the group is not shared. Pressing Cancel
   on Chrome's debugging bar ends the share.
-- **Cross-site `Page.navigate` blocking on shared tabs** — a background job cannot steer a tab you
-  shared for something else.
+- **Cross-site navigation blocking on shared tabs** — a background job cannot steer a tab you shared
+  for something else. `Page.navigate` to another site is refused, and so is a page load to another
+  site that a script of the job starts: a jump, a link it clicks, a form it sends, a step back
+  (`site-guard.js`). Links that you or the job click with the mouse still go anywhere. This stops
+  mistakes of an agent, not a script written to get around it.
+  When you go back to another site while such a script waits, the share ends: nobody can tell who did it.
+  When you go on from a warning page of Chrome, the share stops, and it comes back once the page is there.
+  While such a script runs or waits, the page works without its service worker, as on a first visit.
 - **Visible human-like cursor** — makes relay-driven interaction legible while it happens.
 - **iframe filter** — avoids attaching to every nested frame.
 

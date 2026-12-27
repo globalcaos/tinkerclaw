@@ -87,6 +87,11 @@ describe("7G: getOrchestrator resolution", () => {
     expect(await getOrchestrator("does-not-exist")).toBeNull();
   });
 
+  it("getOrchestrator does not take a name that every object has for a builtin", async () => {
+    setExternalOrchestratorLoader(null);
+    expect(await getOrchestrator("toString")).toBeNull();
+  });
+
   it("getOrchestrator consults the external loader for an unknown id", async () => {
     const external: DebateOrchestrator = {
       id: "ag2",
@@ -135,4 +140,105 @@ describe("7G: a builtin architecture orchestrator drives the callModel fabric", 
     expect(result.rounds).toHaveLength(1);
     expect(result.task).toBe("Decide X");
   });
+});
+
+describe("the builtin architectures when a model is down", () => {
+  const live = (id: string, role: string): DebateParticipant => ({
+    ...createMockParticipant(id, role),
+    propose: vi.fn(async () => `proposal of ${id}`),
+    synthesize: vi.fn(async (proposals: string[]) => `${id} merges ${proposals.join(" + ")}`),
+  });
+  const down = (id: string, role: string): DebateParticipant => {
+    const fail = vi.fn(async () => `[x/${id}/${role}] (error)`);
+    return { ...createMockParticipant(id, role), propose: fail, synthesize: fail };
+  };
+  const run = (id: string, participants: DebateParticipant[]) =>
+    BUILTIN_ARCHITECTURE_ORCHESTRATORS[id].runDebate("Decide X", participants, CONFIG);
+  const forms = ["fan-out", "moderated-tribunal", "sequential"];
+
+  it.each(["fan-out", "moderated-tribunal"])(
+    "%s: another participant merges, and only what was answered",
+    async (id) => {
+      const participants = [
+        down("a", "architect"),
+        live("b", "critic"),
+        live("c", "pragmatist"),
+        down("s", "synthesizer"),
+      ];
+      const result = await run(id, participants);
+      expect(result.finalSynthesis).toBe("b merges proposal of b + proposal of c");
+    },
+  );
+
+  it("moderated-tribunal: without its moderator the panel answers the question itself", async () => {
+    const panelist = live("a", "architect");
+    await run("moderated-tribunal", [panelist, down("s", "synthesizer")]);
+    expect(panelist.propose).toHaveBeenCalledWith("Decide X", "architect");
+  });
+
+  it("sequential: nobody reads the error text, and the last one that answered has the last word", async () => {
+    const third = live("c", "pragmatist");
+    const participants = [
+      live("a", "architect"),
+      down("b", "critic"),
+      third,
+      down("d", "researcher"),
+    ];
+    const result = await run("sequential", participants);
+    expect(third.propose).toHaveBeenCalledWith(
+      "Decide X\n\nPrior responses:\nproposal of a",
+      "pragmatist",
+    );
+    expect(result.finalSynthesis).toBe("proposal of c");
+  });
+
+  it.each([
+    ["fan-out", { a: "proposal of a", b: "[x/b/critic] (error)", s: "proposal of s" }],
+    ["sequential", { a: "proposal of a", b: "[x/b/critic] (error)", s: "proposal of s" }],
+    ["moderated-tribunal", { a: "proposal of a", b: "[x/b/critic] (error)" }],
+  ])("%s: the round holds what each participant proposed", async (id, proposals) => {
+    const result = await run(id, [
+      live("a", "architect"),
+      down("b", "critic"),
+      live("s", "synthesizer"),
+    ]);
+    expect(result.rounds[0].proposals).toEqual(proposals);
+  });
+
+  it.each(forms)("%s: a resumed debate starts from its last synthesis", async (id) => {
+    const participants = [live("a", "architect"), live("s", "synthesizer")];
+    await BUILTIN_ARCHITECTURE_ORCHESTRATORS[id].runDebate(
+      "Decide X",
+      participants,
+      CONFIG,
+      undefined,
+      { priorSynthesis: "the earlier plan" },
+    );
+    for (const { propose } of participants) {
+      expect(propose).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.any(String),
+        "the earlier plan",
+      );
+    }
+  });
+
+  it.each(forms)("%s: no answer at all is no agreement", async (id) => {
+    const result = await run(id, [down("a", "architect"), down("s", "synthesizer")]);
+    expect(result).toMatchObject({ finalSynthesis: "", converged: false, convergenceRound: null });
+  });
+
+  it.each([
+    ["fan-out", "s merges proposal of a + proposal of b + proposal of s", "a b s s"],
+    ["moderated-tribunal", "s merges proposal of a + proposal of b", "s a b s"],
+    ["sequential", "proposal of s", "a b s"],
+  ])(
+    "%s: who is asked, and whose text it is, when every model answers",
+    async (id, text, asked) => {
+      const participants = [live("a", "architect"), live("b", "critic"), live("s", "synthesizer")];
+      const result = await run(id, participants);
+      expect(result).toMatchObject({ finalSynthesis: text, converged: true });
+      expect(result.totalCosts.map((c) => c.model).join(" ")).toBe(asked);
+    },
+  );
 });

@@ -41,7 +41,7 @@ check guard-no-ai-signature.sh 0 'grep -rn "noreply@anthropic.com" docs/'
 check guard-no-ai-signature.sh 2 'git -c user.name=Jarvis -c user.email=jarvis@orbisvision.local commit -q -m "analysis"'
 check guard-no-ai-signature.sh 2 'git commit --author="Claude <x@y>" -m fix'
 check guard-no-ai-signature.sh 2 'GIT_AUTHOR_NAME=Goku git commit -m fix'
-check guard-no-ai-signature.sh 0 'git -c user.name=the architect commit -m "jarvis voice fix"'
+check guard-no-ai-signature.sh 0 'git -c user.name=Alex commit -m "jarvis voice fix"'
 check guard-stash-pop.sh 2 "git -C $T/repo stash pop"
 check guard-update-ref-checked-out.sh 2 "git -C $T/repo update-ref refs/heads/main HEAD"
 check guard-pkill-self-match.sh 2 "pkill -f my-long-job"

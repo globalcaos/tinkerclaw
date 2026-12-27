@@ -55,7 +55,7 @@ import kotlinx.coroutines.withContext
 import java.text.DateFormat
 import java.util.Date
 
-// FORK 2026-10-19 (the architect: phone app) — the trip corner: <door>/trip/ live, and the last good copy
+// FORK 2026-10-19 (the owner: phone app) — the trip corner: <door>/trip/ live, and the last good copy
 // of it from disk when the door cannot be reached (airports, planes, roaming without data).
 
 private const val TRIP_PATH = "/trip/"
@@ -124,7 +124,7 @@ internal fun TripScreen(
       modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
-      // 2026-10-25 (the architect): no back arrow; the phone's own Back (BackHandler above) returns to Jarvis.
+      // 2026-10-25: no back arrow; the phone's own Back (BackHandler above) returns to Jarvis.
       Column(modifier = Modifier.weight(1f).padding(start = 12.dp)) {
         Text("✈ Trip", color = Color(0xFFF3E6CF), fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
         offlineLabel?.let { Text(it, color = Color(0xFFE8B86D), fontSize = 12.sp) }

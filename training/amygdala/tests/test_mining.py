@@ -234,7 +234,7 @@ class TestActionEventIdentification:
                          "arguments": {"query": "python"}},
                         # Is an action
                         {"type": "toolCall", "id": "t2", "name": "message",
-                         "arguments": {"target": "oscar", "message": "hi"}},
+                         "arguments": {"target": "alex", "message": "hi"}},
                     ],
                 },
             },

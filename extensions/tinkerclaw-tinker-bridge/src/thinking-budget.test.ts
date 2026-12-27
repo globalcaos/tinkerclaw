@@ -23,6 +23,11 @@ describe("thinkLevelToMaxThinkingTokens", () => {
     expect(thinkLevelToMaxThinkingTokens("foo", MODEL_MAX)).toBeUndefined();
   });
 
+  // FORK 2026-12-22: a name every object inherits was found on the table, and the clamp made NaN of it.
+  it.each(["constructor", "__proto__"])("returns undefined for %s, which is no level", (level) => {
+    expect(thinkLevelToMaxThinkingTokens(level, MODEL_MAX)).toBeUndefined();
+  });
+
   it("maps each named level to its budget", () => {
     expect(thinkLevelToMaxThinkingTokens("minimal", MODEL_MAX)).toBe(2000);
     expect(thinkLevelToMaxThinkingTokens("low", MODEL_MAX)).toBe(4000);
@@ -174,6 +179,7 @@ describe("isAdaptiveEffortModel", () => {
   it("classifies every model the bridge lists", () => {
     const got = Object.fromEntries(DEFAULT_MODELS.map((m) => [m.id, isAdaptiveEffortModel(m.id)]));
     expect(got).toEqual({
+      "claude-opus-5-6": true,
       "claude-opus-5-5": true,
       "claude-sonnet-5-5": true,
       "claude-haiku-5-5": true,

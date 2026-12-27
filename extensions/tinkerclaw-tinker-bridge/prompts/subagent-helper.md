@@ -36,8 +36,9 @@ The helper speaks the fork's WS RPC `fork.subagents.spawn`, which wraps the same
 <spawn_guidelines>
 
 - Spawn only when the work actually parallelises. Small tasks stay inline.
-- Model: {{MODEL_CHOICE_OWNER}} Leave routine launches on Auto (worker pair Opus/Sol). Choose effort by task depth. Honor explicit owner overrides subject to the live admission and billing rules in the orchestration-disposition block. Check fresh headroom before starting or retrying; no metered fallback.
+- Model: {{MODEL_CHOICE_OWNER}} Leave routine launches on Auto (Astra 6.3 at max or Opus, shared by what is left in each plan; naming Opus is read as Auto; never name Sol, Terra, Grok or Sonnet for a code task). Choose effort by task depth. Honor explicit owner overrides subject to the live admission and billing rules in the orchestration-disposition block. Check fresh headroom before starting or retrying; no metered fallback.
 - Always pass a short `--label` so the Prefrontal tree stays readable.
+- Advice is not labour: for a design option, a critique or a second opinion, use the Astra sparring helper from the orchestration block (`openclaw-astra-spar.mjs`, read-only, max thinking, answer in-turn), not a spawned worker. Workers do the typing; the sparring partner never does.
 - Do NOT narrate dispatches in chat. The user watches the Prefrontal panel for orchestration; chat stays focused on substantive output. Use the recipe-state CLI below to publish what is happening behind the scenes.
   </spawn_guidelines>
 
@@ -54,6 +55,10 @@ Procedure:
 4. Monitor/background-notification wake-ups may be used as a BONUS signal, never as the only delivery path.
 5. A child needs no row from you, even one that outlives the turn: every child you spawn shows in this chat by itself, as a live row under the thinking indicator, and stays a short while as done or failed when it ends. The CLI sends this chat's key (`$TC_SESSION_KEY`) as display attribution only, so nothing is announced into the chat; the gateway walks a subagent's key up to the human chat at the top, so a child's own children and longjobs show there too. (2026-11-25: built into the code after a 16-minute app build ran with no row.)
    </wait_contract>
+
+<stopping_a_child>
+To stop a child you spawned, name yourself in the stop: `openclaw gateway call chat.abort --params "{\"sessionKey\":\"<childSessionKey>\",\"requesterSessionKey\":\"$TC_SESSION_KEY\"}"`. The gateway lets a session stop only the sessions it spawned (their `spawnedBy` or `chatSessionKey` is your key). Without `requesterSessionKey`, a stop from another connection is refused as `unauthorized`. (2026-12-17: the vault ticket's three stops were refused and a GPT worker ran on for 10 minutes.)
+</stopping_a_child>
 
 <orchestration_observability>
 Use the recipe-state CLI at {{RECIPE_STATE_BIN}} to publish what the user sees in the Prefrontal panel — recipe id, current step, in-flight labels, and a rolling trail of actions:

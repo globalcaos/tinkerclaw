@@ -66,11 +66,38 @@ describe("reading notes and sources (2026-11-13)", () => {
         heard,
         "/home/u",
       ),
-    ).toEqual(["file:project_x.md", "file:bruno.md", "quote:send the supplier quote to bruno"]);
+    ).toEqual([
+      "file:/home/u/mem/project_x.md",
+      "file:/home/u/mem/people/bruno.md",
+      "quote:send the supplier quote to bruno",
+    ]);
+  });
+  it("a file named like the opened one, or above it, was not opened", () => {
+    const cited = (source: string, step: string) => verifiedSources([source], [step], "", "/h");
+    expect(cited("config.json — x", "Read /w/tsconfig.json")).toEqual([]);
+    expect(cited("/w/docs — x", "Read /w/docs/plan.md")).toEqual([]);
+    expect(cited("/w/test/types.ts — x", "Read /w/src/types.ts")).toEqual([]);
+  });
+  it("a step may name the file by a shorter path, through a variable or from its own folder", () => {
+    const step = (ran: string) => verifiedSources(["~/mem/people/bruno.md — x"], [ran], "", "/h");
+    for (const ran of [
+      "Bash cat ~/mem/people/bruno.md",
+      'Bash cat "$HOME/mem/people/bruno.md"',
+      "Bash cd ~/mem && sed -n 1,20p people/bruno.md",
+      "Bash cd ~/mem/people && cat ./bruno.md",
+    ])
+      expect(step(ran), ran).toEqual(["file:/h/mem/people/bruno.md"]);
+  });
+  it("two files of one name are two sources; one file cited by name and by path is one", () => {
+    const ran = ["Read /w/src/types.ts", "Read /w/test/types.ts"];
+    expect(
+      verifiedSources(["/w/src/types.ts — x", "/w/test/types.ts — y"], ran, "", "/h"),
+    ).toHaveLength(2);
+    expect(verifiedSources(["types.ts — x", "/w/src/types.ts — y"], ran, "", "/h")).toHaveLength(1);
   });
   it("the same file twice is one source, and two quotes without a file are not redundant", () => {
     expect(verifiedSources(["/m/a.md — x", "/m/a.md — y"], ["Read /m/a.md"], "", "/h")).toEqual([
-      "file:a.md",
+      "file:/m/a.md",
     ]);
     expect(redundant(["quote:a b c", "quote:d e f"])).toBe(false);
     expect(redundant(["file:a.md", "quote:d e f"])).toBe(true);
@@ -87,7 +114,7 @@ describe("reading notes and sources (2026-11-13)", () => {
     fam.enrich?.("pre-tool", s, open);
     expect(open.readings.map((r) => r.label)).toEqual(["A", "B"]);
     expect(open.readingPick).toBe("B");
-    expect(open.sourcesVerified).toEqual(["file:b.md", "file:c.md"]);
+    expect(open.sourcesVerified).toEqual(["file:/m/b.md", "file:/m/c.md"]);
     const none = freshState();
     fam.enrich?.("pre-tool", s, none);
     expect(none.readings).toEqual([]);

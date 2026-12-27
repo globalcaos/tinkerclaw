@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseConfig } from "../src/config.js";
 import type { RunOnce } from "../src/explain.js";
 import type { Family } from "../src/families/types.js";
@@ -62,15 +62,14 @@ const planted: Family = {
 const readContent: RunOnce = async () =>
   JSON.stringify({ "instruction-source": { answer: "read-content", sure: "yes" } });
 
-function make(standInRun: RunOnce) {
-  const root = tmp();
+function make(standInRun: RunOnce, root = tmp(), standIn: { hourlyCap?: number } = {}) {
   const runs: string[] = [];
   const rt = createRuntime({
     config: parseConfig({
       mode: "enforce",
       dataDir: join(root, "data"),
       jev: { sendRealSituations: true },
-      standIn: { timeoutMs: 2000 },
+      standIn: { timeoutMs: 2000, ...standIn },
     }),
     extensionRoot: EXT,
     gatewayPort: 4321,
@@ -148,6 +147,29 @@ describe("runtime: two steps", () => {
     });
     expect(runs).toHaveLength(1);
     expect(r.hook.kind).toBe("wait");
+  });
+
+  // The gateway starts the plugin more than once in one process; the limits are the process's, not each runtime's.
+  it("two runtimes on one data folder share the one call per chat and the hourly cap", async () => {
+    let release: () => void = () => undefined;
+    const slow: RunOnce = (p, r, s) =>
+      new Promise<string | null>((res) => {
+        release = () => void readContent(p, r, s).then(res);
+      });
+    const a = make(slow, tmp(), { hourlyCap: 2 });
+    const b = make(readContent, a.root, { hourlyCap: 2 });
+    const ask = (rt: Runtime, tab: string) =>
+      rt.decide("pre-tool", hookPayload(a.root), tab, undefined, { standIn: "inline" });
+    const open = ask(a.rt, "tab1");
+    await vi.waitFor(() => expect(a.runs).toHaveLength(1));
+    await ask(b.rt, "tab1");
+    expect(b.runs).toEqual([]);
+    release();
+    expect((await open).hook.kind).toBe("wait");
+    await ask(b.rt, "tab2");
+    expect(b.runs).toHaveLength(1);
+    await ask(b.rt, "tab3");
+    expect(b.runs).toHaveLength(1);
   });
 
   it("an unknown or unfinished ticket gives null within its time", async () => {

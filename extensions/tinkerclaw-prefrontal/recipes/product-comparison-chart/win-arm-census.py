@@ -118,7 +118,8 @@ def census(root):
                     m = machine(os.path.join(dirpath, f))
                     if m:
                         arch[m] += 1
-                    if low.endswith(".sys"):
+                    # An old text file can be called .sys too; a file that cannot be read stays a suspect.
+                    if low.endswith(".sys") and (m or not os.access(os.path.join(dirpath, f), os.R_OK)):
                         drivers.add(f)
         if arch:
             rows.append({"label": label, "name": name.lower(), "arch": arch, "drivers": drivers})

@@ -7,6 +7,8 @@ import {
   applyResetArchivePage,
   archiveOf,
   archiveRowsAfterClear,
+  clearFloorFor,
+  createChatHistoryDemand,
   backgroundTrimDue,
   foldTailReply,
   HOLE_FILL_MAX_PAGES,
@@ -60,6 +62,7 @@ import {
   type HistoryWindow,
 } from "./history-window.js";
 import { __resetMsgOrderForTests, renderOrder, stampOrder } from "./msg-order.js";
+import { finalStampOf, isUnread, markSeen, noteOwnFinal } from "./tab-attention.js";
 
 beforeEach(() => {
   __resetMsgOrderForTests();
@@ -940,7 +943,7 @@ describe("app.ts: a tab holding only live rows still gets its history", () => {
   };
 
   it("the foreground merge writes around live rows instead of only deferring", () => {
-    const branch = body("async function loadChat(").split("if (liveWriter) {")[1] ?? "";
+    const branch = body("async function readViewedChat(").split("if (liveWriter) {")[1] ?? "";
     expect(branch.slice(0, 3000)).toMatch(
       /!pageHoldsServerRows\(messages\)[\s\S]{0,200}writeHistoryAroundLooseRows\(messages,/,
     );
@@ -949,15 +952,55 @@ describe("app.ts: a tab holding only live rows still gets its history", () => {
     expect(branch.slice(0, 3000)).not.toContain("writeHistoryByTime");
   });
 
+  // FORK 2026-12-25 (reload speed): on the live page the history read waited for sessions.list and
+  // raced the EEG backfill on the gateway's one thread; first messages took 2.6-18 s.
+  it("a fresh page with a known tab reads its chat before the session list", () => {
+    const at = app.indexOf("} else if (historyFirstOnFreshPage(sessionKey)) {");
+    expect(at, "the history-first branch moved or was renamed").toBeGreaterThan(-1);
+    const branch = app.slice(at, app.indexOf("} else {", at));
+    expect(branch.indexOf("loadChat(")).toBeGreaterThan(-1);
+    expect(branch.indexOf("loadChat(")).toBeLessThan(branch.indexOf("loadSessions("));
+    expect(branch).toMatch(
+      /settledOrAfter\(foregroundHistoryLoad,[\s\S]{0,120}loadChatIfMovedFrom: keyRead/,
+    );
+    expect(body("function historyFirstOnFreshPage(")).toContain("!deepLinkPending()");
+  });
+
+  it("the EEG backfill starts after the viewed chat's history read, or after its cap", () => {
+    const wrapper = body("async function readViewedChatThenEeg(");
+    expect(wrapper).toMatch(/setTimeout\(kickEeg, EEG_AFTER_HISTORY_MAX_MS\)/);
+    expect(wrapper).toMatch(
+      /await readViewedChat\(opts, keyAtStart\);\s*\} finally \{\s*kickEeg\(\);/,
+    );
+    expect(body("async function readViewedChat(")).not.toContain("backfillEegFromAnatomy(");
+  });
+
   it("entering a tab fills the turns its session ran and archived while it was away", () => {
     const sw = body("function applyTabSwitch(");
     expect(sw).toMatch(/loadChat\(\);[\s\S]{0,200}void fillResetGap\(\);/);
   });
 
-  it("the background prefetch skips only a page that already holds history", () => {
-    const h = body("async function hydrateTab(");
-    expect(h).toContain("if (pageHoldsServerRows(ts.messages) && !opts?.force) {");
-    expect(h).not.toContain("if (ts.messages.length > 0 && !opts?.force) {");
+  it("does not hydrate offscreen tabs at hello, reattachment, tab sync or a terminal event", () => {
+    expect(/\b(?:hydrateTab|refreshBackgroundTabsFor|tabsToPrefetch)\(/.test(app)).toBe(false);
+    expect(body("function applyTabSwitch(")).toContain("loadChat();");
+    expect(body("async function fetchChatHistoryResilient(")).toContain("activeChatInView()");
+    expect(app.includes("historyDemand.resume(sessionKey)")).toBe(true);
+    expect(body("function gwConnect(")).toContain("pageReadJoin.reset()");
+    expect(body("function onEvent(")).toContain("historyDemand.changed(p.sessionKey, sessionKey)");
+  });
+
+  // absorbReadSeenAway keeps its one 80-row read per change of read marks (review 2026-12-23: held
+  // rows of an off-screen root never reach its final, so without the read its badge never cleared).
+  it("rail summaries never request another chat's transcript", () => {
+    for (const name of ["queueTicketsRailReads", "slaveLastLine"]) {
+      expect(body("function " + name + "(")).not.toContain('"chat.history"');
+    }
+  });
+
+  it("does not start a batch of bridge calls from the four-second interval", () => {
+    const poll = body("async function pollLongjobs(");
+    expect(poll).not.toContain("...keys.map((k) => fetchBackgroundTasks(k))");
+    expect(poll).toContain("planTaskPoll(");
   });
 
   it("a background page of live rows is written around, never replaced", () => {
@@ -967,7 +1010,7 @@ describe("app.ts: a tab holding only live rows still gets its history", () => {
   });
 
   // FORK 2026-10-05 (bug-log busy-tab-history-and-eeg) — a scroll to the top pages back while the
-  // session runs: the live-run gate silently refused it, and OrbisVision's turns run 30-45 min.
+  // session runs: the live-run gate silently refused it, and a work chat's turns run 30-45 min.
   it("a scroll-back older page is not gated on a live run; only a hole fill is", () => {
     const older = body("async function loadOlderPage(");
     expect(older).toContain("const liveRunGate = fill !== undefined;");
@@ -1320,6 +1363,42 @@ describe("/clear is a floor for reset-archive paging (2026-10-18)", () => {
     expect(out.done).toBe(true);
   });
 
+  describe("he lifts the floor on purpose (2026-12-19, an area mega-chat)", () => {
+    // He typed /clear at 09:03; at 13:24 he asked where the history had gone. The floor stays; a reveal of THAT
+    // clear serves the archive it made, and only that one.
+    it("no reveal, or a reveal of another clear: the floor is the clear", () => {
+      expect(clearFloorFor(CLEAR, null, CLEAR + 400)).toBe(CLEAR);
+      expect(clearFloorFor(CLEAR, CLEAR - 86_400_000, CLEAR + 400)).toBe(CLEAR);
+    });
+    it("a tab never cleared has no floor, reveal or not", () => {
+      expect(clearFloorFor(null, null, CLEAR)).toBeNull();
+      expect(clearFloorFor(null, CLEAR, CLEAR)).toBeNull();
+    });
+    it("the revealed clear's own archive comes back whole (reset a moment before or after the stamp)", () => {
+      expect(clearFloorFor(CLEAR, CLEAR, CLEAR + 400)).toBeNull();
+      expect(clearFloorFor(CLEAR, CLEAR, CLEAR - 6)).toBeNull();
+      const rows = [row("old1", CLEAR - 60_000), row("old2", CLEAR - 1)];
+      const meta = { resetAt: CLEAR + 400, olderCount: 1, rowsBefore: 0 };
+      const out = archiveRowsAfterClear(rows, meta, clearFloorFor(CLEAR, CLEAR, meta.resetAt));
+      expect(ids(out.rows)).toEqual(["old1", "old2"]);
+      expect(out.done).toBe(false);
+    });
+    it("an older archive (an earlier clear) still meets the floor and ends the paging", () => {
+      const meta = { resetAt: CLEAR - 3_600_000, olderCount: 2, rowsBefore: 0 };
+      const out = archiveRowsAfterClear(
+        [row("ancient", CLEAR - 4_000_000)],
+        meta,
+        clearFloorFor(CLEAR, CLEAR, meta.resetAt),
+      );
+      expect(out).toEqual({ rows: [], done: true });
+    });
+    it("a newer /clear has a new stamp: the old reveal no longer lifts anything", () => {
+      const NEXT = CLEAR + 7_200_000;
+      expect(clearFloorFor(NEXT, CLEAR, CLEAR + 400)).toBe(NEXT);
+      expect(clearFloorFor(NEXT, CLEAR, NEXT + 300)).toBe(NEXT);
+    });
+  });
+
   describe("app.ts wiring", () => {
     const app = (() => {
       let dir = process.cwd();
@@ -1355,13 +1434,27 @@ describe("/clear is a floor for reset-archive paging (2026-10-18)", () => {
     it("both archive readers apply the floor before they plan a page", () => {
       for (const decl of ["async function loadResetArchivePage(", "async function fillResetGap("]) {
         const f = body(decl);
-        const floor = f.indexOf("archiveRowsAfterClear(rows, meta, clearedAtFor(tabId, key))");
+        const floor = f.search(
+          /archiveRowsAfterClear\(\s*rows,\s*meta,\s*floorForArchive\(tabId, key, meta\.resetAt\),?\s*\)/,
+        );
         expect(floor, decl).toBeGreaterThan(-1);
         expect(f.indexOf("planResetArchivePage(", floor), decl).toBeGreaterThan(floor);
         expect(f.slice(floor), decl).toMatch(
           /planResetArchivePage\(\s*messages,\s*sinceClear\.rows,/,
         );
       }
+    });
+
+    it("the reveal button restarts the reset paging and pages the archive in", () => {
+      const f = body("function revealBeforeClear(");
+      const mark = f.indexOf("tab.revealedClear = { key, at }");
+      expect(mark).toBeGreaterThan(-1);
+      expect(f.indexOf("saveTabs()", mark)).toBeGreaterThan(mark);
+      expect(f.indexOf("st.resetPaging = RESET_PAGING_START", mark)).toBeGreaterThan(mark);
+      expect(f.indexOf("void loadResetArchivePage()", mark)).toBeGreaterThan(mark);
+      expect(body("function revealableClearAt(")).toMatch(
+        /buildOlderRequest\(key, tabWindowOf\(st, key\)\) !== null/,
+      );
     });
 
     it("plan.close is sent in the shape its schema accepts (done | aborted, no note)", () => {
@@ -1372,5 +1465,92 @@ describe("/clear is a floor for reset-archive paging (2026-10-18)", () => {
         expect(c).not.toMatch(/note:|abandoned/);
       }
     });
+  });
+});
+
+describe("history only for the chat in view", () => {
+  function page() {
+    const view = { key: "a", visible: true };
+    const calls: Array<{ key: string; after?: unknown; force?: boolean; catchUp?: boolean }> = [];
+    const rows = [srv("before", 1)];
+    const win = { ...emptyWindow(), epoch: "e1", firstSeq: 1, lastSeq: 1 };
+    const demand = createChatHistoryDemand({
+      visible: (key) => key === view.key && view.visible,
+      matches: (a, b) => a === b,
+      read: async (opts) => {
+        const { request } = tailRequestForPage(view.key, win, rows);
+        calls.push({ key: view.key, after: request.afterSeq, ...opts });
+        rows.push(srv("answer", ++win.lastSeq));
+      },
+    });
+    return { view, calls, rows, demand };
+  }
+
+  it("counts a background answer from the event or the session row, then consumes it on opening", async () => {
+    const { view, calls, demand } = page();
+    const seen = markSeen(undefined, undefined, T0)!;
+    expect(demand.changed("a", "a")).toBe(false);
+    const other = demand.changed("b", view.key) ? noteOwnFinal(seen, T0 + 500, T0 + 500) : seen;
+    const final = finalStampOf({ endedAt: T0 + 600 }, other);
+    expect(isUnread(finalStampOf(undefined, other), other)).toBe(true);
+    expect(isUnread(final, seen)).toBe(true);
+    await demand.resume("a");
+    expect(calls).toEqual([]);
+    view.key = "b";
+    await demand.load("b");
+    expect(calls.map((x) => x.key)).toEqual(["b"]);
+    expect(isUnread(final, markSeen(other, final)!)).toBe(false);
+  });
+
+  it("a message and reconnect in a hidden window catch up once from the held cursor", async () => {
+    const { view, calls, rows, demand } = page();
+    view.visible = false;
+    await demand.load("a", { catchUp: true, force: true });
+    demand.changed("a", "a");
+    demand.changed("a", "a");
+    await demand.resume("a");
+    expect(calls).toEqual([]);
+    view.visible = true;
+    await Promise.all([demand.resume("a"), demand.resume("a")]);
+    expect(calls).toEqual([{ key: "a", after: 1, catchUp: true, force: true }]);
+    expect(rows.map((r) => r.__openclaw.id)).toEqual(["before", "answer"]);
+    await demand.load("a", { catchUp: true });
+    expect(calls[1]).toMatchObject({ key: "a", after: 2, catchUp: true });
+  });
+
+  it("drops the old pane's deferred read after a switch", async () => {
+    const { view, calls, demand } = page();
+    view.visible = false;
+    await demand.load("a", { force: true });
+    view.key = "b";
+    await demand.load("b");
+    view.visible = true;
+    await demand.resume("a");
+    await demand.resume("b");
+    expect(calls).toHaveLength(1);
+    expect(calls[0].key).toBe("b");
+    expect(calls[0].force).toBeFalsy();
+  });
+
+  it("does not let the response to a pre-hide request swallow a later message", async () => {
+    let finish!: () => void;
+    let reads = 0;
+    let visible = true;
+    const demand = createChatHistoryDemand({
+      visible: () => visible,
+      matches: (a, b) => a === b,
+      read: async () => {
+        if (++reads === 1) await new Promise<void>((r) => (finish = r));
+      },
+    });
+    const first = demand.load("a");
+    visible = false;
+    expect(demand.changed("a", "a")).toBe(true);
+    visible = true;
+    const resume = demand.resume("a");
+    expect(reads).toBe(1);
+    finish();
+    await Promise.all([first, resume]);
+    expect(reads).toBe(2);
   });
 });

@@ -7,6 +7,12 @@ export interface RecipeFileEntry {
   writeMode?: "overwrite" | "append" | "skip-if-exists";
 }
 
+export interface RecipeKitFiles {
+  owner: string;
+  slug: string;
+  files: RecipeFileEntry[];
+}
+
 export class RecipeStore {
   constructor(private opts: { rootDir: string }) {}
 
@@ -22,16 +28,69 @@ export class RecipeStore {
     return target;
   }
 
+  /** `resolveSandboxPath` judges the text of a path. A link on disk would still carry the write outside. */
+  private async rejectLinks(target: string): Promise<void> {
+    // From the root down, so a recipe's own folder that is a link is refused too; the root itself may be reached by one.
+    let at = path.resolve(this.opts.rootDir);
+    for (const part of path.relative(at, target).split(path.sep)) {
+      at = path.join(at, part);
+      const stat = await fs.lstat(at).catch(() => null);
+      if (stat?.isSymbolicLink()) {
+        throw new Error(
+          `recipe-store: will not write through the link ${at}: it is a symbolic link`,
+        );
+      }
+    }
+  }
+
   private safeSegment(s: string): string {
     if (!/^[a-zA-Z0-9_-]+$/.test(s)) throw new Error(`recipe-store: unsafe segment: ${s}`);
     return s;
   }
 
-  async writeKitFiles(opts: {
-    owner: string;
-    slug: string;
-    files: RecipeFileEntry[];
-  }): Promise<void> {
+  /**
+   * FORK 2026-12-22: throws when a file would land outside the recipe's folder. An installation asks this for all its files
+   * before it writes the first one, so a refusal leaves everything as it was.
+   */
+  async checkFiles(opts: { owner: string; slug: string; files: RecipeFileEntry[] }): Promise<void> {
+    const sandboxRoot = this.resolveSandboxPath(opts.owner, opts.slug, ".");
+    for (const entry of opts.files) {
+      const target = this.resolveSandboxPath(opts.owner, opts.slug, entry.path);
+      if (target === sandboxRoot) {
+        throw new Error(`recipe-store: not a file path: ${JSON.stringify(entry.path)}`);
+      }
+      // A file that is written only when it is missing stays as it is, so a link in its place carries nothing out.
+      const stays =
+        entry.writeMode === "skip-if-exists" &&
+        (await fs.access(target).then(
+          () => true,
+          () => false,
+        ));
+      if (!stays) {
+        await this.rejectLinks(target);
+      }
+    }
+  }
+
+  /** What `relPath` will hold once the kit's files are written, or null when it will not exist. */
+  async contentAfterWrite(kit: RecipeKitFiles, relPath: string): Promise<string | null> {
+    const target = this.resolveSandboxPath(kit.owner, kit.slug, relPath);
+    let text = await fs.readFile(target, "utf-8").catch(() => null);
+    for (const entry of kit.files) {
+      if (this.resolveSandboxPath(kit.owner, kit.slug, entry.path) !== target) {
+        continue;
+      }
+      if (entry.writeMode === "append") {
+        text = (text ?? "") + entry.content;
+      } else if (entry.writeMode !== "skip-if-exists" || text === null) {
+        text = entry.content;
+      }
+    }
+    return text;
+  }
+
+  async writeKitFiles(opts: RecipeKitFiles): Promise<void> {
+    await this.checkFiles(opts);
     for (const entry of opts.files) {
       const target = this.resolveSandboxPath(opts.owner, opts.slug, entry.path);
       await fs.mkdir(path.dirname(target), { recursive: true });

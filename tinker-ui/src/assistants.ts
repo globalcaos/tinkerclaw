@@ -1,5 +1,6 @@
 // "My assistants" (plugin config `look.assistants`): named assistants, each with a one-line job, in groups, listed at the
 // top of the Agents view. A name only writes "<Name>, " at the start of the box; nothing is sent. Styles: look.css.
+import { lookSlots } from "./look-integrations.js";
 
 export type Assistant = { name: string; job: string };
 export type AssistantGroup = { group: string; items: Assistant[] };
@@ -61,6 +62,11 @@ export function mountAssistants(
       const button = document.createElement("button");
       button.type = "button";
       button.append(name);
+      // look part lineIcons: a drawing in front of the name while the part is on (look-integrations.ts slot `iconFor`).
+      const drawn = lookSlots.iconFor.decide({ kind: "assistant", name });
+      if (drawn !== undefined) {
+        button.insertAdjacentHTML("afterbegin", drawn);
+      }
       if (job) {
         const small = document.createElement("small");
         small.textContent = job;

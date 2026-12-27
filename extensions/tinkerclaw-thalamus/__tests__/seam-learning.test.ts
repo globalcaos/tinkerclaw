@@ -66,6 +66,7 @@ function seamWith(o: {
   priv?: boolean;
   learning?: Partial<NonNullable<Parameters<typeof createShortlistSeam>[0]["learning"]>> | null;
   rand?: () => number;
+  inject?: boolean;
 }) {
   const store = new ThalamusStore(":memory:");
   const mode = o.mode ?? "enforce";
@@ -97,6 +98,7 @@ function seamWith(o: {
     mode: () => mode,
     budgetMs: () => 500,
     tracker,
+    inject: () => o.inject ?? true,
     ...(learning ? { learning } : {}),
   });
   return { seam, tracker, store, recorded };
@@ -116,6 +118,14 @@ describe("the overnight shuffle at the prompt", () => {
     const row = t.tracker.finish("t1", "done")!;
     expect(row.shuffled).toBe(true);
     expect(row.shown.map((s) => s.cardId)).toEqual(out.list.entries.map((e) => e.cardId));
+  });
+
+  it("never when the list is only recorded: an order nobody saw says nothing about position", async () => {
+    const t = seamWith({ inject: false });
+    const out = await t.seam.prepare(input({ trigger: "cron" }));
+    expect(out.injected).toBe(false);
+    expect(out.list.entries.map((e) => e.cardId)).toEqual(LIST.entries.map((e) => e.cardId));
+    expect(t.tracker.finish("t1", "done")!.shuffled).toBe(false);
   });
 
   it("never in shadow (the agent sees nothing there), never off a cron job, never for a private task", async () => {
@@ -232,17 +242,15 @@ describe("the replay set through the runtime: redacted, approved sources only, l
   it("clips it to the configured length", async () => {
     const t = make({ learning: { enabled: true, replayMaxChars: 200 } });
     await t.rt.start();
-    await t.rt
-      .shortlist()!
-      .prepare({
-        id: "r2",
-        runId: "r2",
-        ts: NOW,
-        sessionKey: "k",
-        text: "word ".repeat(400),
-        source: "tinker",
-        trigger: "user",
-      });
+    await t.rt.shortlist()!.prepare({
+      id: "r2",
+      runId: "r2",
+      ts: NOW,
+      sessionKey: "k",
+      text: "word ".repeat(400),
+      source: "tinker",
+      trigger: "user",
+    });
     expect(t.store.listReplayTexts()[0].text.length).toBeLessThanOrEqual(200);
   });
 

@@ -49,18 +49,44 @@ type RunUse = {
   ts: number;
   info?: ShownInfo;
   used: Map<string, Used>;
+  /** Each card's version when it was listed or first used: a newer one may go live before the run ends. */
+  versions: Record<string, number>;
   jevMs?: number;
   /** Model calls seen for the run, from the call events. */
   rounds: number;
   /** Pointer id -> the round a tool call first touched it. */
   pointerUse: Map<string, number>;
+  /** How the run ended, once it has. It is kept a while: a retry inside the run, or a late tool, adds to its row. */
+  ended?: UseRow["outcome"];
 };
 
-/** What a tool call's arguments must contain for it to count as opening the pointer. */
-const pointerNeedles = (p: PointerShown): string[] =>
-  p.kind === "note"
-    ? [p.id.split("/").pop() ?? p.id].filter((n) => n.length >= 6)
-    : [p.id, p.id.slice(0, 8)].filter((n) => n.length >= 8);
+/**
+ * Whether a tool call's arguments name the pointer: a note by a path that ends as its own does (`b/plan.md` is not
+ * `a/plan.md`), a past chat by its id or by the short form the commands use.
+ */
+const namesPointer = (text: string, p: PointerShown): boolean => {
+  if (p.kind !== "note") {
+    return [p.id, p.id.slice(0, 8)].some((n) => n.length >= 8 && text.includes(n));
+  }
+  const file = p.id.split("/").pop() ?? p.id;
+  if (file.length < 6) {
+    return false;
+  }
+  for (let i = text.indexOf(file); i >= 0; i = text.indexOf(file, i + 1)) {
+    // Back to where the path starts, a step at a time: the text may be a whole file the call writes.
+    let from = i;
+    while (from > 0 && !/[\s"'`=:;,|&<>()]/.test(text.charAt(from - 1))) {
+      from--;
+    }
+    const folder = text.slice(from, i);
+    // `~/`, `$HOME/` and `../` stand for a start of the path that is not spelled out.
+    const written = folder.replace(/^(?:~|\$\{?HOME\}?|(?:\.\.?\/)*\.\.?(?=\/))/, "") + file;
+    if (p.id.endsWith(written)) {
+      return true;
+    }
+  }
+  return false;
+};
 
 const argsText = (args: unknown): string => {
   if (typeof args === "string") {
@@ -84,26 +110,96 @@ export function createUseTracker(d: {
 }) {
   const runs = new Map<string, RunUse>();
 
-  const runOf = (runId: string): RunUse => {
-    let r = runs.get(runId);
-    if (!r) {
-      r = { ts: d.now(), used: new Map(), rounds: 0, pointerUse: new Map() };
+  /** The run, moved to the young end: the bound below drops the one quiet for longest, not one still at work. */
+  const seen = (runId: string): RunUse | undefined => {
+    const r = runs.get(runId);
+    if (r) {
+      runs.delete(runId);
       runs.set(runId, r);
-      while (runs.size > MAX_RUNS) runs.delete(runs.keys().next().value as string);
     }
     return r;
+  };
+
+  const runOf = (runId: string): RunUse => {
+    let r = seen(runId);
+    if (!r) {
+      r = { ts: d.now(), used: new Map(), versions: {}, rounds: 0, pointerUse: new Map() };
+      runs.set(runId, r);
+      if (runs.size > MAX_RUNS) {
+        // An ended run goes first: its row is written.
+        const [oldest] = [...runs].find(([, x]) => x.ended) ?? [...runs][0];
+        runs.delete(oldest);
+      }
+    }
+    return r;
+  };
+
+  const stampVersion = (run: RunUse, cardId: string): void => {
+    const v = run.versions[cardId] ?? d.cards().get(cardId)?.version;
+    if (v !== undefined) run.versions[cardId] = v;
+  };
+
+  /** Write the run's row as it stands. */
+  const save = (runId: string, run: RunUse, outcome: UseRow["outcome"]): UseRow => {
+    const shown = run.info?.list.entries ?? [];
+    const versions: Record<string, number> = {};
+    for (const id of [...shown.map((e) => e.cardId), ...run.used.keys()]) {
+      const v = run.versions[id];
+      if (v !== undefined) versions[id] = v;
+    }
+    const row: UseRow = {
+      taskId: runId,
+      ts: run.ts,
+      session: run.info?.sessionKey ?? "",
+      source: run.info?.source ?? "",
+      private: run.info?.private ?? false,
+      shuffled: run.info?.shuffled ?? false,
+      shown: [...shown],
+      noneFits: run.info?.list.noneFitsProb ?? 1,
+      listShown: run.info?.list.shown ?? false,
+      listReason: run.info?.list.reason ?? "not-asked",
+      listSource: run.info?.list.source ?? "local",
+      used: [...run.used.values()],
+      outcome,
+      cardVersions: versions,
+      questionVersion: run.info?.questionVersion ?? 0,
+      mode: d.mode(),
+      ...(run.info?.taskKind ? { taskKind: run.info.taskKind } : {}),
+      ...(run.info?.skip ? { skipReason: run.info.skip } : {}),
+      ...(run.info?.skipDetail ? { skipDetail: run.info.skipDetail } : {}),
+      ...(run.jevMs !== undefined ? { jevMs: run.jevMs } : {}),
+      ...(run.rounds > 0 ? { rounds: run.rounds } : {}),
+      ...(run.info?.pointers
+        ? {
+            pointers: run.info.pointers.map((p) => {
+              const r = run.pointerUse.get(p.id);
+              return r === undefined ? { ...p } : { ...p, usedRound: r };
+            }),
+          }
+        : {}),
+      ...(run.info?.pointerSkip ? { pointerSkip: run.info.pointerSkip } : {}),
+    };
+    try {
+      d.store()?.upsertUse(row);
+    } catch {
+      /* recording must never break a run */
+    }
+    return row;
   };
 
   return {
     /** The list computed for this task, shown to the agent or not. */
     noteShown(runId: string, info: ShownInfo): void {
-      runOf(runId).info = info;
+      const run = runOf(runId);
+      run.info = info;
+      delete run.ended; // a list after an end: the run tries again
+      for (const e of info.list.entries) stampVersion(run, e.cardId);
     },
 
     /** How long the Jev call took. It may arrive after the prompt went on without it; a run that has ended ignores it. */
     noteJevMs(runId: string, ms: number): void {
       const run = runs.get(runId);
-      if (run) run.jevMs = ms;
+      if (run && !run.ended) run.jevMs = ms;
     },
 
     /**
@@ -111,7 +207,7 @@ export function createUseTracker(d: {
      * one plus one; an event without it counts when the call ends. Only a run the list was made for is counted.
      */
     onCall(runId: string, data: { phase?: unknown; callIndex?: unknown }): void {
-      const run = runs.get(runId);
+      const run = seen(runId);
       if (!run) {
         return;
       }
@@ -126,12 +222,12 @@ export function createUseTracker(d: {
     /** A tool call started. Attributed to an enhancement when it opens its manual or runs its tool. */
     onToolStart(runId: string, data: ToolStart): void {
       if (typeof data.name !== "string" || !data.name) return;
-      const pointed = runs.get(runId);
+      const pointed = seen(runId);
       const shownPointers = pointed?.info?.pointers ?? [];
       if (pointed && shownPointers.length > 0) {
         const text = argsText(data.args);
         for (const p of shownPointers) {
-          if (!pointed.pointerUse.has(p.id) && pointerNeedles(p).some((n) => text.includes(n))) {
+          if (!pointed.pointerUse.has(p.id) && namesPointer(text, p)) {
             pointed.pointerUse.set(p.id, Math.max(1, pointed.rounds));
           }
         }
@@ -152,6 +248,7 @@ export function createUseTracker(d: {
         const cardId = `${m.kind}:${m.name}`;
         if (run.used.has(cardId)) continue;
         const entry = run.info?.list.entries.find((e) => e.cardId === cardId);
+        stampVersion(run, cardId);
         run.used.set(cardId, {
           cardId,
           onList: entry !== undefined,
@@ -159,62 +256,27 @@ export function createUseTracker(d: {
           via: m.via,
           how: "unknown",
         });
+        if (run.ended) save(runId, run, run.ended);
       }
     },
 
-    /** The task ended. Writes the row (when there is anything to say) and forgets the run. */
-    finish(runId: string, outcome: "done" | "retried"): UseRow | undefined {
+    /**
+     * The task ended. Writes the row (when there is anything to say). A run that tried again after an end writes its
+     * whole row again; the same end a second time gives nothing back.
+     */
+    finish(runId: string, outcome: UseRow["outcome"]): UseRow | undefined {
       const run = runs.get(runId);
-      runs.delete(runId);
-      if (!run || (!run.info && run.used.size === 0)) return undefined;
-      const cards = d.cards();
-      const shown = run.info?.list.entries ?? [];
-      const versions: Record<string, number> = {};
-      for (const id of [...shown.map((e) => e.cardId), ...run.used.keys()]) {
-        const v = cards.get(id)?.version;
-        if (v !== undefined) versions[id] = v;
+      if (!run || (!run.info && run.used.size === 0)) {
+        runs.delete(runId);
+        return undefined;
       }
-      const row: UseRow = {
-        taskId: runId,
-        ts: run.ts,
-        session: run.info?.sessionKey ?? "",
-        source: run.info?.source ?? "",
-        private: run.info?.private ?? false,
-        shuffled: run.info?.shuffled ?? false,
-        shown: [...shown],
-        noneFits: run.info?.list.noneFitsProb ?? 1,
-        listShown: run.info?.list.shown ?? false,
-        listReason: run.info?.list.reason ?? "not-asked",
-        listSource: run.info?.list.source ?? "local",
-        used: [...run.used.values()],
-        outcome,
-        cardVersions: versions,
-        questionVersion: run.info?.questionVersion ?? 0,
-        mode: d.mode(),
-        ...(run.info?.taskKind ? { taskKind: run.info.taskKind } : {}),
-        ...(run.info?.skip ? { skipReason: run.info.skip } : {}),
-        ...(run.info?.skipDetail ? { skipDetail: run.info.skipDetail } : {}),
-        ...(run.jevMs !== undefined ? { jevMs: run.jevMs } : {}),
-        ...(run.rounds > 0 ? { rounds: run.rounds } : {}),
-        ...(run.info?.pointers
-          ? {
-              pointers: run.info.pointers.map((p) => {
-                const r = run.pointerUse.get(p.id);
-                return r === undefined ? { ...p } : { ...p, usedRound: r };
-              }),
-            }
-          : {}),
-        ...(run.info?.pointerSkip ? { pointerSkip: run.info.pointerSkip } : {}),
-      };
-      try {
-        d.store()?.upsertUse(row);
-      } catch {
-        /* recording must never break a run */
-      }
-      return row;
+      const again = run.ended === outcome;
+      run.ended = outcome;
+      const row = save(runId, run, outcome);
+      return again ? undefined : row;
     },
 
-    open: (): number => runs.size,
+    open: (): number => [...runs.values()].filter((r) => !r.ended).length,
   };
 }
 

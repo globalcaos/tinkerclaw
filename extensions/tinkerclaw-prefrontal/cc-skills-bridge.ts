@@ -17,34 +17,32 @@
  * buildRecipeMd.
  *
  * Symlink-safety (risk b / Risk 6): `RecipeStore.resolveSandboxPath` blocks `../`
- * but NOT symlinks. Imported content is untrusted, so any SKILL.md path we read
+ * but NOT symlinks (`RecipeStore.writeKitFiles` refuses those before it writes).
+ * Imported content is untrusted, so any SKILL.md path we read
  * from disk must be vetted with `assertNoSymlink` first — a symlinked SKILL.md
  * (or a symlinked component anywhere in its path) is rejected, never followed.
  *
  * Pure transpile here (no fs except the symlink probe): `skillMdToRecipeSpec` +
- * `buildBridgedKitMd` are unit-testable. The recipe.install RPC (Wire phase)
- * does the sandboxed write via `RecipeStore.writeKitFiles` and scans the
- * `BRIDGED_SKILLS_DIRNAME` dir into the matcher index.
+ * `buildBridgedKitMd` are unit-testable. The recipe.install RPC writes the file;
+ * the matcher indexes it with the other installed recipes.
  *
  * See bible subagents-and-recipes.md (recipe/1.0 spec + sandbox enforcement).
  */
 import fs from "node:fs/promises";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
-import { buildRecipeMd, type RecipeSpec, type RecipeStepSpec } from "./recipe-author.js";
+import { buildRecipeMd, oneLine, type RecipeSpec, type RecipeStepSpec } from "./recipe-author.js";
+import { splitFrontmatter } from "./recipe-text.js";
 
 /** Authorship tag stamped on every bridged recipe (low-trust / distinguishable). */
 export const BRIDGED_AUTHORED_BY = "tinker-bridge";
 
 /**
  * Sub-directory (under the kit install sandbox) where bridged SKILL.md imports
- * land. The Wire phase adds this to `recipe-matcher.ts loadRecipeIndex`'s scan set so
- * imported recipes become matchable; keeping the name here gives both sides one
- * source of truth.
+ * land. It stands where a downloaded recipe has its owner, so it is the first part
+ * of their reference: `bridged-skills/<slug>`.
  */
 export const BRIDGED_SKILLS_DIRNAME = "bridged-skills";
-
-const FRONTMATTER_RE = /^---\n([\s\S]+?)\n---\n/;
 
 /**
  * Step-heading forms a CC SKILL.md commonly documents a procedure with:
@@ -54,7 +52,7 @@ const FRONTMATTER_RE = /^---\n([\s\S]+?)\n---\n/;
  *   "## 2) Title"
  * The leading number is captured for ordering; the trailing text is the title.
  */
-const STEP_HEADING_RE = /^#{1,6}\s+(?:step\s+)?(\d+)\s*[.):-]\s+(.+?)\s*$/gim;
+const STEP_HEADING_RE = /^#{1,6}\s+(?:step\s+)?(\d+)\s*[.):-]\s+(.+?)[ \t]*$/gim;
 
 /**
  * Convert a SKILL.md `name` into a traversal-safe kit slug. We only lowercase,
@@ -106,19 +104,55 @@ function deriveTags(name: string, description: string, trigger?: string): string
   return [...tags];
 }
 
+/** `text` with every closed code fence blanked out, every other character at its place: a heading in there is sample text. */
+function withoutCodeFences(text: string): string {
+  let out = text;
+  let open: { mark: string; at: number } | null = null;
+  for (const m of text.matchAll(/^[ \t]*(`{3,}|~{3,})(.*)$/gm)) {
+    const [line, mark, rest] = m;
+    if (!open) {
+      // A backtick after the opening marks means inline code, not a fence.
+      if (mark[0] === "~" || !rest.includes("`")) {
+        open = { mark, at: m.index };
+      }
+    } else if (mark.startsWith(open.mark) && rest.trim() === "") {
+      const end = m.index + line.length;
+      out = out.slice(0, open.at) + out.slice(open.at, end).replace(/[^\n]/g, " ") + out.slice(end);
+      open = null;
+    }
+  }
+  return out;
+}
+
+/** What a skill says before its first step, without its title and a bare "## Steps" above the steps. */
+function introOf(text: string): string {
+  const h1 = /^#\s+.*$/m.exec(withoutCodeFences(text));
+  const untitled = h1 ? text.slice(0, h1.index) + text.slice(h1.index + h1[0].length) : text;
+  return untitled.replace(/(?:^|\n)#{1,6}\s[^\n]*\s*$/, "").trim();
+}
+
+/**
+ * The runner reads directives (`return:`, `uses:`, `model:` …) off the top of a step body, up to the
+ * first line of prose. In an imported skill "Return: the file list" is prose, so a sentence goes first.
+ */
+function asProse(text: string): string {
+  return /^\s*(?:[a-z-]+:|invoke\s+skill:)/i.test(text) ? `Do the following.\n\n${text}` : text;
+}
+
 /**
  * Extract the body section after the frontmatter, then split it into ordered
  * steps using STEP_HEADING_RE. The text BETWEEN one step heading and the next
  * becomes that step's body. Numbering drives the order (headings may be `0`-based
- * like graphify's `Step 0`, which we normalise to a contiguous 1..N sequence).
+ * like graphify's `Step 0`, which we normalise to a contiguous 1..N sequence);
+ * a skill that numbers its parts apart (1, 2, 1, 2) keeps its document order.
+ * What the skill says before the first step goes on top of that step.
  */
 function inferStepsFromBody(body: string): RecipeStepSpec[] {
   // Capture each heading's match-start (line start of the "### …" line) and the
-  // offset just after the heading line (where the step body begins).
+  // offset just after the heading line (where the step body begins). A heading
+  // quoted inside a code fence is an example, not a step.
   const headings: Array<{ num: number; title: string; headingAt: number; bodyAt: number }> = [];
-  STEP_HEADING_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = STEP_HEADING_RE.exec(body)) !== null) {
+  for (const m of withoutCodeFences(body).matchAll(STEP_HEADING_RE)) {
     headings.push({
       num: parseInt(m[1], 10),
       title: m[2].trim(),
@@ -130,17 +164,33 @@ function inferStepsFromBody(body: string): RecipeStepSpec[] {
 
   // They are captured in document order; a step's body runs from just after its
   // heading line to the start of the next heading line (or end of body).
-  return headings.map((h, i) => {
+  const steps = headings.map((h, i) => {
     const end = i + 1 < headings.length ? headings[i + 1].headingAt : body.length;
-    const stepBody = body.slice(h.bodyAt, end).trim();
+    // A numbered heading that is still here belongs to a code sample. The runner looks for headings at the
+    // start of any line, so a space keeps the sample in its step.
+    const stepBody = body
+      .slice(h.bodyAt, end)
+      .replace(/^(?=#{1,6}\s+\d+\.\s)/gm, " ")
+      .trim();
     return {
+      num: h.num,
       title: h.title,
       // A step must have a non-empty body to pass validateRecipeSpec; fall back to
       // the title as a one-line instruction when the skill documented only a
       // heading (still executable, just terse).
-      body: stepBody || `Perform: ${h.title}`,
+      body: asProse(stepBody) || `Perform: ${h.title}`,
     };
   });
+  if (new Set(steps.map((s) => s.num)).size === steps.length) {
+    steps.sort((a, b) => a.num - b.num);
+  }
+  const intro = introOf(body.slice(0, headings[0].headingAt));
+  if (intro) {
+    // It becomes part of a step body: a numbered heading in one of its samples gets the same space.
+    const opening = intro.replace(/^(?=#{1,6}\s+\d+\.\s)/gm, " ");
+    steps[0].body = `The skill opens with this:\n\n${opening}\n\n${steps[0].body}`;
+  }
+  return steps.map(({ title, body: stepBody }) => ({ title, body: stepBody }));
 }
 
 /**
@@ -155,13 +205,15 @@ export function skillMdToRecipeSpec(skillMdText: string): RecipeSpec {
   if (typeof skillMdText !== "string" || !skillMdText.trim()) {
     throw new Error("cc-skills-bridge: empty SKILL.md");
   }
-  const fm = FRONTMATTER_RE.exec(skillMdText);
-  if (!fm) {
+  // FORK 2026-12-22 (bug id `skill-saved-on-windows-refused`): splitFrontmatter gives one line end to all that follows,
+  // the recipe we write included; trimStart leaves nothing in front of the header (an empty line, a byte order mark).
+  const { yaml, body } = splitFrontmatter(skillMdText.trimStart());
+  if (yaml === null) {
     throw new Error("cc-skills-bridge: SKILL.md has no YAML frontmatter (--- … ---)");
   }
   let parsed: Record<string, unknown> | null;
   try {
-    parsed = parseYaml(fm[1]) as Record<string, unknown> | null;
+    parsed = parseYaml(yaml) as Record<string, unknown> | null;
   } catch (err) {
     throw new Error(
       `cc-skills-bridge: SKILL.md frontmatter is not valid YAML: ${(err as Error).message}`,
@@ -197,7 +249,6 @@ export function skillMdToRecipeSpec(skillMdText: string): RecipeSpec {
     );
   }
 
-  const body = skillMdText.slice(fm[0].length);
   const steps = inferStepsFromBody(body);
   if (steps.length === 0) {
     throw new Error(
@@ -205,14 +256,15 @@ export function skillMdToRecipeSpec(skillMdText: string): RecipeSpec {
     );
   }
 
-  // Prefer the body's own `# H1` for a nicer title, else humanize the name.
-  const h1 = /^#\s+(.+?)\s*$/m.exec(body);
+  // Prefer the body's own `# H1` for a nicer title, else humanize the name. A numbered
+  // one is a step, and as a title it would become a step again.
+  const h1 = /^#\s+(?!\s*\d+\.\s)(.+?)\s*$/m.exec(withoutCodeFences(body));
   const title = h1 ? h1[1].trim() : humanizeName(name);
 
   return {
     slug,
     title,
-    summary: description,
+    summary: oneLine(description),
     tags: deriveTags(name, description, trigger),
     category: "operations",
     steps,
@@ -236,32 +288,33 @@ export function buildBridgedKitMd(spec: RecipeSpec): string {
  * symlink could still point outside the sandbox / at sensitive files. We probe
  * with `lstat` (which does NOT follow the link) on every path segment from the
  * importing root down to the file, and throw if any is a symlink. Callers pass
- * the absolute path of the SKILL.md they are about to read/import.
+ * the absolute path of the SKILL.md they are about to read/import. A `..` is
+ * refused: `path.resolve` would drop the segment before it, and with it a link.
  */
 export async function assertNoSymlink(absPath: string, stopAt?: string): Promise<void> {
   if (!path.isAbsolute(absPath)) {
     throw new Error(`cc-skills-bridge: assertNoSymlink needs an absolute path: ${absPath}`);
   }
+  // FORK 2026-12-22 (bug id `symlink-hidden-by-dot-dot`): path.resolve() takes `link/..` out as text, so the walk below never
+  // saw `link`; the system follows the link first and then goes up, out of the sandbox. No import path needs a `..`.
+  if (absPath.split(/[\\/]/).includes("..")) {
+    throw new Error(`cc-skills-bridge: refusing ".." in import path: ${absPath}`);
+  }
   const resolvedStop = stopAt ? path.resolve(stopAt) : path.parse(absPath).root;
   let cur = path.resolve(absPath);
   // Walk the leaf and each ancestor up to (but not including) the stop boundary.
-  // eslint-disable-next-line no-constant-condition
-  while (true) {
-    let st: Awaited<ReturnType<typeof fs.lstat>>;
+  while (cur !== resolvedStop) {
+    let st: Awaited<ReturnType<typeof fs.lstat>> | undefined;
     try {
       st = await fs.lstat(cur);
     } catch {
       // Missing intermediate dir: nothing to follow there, keep walking up.
-      const parent = path.dirname(cur);
-      if (parent === cur || cur === resolvedStop) break;
-      cur = parent;
-      continue;
     }
-    if (st.isSymbolicLink()) {
+    if (st?.isSymbolicLink()) {
       throw new Error(`cc-skills-bridge: refusing to follow symlink in import path: ${cur}`);
     }
     const parent = path.dirname(cur);
-    if (cur === resolvedStop || parent === cur) break;
+    if (parent === cur) break;
     cur = parent;
   }
 }

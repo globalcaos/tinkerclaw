@@ -57,6 +57,7 @@ function resetRefreshFailures(profileId: string): void {
   refreshFailureState.delete(profileId);
 }
 import {
+  type CredentialFileContent,
   readCredentialFile,
   refreshAnthropicOAuthToken,
   resolveCredentialFilePath,
@@ -64,7 +65,8 @@ import {
 } from "./credential-file.js";
 import { isCliOwnedProfile } from "./external-cli-sync.js";
 import { ensureAuthStoreFile, resolveAuthStorePath } from "./paths.js";
-import { ensureAuthProfileStore, saveAuthProfileStore } from "./store.js";
+import { loadAuthProfileStoreForSecretsRuntime, updateAuthProfileStoreWithLock } from "./store.js";
+import type { OAuthCredential } from "./types.js";
 
 /** How often to check token expiry (15 minutes). */
 const REFRESH_CHECK_INTERVAL_MS = 15 * 60 * 1000;
@@ -75,6 +77,45 @@ const resolveOAuthProvider = (provider: string): OAuthProvider | null =>
   OAUTH_PROVIDER_IDS.has(provider) ? (provider as OAuthProvider) : null;
 
 /**
+ * FORK 2026-12-22: puts a renewed login into the store as it is on disk now, and only in place of the login it was made
+ * from. The provider can take seconds to answer, and the store's lock lets in every task of this process: a login that
+ * was saved in that time, for this profile or another, is the newer one and stays. The same holds for one that was
+ * written into the credential file since it was read (`file.held`). Returns false when the newer login stayed.
+ */
+async function replaceLogin(
+  profileId: string,
+  from: OAuthCredential,
+  to: OAuthCredentials,
+  file?: { path: string; held: CredentialFileContent | null },
+): Promise<boolean> {
+  let replaced = false;
+  const saved = await updateAuthProfileStoreWithLock({
+    updater: ({ profiles }) => {
+      const now = profiles[profileId];
+      const inFile = file ? readCredentialFile(file.path, from.provider) : null;
+      if (
+        now?.type !== "oauth" ||
+        now.access !== from.access ||
+        now.refresh !== from.refresh ||
+        inFile?.refresh !== file?.held?.refresh
+      ) {
+        return false;
+      }
+      profiles[profileId] = { ...now, ...to, type: "oauth" };
+      replaced = true;
+      return true;
+    },
+  });
+  if (!saved) {
+    throw new Error("the login store could not be written");
+  }
+  if (!replaced) {
+    log.info("proactive refresh: a newer login was saved in the meantime; it stays", { profileId });
+  }
+  return replaced;
+}
+
+/**
  * Refresh a single OAuth profile if it is expired or near-expiry.
  * Returns true if the token is valid (refreshed or still fresh), false on failure.
  */
@@ -83,8 +124,8 @@ async function refreshProfileProactively(profileId: string): Promise<boolean> {
   ensureAuthStoreFile(authPath);
 
   return await withFileLock(authPath, AUTH_STORE_LOCK_OPTIONS, async () => {
-    const store = ensureAuthProfileStore(undefined);
-    const cred = store.profiles[profileId];
+    // From disk: a copy in memory can be older than the file.
+    const cred = loadAuthProfileStoreForSecretsRuntime().profiles[profileId];
     if (!cred || cred.type !== "oauth") {
       return false;
     }
@@ -126,20 +167,15 @@ async function refreshProfileProactively(profileId: string): Promise<boolean> {
         fresh.expires - now > EXTERNAL_CLI_NEAR_EXPIRY_MS &&
         (fresh.access !== cred.access || fresh.expires > cred.expires)
       ) {
-        store.profiles[profileId] = {
-          ...cred,
-          access: fresh.access,
-          refresh: fresh.refresh,
-          expires: fresh.expires,
-          type: "oauth",
-        };
-        saveAuthProfileStore(store, undefined);
+        const { access, refresh, expires } = fresh;
+        if (await replaceLogin(profileId, cred, { access, refresh, expires })) {
+          log.info("proactive refresh: synced from credential file (drift sync)", {
+            profileId,
+            expiresInMin: Math.round((fresh.expires - now) / 60_000),
+            reason: fresh.access !== cred.access ? "access_token_rotated" : "expires_bumped",
+          });
+        }
         resetRefreshFailures(profileId);
-        log.info("proactive refresh: synced from credential file (drift sync)", {
-          profileId,
-          expiresInMin: Math.round((fresh.expires - now) / 60_000),
-          reason: fresh.access !== cred.access ? "access_token_rotated" : "expires_bumped",
-        });
         return true;
       }
     }
@@ -162,18 +198,13 @@ async function refreshProfileProactively(profileId: string): Promise<boolean> {
       const fresh = readCredentialFile(credFilePath, cred.provider);
       if (fresh && now < fresh.expires && fresh.expires - now > EXTERNAL_CLI_NEAR_EXPIRY_MS) {
         // Credential file has a valid token — sync it into the store
-        store.profiles[profileId] = {
-          ...cred,
-          access: fresh.access,
-          refresh: fresh.refresh,
-          expires: fresh.expires,
-          type: "oauth",
-        };
-        saveAuthProfileStore(store, undefined);
-        log.info("proactive refresh: synced from credential file", {
-          profileId,
-          expiresInMin: Math.round((fresh.expires - now) / 60_000),
-        });
+        const { access, refresh, expires } = fresh;
+        if (await replaceLogin(profileId, cred, { access, refresh, expires })) {
+          log.info("proactive refresh: synced from credential file", {
+            profileId,
+            expiresInMin: Math.round((fresh.expires - now) / 60_000),
+          });
+        }
         return true;
       }
 
@@ -229,18 +260,15 @@ async function refreshProfileProactively(profileId: string): Promise<boolean> {
                   return await getOAuthApiKey(oauthProvider, { [cred.provider]: refreshCred });
                 })();
           if (refreshed) {
-            store.profiles[profileId] = {
-              ...cred,
-              ...refreshed.newCredentials,
-              type: "oauth",
-            };
-            saveAuthProfileStore(store, undefined);
-            writeCredentialFile(credFilePath, cred.provider, refreshed.newCredentials);
+            const file = { path: credFilePath, held: fresh };
+            if (await replaceLogin(profileId, cred, refreshed.newCredentials, file)) {
+              writeCredentialFile(credFilePath, cred.provider, refreshed.newCredentials);
+              log.info("proactive refresh: token refreshed", {
+                profileId,
+                expiresInMin: Math.round((refreshed.newCredentials.expires - now) / 60_000),
+              });
+            }
             resetRefreshFailures(profileId);
-            log.info("proactive refresh: token refreshed", {
-              profileId,
-              expiresInMin: Math.round((refreshed.newCredentials.expires - now) / 60_000),
-            });
             return true;
           }
           // Refresh returned null — stale refresh token or API error
@@ -278,16 +306,12 @@ async function refreshProfileProactively(profileId: string): Promise<boolean> {
         const creds: Record<string, OAuthCredentials> = { [cred.provider]: cred };
         const refreshed = await getOAuthApiKey(oauthProvider, creds);
         if (refreshed) {
-          store.profiles[profileId] = {
-            ...cred,
-            ...refreshed.newCredentials,
-            type: "oauth",
-          };
-          saveAuthProfileStore(store, undefined);
-          log.info("proactive refresh: token refreshed (no credential file)", {
-            profileId,
-            expiresInMin: Math.round((refreshed.newCredentials.expires - now) / 60_000),
-          });
+          if (await replaceLogin(profileId, cred, refreshed.newCredentials)) {
+            log.info("proactive refresh: token refreshed (no credential file)", {
+              profileId,
+              expiresInMin: Math.round((refreshed.newCredentials.expires - now) / 60_000),
+            });
+          }
           return true;
         }
       } catch (err) {
@@ -307,7 +331,7 @@ async function refreshProfileProactively(profileId: string): Promise<boolean> {
  * Safe to call from any context — errors are logged, never thrown.
  */
 async function refreshAllOAuthProfiles(): Promise<void> {
-  const store = ensureAuthProfileStore(undefined);
+  const store = loadAuthProfileStoreForSecretsRuntime();
   const cfg = loadConfig();
 
   for (const [profileId, cred] of Object.entries(store.profiles)) {

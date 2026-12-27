@@ -11,11 +11,19 @@ export type PriceRatios = {
 export function resolvePaths(
   env?: NodeJS.ProcessEnv,
   home?: string,
-): { stateDir: string; workspace: string; claudeHome: string; prices: string; out: string };
+): {
+  stateDir: string;
+  workspace: string;
+  claudeHome: string;
+  sessionMap: string;
+  prices: string;
+  out: string;
+};
 export function claudeProjectSlug(dir: string): string;
 export function defaultSourceDirs(paths: {
   stateDir: string;
   claudeHome: string;
+  sessionMap: string;
 }): { dir: string; kind: SourceKind }[];
 export function callUsage(record: unknown, kind: SourceKind): [...CallTokens, string] | null;
 export function scan(

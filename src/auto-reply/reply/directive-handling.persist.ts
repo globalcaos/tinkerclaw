@@ -92,7 +92,7 @@ export async function persistInlineDirectives(params: {
   surface?: string;
   gatewayClientScopes?: string[];
   senderIsOwner?: boolean;
-  markLiveSwitchPending?: boolean;
+  liveSwitchSource?: string;
   thinkingCatalog?: ModelCatalogEntry[];
 }): Promise<{
   provider: string;
@@ -244,7 +244,7 @@ export async function persistInlineDirectives(params: {
           entry: sessionEntry,
           selection: modelResolution.modelSelection,
           profileOverride: modelResolution.profileOverride,
-          markLiveSwitchPending: params.markLiveSwitchPending,
+          liveSwitchSource: params.liveSwitchSource,
         });
         const runtimeOverride = resolveModelRuntimeOverride({
           rawRuntime: directives.rawModelRuntime,

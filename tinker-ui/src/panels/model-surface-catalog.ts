@@ -9,11 +9,11 @@ import { OPENROUTER_BALANCE_USD } from "./unroutable-models.generated.js";
 // picker and panel consume the same result. Change this predicate only when a route is
 // genuinely unusable on BOTH surfaces (Copilot rows and redundant reseller routes).
 // Explicit visibility holdout; the route and existing pins remain valid.
-// 2026-12-12 (the architect 20:08, his second ask): Astra 6.2 still reached a list as `codex/gpt-6.2-astra`, the id its turns
+// 2026-12-12 (20:08, his second ask): Astra 6.2 still reached a list as `codex/gpt-6.2-astra`, the id its turns
 // run under, which the old three-id list did not name. Match the MODEL, whatever the route: the last path segment,
 // dots read as dashes. A job that pins it still runs; no list offers it.
 const HELD_OUT_MODELS = new Set(["gpt-6-2-astra"]);
-// 2026-12-13 (the architect 12:30): the Kimi models are back in the picker. The 12-12 cleanup had held Kimi out on every
+// 2026-12-13 (12:30): the Kimi models are back in the picker. The 12-12 cleanup had held Kimi out on every
 // route, though his 10:53 order never named it. Cost stays guarded where it belongs: a Kimi pin
 // still needs his own click (paidModelOk), and Auto, fallbacks and tickets never route to it (isPayPerTokenModel).
 export function isPickerVisibilityHoldout(id: string): boolean {
@@ -21,7 +21,7 @@ export function isPickerVisibilityHoldout(id: string): boolean {
   return HELD_OUT_MODELS.has(tail.toLowerCase().replace(/\./g, "-"));
 }
 
-// 2026-12-12 (the architect 20:09): an open-weight model earns its row when we can run it, or when it is free of the
+// 2026-12-12 (20:09): an open-weight model earns its row when we can run it, or when it is free of the
 // US-style refusals every US model has. So an open-weight model from a US lab that we cannot route is dropped. The
 // unroutable (greyed) list is cut at its source, unroutable_models.py; this covers a CONFIGURED one whose route is
 // down. Configured OpenRouter and DeepInfra routes carry open-weight models only (isResellerRoute), the lab is the
@@ -40,7 +40,7 @@ export function isUsOpenWeightUnroutable(
 }
 
 /**
- * The short "when it comes back" line a spent model's chip shows (2026-12-12, the architect: he must know
+ * The short "when it comes back" line a spent model's chip shows (2026-12-12, the owner: he must know
  * before he taps whether a model will run; the phone has no hover). Same day: "13:57"; within a week:
  * "Mon 13:57"; later: "14 Dec". Empty when the instant is unknown or already past.
  */
@@ -118,7 +118,7 @@ export function panelIdsDownToCopilot(idsSmartestFirst: string[]): string[] {
     idsSmartestFirst.filter((id) => id.startsWith(PAID_OPEN_PREFIX)).slice(0, PAID_OPEN_KEPT),
   );
   // Spark models run on local hardware and may have no intelligence score.
-  // 2026-12-12 (the architect): Haiku stays in the picker under the cut: the fastest model on the Claude seat.
+  // 2026-12-12: Haiku stays in the picker under the cut: the fastest model on the Claude seat.
   return idsSmartestFirst.filter(
     (id, at) =>
       at <= i ||
@@ -129,7 +129,7 @@ export function panelIdsDownToCopilot(idsSmartestFirst: string[]): string[] {
 }
 
 // One version per model NAME, the newest only, in every list the owner picks from.
-// 2026-11-13 (the architect): one Fable, one Opus, one Astra and one Sol. That fix named four families in a
+// 2026-11-13: one Fable, one Opus, one Astra and one Sol. That fix named four families in a
 // pattern, so Terra, Luna, Sonnet, Haiku, Gemini Flash, Grok and every open model kept all their
 // versions, and MORE MODELS and the greyed chips were never checked.
 // 2026-11-18 (the owner's second ask): one version of EVERY model name, the newest, Terra and
@@ -272,10 +272,12 @@ export function latestOfFamily(ids: string[]): string[] {
     if (wins) best.set(name, { id, version, rank, pre, date });
   }
   const keep = new Set([...best.values()].map((b) => b.id));
+  // Keep the current automatic Opus beside the new manual choice on both the panel and picker.
+  if (keep.has("claude-code/claude-opus-5-6")) keep.add("claude-code/claude-opus-5-5");
   return ids.filter((id) => keep.has(id));
 }
 
-/** OpenRouter and DeepInfra carry only the open-weight models we configured (the architect 2026-11-18). */
+/** OpenRouter and DeepInfra carry only the open-weight models we configured (2026-11-18). */
 export function isResellerRoute(id: string): boolean {
   return id.startsWith("openrouter/") || id.startsWith("deepinfra/");
 }
@@ -335,6 +337,17 @@ export function softHyphenate(label: string): string {
       return at < 0 ? w : `${w.slice(0, at)}­${w.slice(at)}`;
     })
     .join(" ");
+}
+
+/** Styling only: never adds a stop or changes routing. Match the exact local route. */
+export function sparkQwenPickerLabel(id: string | null): string | undefined {
+  // The stock qwen4:35b-a3b left the Spark and the picker (owner, 2026-12-17): one striped chip only.
+  // The one unlocked Qwen4: dongfangshuo's abliterated Q4_K_M with Ollama's qwen4 renderer (2026-12-17).
+  // huihui's build left the picker the same night (owner's order); it gets no label.
+  if (id === "spark-ollama/qwen4-abl-dfs:35b-a3b") return "Spark Qwen4 Abl";
+  // On trial in its place since 2026-12-21 (owner's order). Only one of the two is in the config at a time.
+  if (id === "spark-ollama/swift-qwen4-abl:35b-a3b") return "Spark Swift Qwen4";
+  return undefined;
 }
 
 /** Nickname per chip, unique within `ids`; `fallback` labels any two that still read the same. */

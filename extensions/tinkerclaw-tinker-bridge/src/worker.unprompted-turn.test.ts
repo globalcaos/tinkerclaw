@@ -5,6 +5,7 @@ import {
   setUnpromptedWakeSender,
   type UnpromptedWakeRequest,
 } from "./unprompted-turn.js";
+import { SessionWorkerPool } from "./worker-pool.js";
 import { ClaudeCodeWorker, UNPROMPTED_KEEP_MS } from "./worker.js";
 import type { WorkerSpawnParams } from "./worker.js";
 
@@ -30,6 +31,7 @@ const BG_NONE = { type: "system", subtype: "background_tasks_changed", tasks: []
 const NOTICE = {
   type: "system",
   subtype: "task_notification",
+  session_id: "s",
   task_id: "bswfvo30f",
   status: "completed",
   output_file: "/tmp/x.output",
@@ -127,6 +129,17 @@ describe("a turn the CLI starts on its own", () => {
     expect(seen).toEqual([INIT, ASSISTANT, RESULT]);
   });
 
+  it("stops a turn still in progress when the run that takes it was stopped before", async () => {
+    const { w, feed } = idleWorker();
+    feed(INIT, ASSISTANT);
+    const kill = vi.spyOn(w, "kill");
+    const signal = AbortSignal.abort(new Error("stopped by the user"));
+    const taken = w.takeUnpromptedTurn({ id: w.unpromptedTurn()?.id ?? "", signal });
+    expect(kill).toHaveBeenCalledWith("SIGTERM", signal.reason);
+    feed(RESULT);
+    await expect(taken).resolves.toMatchObject({ result: "WOKE" });
+  });
+
   it("does not start one on background bookkeeping lines alone", () => {
     const { w, feed } = idleWorker();
     feed(BG_STARTED, NOTICE, BG_NONE, { type: "rate_limit_event" });
@@ -155,6 +168,97 @@ describe("a turn the CLI starts on its own", () => {
     feed(RESULT);
     await expect(sent).resolves.toMatchObject({ result: "WOKE" });
     expect(w.unpromptedTurn()).toBeNull();
+  });
+
+  // FORK 2026-12-22 (bug id background-reply-lost): the second one used to replace the first.
+  it("keeps two that ended before a run came, and gives each wake its own answer", async () => {
+    const { w, feed } = idleWorker();
+    feed(INIT, ASSISTANT, RESULT, INIT, { ...RESULT, result: "SECOND" });
+    const [first, second] = wakes.map((wake) => parseUnpromptedWakeMarker(wake.message) ?? "");
+    const pool = new SessionWorkerPool({ sweepIntervalMs: 0 });
+    pool.adopt(w, {});
+    const run = { openclawSessionKey: "agent:main:tinker:abc" };
+    expect(pool.findUnpromptedHolder(first, run) === w).toBe(true);
+    await expect(w.takeUnpromptedTurn({ id: first })).resolves.toMatchObject({ result: "WOKE" });
+    await expect(w.takeUnpromptedTurn({ id: second })).resolves.toMatchObject({ result: "SECOND" });
+    expect(w.unpromptedTurn()).toBeNull();
+  });
+
+  // FORK 2026-12-22: the prompt joined the CLI's turn before its own effort was set, and that turn's result ended it: the
+  // prompt was never written.
+  it("does not end a prompt that waits for its effort: that prompt goes out as a turn of its own", async () => {
+    const { w, feed, written } = idleWorker();
+    feed(INIT, ASSISTANT);
+    const own = w.unpromptedTurn()?.id ?? "";
+    const sent = w.send({ userText: "and now?", thinkLevel: "high" });
+    await vi.waitFor(() => expect(written).toHaveLength(1));
+    const { type, request_id } = JSON.parse(written[0]) as { type: string; request_id: string };
+    expect(type).toBe("control_request");
+    feed(RESULT, { type: "control_response", response: { subtype: "success", request_id } });
+    await vi.waitFor(() => expect(written.join("")).toContain("and now?"));
+    feed(INIT, { ...RESULT, result: "NOW" });
+    await expect(sent).resolves.toMatchObject({ result: "NOW" });
+    await expect(w.takeUnpromptedTurn({ id: own })).resolves.toMatchObject({ result: "WOKE" });
+  });
+
+  it("is joined, and heard once, when it still runs after the prompt's effort is set", async () => {
+    const { w, feed, written } = idleWorker();
+    feed(INIT);
+    let seen: unknown[] = [];
+    const onOpen = () => {
+      seen = listen(w);
+    };
+    const sent = w.send({ userText: "and now?", thinkLevel: "high", onOpen });
+    await vi.waitFor(() => expect(written).toHaveLength(1));
+    const { request_id } = JSON.parse(written[0]) as { request_id: string };
+    feed(ASSISTANT, { type: "control_response", response: { subtype: "success", request_id } });
+    await vi.waitFor(() => expect(written.join("")).toContain("and now?"));
+    feed(RESULT);
+    await expect(sent).resolves.toMatchObject({ result: "WOKE" });
+    expect(seen).toEqual([INIT, ASSISTANT, RESULT]);
+  });
+
+  // FORK 2026-12-22 (bug id own-turn-answers-prompt): one that began and ended in that wait was taken for the prompt's own
+  // turn. The run got the background answer, and neither its prompt nor the one steered in after it was ever written.
+  it("ends only itself when it comes while a prompt waits for its effort", async () => {
+    const { w, feed, written } = idleWorker();
+    const sent = w.send({ userText: "and now?", thinkLevel: "high" });
+    await vi.waitFor(() => expect(written).toHaveLength(1));
+    expect(w.steer("and the tests?")).toBe(true);
+    feed(BG_STARTED, BG_NONE, NOTICE, INIT, ASSISTANT, RESULT);
+    const { request_id } = JSON.parse(written[0]) as { request_id: string };
+    feed({ type: "control_response", response: { subtype: "success", request_id } });
+    await vi.waitFor(() => expect(written.join("")).toContain("and the tests?"));
+    expect(written.join("")).toContain("and now?");
+    feed(INIT, { ...RESULT, result: "NOW" });
+    await expect(sent).resolves.toMatchObject({ result: "NOW" });
+    expect(wakes.map((wake) => wake.message)).toEqual([
+      expect.stringContaining("sleep 6; echo BGDONE"),
+    ]);
+    const own = parseUnpromptedWakeMarker(wakes[0].message) ?? "";
+    await expect(w.takeUnpromptedTurn({ id: own })).resolves.toMatchObject({ result: "WOKE" });
+  });
+
+  // CONTROL. A resumed CLI whose background job was killed with it says so before its first prompt (measured on 2.1.355):
+  // the notice, `init` and an empty result, 0.6 s after its start. That is no turn to tell the chat about.
+  it("is not what a process prints that this prompt has just started", async () => {
+    const { w, feed, written } = idleWorker();
+    // biome-ignore lint/suspicious/noExplicitAny: test reaches private worker state
+    const wAny = w as any;
+    const { proc } = wAny;
+    Object.assign(wAny, { proc: null, running: false });
+    vi.spyOn(w, "start").mockImplementation(async () => {
+      Object.assign(wAny, { proc, running: true });
+    });
+    const sent = w.send({ userText: "and now?", thinkLevel: "high" });
+    await vi.waitFor(() => expect(written).toHaveLength(1));
+    feed({ ...NOTICE, status: "stopped" }, INIT, { ...RESULT, num_turns: 0, result: "" });
+    const { request_id } = JSON.parse(written[0]) as { request_id: string };
+    feed({ type: "control_response", response: { subtype: "success", request_id } });
+    await vi.waitFor(() => expect(written.join("")).toContain("and now?"));
+    feed(INIT, ASSISTANT, { ...RESULT, result: "NOW" });
+    await expect(sent).resolves.toMatchObject({ result: "NOW" });
+    expect(wakes).toHaveLength(0);
   });
 
   it("refuses a take for another turn's id", async () => {
@@ -191,6 +295,150 @@ describe("busy while the CLI still owns work", () => {
     (w as any).onExit(0, null, null);
     expect(w.unpromptedTurn()).toBeNull();
     expect(w.isBusy()).toBe(false);
+  });
+});
+
+describe("silent background task receipts", () => {
+  const assistant = {
+    ...ASSISTANT,
+    message: {
+      role: "assistant",
+      id: "msg-1",
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: "NO_REPLY" }],
+    },
+  };
+  const stream = (event: object) => ({ type: "stream_event", session_id: "s", event });
+  const start = stream({ type: "message_start", message: { id: "msg-1" } });
+  const stop = stream({ type: "message_delta", delta: { stop_reason: "end_turn" } });
+  const noStop = { ...assistant, message: { ...assistant.message, stop_reason: null } };
+  const result = { ...RESULT, result: "NO_REPLY" };
+  const slot = Symbol.for("openclaw.promptLedger.backgroundNoReply");
+  const registry = globalThis as Record<symbol, unknown>;
+  const record = vi.fn();
+  const previous = registry[slot];
+  beforeEach(() => {
+    record.mockClear();
+    registry[slot] = record;
+  });
+  afterEach(() => {
+    registry[slot] = previous;
+  });
+
+  it("binds a silent result to its own acknowledged wake even when the ack comes last", async () => {
+    const { w, feed } = idleWorker();
+    let acknowledge!: () => void;
+    const ack = new Promise<void>((resolve) => {
+      acknowledge = resolve;
+    });
+    setUnpromptedWakeSender(async (req) => {
+      wakes.push(req);
+      await ack;
+    });
+    feed(NOTICE, INIT, assistant, result);
+    expect(record).not.toHaveBeenCalled();
+    acknowledge();
+    await vi.waitFor(() => expect(record).toHaveBeenCalledWith(wakes[0]));
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(w.unpromptedTurn()?.finished).toBe(true);
+    await expect(w.takeUnpromptedTurn({ id: w.unpromptedTurn()?.id ?? "" })).resolves.toEqual(
+      result,
+    );
+  });
+
+  it("accepts a top-level end_turn delta after the wake ack", async () => {
+    const { feed } = idleWorker();
+    feed(NOTICE, INIT);
+    await new Promise((resolve) => setImmediate(resolve));
+    feed(
+      start,
+      stream({ type: "content_block_delta", delta: { type: "text_delta", text: "NO_REPLY" } }),
+      noStop,
+      stop,
+      stream({ type: "message_stop" }),
+      result,
+    );
+    await vi.waitFor(() => expect(record).toHaveBeenCalledWith(wakes[0]));
+  });
+
+  it("does not interrupt delivery or issue a receipt on malformed stdout", async () => {
+    const { w, feed } = idleWorker();
+    feed(NOTICE, INIT, Object("bad line"), assistant, result);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(w.unpromptedTurn()?.finished).toBe(true);
+    expect(record).not.toHaveBeenCalled();
+  });
+
+  it("keeps ordinary, ambiguous, failed and unfinished wakes eligible for recovery", async () => {
+    for (const lines of [
+      [NOTICE, INIT, ASSISTANT, RESULT],
+      [{ ...NOTICE, session_id: "other" }, INIT, assistant, result],
+      [{ ...NOTICE, session_id: undefined }, INIT, assistant, result],
+      [{ ...NOTICE, parent_tool_use_id: "child" }, INIT, assistant, result],
+      [NOTICE, INIT, { ...assistant, parent_tool_use_id: "child" }, result],
+      [NOTICE, INIT, noStop, result],
+      [NOTICE, INIT, { type: "user" }, assistant, result],
+      [NOTICE, INIT, INIT, assistant, result],
+      [NOTICE, INIT, NOTICE, assistant, result],
+      [BG_STARTED, NOTICE, INIT, assistant, result],
+      [NOTICE, INIT, BG_STARTED, BG_NONE, assistant, result],
+      [NOTICE, INIT, { type: "system", subtype: "task_started" }, assistant, result],
+      [NOTICE, INIT, start, stop, start, noStop, result],
+      [
+        NOTICE,
+        INIT,
+        stream({ type: "message_start", message: { id: "other" } }),
+        assistant,
+        result,
+      ],
+      [NOTICE, INIT, start, stream({ type: "error" }), assistant, result],
+      [
+        NOTICE,
+        INIT,
+        start,
+        stream({ type: "content_block_delta", delta: { type: "text_delta", text: "an answer" } }),
+        assistant,
+        result,
+      ],
+      [
+        NOTICE,
+        INIT,
+        start,
+        stream({ type: "content_block_start", content_block: { type: "tool_use" } }),
+        assistant,
+        result,
+      ],
+      [
+        NOTICE,
+        INIT,
+        start,
+        assistant,
+        stream({ type: "message_delta", delta: { stop_reason: "max_tokens" } }),
+        result,
+      ],
+      [NOTICE, INIT, ASSISTANT, result],
+      [NOTICE, INIT, assistant, RESULT],
+      [NOTICE, INIT, assistant],
+      [NOTICE, INIT, result],
+      [NOTICE, INIT, assistant, { ...result, is_error: true }],
+      [NOTICE, INIT, assistant, { ...result, subtype: "error" }],
+      [NOTICE, INIT, assistant, { ...result, session_id: "other" }],
+      [NOTICE, INIT, assistant, { ...result, num_turns: 2 }],
+      [NOTICE, INIT, ASSISTANT, assistant, result],
+      [
+        NOTICE,
+        INIT,
+        { ...assistant, message: { ...assistant.message, stop_reason: "tool_use" } },
+        result,
+      ],
+      [NOTICE, NOTICE, INIT, assistant, result],
+      [INIT, assistant, result],
+      [{ ...NOTICE, status: "failed" }, INIT, assistant, result],
+    ]) {
+      idleWorker().feed(...lines);
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(record).not.toHaveBeenCalled();
   });
 });
 

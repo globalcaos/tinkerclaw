@@ -240,6 +240,19 @@ test("in-tab fallback that also lands on sign-in still reports SESSION_EXPIRED",
   );
 });
 
+test("an in-tab request that a redirect took out of scope gives nothing back", async () => {
+  // The browser follows redirects by itself there, so only the address it ends on can be checked.
+  for (const url of ["https://evil.test/collect", "https://www.amazon.es/mc/pipelines"]) {
+    const c = createClient({
+      path: tmpSession(),
+      fetchImpl: fakeFetch([res(302, "", { location: "/ap/signin" })]),
+      minGap: 0,
+      inTab: async () => ({ status: 200, url, body: "<html></html>" }),
+    });
+    await assert.rejects(c.get("/gp/cart/view.html"), { code: "SCOPE" }, url);
+  }
+});
+
 test("CLI `session` prints names and expiry dates, never a value; missing session exits 3", () => {
   const path = tmpSession();
   const cli = join(HERE, "..", "scripts", "amazon-account.mjs");

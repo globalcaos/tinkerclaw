@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS enh_uses(
   shown_json TEXT, none_fits REAL, list_shown INT, list_reason TEXT, list_source TEXT,
   used_json TEXT, outcome TEXT, card_versions_json TEXT, question_version INT, mode TEXT);
 CREATE INDEX IF NOT EXISTS enh_uses_ts ON enh_uses(ts);
+CREATE INDEX IF NOT EXISTS enh_uses_session ON enh_uses(session, ts);
 CREATE TABLE IF NOT EXISTS fresh_points(
   id TEXT PRIMARY KEY, ts INT, session TEXT, run_id TEXT, call_index INT, kind TEXT, mode TEXT,
   acted INT, reason TEXT, model TEXT, family TEXT, detail_json TEXT);
@@ -351,14 +352,56 @@ export type UseRow = {
   pointerSkip?: string;
 };
 
+/** Switches the file to WAL. While another process opens the same new file, SQLite refuses that at once and does not wait out the busy timeout. */
+function useWal(db: Database.Database): void {
+  const giveUpAt = Date.now() + 5000;
+  for (;;) {
+    try {
+      db.pragma("journal_mode = WAL");
+      return;
+    } catch (err) {
+      const busy = String((err as { code?: unknown }).code).startsWith("SQLITE_BUSY");
+      if (!busy || Date.now() > giveUpAt) {
+        throw err;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+}
+
 export class ThalamusStore implements RoleSink {
   private readonly db: Database.Database;
 
   constructor(path: string | ":memory:") {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new Database(path);
-    this.db.pragma("journal_mode = WAL");
     this.db.pragma("busy_timeout = 5000");
+    this.refuseNewer();
+    useWal(this.db);
+    // Nearly every opening finds nothing to add. It takes no write lock then: another process may hold that for long.
+    if (!this.isCurrent()) {
+      // The write lock comes first: two processes that open the file together must not both find a column missing.
+      this.db.transaction(() => this.upgrade()).immediate();
+    }
+  }
+
+  /** Whether the upgrade has nothing to do. On a connection that may only read, the first change it wants is refused. */
+  private isCurrent(): boolean {
+    this.db.pragma("query_only = ON");
+    try {
+      this.upgrade();
+      return true;
+    } catch (err) {
+      if ((err as { code?: unknown }).code !== "SQLITE_READONLY") {
+        throw err;
+      }
+      return false;
+    } finally {
+      this.db.pragma("query_only = OFF");
+    }
+  }
+
+  private upgrade(): void {
     this.db.exec(SCHEMA);
     for (const [table, column, type] of ADDED_COLUMNS) {
       const have = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
@@ -372,14 +415,27 @@ export class ThalamusStore implements RoleSink {
       this.db
         .prepare("INSERT INTO meta(key,value) VALUES('schema_version', ?)")
         .run(String(SCHEMA_VERSION));
-    else if (Number(row.value) > SCHEMA_VERSION) {
-      throw new Error(`thalamus store is schema ${row.value}, this build knows ${SCHEMA_VERSION}`);
-    } else if (Number(row.value) < SCHEMA_VERSION) {
+    else if (Number(row.value) < SCHEMA_VERSION) {
       // The tables added since are CREATE IF NOT EXISTS above, so an older file is upgraded in place.
       this.db
         .prepare("UPDATE meta SET value=? WHERE key='schema_version'")
         .run(String(SCHEMA_VERSION));
     }
+  }
+
+  /** A newer build's file is refused before anything in it changes: this build's tables would go back into it. */
+  private refuseNewer(): void {
+    const meta = this.db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'")
+      .get();
+    const row = meta
+      ? (this.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as
+          | { value?: string }
+          | undefined)
+      : undefined;
+    if (!row || !(Number(row.value) > SCHEMA_VERSION)) return;
+    this.db.close();
+    throw new Error(`thalamus store is schema ${row.value}, this build knows ${SCHEMA_VERSION}`);
   }
 
   close(): void {
@@ -509,11 +565,16 @@ export class ThalamusStore implements RoleSink {
     return { calls: Number(r.n), wouldChange: Number(r.w) };
   }
 
-  /** The newest uses first, for the panel. */
-  recentUses(limit: number): UseRow[] {
-    const rows = this.db
-      .prepare("SELECT * FROM enh_uses ORDER BY ts DESC LIMIT ?")
-      .all(Math.min(100, Math.max(1, limit))) as Array<Record<string, unknown>>;
+  /** The newest uses first: of every chat for the panel, or of one chat. */
+  recentUses(limit: number, session?: string): UseRow[] {
+    const max = Math.min(100, Math.max(1, limit));
+    const rows = (
+      session === undefined
+        ? this.db.prepare("SELECT * FROM enh_uses ORDER BY ts DESC LIMIT ?").all(max)
+        : this.db
+            .prepare("SELECT * FROM enh_uses WHERE session=? ORDER BY ts DESC LIMIT ?")
+            .all(session, max)
+    ) as Array<Record<string, unknown>>;
     return rows.map((r) => ThalamusStore.useRow(r));
   }
 
@@ -521,9 +582,10 @@ export class ThalamusStore implements RoleSink {
   listPlans(
     limit: number,
   ): Array<{ planId: string; ts: number; mode: string; units: PlanUnitRow[] }> {
+    // SQLite takes a plain column beside one MAX() from the row that holds the maximum: the newest record's mode.
     const ids = this.db
       .prepare(
-        "SELECT plan_id, MAX(ts) ts, MAX(mode) mode FROM units GROUP BY plan_id ORDER BY ts DESC LIMIT ?",
+        "SELECT plan_id, MAX(ts) ts, mode FROM units GROUP BY plan_id ORDER BY ts DESC LIMIT ?",
       )
       .all(Math.min(20, Math.max(1, limit))) as Array<{
       plan_id: string;
@@ -546,7 +608,8 @@ export class ThalamusStore implements RoleSink {
   }
 
   listDecisions(o: { sinceTs?: number; sessionKey?: string; limit?: number } = {}): DecisionRow[] {
-    const limit = Math.min(200, Math.max(1, o.limit ?? 50));
+    // The gateway method passes a caller's number on; SQLite refuses a LIMIT that is not whole.
+    const limit = Math.min(200, Math.max(1, Math.floor(o.limit ?? 50)));
     const rows = this.db
       .prepare(
         `SELECT * FROM decisions WHERE ts >= ? AND (? IS NULL OR session = ?) ORDER BY ts DESC, call_index DESC LIMIT ?`,
@@ -596,11 +659,24 @@ export class ThalamusStore implements RoleSink {
       .run(outcome, ...from, runId).changes;
   }
 
+  /** The reply of this run was read as a refusal: its last recorded call is the one that refused. */
+  markRunRefused(runId: string): boolean {
+    return (
+      this.db
+        .prepare(
+          `UPDATE outcomes SET outcome='refused', refused=1 WHERE decision_id=(
+             SELECT o.decision_id FROM outcomes o JOIN decisions d ON d.id=o.decision_id
+             WHERE d.run_id=? ORDER BY d.call_index DESC LIMIT 1)`,
+        )
+        .run(runId).changes > 0
+    );
+  }
+
   /** The decisions of one run, by call index (2026-10-25, the routing tutor). */
   decisionsForRun(runId: string): DecisionRow[] {
     return (
       this.db
-        .prepare("SELECT * FROM decisions WHERE run_id=? ORDER BY call_index LIMIT 200")
+        .prepare("SELECT * FROM decisions WHERE run_id=? ORDER BY call_index")
         .all(runId) as Record<string, unknown>[]
     ).map(ThalamusStore.decisionRow);
   }
@@ -660,6 +736,13 @@ export class ThalamusStore implements RoleSink {
         : {}),
       ...(r.error ? { error: r.error as string } : {}),
     }));
+  }
+
+  /** How many reviews of a kind were saved since a time, failed ones included: each spent a model run. */
+  reviewsSince(kind: "routing" | "enh", ts: number): number {
+    const table = kind === "routing" ? "routing_reviews" : "enh_reviews";
+    const r = this.db.prepare(`SELECT COUNT(*) n FROM ${table} WHERE ts >= ?`).get(ts);
+    return Number((r as { n?: number } | undefined)?.n ?? 0);
   }
 
   insertEnhReview(r: EnhReviewRow): void {
@@ -909,11 +992,12 @@ export class ThalamusStore implements RoleSink {
     return r ? ThalamusStore.useRow(r) : undefined;
   }
 
+  /** The uses since a time, oldest first; over the limit the oldest are left out. */
   listUses(o: { sinceTs?: number; limit?: number } = {}): UseRow[] {
     const rows = this.db
-      .prepare("SELECT * FROM enh_uses WHERE ts >= ? ORDER BY ts LIMIT ?")
+      .prepare("SELECT * FROM enh_uses WHERE ts >= ? ORDER BY ts DESC, rowid DESC LIMIT ?")
       .all(o.sinceTs ?? 0, o.limit ?? 100_000) as Array<Record<string, unknown>>;
-    return rows.map((r) => ThalamusStore.useRow(r));
+    return rows.toReversed().map((r) => ThalamusStore.useRow(r));
   }
 
   // ─── learning: outcomes, estimates, time, runs (phase F) ──────────────────────────────────
@@ -1142,6 +1226,14 @@ export class ThalamusStore implements RoleSink {
     }));
   }
 
+  /** One task's redacted text, however many newer ones there are. */
+  getReplayText(taskId: string): string | undefined {
+    const r = this.db
+      .prepare("SELECT text_redacted t FROM enh_replay_set WHERE task_id=?")
+      .get(taskId) as { t: string } | undefined;
+    return r?.t;
+  }
+
   /** The owner's correction: this task should have used this enhancement. The strongest label there is. */
   addPin(p: { id: string; taskId: string; cardId: string; by: string; createdAt: number }): void {
     this.db
@@ -1278,7 +1370,8 @@ export class ThalamusStore implements RoleSink {
     this.db
       .prepare(
         `INSERT INTO raw_results(name,ts,session,path,bytes,tokens,digest_tokens,tool) VALUES(?,?,?,?,?,?,?,?)
-         ON CONFLICT(name) DO UPDATE SET ts=excluded.ts, path=excluded.path, digest_tokens=excluded.digest_tokens`,
+         ON CONFLICT(name) DO UPDATE SET ts=excluded.ts, session=excluded.session, path=excluded.path,
+           bytes=excluded.bytes, tokens=excluded.tokens, digest_tokens=excluded.digest_tokens, tool=excluded.tool`,
       )
       .run(r.name, r.ts, r.session, r.path, r.bytes, r.tokens, r.digestTokens ?? null, r.tool);
   }
@@ -1320,6 +1413,14 @@ export class ThalamusStore implements RoleSink {
   }
 
   // ─── the scheduler's plans (phase E) ───────────────────────────────────────────────────────
+
+  /** Write a plan down whole: one recorded again under its id keeps no unit of the older one. */
+  replacePlan(planId: string, rows: readonly PlanUnitRow[]): void {
+    this.db.transaction(() => {
+      this.db.prepare("DELETE FROM units WHERE plan_id=?").run(planId);
+      for (const r of rows) this.insertPlanUnit(r);
+    })();
+  }
 
   insertPlanUnit(r: PlanUnitRow): void {
     this.db
@@ -1464,10 +1565,13 @@ export class ThalamusStore implements RoleSink {
 
   /**
    * A run's end. An effort event or a verdict may have landed first (they upsert the same row), so neither is
-   * overwritten here: a failed outcome already recorded stays, and effort columns keep what the event said.
+   * overwritten here: a failed outcome already recorded stays, and effort columns keep what the event said. An end
+   * written a second time does not reopen a grade window that closed clean; an error it brings still counts.
    */
   upsertRoleRun(r: RoleRunRow): void {
     const b = (v: boolean | null): number | null => (v === null ? null : v ? 1 : 0);
+    // An attempt ended on an error and a later one of the same run ended well: the run is graded like any other.
+    const recovered = "role_runs.outcome = 'error' AND excluded.ended = 'end'";
     this.db
       .prepare(
         `INSERT INTO role_runs(run_id,ts,session,role,role_source,parent_session,parent_run,spawn_depth,area,root_session,
@@ -1480,10 +1584,15 @@ export class ThalamusStore implements RoleSink {
            card=excluded.card, step=excluded.step, end_ts=excluded.end_ts, ended=excluded.ended,
            start_ts=COALESCE(role_runs.start_ts, excluded.start_ts),
            parent_run=CASE WHEN role_runs.start_ts IS NOT NULL THEN role_runs.parent_run ELSE excluded.parent_run END,
-           outcome=CASE WHEN role_runs.outcome IN ('retry','corrected','empty','unproven','error') THEN role_runs.outcome ELSE excluded.outcome END,
-           grade_due_ts=CASE WHEN role_runs.outcome IN ('retry','corrected','empty','unproven','error') THEN NULL ELSE excluded.grade_due_ts END,
-           outcome_reason=COALESCE(role_runs.outcome_reason, excluded.outcome_reason),
-           owner_correction=CASE WHEN role_runs.owner_correction = 1 THEN 1 ELSE excluded.owner_correction END,
+           outcome=CASE WHEN ${recovered} THEN NULL
+             WHEN role_runs.outcome IN ('retry','corrected','empty','unproven','error') THEN role_runs.outcome
+             ELSE COALESCE(excluded.outcome, role_runs.outcome) END,
+           grade_due_ts=CASE WHEN ${recovered} OR role_runs.outcome IS NULL THEN excluded.grade_due_ts ELSE NULL END,
+           outcome_reason=CASE WHEN ${recovered} THEN NULL
+             WHEN role_runs.outcome = 'ended-clean' AND excluded.outcome IS NOT NULL THEN excluded.outcome_reason
+             ELSE COALESCE(role_runs.outcome_reason, excluded.outcome_reason) END,
+           owner_correction=CASE WHEN role_runs.owner_correction = 1 THEN 1
+             ELSE COALESCE(excluded.owner_correction, role_runs.owner_correction) END,
            retries=excluded.retries, tool_calls=excluded.tool_calls, checks=excluded.checks,
            owner_prompt_ts=excluded.owner_prompt_ts, owner_turn=excluded.owner_turn`,
       )
@@ -1604,11 +1713,23 @@ export class ThalamusStore implements RoleSink {
       );
   }
 
-  roleRunStart(runId: string): { parentRun: string | null; startTs: number } | undefined {
+  roleRunStart(
+    runId: string,
+  ): { parentRun: string | null; startTs: number; effort: string | null } | undefined {
     const r = this.db
-      .prepare("SELECT parent_run, start_ts FROM role_runs WHERE run_id=? AND start_ts IS NOT NULL")
-      .get(runId) as { parent_run: string | null; start_ts: number } | undefined;
-    return r ? { parentRun: r.parent_run ?? null, startTs: r.start_ts } : undefined;
+      .prepare(
+        "SELECT parent_run, start_ts, effort_effective FROM role_runs WHERE run_id=? AND start_ts IS NOT NULL",
+      )
+      .get(runId) as
+      | { parent_run: string | null; start_ts: number; effort_effective: string | null }
+      | undefined;
+    return r
+      ? {
+          parentRun: r.parent_run ?? null,
+          startTs: r.start_ts,
+          effort: r.effort_effective ?? null,
+        }
+      : undefined;
   }
 
   /** Failed runs in a row, the newest first, that ended in this chat before `beforeTs`. */
@@ -1686,6 +1807,21 @@ export class ThalamusStore implements RoleSink {
     return out;
   }
 
+  /** These runs' own rows, whatever their ticket and time (the root's linked runs again). */
+  listRoleRunsByIds(runIds: readonly string[]): RoleRunRow[] {
+    const out: RoleRunRow[] = [];
+    for (let i = 0; i < runIds.length; i += 500) {
+      const ids = runIds.slice(i, i + 500);
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM role_runs WHERE session IS NOT NULL AND run_id IN (${ids.map(() => "?").join(",")}) ORDER BY ts`,
+        )
+        .all(...ids) as Array<Record<string, unknown>>;
+      out.push(...rows.map((r) => ThalamusStore.roleRunOf(r)));
+    }
+    return out;
+  }
+
   /** The newest owner prompt recorded in this chat at or before `atOrBeforeTs` (after a restart, from disk). */
   lastOwnerPrompt(session: string, atOrBeforeTs: number): number | null {
     const r = this.db
@@ -1730,7 +1866,8 @@ export class ThalamusStore implements RoleSink {
         o.ticket ?? null,
         o.area ?? null,
         o.area ?? null,
-        Math.min(50_000, Math.max(1, o.limit ?? 50_000)),
+        // No limit asked for is every row (-1): a ledger that stops half way says nothing of it.
+        o.limit === undefined ? -1 : Math.max(1, o.limit),
       ) as Array<Record<string, unknown>>;
     return rows.map((r) => ThalamusStore.roleCallOf(r));
   }
@@ -1768,8 +1905,6 @@ export class ThalamusStore implements RoleSink {
     area?: string;
     limit?: number;
   }): RoleRunRow[] {
-    const n = (v: unknown): number | null => (typeof v === "number" ? v : null);
-    const s = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
     const rows = this.db
       .prepare(
         `SELECT * FROM role_runs WHERE ts >= ? AND session IS NOT NULL AND (? IS NULL OR ticket = ?)
@@ -1781,9 +1916,15 @@ export class ThalamusStore implements RoleSink {
         o.ticket ?? null,
         o.area ?? null,
         o.area ?? null,
-        Math.min(50_000, Math.max(1, o.limit ?? 50_000)),
+        o.limit === undefined ? -1 : Math.max(1, o.limit),
       ) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
+    return rows.map((r) => ThalamusStore.roleRunOf(r));
+  }
+
+  private static roleRunOf(r: Record<string, unknown>): RoleRunRow {
+    const n = (v: unknown): number | null => (typeof v === "number" ? v : null);
+    const s = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+    return {
       ...ThalamusStore.placeOf(r),
       runId: r.run_id as string,
       ts: r.ts as number,
@@ -1803,7 +1944,7 @@ export class ThalamusStore implements RoleSink {
       checks: n(r.checks),
       ownerPromptTs: n(r.owner_prompt_ts),
       ownerTurn: r.owner_turn === 1,
-    }));
+    };
   }
 
   /** The root chats' runs since `sinceTs`, for the owner's wait (prompt to the root's answer). */

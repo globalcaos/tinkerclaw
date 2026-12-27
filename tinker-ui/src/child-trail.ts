@@ -227,6 +227,8 @@ export type ChildRunInfo = {
 };
 
 export type ChildTrailFetchDeps = {
+  /** Restored trails remain open across chat switches. Only the displayed parent needs rows. */
+  visible?: (trail: JobTrail) => boolean;
   /** `chat.history` through the page's gateway client. */
   history: (params: {
     sessionKey: string;
@@ -259,6 +261,9 @@ export function createChildTrailFetcher(deps: ChildTrailFetchDeps) {
     _cursor: string,
     trail: JobTrail,
   ): Promise<TrailWire> {
+    if (deps.visible && !deps.visible(trail)) {
+      return { status: trail.status, endedAt: trail.endedAt };
+    }
     const info = deps.childOf(id);
     const sessionKey = info?.childSessionKey || trail.source;
     if (!sessionKey) {
@@ -273,6 +278,10 @@ export function createChildTrailFetcher(deps: ChildTrailFetchDeps) {
     const tail = first ? CHILD_HISTORY_FIRST_LIMIT : CHILD_HISTORY_TAIL_LIMIT;
     let res = await deps.history({ sessionKey, limit: tail });
     if (!mergeChildRows(store, res?.messages ?? [], first)) {
+      // The pane can disappear while the short tail is in flight. Leave the gap for its next poll.
+      if (deps.visible && !deps.visible(trail)) {
+        return { status: trail.status, endedAt: trail.endedAt };
+      }
       res = await deps.history({ sessionKey, limit: CHILD_HISTORY_FIRST_LIMIT });
       mergeChildRows(store, res?.messages ?? [], true);
     }

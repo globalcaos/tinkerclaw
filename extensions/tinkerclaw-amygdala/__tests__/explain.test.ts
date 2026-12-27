@@ -294,6 +294,15 @@ describe("createExplainer", () => {
     expect(store.explanationsSince(0, { sessionKey: "agent:main:tinker:abc" })).toHaveLength(1);
   });
 
+  it("a vote cast before there is a suggestion neither agrees nor disagrees with it", () => {
+    const store = new AmygdalaStore(":memory:");
+    const row = { decisionId: "d1", sessionKey: "k", turnId: "k#1", ts: 1000 };
+    store.saveExplanation({ ...row, status: "pending" });
+    const voted = store.noteExplanationVote("d1", 1, 2000);
+    expect(voted).toMatchObject({ vote: 1 });
+    expect(voted).not.toHaveProperty("agreed");
+  });
+
   it("marks a failed explanation, and a pending one left by a restart reads as failed", async () => {
     const store = new AmygdalaStore(":memory:");
     const events: ExplanationEvent[] = [];

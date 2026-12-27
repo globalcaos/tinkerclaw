@@ -27,6 +27,8 @@ const BASE_METHODS = [
   "fractal.ledger",
   // FORK 2026-12-13: each owner prompt's Fractal state, classified READ in method-scopes.ts.
   "fractal.promptStates",
+  // FORK 2026-12-26: the install's own Fractal doctrine sections, classified READ in method-scopes.ts.
+  "fractal.overlays",
   // FORK 2026-10-25: the page's Fractal decisions into the journal, classified WRITE in method-scopes.ts.
   "fractal.clientLog",
   // FORK 2026-10-25: the chat's live background tasks from the tinker-bridge seam, classified READ in method-scopes.ts.

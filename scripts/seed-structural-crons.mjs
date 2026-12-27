@@ -62,6 +62,9 @@ function readBundle() {
  * The message the cron agent receives. It does NOT inline the routine: it names
  * the resolution order, so an operator who has customised a routine keeps their
  * version across `git pull`, exactly like SOUL.md / BRIEFING.md overrides.
+ *
+ * The Crons tab takes the short name of the job out of the first path (`cron add` gives it a random id), because the
+ * routine files its report under that name: extensions/tinkerclaw-cron-panel/src/cron-data.ts, SHIPPED_ROUTINE.
  */
 function buildMessage(job) {
   const bundled = path.join(BUNDLE_DIR, job.id, "routine.md");

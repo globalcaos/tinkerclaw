@@ -1,6 +1,9 @@
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { enqueueCommandInLane } from "../../process/command-queue.js";
+import { CommandLane } from "../../process/lanes.js";
+import { isGatewayGoingDown } from "../going-down.js";
 import type { CronJob } from "../types.js";
 import { computeJobNextRunAtMs, isJobEnabled } from "./jobs.js";
 import { locked } from "./locked.js";
@@ -21,8 +24,8 @@ export const RESTART_RERUN_NEXT_SLOT_WINDOW_MS = 10 * 60_000;
 export const RESTART_RERUN_MAX_STREAK = 2;
 
 /**
- * pending: decided at a boot, not started yet.
- * started: handed to the manual-run path; if the next boot finds the job cut again with
+ * pending: decided at a boot, not started yet; it may wait for its place in the cron lane.
+ * started: has its place and begins; if the next boot finds the job cut again with
  * lastRunAtMs still equal to runAtMs, that cut run was this re-run.
  */
 type RestartRerunMarker = {
@@ -294,7 +297,15 @@ export function scheduleRestartReruns(
     const delayMs = RESTART_RERUN_FIRST_DELAY_MS + index * RESTART_RERUN_SPACING_MS;
     const timer = setTimeout(() => {
       state.restartRerunTimers.delete(timer);
-      void (async () => {
+      if (isGatewayGoingDown()) {
+        return; // it would be refused; still owed, and the next gateway plans it again
+      }
+      // FORK 2026-12-23: claimed when its turn in the lane has come, not when it begins to wait behind another job there. A stop
+      // of the gateway in between left it marked as started, and nobody ran it any more.
+      void enqueueCommandInLane(CommandLane.Cron, async () => {
+        if (isGatewayGoingDown()) {
+          return;
+        }
         const reason = await claimRestartRerun(state, rerun.jobId, rerun.runAtMs);
         if (reason !== null) {
           logDecision(state, { jobId: rerun.jobId, rerun: false, reason });
@@ -305,7 +316,7 @@ export function scheduleRestartReruns(
           `[cron] ${rerun.jobId}: starting the run owed by the gateway restart`,
         );
         await runNow(rerun.jobId);
-      })().catch((err: unknown) => {
+      }).catch((err: unknown) => {
         state.deps.log.error(
           { jobId: rerun.jobId, err: String(err) },
           "cron: restart re-run failed to start",

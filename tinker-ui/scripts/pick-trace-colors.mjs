@@ -83,7 +83,7 @@ const TAKEN = {
 const SLOTS = [
   {
     key: "github-copilot",
-    // the architect asked for pink, then "rethink the pink also" — so pink is a hue
+    // Pink was asked for, then sent back for a second pass — so pink is a hue
     // WINDOW and the sampler finds the most separable point inside it. 320-352
     // is empty space: the nearest occupied hue is mistral at 38.
     hue: [320, 352],
@@ -92,7 +92,7 @@ const SLOTS = [
   {
     key: "qwen",
     // Qwen brand is #6336E7 (h=285) / #6F69F7 (h=280) — indigo-violet, which is
-    // what the architect means by "blue". Window pushed to the violet side of the brand
+    // what the owner means by "blue". Window pushed to the violet side of the brand
     // so it clears DeepSeek (h=270) instead of sitting on top of it.
     hue: [286, 308],
     note: "Qwen brand indigo-violet (#6336E7 h=285)",

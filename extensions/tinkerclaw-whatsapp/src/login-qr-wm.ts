@@ -237,7 +237,13 @@ export async function startWebLoginWithQr(
   });
 
   // Request QR channel then connect (triggers QR emission)
-  await client.getQRChannel();
+  try {
+    await client.getQRChannel();
+  } catch (err) {
+    clearTimeout(qrTimer);
+    await disconnectWmClient(client);
+    return { message: `Failed to start WhatsApp login (whatsmeow): ${String(err)}` };
+  }
 
   const login: ActiveWmLogin = {
     accountId: account.accountId,
@@ -248,6 +254,8 @@ export async function startWebLoginWithQr(
     connectionPromise: Promise.resolve(),
   };
   activeLogins.set(account.accountId, login);
+  // False once a newer login took over: this one must then leave the store and the entry alone.
+  const isCurrent = () => activeLogins.get(account.accountId)?.id === login.id;
 
   // Start connection (async — emits QR events, then waits for pairing + 515 restart)
   // After QR scan, WhatsApp sends a 515 disconnect meaning "reconnect with your new creds".
@@ -273,14 +281,13 @@ export async function startWebLoginWithQr(
       // Disconnect the old client and create a fresh one.
       runtime.log(info("WhatsApp 515 restart detected — reconnecting with saved credentials..."));
 
-      try {
-        await client.disconnect();
-      } catch {
-        /* best-effort */
-      }
+      await disconnectWmClient(client);
 
       // Wait for SQLite WAL flush
       await new Promise((r) => setTimeout(r, 3000));
+      if (!isCurrent()) {
+        return;
+      }
 
       // Create a fresh client — it will load the saved credentials from the store
       const freshClient = await createWmClient({
@@ -289,10 +296,11 @@ export async function startWebLoginWithQr(
       });
 
       // Update the login entry with the new client
-      const cur = activeLogins.get(account.accountId);
-      if (cur?.id === login.id) {
-        cur.client = freshClient;
+      if (!isCurrent()) {
+        await disconnectWmClient(freshClient);
+        return;
       }
+      login.client = freshClient;
 
       // Connect — no QR needed this time, we have stored creds
       await freshClient.connect();
@@ -323,7 +331,9 @@ export async function startWebLoginWithQr(
     qrCode = await qrPromise;
   } catch (err) {
     clearTimeout(qrTimer);
-    await resetActiveLogin(account.accountId);
+    if (isCurrent()) {
+      await resetActiveLogin(account.accountId);
+    }
     return { message: `Failed to get QR (whatsmeow): ${String(err)}` };
   }
 

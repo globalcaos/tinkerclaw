@@ -28,7 +28,9 @@
 // Pure (DOM-free, global-free) so the rules can be unit-tested — app.ts is an un-testable browser
 // entry. Same extraction precedent as queued-sends.ts and retry-lifecycle.ts.
 
+import { promptHead } from "../../src/shared/prompt-envelope.js";
 import { cursorOf, type HistoryWindow } from "./history-window.js";
+import type { UiLang } from "./ui-lang-packs.js";
 
 export const OUTBOX_STORAGE_KEY = "tinker-outbox";
 
@@ -69,6 +71,10 @@ export type OutboxEntry = {
   discussReplies?: OutboxDiscussReply[];
   /** Task cards explicitly discussed by this composer send. */
   taskDiscussed?: OutboxTaskDiscussed[];
+  /** FORK 2026-12-20: a dictated prompt's unsure words (chat.send `dictation`), so a replay keeps them. */
+  dictation?: unknown;
+  /** A replay keeps the sending page's language. */
+  uiLang?: Exclude<UiLang, "en">;
   /** When the user pressed enter (ms epoch). */
   ts: number;
   /** How many times this entry has been handed to the transport. */
@@ -196,6 +202,12 @@ export type OutboxEntry = {
    * often costs a glance, and a hidden one costs the prompt.
    */
   answeredAt?: number;
+  /**
+   * FORK 2026-12-22 (lost words back) — when this entry was put back from the journal because no
+   * served row held its words (`recoverJournalPrompts`). Such an entry is always parked (`ackedAt`),
+   * so nothing sends it by itself; it waits for the owner's Resend or Dismiss like any LOST prompt.
+   */
+  recoveredAt?: number;
 };
 
 /**
@@ -463,7 +475,13 @@ export function enqueueOutbox(
     Partial<
       Pick<
         OutboxEntry,
-        "sentAfterSeq" | "sentEpoch" | "retryOf" | "discussReplies" | "taskDiscussed"
+        | "sentAfterSeq"
+        | "sentEpoch"
+        | "retryOf"
+        | "discussReplies"
+        | "taskDiscussed"
+        | "dictation"
+        | "uiLang"
       >
     >,
 ): boolean {
@@ -558,7 +576,7 @@ export function enqueueLadderRetry(
  * reached only from the transcript reconcile, so the transition it reports is `proven` by the
  * transcript (logging.md §4.5).
  */
-export function removeFromOutbox(store: OutboxStore, id: string): void {
+export function removeFromOutbox(store: OutboxStore, id: string, now: number = Date.now()): void {
   const entries = readOutbox(store);
   const gone = entries.filter((e) => e.id === id);
   if (gone.length === 0) {
@@ -573,6 +591,7 @@ export function removeFromOutbox(store: OutboxStore, id: string): void {
     for (const e of gone) {
       reportTransition(store, e, "proven", outboxStateOf(e), "transcript");
     }
+    stampJournal(store, [id], "provenAt", now);
   }
 }
 
@@ -613,6 +632,7 @@ export function markCancelled(store: OutboxStore, id: string, now: number): void
   }
   if (touched) {
     writeOutbox(store, entries);
+    stampJournal(store, [id], "cancelledAt", now);
   }
 }
 
@@ -638,6 +658,7 @@ export function markAnswered(store: OutboxStore, id: string, now: number): void 
   }
   if (touched) {
     writeOutbox(store, entries);
+    stampJournal(store, [id], "answeredAt", now);
   }
 }
 
@@ -724,13 +745,13 @@ export function outboxForSession(
  * [chat-divergence] cause 1: a LOST copy beside the served row, with a Resend that would re-run an
  * answered prompt. Like everything here, that suppresses the BUBBLE and leaves the ENTRY alone.
  *
- * FORK 2026-08-28 — bug (the architect): every DEFERRED prompt was painted TWICE. The 5 s outbox backstop
+ * FORK 2026-08-28 — bug: every DEFERRED prompt was painted TWICE. The 5 s outbox backstop
  * (`reinjectOutboxBubbles` in app.ts) skipped an entry only when
  * `messages.some((m) => m._clientMsgId === entry.id)`. But a deferred prompt is deliberately held
  * OUT of `messages[]` — it lives in `pendingQueuedSends` until the turn it is waiting on finishes —
  * while its outbox entry legitimately survives until `chat.history` proves delivery. So within 5 s
  * of any deferred send a SECOND copy of the same text was pushed into `messages[]` carrying
- * `_undelivered: true`, and the architect saw a solid amber "not delivered - will retry" bubble beside the
+ * `_undelivered: true`, and the owner saw a solid amber "not delivered - will retry" bubble beside the
  * dimmed grey deferred one: a duplicate bubble AND a false lost-prompt alarm for a prompt the
  * gateway had already acked.
  *
@@ -782,6 +803,76 @@ export function outboxEntriesNeedingBubble(
  */
 export function normalizeForMatch(text: string): string {
   return text.replace(/\s+/g, " ").trim();
+}
+
+/** The words a prompt row starts with once the gateway's stamp and sender block are off, whitespace
+ *  folded: the same reduction as the gateway's prompt ledger (prompt-ledger-replay.ts promptWords). */
+export function promptWordsOf(text: string): string {
+  return normalizeForMatch(promptHead(text));
+}
+
+/** What chat.history puts after a row it cut (gateway chat-display-projection.ts truncateChatHistoryText). */
+const SERVED_TRUNCATION = /\s*\.\.\.\(truncated\)\.\.\.\s*$/;
+
+/**
+ * FORK 2026-12-22 (bug-log `ledger-borrowed-answer`, page half) — does this served row hold these
+ * prompt words? The gateway's rule (prompt-ledger-replay.ts isAnsweredInTranscript): the row's words
+ * equal them or start with them and a space (the appended contract blocks follow the words). One
+ * addition the gateway does not need, because it reads raw rows: chat.history cuts a row over 8,000
+ * characters and marks the cut, so a cut row holds the words when what it kept is their start.
+ * `wanted` is `promptWordsOf` of the prompt as typed; an empty one holds nothing.
+ */
+export function rowHoldsPromptWords(rowText: string, wanted: string): boolean {
+  if (!wanted) {
+    return false;
+  }
+  const raw = promptHead(rowText);
+  if (SERVED_TRUNCATION.test(raw)) {
+    const kept = normalizeForMatch(raw.replace(SERVED_TRUNCATION, ""));
+    return kept.length > 0 && wanted.startsWith(kept);
+  }
+  const words = normalizeForMatch(raw);
+  return words === wanted || words.startsWith(`${wanted} `);
+}
+
+/** A row that names this key: its own key, or one a stacked marker gave up on it. */
+function rowClaimsKey(m: HistoryUserMsg, key: string): boolean {
+  return (
+    m.idempotencyKey === key ||
+    (Array.isArray(m.supersededIdempotencyKeys) && m.supersededIdempotencyKeys.includes(key))
+  );
+}
+
+/**
+ * FORK 2026-12-22 (bug-log `ledger-borrowed-answer`, page half) — the row that proves a keyed entry,
+ * or -1. A key only says where the prompt's row can START: markers are written when a prompt is
+ * accepted and user rows when it runs, so prompts that queue leave [m1][m2] … [row1][row2], and
+ * row1 carries m2's key while holding m1's words. Trusting the key retired m2 with m1's row; when m2
+ * then never ran (a restart), its words survived only in the journal (12-22, 15:38, mxaz7y75).
+ * So: the first row that claims the key, then forward to the first row not already taken that
+ * holds the entry's own words. An entry with no words (an attachment alone) keeps the key-only
+ * rule, on a row whose OWN key it is, as the gateway does.
+ */
+export function keyedProofRow(
+  rows: ReadonlyArray<HistoryUserMsg>,
+  entry: Pick<OutboxEntry, "id" | "text">,
+  taken: ReadonlySet<number> = new Set(),
+): number {
+  const start = rows.findIndex((m) => rowClaimsKey(m, entry.id));
+  if (start < 0) {
+    return -1;
+  }
+  const wanted = promptWordsOf(entry.text);
+  if (!wanted) {
+    const own = rows.findIndex((m, i) => !taken.has(i) && m.idempotencyKey === entry.id);
+    return own;
+  }
+  for (let i = start; i < rows.length; i++) {
+    if (!taken.has(i) && rowHoldsPromptWords(rows[i].text, wanted)) {
+      return i;
+    }
+  }
+  return -1;
 }
 
 /** A USER message as served by `chat.history`. `ts` is the transcript timestamp when present. */
@@ -846,13 +937,19 @@ export const PREFIX_MATCH_TAIL = 8;
  * unbounded in time, and that turned this function into a way to LOSE a prompt: re-sending
  * something you had sent before was instantly "confirmed" by the OLD copy, so the entry was
  * dropped from the outbox, un-flagged, and then deleted from the transcript by the next loadChat —
- * exactly the vanishing the outbox exists to prevent. the architect demonstrably resends identical text
+ * exactly the vanishing the outbox exists to prevent. The owner demonstrably resends identical text
  * (the same "executive summary" prompt at 23:56 and again at 00:11), so a turn CANNOT confirm a
  * prompt that was typed after it happened.
  */
 export function historyMatchesEntry(historyMsg: HistoryUserMsg, entry: OutboxEntry): boolean {
   if (typeof historyMsg.idempotencyKey === "string" && historyMsg.idempotencyKey.length > 0) {
-    return historyMsg.idempotencyKey === entry.id;
+    if (historyMsg.idempotencyKey !== entry.id) {
+      return false;
+    }
+    // FORK 2026-12-22 (bug-log `ledger-borrowed-answer`) — the key is not enough: a row can carry
+    // the key of a later queued prompt while holding an earlier one's words. Its own words, too.
+    const wanted = promptWordsOf(entry.text);
+    return !wanted || rowHoldsPromptWords(historyMsg.text, wanted);
   }
   // FORK 2026-09-08 — IDENTITY, NEVER TEXT. An entry that expects its key back cannot be proven by
   // an unkeyed row: either the row is not this prompt, or it is and the key is not being served yet,
@@ -905,7 +1002,17 @@ export function reconcileWithHistory(
   const tailStart = Math.max(0, historyUserMsgs.length - PREFIX_MATCH_TAIL);
   for (const entry of entries) {
     let hit = -1;
-    for (let i = 0; i < historyUserMsgs.length; i++) {
+    if (entry.keyedProofExpected === true) {
+      // FORK 2026-12-22 (bug-log `ledger-borrowed-answer`) — from the row that claims the key,
+      // forward to the row with the entry's own words (keyedProofRow). The superseded fallback
+      // below still applies.
+      hit = keyedProofRow(historyUserMsgs, entry, consumed);
+    }
+    for (
+      let i = 0;
+      hit < 0 && entry.keyedProofExpected !== true && i < historyUserMsgs.length;
+      i++
+    ) {
       if (consumed.has(i)) {
         continue;
       }
@@ -921,7 +1028,12 @@ export function reconcileWithHistory(
       }
     }
     if (hit >= 0) {
-      consumed.add(hit);
+      // A row that lists this entry's key as superseded (an orphaned send it followed) proves it
+      // without using the row up: that row's own prompt must still be able to claim it (FORK 2026-09-23).
+      const listed = historyUserMsgs[hit].supersededIdempotencyKeys;
+      if (!(Array.isArray(listed) && listed.includes(entry.id))) {
+        consumed.add(hit);
+      }
       delivered.push(entry);
     } else if (historyUserMsgs.some((msg) => supersededRowCoversEntry(msg, entry))) {
       delivered.push(entry);
@@ -943,7 +1055,7 @@ export function reconcileWithHistory(
 //
 // So: a second store that is append-only and that NOTHING in the delivery path may remove. Every
 // prompt is written here the instant enter is pressed. Delivery can then be as clever or as wrong
-// as it likes; the text the architect typed is still on disk, timestamped, and readable. This is the store
+// as it likes; the text the owner typed is still on disk, timestamped, and readable. This is the store
 // that makes "whatever goes in the chat stays" true independently of whether the send worked.
 
 export const JOURNAL_STORAGE_KEY = "tinker-prompt-journal";
@@ -963,7 +1075,55 @@ export type JournalEntry = {
   dismissedAt?: number;
   /** FORK 2026-09-24 (U4) — the key of the new prompt a Resend sent this text under. */
   resentAs?: string;
+  /**
+   * FORK 2026-12-22 (lost words back) — facts about the prompt that tell `journalRecoveryCandidates`
+   * not to offer it again: a served row proved it (`provenAt`, by the outbox proof or by the recovery
+   * check itself), its own run was stopped (`cancelledAt`) or answered it (`answeredAt`), or it was
+   * already put back in the outbox once (`recoveredAt`). Stamps only; the row and its text stay.
+   */
+  provenAt?: number;
+  cancelledAt?: number;
+  answeredAt?: number;
+  recoveredAt?: number;
 };
+
+type JournalStamp = "provenAt" | "cancelledAt" | "answeredAt" | "recoveredAt";
+
+/**
+ * Stamp `field` on the journal rows of these ids that do not carry it yet. Never re-appends a row
+ * the journal shed, never overwrites a store this code did not write, never throws: a stamp is a
+ * hint for the recovery, and losing one only costs a prompt offered once too often.
+ */
+export function stampJournal(
+  store: OutboxStore,
+  ids: readonly string[],
+  field: JournalStamp,
+  now: number,
+): void {
+  if (ids.length === 0) {
+    return;
+  }
+  try {
+    const raw = store.getItem(JOURNAL_STORAGE_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : null;
+    if (!Array.isArray(parsed)) {
+      return;
+    }
+    const want = new Set(ids);
+    let touched = false;
+    for (const r of parsed as unknown[]) {
+      if (isEntry(r) && want.has(r.id) && typeof (r as JournalEntry)[field] !== "number") {
+        (r as JournalEntry)[field] = now;
+        touched = true;
+      }
+    }
+    if (touched) {
+      store.setItem(JOURNAL_STORAGE_KEY, JSON.stringify(parsed));
+    }
+  } catch {
+    /* quota / disabled storage */
+  }
+}
 
 /** Read the append-only journal, newest last. Never throws. */
 export function readJournal(store: OutboxStore): JournalEntry[] {
@@ -1277,4 +1437,140 @@ export function outboxSessionsNeedingProof(entries: readonly OutboxEntry[], now:
     }
   }
   return [...out];
+}
+
+// ─── Lost words back: the journal offers what no row holds ─────────────────────────────────────
+//
+// FORK 2026-12-22 (bug-log `ledger-borrowed-answer`, page half). Before keyedProofRow, a served row
+// carrying a prompt's key retired its outbox entry whatever words the row held. When that prompt then
+// never ran (a gateway restart dropped it), its words were left only in the journal, which nothing
+// reads back: the 15:38 prompt in mxaz7y75 on 12-22. The journal now gives such a prompt back. A
+// candidate is checked against the served rows; one that no row holds goes back into the outbox as a
+// PARKED entry (acked, so `dueForReplay` never sends it), which the page draws with the look of every
+// unsent prompt: LOST, at its own time, with Resend (a new key) and Dismiss. It is never sent by
+// itself, and his Dismiss or Resend stamps the journal row so it is not offered again.
+
+/** A prompt younger than this may still be on its way; it is not judged. */
+export const JOURNAL_RECOVERY_MIN_AGE_MS = 120_000;
+
+/** Older prompts are not offered: a transcript read rarely reaches that far, and the offer would be noise. A week, so
+ *  a prompt lost before a page build that waits a few days still comes back after it. */
+export const JOURNAL_RECOVERY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * The journal rows of this session that may be lost: typed here, between the two ages, not a slash
+ * command (a command can be handled without a transcript row), held by no outbox entry, and carrying
+ * none of the facts that close it (dismissed, resent, proven, stopped, answered, already recovered).
+ */
+export function journalRecoveryCandidates(
+  journal: readonly JournalEntry[],
+  outbox: readonly OutboxEntry[],
+  sessionKey: string,
+  matches: (a: string | undefined, b: string | undefined) => boolean,
+  now: number,
+): JournalEntry[] {
+  const held = new Set(outbox.map((e) => e.id));
+  return journal.filter((j) => {
+    const age = now - j.ts;
+    return (
+      (j.sessionKey === sessionKey || matches(j.sessionKey, sessionKey)) &&
+      age >= JOURNAL_RECOVERY_MIN_AGE_MS &&
+      age <= JOURNAL_RECOVERY_MAX_AGE_MS &&
+      !held.has(j.id) &&
+      normalizeForMatch(j.text).length > 0 &&
+      !j.text.trimStart().startsWith("/") &&
+      typeof j.dismissedAt !== "number" &&
+      typeof j.resentAs !== "string" &&
+      typeof j.provenAt !== "number" &&
+      typeof j.cancelledAt !== "number" &&
+      typeof j.answeredAt !== "number" &&
+      typeof j.recoveredAt !== "number"
+    );
+  });
+}
+
+/** Words this long may be found INSIDE a row (the gateway joined queued prompts); shorter ones only at
+ *  its start, or "yes" would be proven by any later row that says yes. */
+const JOINED_WORDS_MIN = 40;
+
+/**
+ * What the served rows say about one journal prompt.
+ *   proven   a row holds its words: from the row claiming its key forward (keyedProofRow), or, more
+ *            leniently, any row from its own time on that starts with them, or contains them when they
+ *            are long (a row the gateway joined, a key never served). Lenient on purpose: this decides an OFFER, and a prompt
+ *            offered when it was answered costs him a look.
+ *   lost     no row holds it, and the rows reach back to before it was typed, so its row would be here.
+ *   unknown  no row holds it, but the rows start after it: they cannot say.
+ */
+export function journalRowVerdict(
+  row: Pick<JournalEntry, "id" | "text" | "ts">,
+  rows: ReadonlyArray<HistoryUserMsg>,
+): "proven" | "lost" | "unknown" {
+  if (keyedProofRow(rows, row) >= 0) {
+    return "proven";
+  }
+  const wanted = promptWordsOf(row.text);
+  for (const m of rows) {
+    const ts = typeof m.ts === "number" ? m.ts : null;
+    if (ts !== null && ts < row.ts - MATCH_SKEW_MS) {
+      continue;
+    }
+    if (
+      rowHoldsPromptWords(m.text, wanted) ||
+      (wanted.length >= JOINED_WORDS_MIN && normalizeForMatch(m.text).includes(wanted))
+    ) {
+      return "proven";
+    }
+  }
+  const reachesBack = rows.some((m) => typeof m.ts === "number" && m.ts <= row.ts);
+  return reachesBack ? "lost" : "unknown";
+}
+
+/**
+ * Put lost journal prompts back in the outbox, PARKED: `ackedAt` set (the gateway had accepted the
+ * key; nothing must send it again by itself) and `recoveredAt` naming why the entry exists. Each is
+ * reported `queued` from `none` (logging.md §4.5), which is how a recovery is counted by key, never
+ * by text. Skips an id the outbox already holds. Stamps `recoveredAt` on the journal row only when the
+ * outbox write landed. Returns the ids put back. Never throws.
+ */
+export function recoverJournalPrompts(
+  store: OutboxStore,
+  rows: readonly JournalEntry[],
+  now: number,
+): string[] {
+  const entries = readOutbox(store);
+  const held = new Set(entries.map((e) => e.id));
+  const added: OutboxEntry[] = [];
+  for (const j of rows) {
+    if (held.has(j.id)) {
+      continue;
+    }
+    held.add(j.id);
+    added.push({
+      id: j.id,
+      sessionKey: j.sessionKey,
+      text: j.text,
+      ts: j.ts,
+      attempts: 0,
+      lastAttemptAt: 0,
+      keyedProofExpected: true,
+      ackedAt: now,
+      recoveredAt: now,
+      ...(typeof j.retryOf === "string" && j.retryOf.length > 0 ? { retryOf: j.retryOf } : {}),
+    });
+  }
+  if (added.length === 0) {
+    return [];
+  }
+  const { ok, shed } = persistOutbox(store, [...entries, ...added]);
+  if (!ok) {
+    return [];
+  }
+  const kept = added.filter((e) => !shed.includes(e));
+  for (const e of kept) {
+    reportTransition(store, e, "queued", "none");
+  }
+  const ids = kept.map((e) => e.id);
+  stampJournal(store, ids, "recoveredAt", now);
+  return ids;
 }

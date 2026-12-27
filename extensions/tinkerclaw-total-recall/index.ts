@@ -198,6 +198,8 @@ export interface SessionMemoryCache {
   /** Drop entries idle past the window (the interval and every use call this). */
   sweep(nowMs?: number): void;
   clear(reason: string): void;
+  /** FORK 2026-12-19: drop one session's entry (store, pipeline, pack); true when it held one. */
+  drop(sessionKey: string): boolean;
   readonly size: number;
   report(): {
     entries: number;
@@ -292,6 +294,9 @@ export function createSessionMemoryCache(options: {
         options.log(`[total-recall] session memory cleared ${entries.size} (${reason})`);
       }
       entries.clear();
+    },
+    drop(sessionKey) {
+      return entries.delete(sessionKey);
     },
     get size() {
       return entries.size;
@@ -398,14 +403,19 @@ registerCacheRow("total-recall.session-memory", () => {
 // and never again, and packs and the bank seed are built from those stores, so everything memoised
 // here may still hold the forgotten fact: drop it all and read the redacted files again.
 const FORGET_EPOCH_KEY = Symbol.for("openclaw.memory.forget-epoch");
-let seenForgetEpoch = 0;
+const forgetEpoch = (): number =>
+  (globalThis as Record<symbol, number | undefined>)[FORGET_EPOCH_KEY] ?? 0;
+let seenForgetEpoch = forgetEpoch();
+/** When the last forget was seen. A pack or bank section saved before that may still hold what it forgot. */
+let forgetSeenAtMs = 0;
 
 function dropCachesAfterForget(): void {
-  const epoch = (globalThis as Record<symbol, number | undefined>)[FORGET_EPOCH_KEY] ?? 0;
+  const epoch = forgetEpoch();
   if (epoch === seenForgetEpoch) {
     return;
   }
   seenForgetEpoch = epoch;
+  forgetSeenAtMs = Date.now();
   sessionMemory.clear("forget rewrote files");
   ccStore = undefined;
   sharedBankSeed = undefined;
@@ -443,6 +453,15 @@ function getOrCreateStore(sessionKey: string): EventStore {
 function cachedPack(sessionKey: string): CachedPack | undefined {
   return sessionMemory.peek(sessionKey)?.pack;
 }
+
+// FORK 2026-12-19 — the chat's own recall store holds its assistant text, and its pack rides every
+// turn: after a /clear it put the cleared conversation back into the new session. engram.clearSession
+// (the page calls it on /clear) moves the store and the saved pack aside and drops what memory holds.
+// FORK 2026-12-24 — a refresh that read the old store before the clear can still finish after it, so
+// it keeps this count from its start and writes nothing once the count moved. The event counts it was
+// judged by before let such a pack in as soon as the new store held as many.
+const clearsByKey = new Map<string, number>();
+const clearsOf = (sessionKey: string): number => clearsByKey.get(sessionKey) ?? 0;
 
 /** What `packWriter` and the cold path write packs through: the per-session memory above. */
 const packCache: PackCacheLike = {
@@ -792,6 +811,53 @@ export async function handleEngramSearch({
   respond(true, payload);
 }
 
+/**
+ * FORK 2026-12-19 — engram.clearSession {sessionKey}: the chat's recall store and saved pack are moved
+ * aside (`<file>.cleared-<ms>`, never deleted) and its memory entry dropped, so the next turn's pack is
+ * built from an empty store plus the shared bank. Called by the page's /clear only: a daily or idle
+ * reset keeps the chat's recall.
+ */
+function handleEngramClearSession({
+  params,
+  respond,
+}: Pick<GatewayMethodHandlerArg, "params" | "respond">): void {
+  const p = (params ?? {}) as { sessionKey?: unknown };
+  const sessionKey = typeof p.sessionKey === "string" ? p.sessionKey.trim() : "";
+  if (!sessionKey) {
+    respond(false, undefined, { code: "INVALID_REQUEST", message: "sessionKey is required" });
+    return;
+  }
+  const at = Date.now();
+  const moved: string[] = [];
+  try {
+    const files = [
+      createEventStore({ baseDir: ENGRAM_BASE_DIR, sessionKey }).filePath,
+      packCachePath(sessionKey),
+    ];
+    clearsByKey.set(sessionKey, clearsOf(sessionKey) + 1);
+    sessionMemory.drop(sessionKey);
+    for (const file of files) {
+      if (existsSync(file)) {
+        const aside = `${file}.cleared-${at}`;
+        renameSync(file, aside);
+        moved.push(aside);
+      }
+    }
+  } catch (err) {
+    console.error(`[total-recall] clearSession ${sessionKey} failed:`, err);
+    respond(false, undefined, {
+      code: "UNAVAILABLE",
+      message: `engram.clearSession failed: ${err instanceof Error ? err.message : String(err)}`,
+    });
+    return;
+  }
+  console.log(
+    `[total-recall] session cleared session=${sessionKey} moved=${moved.length}` +
+      (moved.length > 0 ? ` [${moved.join(", ")}]` : ""),
+  );
+  respond(true, { sessionKey, clearedAt: at, moved });
+}
+
 // -- Transcript recall (FORK 2026-10-09, J1) ----------------------------------
 //
 // `recall` searches the gateway transcripts — the files `chat.history` / `sessions_history`
@@ -814,6 +880,8 @@ const TRANSCRIPT_CATCHUP_WAIT_MS = 1500;
  */
 type TranscriptIndexEntry = {
   index: TranscriptIndex;
+  /** The folder `catchUp` lists. */
+  sessionsDir: string;
   catchUp: TranscriptCatchUp;
   lastUsedMs: number;
   inUse: number;
@@ -863,11 +931,17 @@ function transcriptIndexFor(agentId: string, sessionsDir: string): TranscriptInd
     const index = openTranscriptIndex(dbPath);
     entry = {
       index,
+      sessionsDir,
       catchUp: createTranscriptCatchUp({ index, sessionsDir }),
       lastUsedMs: nowMs,
       inUse: 0,
     };
     transcriptIndexes.set(agentId, entry);
+  } else if (entry.sessionsDir !== sessionsDir) {
+    // FORK 2026-12-24 — `session.store` is read live and now names another folder.
+    entry.catchUp.stop();
+    entry.catchUp = createTranscriptCatchUp({ index: entry.index, sessionsDir });
+    entry.sessionsDir = sessionsDir;
   }
   entry.lastUsedMs = nowMs;
   return entry;
@@ -1019,7 +1093,7 @@ export async function runTranscriptRecall(
 // MEASURED COST (140 captured turns of agent:main:main, ~/.openclaw/forensic-dumps):
 //   - the `retrieved_context` section: 7,796 chars, 126 DISTINCT values / 140 turns
 //   - whole system prompt: 133 distinct hashes / 140 turns
-//   - `deriveSessionKey` (tinker-bridge stream.ts:166-188) djb2-hashes the system
+//   - `deriveSessionKey` (tinker-bridge stream.ts:166-188) hashes the system
 //     prompt into the claude-cli worker-pool key, so a per-turn-varying pack means
 //     pool.getOrCreate MISSES every turn: 109 "spawning claude" events against ~101
 //     turns on 2026-07-28. A cold subprocess per turn, each re-attaching with
@@ -1097,7 +1171,8 @@ function loadPersistedPack(sessionKey: string): CachedPack | undefined {
       typeof parsed.pack !== "string" ||
       typeof parsed.eventCount !== "number" ||
       typeof parsed.ccEventCount !== "number" ||
-      typeof parsed.builtAtMs !== "number"
+      typeof parsed.builtAtMs !== "number" ||
+      parsed.builtAtMs <= forgetSeenAtMs
     ) {
       return undefined;
     }
@@ -1177,7 +1252,8 @@ let sharedBankSeedLoaded = false;
  * The indexer now skips locale folders (jarvis-icu c5dba13); this drops any retrieved entry that
  * still carries Han, kana or Hangul, whatever store it came from.
  */
-const CJK_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]/;
+const CJK_RE =
+  /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\u{20000}-\u{3ffff}]/u; // the last range: rarer Han
 export function dropCjkEntries(pack: string): string {
   if (!CJK_RE.test(pack)) {
     return pack;
@@ -1204,7 +1280,8 @@ function loadSharedBankSeed(): SharedBankSeed | undefined {
       !parsed ||
       typeof parsed.section !== "string" ||
       !parsed.section ||
-      typeof parsed.builtAtMs !== "number"
+      typeof parsed.builtAtMs !== "number" ||
+      parsed.builtAtMs <= forgetSeenAtMs
     ) {
       return undefined;
     }
@@ -1712,7 +1789,8 @@ export function packRefreshInputs(resolveStores: PackRefreshArgs["resolveStores"
 //   - The exception is an entry that is not the session's own pack — absent, or the cold
 //     placeholder (`seeded`: empty, or the shared-bank seed): any real pack beats it, superseded
 //     or not, even at the price of that second change. Content over stability, because the
-//     alternative is serving none of the session's memory until the newer run lands.
+//     alternative is serving none of the session's memory until the newer run lands. Once the newer
+//     run has landed the exception is over (`wrote`).
 // Runs are numbered by a process-local counter, not Date.now(): the order must not depend on the
 // wall clock, and the number never leaves the process (it is not part of CachedPack or the file).
 
@@ -1721,7 +1799,8 @@ export interface PackWriter {
   begin(sessionKey: string): number;
   /**
    * Cache the refreshed pack, then persist it — unless the run is superseded and the cache holds a
-   * real pack. Returns whether it wrote; a refused write is logged, once (a run commits once).
+   * real pack, or a newer run has written. Returns whether it wrote; a refused write is logged, once
+   * (a run commits once).
    */
   commit(sessionKey: string, runSeq: number, entry: CachedPack): boolean;
   /**
@@ -1744,27 +1823,44 @@ export function createPackWriter(options: {
    * Released when the latest run settles, so the map only ever holds sessions mid-refresh.
    */
   const latest = new Map<string, number>();
+  /**
+   * FORK 2026-12-24 — the last refresh of each session that wrote, kept while any refresh runs. The
+   * pack it wrote can leave memory (idle, or over the budget) before an older run settles: with nothing
+   * cached that run would write its older pack over the newer one on disk.
+   */
+  const wrote = new Map<string, number>();
+  const running = new Set<number>();
   const superseded = (sessionKey: string, runSeq: number): boolean =>
     latest.get(sessionKey) !== runSeq;
   const release = (sessionKey: string, runSeq: number): void => {
     if (latest.get(sessionKey) === runSeq) {
       latest.delete(sessionKey);
     }
+    running.delete(runSeq);
+    if (running.size === 0) {
+      wrote.clear();
+    }
   };
   return {
     begin(sessionKey) {
       lastSeq += 1;
       latest.set(sessionKey, lastSeq);
+      running.add(lastSeq);
       return lastSeq;
     },
     commit(sessionKey, runSeq, entry) {
       const cached = options.cache.get(sessionKey);
-      const refused = cached !== undefined && !cached.seeded && superseded(sessionKey, runSeq);
+      const refused =
+        (cached !== undefined && !cached.seeded && superseded(sessionKey, runSeq)) ||
+        (wrote.get(sessionKey) ?? 0) > runSeq;
+      if (!refused) {
+        wrote.set(sessionKey, runSeq);
+      }
       release(sessionKey, runSeq);
       if (refused) {
         options.log(
           `[total-recall] superseded pack refresh NOT written session=${sessionKey}: a newer ` +
-            "refresh of this session started after it (the cached pack is kept)",
+            "refresh of this session started after it (its pack is kept)",
         );
         return false;
       }
@@ -1863,6 +1959,14 @@ async function refreshPackInBackground(args: PackRefreshArgs): Promise<void> {
   const startedMs = Date.now();
   // Numbered before the inputs are read, so a refresh numbered later took NEWER inputs.
   const runSeq = packWriter.begin(sessionKey);
+  const epoch = forgetEpoch();
+  const clears = clearsOf(sessionKey);
+  // FORK 2026-12-24 — recall was switched off while this waited in the queue: off means that no pack is
+  // rebuilt either (README.md). Without the placeholder the first turn after "on" asks for one again.
+  if (!recallOnFor(sessionKey)) {
+    packWriter.dropFailedPlaceholder(sessionKey, runSeq);
+    return;
+  }
   try {
     const { store, ccStore, eventCount, ccCount } = packRefreshInputs(args.resolveStores);
     const ccBudget = ccCount > 0 ? Math.floor(budgetTokens * CC_EXPERIENCE_BUDGET_SHARE) : 0;
@@ -1912,6 +2016,18 @@ async function refreshPackInBackground(args: PackRefreshArgs): Promise<void> {
       ccEventCount: ccCount,
       builtAtMs: Date.now(),
     };
+    // A forget or a /clear finished during the search: the stores were read before it, so the pack may
+    // hold what it removed. Nothing is kept, in memory or on disk; the session's next turn asks for a
+    // new one.
+    const cleared = clearsOf(sessionKey) !== clears;
+    if (cleared || forgetEpoch() !== epoch) {
+      packWriter.dropFailedPlaceholder(sessionKey, runSeq);
+      logger.info?.(
+        `[total-recall] pack refresh NOT written session=${sessionKey}: a ` +
+          `${cleared ? "/clear" : "forget"} finished while it ran`,
+      );
+      return;
+    }
     // Cache, then disk — refused if a newer refresh of this session has started (packWriter).
     if (!packWriter.commit(sessionKey, runSeq, entry)) {
       return;
@@ -2427,6 +2543,8 @@ export default definePluginEntry({
     // Gateway method: engram.search -- Tinker UI search endpoint
     // -------------------------------------------------------------------
     api.registerGatewayMethod("engram.search", handleEngramSearch);
+    // FORK 2026-12-19 — /clear empties the chat's own recall too (clearsByKey says why).
+    api.registerGatewayMethod("engram.clearSession", handleEngramClearSession);
 
     // FORK 2026-12-13 (recall line): the recall switch, per chat and global (Recall switch above).
     api.registerGatewayMethod("recall.switch.get", handleRecallSwitchGet);

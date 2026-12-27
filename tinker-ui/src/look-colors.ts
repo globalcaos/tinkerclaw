@@ -2,7 +2,7 @@
 // the variables of :root, so a theme is two things: new values for the variables, and a rule that turns one literal color
 // of the original dark wood page into its equivalent. look.ts applies both to the page.
 
-export const LOOK_THEMES = ["original", "linen", "sage", "mist", "night", "ink"] as const;
+export const LOOK_THEMES = ["original", "linen", "sage", "mist", "night", "ink", "violet"] as const;
 export type LookTheme = (typeof LOOK_THEMES)[number];
 
 export type LookPalette = {
@@ -47,6 +47,11 @@ export const LOOK_PALETTES: Record<Exclude<LookTheme, "original">, LookPalette> 
   ink: palette(
     false,
     "#151517 #1e1e21 #28282c #3a3a40 #f0eeea #a8a5a0 #d0b078 #a98a54 #3a3429 #fbf3e4",
+  ),
+  // 2026-12-15: a purple for every reader, so the quiet layout never costs anyone the colour they like.
+  violet: palette(
+    false,
+    "#17121f #211a2c #2b2238 #3d3150 #f1ecf8 #b1a6c4 #b392f0 #8e6bd1 #3e2d5c #ffffff",
   ),
 };
 

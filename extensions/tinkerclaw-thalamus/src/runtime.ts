@@ -60,7 +60,12 @@ import {
 } from "openclaw/plugin-sdk/fork-thalamus";
 import { anticipateReport } from "./anticipate-report.js";
 import { architectNote, type ArchitectTurn, type StopModel } from "./architect.js";
-import { createCacheFeed, newLedgerHolder, type AgentEventLike } from "./cache-feed.js";
+import {
+  answeredKey,
+  createCacheFeed,
+  newLedgerHolder,
+  type AgentEventLike,
+} from "./cache-feed.js";
 import { createCardLoop, type CardLoop } from "./card-loop.js";
 import { createModelCardWriter } from "./card-writer.js";
 import { createCatalogRefresh, type CatalogRefresh } from "./catalog-refresh.js";
@@ -154,7 +159,9 @@ export type RuntimeDeps = {
   /** A cron run whose model Thalamus picked by pace before it started (cron.defaultModel: auto). */
   autoPick?: (
     sessionKey: string | undefined,
-  ) => { reason: string; kind?: "cron-auto" | "pace-auto" } | undefined;
+  ) =>
+    | { reason: string; kind?: "cron-auto" | "pace-auto" | "code-opus" | "quota-share" }
+    | undefined;
   listing?: () => RegistryListing[];
   attribute?: (call: { name: string; args?: unknown; toolCallId?: string }) => UsageMark[];
   /** The owner's model at a dial stop (architect.ts). */
@@ -262,6 +269,9 @@ export function planSummary(dec: PlanDecision) {
 export function resultText(result: unknown): string {
   if (typeof result === "string") return result;
   const content = (result as { content?: unknown } | null | undefined)?.content;
+  if (typeof content === "string") {
+    return content;
+  }
   if (!Array.isArray(content)) return "";
   return content
     .filter(
@@ -284,6 +294,8 @@ export function createRuntime(deps: RuntimeDeps) {
   let ownStore = false;
   const cardMap = new Map<string, EnhancementCard>();
   const cleanups: Array<() => void> = [];
+  /** FORK 2026-12-22: writes put off the call's path and not done yet. stop() does them before it closes the store. */
+  const pending = new Set<() => void>();
   let token = "";
   let shadowStats: () => ShadowStats = () => ({
     calls: 0,
@@ -391,32 +403,19 @@ export function createRuntime(deps: RuntimeDeps) {
     } catch (err) {
       deps.logger.warn(`[thalamus] card seeding failed: ${String(err)}`);
     }
+    const cards = store.activeCards(); // read first: a read that fails must not leave the running map empty
     cardMap.clear();
-    for (const c of store.activeCards()) cardMap.set(c.id, c);
+    for (const c of cards) cardMap.set(c.id, c);
     lastCardRefresh = now();
     return added;
   }
 
-  return {
-    get mode(): ThalamusMode {
-      return cfg.mode;
-    },
-
-    /** Start everything the mode calls for. In mode `off` this opens nothing at all. */
-    async start(): Promise<void> {
-      if (running || cfg.mode === "off") return;
-      if (process.env.OPENCLAW_THALAMUS_V4 === "off") {
-        deps.logger.info("[thalamus] OPENCLAW_THALAMUS_V4=off, not starting");
-        return;
-      }
-      const stopsAtStart = stops;
-      const d = await defaults();
-      // FORK 2026-12-13 (role ledger): a sub-agent's spawn depth and parent live in the session store. Without it the
-      // ledger still runs; those two values stay null.
-      const sessionsSdk = deps.roleReads?.entryOf
-        ? undefined
-        : await import("openclaw/plugin-sdk/session-store-runtime").catch(() => undefined);
-      if (stops !== stopsAtStart) return;
+  /** What a start puts up and a stop takes down. Neither waits, so nothing runs in the middle of either. */
+  const lifecycle = {
+    install(
+      d: Awaited<ReturnType<typeof defaults>>,
+      sessionsSdk: typeof import("openclaw/plugin-sdk/session-store-runtime") | undefined,
+    ): void {
       stopModel = d.stopModel;
       mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 });
       try {
@@ -459,6 +458,7 @@ export function createRuntime(deps: RuntimeDeps) {
               ),
             "thalamus",
           );
+          cleanups.push(() => setJevProbe(undefined, "thalamus"));
         }
       }
 
@@ -496,8 +496,7 @@ export function createRuntime(deps: RuntimeDeps) {
       };
       const recent = (sessionKey: string): string[] => {
         try {
-          return (store?.recentUses(100) ?? [])
-            .filter((u) => u.session === sessionKey)
+          return (store?.recentUses(100, sessionKey) ?? [])
             .flatMap((u) => u.used.map((x) => x.cardId))
             .slice(0, 6);
         } catch {
@@ -578,6 +577,7 @@ export function createRuntime(deps: RuntimeDeps) {
             config: () => cfg.anticipate.wake,
             script: () => askScript,
             wakesDir: () => join(askSessionStateDir(), "wakes"),
+            memoryPath: join(cfg.dataDir, "wakes.json"),
             now,
             onExit: (e) => {
               const last = e.out.trim().split("\n").at(-1) ?? "";
@@ -654,7 +654,7 @@ export function createRuntime(deps: RuntimeDeps) {
             }
             try {
               const words = ownerWordsOf(i.text);
-              if (words) grader.onOwnerPrompt(i.sessionKey, words, got.read);
+              if (words) grader.onOwnerPrompt(i.sessionKey, words, got.read, got.jev);
             } catch (err) {
               deps.logger.warn(`[thalamus] live-grade: ${String(err)}`);
             }
@@ -715,7 +715,7 @@ export function createRuntime(deps: RuntimeDeps) {
               store.insertOutcome({
                 decisionId,
                 ts: now(),
-                actualModel: e.modelKey,
+                actualModel: answeredKey(e),
                 input: e.input,
                 cacheRead: e.cacheRead,
                 cacheWrite: e.cacheWrite,
@@ -738,7 +738,16 @@ export function createRuntime(deps: RuntimeDeps) {
       });
       feedRuns = () => feed.runCount();
 
-      const defer = deps.defer ?? ((fn: () => void) => void setImmediate(fn));
+      const defer =
+        deps.defer ??
+        ((fn: () => void): void => {
+          pending.add(fn);
+          setImmediate(() => {
+            if (pending.delete(fn)) {
+              fn();
+            }
+          });
+        });
       const onError = (err: unknown) => deps.logger.warn(`[thalamus] ${String(err)}`);
       // The store path is resolved as the gateway resolves it (`resolveStorePath(cfg.session?.store, { agentId })`,
       // src/gateway/session-utils.ts), so a custom `session.store` keeps sub-agent depth and parent (review finding 12).
@@ -783,6 +792,10 @@ export function createRuntime(deps: RuntimeDeps) {
           // The governor's own longest wait for a tutor slot (side-run-governor.ts, "thalamus-tutor": 20 min).
           queueMs: 20 * 60_000,
           dailyCap: { routing: cfg.tutor.routingDailyCap, enh: cfg.tutor.enhDailyCap },
+          doneSince: (ts) => ({
+            routing: st()?.reviewsSince("routing", ts) ?? 0,
+            enh: st()?.reviewsSince("enh", ts) ?? 0,
+          }),
           sampleRate: cfg.tutor.sampleRate,
           followUpMs: cfg.tutor.followUpMs,
           save: {
@@ -799,6 +812,10 @@ export function createRuntime(deps: RuntimeDeps) {
         !!sessionKey &&
         !sessionKey.startsWith("temp:") &&
         !isPrivateSource(sourceOfSessionKey(sessionKey), cfg.privacy.privateSources);
+      // FORK 2026-12-22: the chats whose last outcome read said "refused", and when it was asked. A Claude Code turn is read
+      // at its Stop hook, before the run ends; no snapshot waits yet then, and `noteRefusal` alone would lose it. Asked, not
+      // answered: on the native lane the answer comes after the run's end, when the chat's next run may have begun.
+      const refusedAt = new Map<string, number>();
       const routingSnapshotOf = (
         runId: string,
         ended: "end" | "error",
@@ -819,7 +836,7 @@ export function createRuntime(deps: RuntimeDeps) {
           if (typeof o?.stop_reason === "string" && o.stop_reason) stops.push(o.stop_reason);
           if (typeof o?.output === "number") output += o.output;
         }
-        const work = state?.work ?? [];
+        const refusal = refusedAt.get(sessionKey);
         return {
           runId,
           sessionKey,
@@ -833,12 +850,12 @@ export function createRuntime(deps: RuntimeDeps) {
             applied: first.applied,
           },
           calls: decisions.length,
-          toolCalls: work.length,
-          toolErrors: work.filter((w) => w.isError).length,
+          toolCalls: state?.toolCalls ?? 0,
+          toolErrors: state?.toolErrors ?? 0,
           ended,
           stopReasons: stops,
           outputTokens: output,
-          refused: false,
+          refused: refusal !== undefined && refusal >= first.ts,
         };
       };
       const enhSnapshotOf = (use: UseRow, runId: string): EnhSnapshot | undefined => {
@@ -890,12 +907,16 @@ export function createRuntime(deps: RuntimeDeps) {
       services = svc;
       runStates = runs;
 
-      // Refusals are DETECTED here and nowhere acted on (the architect, 2026-10-02): the page gets an event and a method.
+      // Refusals are DETECTED here and nowhere acted on (2026-10-02): the page gets an event and a method.
       refusals = createRefusalWatcher({
         cfg: () => cfg,
         board: (n) => d.readBoard(deps.gatewayCfg(), n),
         now,
         broadcast: deps.broadcast,
+        // The learned veto counts the refused calls in the ledger, and this read is the only thing that knows of one.
+        onRefused: (e) => {
+          if (e.runId) store?.markRunRefused(e.runId);
+        },
         onError,
       });
 
@@ -912,7 +933,7 @@ export function createRuntime(deps: RuntimeDeps) {
         store: () => store,
         broadcast: deps.broadcast,
         now,
-        defer: deps.defer,
+        defer,
         onError: (err) => deps.logger.warn(`[thalamus] shadow router: ${String(err)}`),
       });
       shadowStats = shadow.stats;
@@ -984,22 +1005,22 @@ export function createRuntime(deps: RuntimeDeps) {
         rank: deps.rank,
         onError,
       });
+      const refusalsOnFile = (): RefusalRecord[] =>
+        refusalRecordsFrom(store?.outcomeFacts({ sinceTs: now() - 30 * 86_400_000 }) ?? [], now());
       learning = createLearning({
         cfg: () => cfg,
         store: () => store,
         now,
         cardLoop: () => loop,
         onError,
-        onApplied: (table, times) => setLearned(table, times, learnedRefusals),
+        onApplied: setLearned,
+        // s23: one numeric line per run, to lay next to the stall watchdog's "event loop blocked" lines.
+        onTiming: (t) => deps.logger.info(`[thalamus-learning-timing] ${JSON.stringify(t)}`),
       });
       // A store that already holds a run gives the router what it learned, without waiting for tonight.
       if (cfg.learning.apply && store) {
         try {
-          setLearned(
-            store.getEstimates(),
-            store.getRungTimes(),
-            refusalRecordsFrom(store.outcomeFacts({ sinceTs: now() - 30 * 86_400_000 }), now()),
-          );
+          setLearned(store.getEstimates(), store.getRungTimes(), refusalsOnFile());
         } catch (err) {
           onError(err);
         }
@@ -1057,8 +1078,13 @@ export function createRuntime(deps: RuntimeDeps) {
               ...(e.cacheReadTokens !== undefined ? { cacheRead: e.cacheReadTokens } : {}),
               ...(e.cacheWriteTokens !== undefined ? { cacheWrite: e.cacheWriteTokens } : {}),
             };
+            // An end can stay away (a stopped sub-agent). After an hour none will come: no call takes that long.
+            for (const [k, call] of open) {
+              if (e.t - call.row.ts > 3_600_000) {
+                open.delete(k);
+              }
+            }
             open.set(key, { id, row });
-            if (open.size > 256) open.delete(open.keys().next().value as string);
             defer(() => {
               try {
                 store?.insertSubagentCall(row);
@@ -1145,7 +1171,9 @@ export function createRuntime(deps: RuntimeDeps) {
               const ended = evt.data.phase === "end" || evt.data.phase === "error";
               if (ended) {
                 if (!svc.check.acts()) svc.check.observeEnd(evt.runId);
-                if (!svc.finish.acts()) svc.finish.observeEnd(evt.runId);
+                if (!svc.finish.acts())
+                  svc.finish.observeEnd(evt.runId, liveGrader?.textOf(evt.runId));
+                runs.noteEnd(evt.runId);
               }
               if (ended) {
                 const endSession =
@@ -1154,9 +1182,7 @@ export function createRuntime(deps: RuntimeDeps) {
                   (typeof busSession === "string" ? busSession : undefined);
                 liveGrader?.onEnd(
                   evt.runId,
-                  runs.get(evt.runId)?.sessionKey ??
-                    store?.decisionsForRun(evt.runId)[0]?.session ??
-                    undefined,
+                  endSession,
                   evt.data.phase === "end" ? "end" : "error",
                 );
                 roleRec?.onRunEnd(
@@ -1208,7 +1234,14 @@ export function createRuntime(deps: RuntimeDeps) {
                 providerReadsByKind[r.kind] += 1;
                 if (r.kind === "outcome") {
                   refusals?.observeOutcome(r);
-                  if (r.outcome.state.value === "refused") tutor?.noteRefusal(r.sessionKey);
+                  refusedAt.delete(r.sessionKey);
+                  if (r.outcome.state.value === "refused") {
+                    refusedAt.set(r.sessionKey, r.askedAt);
+                    if (refusedAt.size > 256) {
+                      refusedAt.delete(refusedAt.keys().next().value as string);
+                    }
+                    tutor?.noteRefusal(r.sessionKey);
+                  }
                 }
               },
               now,
@@ -1232,13 +1265,23 @@ export function createRuntime(deps: RuntimeDeps) {
       );
     },
 
-    stop(): void {
-      stops += 1;
+    /** Safe after an `install` that stopped halfway. */
+    release(): void {
       stopJevWatch?.();
       stopJevWatch = undefined;
       for (const off of cleanups.splice(0).reverse()) {
         try {
           off();
+        } catch {
+          /* nothing to do */
+        }
+      }
+      tutor?.stop();
+      tutor = undefined; // a review asks a model; a stop starts none
+      for (const write of pending) {
+        pending.delete(write);
+        try {
+          write();
         } catch {
           /* nothing to do */
         }
@@ -1260,13 +1303,53 @@ export function createRuntime(deps: RuntimeDeps) {
       runStates = undefined;
       scheduler = undefined;
       refusals = undefined;
-      tutor = undefined;
       learning = undefined;
       lessons = undefined;
       learnedStrength = undefined;
       learnedRefusals = [];
       learnedTimes = new Map();
       running = false;
+    },
+  };
+
+  return {
+    get mode(): ThalamusMode {
+      return cfg.mode;
+    },
+
+    /**
+     * Start everything the mode calls for. In mode `off` this opens nothing at all. Of two starts that overlap only the
+     * first installs, and one that fails leaves nothing installed.
+     */
+    async start(): Promise<void> {
+      if (running || cfg.mode === "off") {
+        return;
+      }
+      if (process.env.OPENCLAW_THALAMUS_V4 === "off") {
+        deps.logger.info("[thalamus] OPENCLAW_THALAMUS_V4=off, not starting");
+        return;
+      }
+      const stopsAtStart = stops;
+      const d = await defaults();
+      // FORK 2026-12-13 (role ledger): a sub-agent's spawn depth and parent live in the session store. Without it the
+      // ledger still runs; those two values stay null.
+      const sessionsSdk = deps.roleReads?.entryOf
+        ? undefined
+        : await import("openclaw/plugin-sdk/session-store-runtime").catch(() => undefined);
+      if (running || stops !== stopsAtStart) {
+        return;
+      }
+      try {
+        lifecycle.install(d, sessionsSdk);
+      } catch (err) {
+        lifecycle.release();
+        throw err;
+      }
+    },
+
+    stop(): void {
+      stops += 1;
+      lifecycle.release();
     },
 
     /** Reseed cards now and then, so a skill installed after start gets a card. */
@@ -1363,7 +1446,9 @@ export function createRuntime(deps: RuntimeDeps) {
       const runRows = store.listRoleRuns(filter);
       // Root runs that named a ticket: all of them, so a run that named several is seen as shared whatever the filter.
       const links = store.listRoleLinks({ sinceTs });
-      const rootCalls = store.listRoleCallsForRuns([...new Set(links.map((l) => l.runId))]);
+      const linkedIds = [...new Set(links.map((l) => l.runId))];
+      const rootCalls = store.listRoleCallsForRuns(linkedIds);
+      const linkedRuns = store.listRoleRunsByIds(linkedIds);
       const roots = [
         ...new Set([
           ...[...calls, ...runRows].flatMap((x) => (x.rootSession ? [x.rootSession] : [])),
@@ -1375,15 +1460,18 @@ export function createRuntime(deps: RuntimeDeps) {
       const objectives = assembleObjectives(calls, runRows, rootRuns, {
         links,
         calls: rootCalls,
+        runs: linkedRuns,
       }).filter((o) => (!ticket || o.ticket === ticket) && (!area || o.area === area));
+      const areaOfRun = new Map(linkedRuns.map((r) => [r.runId, r.area]));
       return {
         ok: true as const,
         sinceTs,
         objectives: objectives.slice(0, limit),
         // Root runs that named more than one ticket, counted once (and in no objective).
         sharedRoot: sharedRootTotals(
-          links,
-          area ? rootCalls.filter((c) => c.area === area) : rootCalls,
+          area ? links.filter((l) => areaOfRun.get(l.runId) === area) : links,
+          rootCalls,
+          linkedRuns,
         ),
         byRole: store.roleTotals(sinceTs),
       };
@@ -1519,6 +1607,10 @@ export function createRuntime(deps: RuntimeDeps) {
      */
     retryPick(i: { sessionKey?: unknown; model?: unknown; domain?: unknown }) {
       return refusals?.retryPick(i) ?? { ok: false as const, error: "not-running" };
+    },
+    /** The model the gateway saw on this session's latest turn, for the ⏪ rerun (refusal-rerun.ts). */
+    refusalModelOf(sessionKey: string): string | undefined {
+      return refusals?.modelOf(sessionKey);
     },
 
     /** The scheduler, for callers inside the plugin. Undefined when nothing is running. */

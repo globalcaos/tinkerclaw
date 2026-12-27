@@ -53,6 +53,48 @@ while [ $# -gt 0 ]; do
 done
 say() { echo "[rebuild] $(date '+%H:%M:%S') $*"; }
 
+# A new staged build overwrites the staged-build marker. The older build it named was never
+# applied, and nothing names it any more, so it stayed on disk for good (17 such worktrees,
+# about 40 GB, on the Pi on 2026-12-24). Remove it only when that is provably safe; otherwise
+# keep it and say why. Build output = the files a build rewrites in a clean checkout.
+drop_superseded_staged() {
+  local old="$1" why="" dirty head
+  [ -n "$old" ] && [ "$old" != "$WT" ] || return 0
+  case "$old" in
+    "$HOME"/src/.tclaw-deploy-*) ;;
+    *) why="not a ~/src/.tclaw-deploy-* folder" ;;
+  esac
+  if [ -z "$why" ] && [ ! -e "$old" ]; then return 0; fi
+  if [ -z "$why" ] && ! git -C "$REPO" worktree list --porcelain | grep -qxF "worktree $old"; then
+    why="not a registered git worktree"
+  fi
+  if [ -z "$why" ]; then
+    if ! dirty="$(git -C "$old" status --porcelain 2>/dev/null)"; then
+      why="git status failed"
+    else
+      dirty="$(grep -vE '^[ M][ M] (src/canvas-host/a2ui/\.bundle\.hash|src/canvas-host/a2ui/a2ui\.bundle\.js|pnpm-lock\.yaml)$' <<<"$dirty")"
+      [ -n "$dirty" ] && why="changes outside build output ($(head -1 <<<"$dirty"))"
+    fi
+  fi
+  if [ -z "$why" ]; then
+    head="$(git -C "$old" rev-parse --verify HEAD 2>/dev/null)"
+    if [ -z "$head" ] || ! git -C "$REPO" merge-base --is-ancestor "$head" develop 2>/dev/null; then
+      why="its HEAD ${head:0:11} is not in develop"
+    fi
+  fi
+  if [ -z "$why" ] && [ -n "$(find /proc/[0-9]*/cwd /proc/[0-9]*/fd -maxdepth 1 \
+      \( -lname "$old" -o -lname "$old/*" \) -print -quit 2>/dev/null)" ]; then
+    why="a process is using it"
+  fi
+  if [ -n "$why" ]; then
+    say "kept the older staged build $old: $why"
+  elif git -C "$REPO" worktree remove --force "$old" >/dev/null 2>&1; then
+    say "removed the older staged build $old (replaced by this one)"
+  else
+    say "kept the older staged build $old: git worktree remove failed"
+  fi
+}
+
 SHA="$(git -C "$REPO" rev-parse --verify develop 2>/dev/null)" || { say "no develop branch"; exit 2; }
 SHORT="${SHA:0:11}"
 REASON="$REASON (develop $SHORT)"
@@ -65,6 +107,32 @@ fi
 BUILD_LOG="$(mktemp)"
 trap 'rm -f "$BUILD_LOG"' EXIT
 WT=""
+# The deploy folders that exist before this run's build: drop_failed_build never touches these.
+PRE_BUILD_WTS="$(ls -d "$HOME"/src/.tclaw-deploy-* 2>/dev/null)"
+# A failed build must not leave its folder in ~/src. deploy-worktree.sh removes its own on exit, but
+# the disk guard (jarvis-scratch.py) sends KILL 2 s after TERM and can cut that removal short, and a
+# failed UI build here kept it on purpose (2026-12-24: 17 such folders, about 40 GB). Remove only the
+# folder THIS run's build log names, when this run created it; never a glob, never an older folder.
+drop_failed_build() {
+  local wt="${1:-}" why=""
+  [ -n "$wt" ] || wt="$(grep -oE 'worktree:  [^ ]+' "$BUILD_LOG" 2>/dev/null | tail -1 | awk '{print $2}')"
+  [ -n "$wt" ] && [ -e "$wt" ] || return 0
+  case "$wt" in
+    "$HOME"/src/.tclaw-deploy-*) ;;
+    *) why="not a ~/src/.tclaw-deploy-* folder" ;;
+  esac
+  if [ -z "$why" ] && grep -qxF "$wt" <<<"$PRE_BUILD_WTS"; then why="it existed before this run"; fi
+  if [ -z "$why" ] && ! git -C "$REPO" worktree list --porcelain | grep -qxF "worktree $wt"; then
+    why="not a registered git worktree"
+  fi
+  if [ -n "$why" ]; then
+    say "kept the failed build folder $wt: $why"
+  elif git -C "$REPO" worktree remove --force "$wt" >/dev/null 2>&1; then
+    say "removed the failed build folder $wt"
+  else
+    say "kept the failed build folder $wt: git worktree remove failed"
+  fi
+}
 # Minions first (2026-11-28): when the minion hub answers and another machine of this CPU type takes
 # the build within 20 s, it builds there and only the files this machine lacks come back
 # (scripts/minion-build.sh). No machine free, or any failure there: one log line, then the paths below,
@@ -94,22 +162,31 @@ if [ -z "$WT" ]; then
   rc=${PIPESTATUS[0]}
   if [ "$rc" -ne 0 ]; then
     say "build FAILED (deploy-worktree exit $rc); the running gateway was not touched"
+    drop_failed_build
     exit "$rc"
   fi
   WT="$(grep -oE 'keeping worktree at [^ ]+' "$BUILD_LOG" | tail -1 | awk '{print $4}')"
   if [ -z "$WT" ] || [ ! -d "$WT" ]; then
     say "could not find the kept build worktree in the build log"
+    drop_failed_build "$WT"
     exit 3
   fi
 
   echo "── phase 3: build the Tinker UI of $SHORT ──"
-  if ! (cd "$WT/tinker-ui" && npx vite build 2>&1 | tail -4); then
-    say "UI build FAILED; the running gateway was not touched (build kept at $WT)"
+  UI_BUILD=(npx vite build)
+  SCRATCH_HELPER="$HOME/.openclaw/workspace/scripts/jarvis-scratch.py"
+  if [ -f "$SCRATCH_HELPER" ] && [ -z "${JARVIS_SCRATCH:-}" ]; then
+    UI_BUILD=(python3 "$SCRATCH_HELPER" run -- "${UI_BUILD[@]}")
+  fi
+  if ! (cd "$WT/tinker-ui" && "${UI_BUILD[@]}" 2>&1 | tail -4); then
+    say "UI build FAILED; the running gateway was not touched"
+    drop_failed_build "$WT"
     exit 4
   fi
 fi
 if [ ! -f "$WT/tinker-ui/dist/index.html" ]; then
   say "UI build left no index.html; the running gateway was not touched"
+  drop_failed_build "$WT"
   exit 4
 fi
 
@@ -205,6 +282,7 @@ fi
 
 echo "── phase 5: stage $SHORT for the next gateway start ──"
 mkdir -p "$STATE/tinkerclaw"
+drop_superseded_staged "$(sed -n 1p "$STAGED_FILE" 2>/dev/null)"
 printf '%s\n%s\n' "$WT" "$SHA" > "$STATE/tinkerclaw/staged-build"
 say "staged $WT"
 

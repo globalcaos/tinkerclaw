@@ -163,6 +163,110 @@ export function sanitizeDiagnosticPayloadWithoutDetector(value: unknown): unknow
   });
 }
 
+/** The shortest text a masked span becomes: "<redacted>" (the other markers are longer). */
+const MIN_MASKED_STRING_CHARS = 10;
+const ENCODED_FUNCTION_BYTES = '"[Function]"'.length;
+const ENCODED_CIRCULAR_BYTES = '"[Circular]"'.length;
+const ENCODED_REDACTED_BYTES = '"<redacted>"'.length;
+
+/**
+ * FORK 2026-12-25 (s20, Tinker page stuck): a lower bound, in UTF-8 bytes, of
+ * safeJsonStringify(sanitizeDiagnosticPayload(value)), found without reading the text of any string.
+ *
+ * The trajectory recorder drops any event over its byte limit and writes a stub instead. The context.compiled and
+ * prompt.submitted events carry the whole message list: 3,600 messages and 65 MB of text on a big mega-chat. The
+ * recorder masked every string of that list (about 0.45 s of regular expressions on the caller's tick, twice per
+ * run, on a fast machine) and then ran the detector and the serialiser over it on later ticks, only to throw the
+ * result away. With this bound it can see first that the event will be dropped.
+ *
+ * The walk follows visitDiagnosticPayload rule for rule: credential fields are left out, a sensitive name/value
+ * pair counts "<redacted>", image data and the fields that replace it are not counted, a repeated object counts
+ * "[Circular]". A string counts its quotes plus at most 10 characters: masking may shorten a string, but a string
+ * either keeps all its characters or holds at least one marker, and the shortest marker is 10 characters. Keys,
+ * punctuation, numbers and literals count in full. The result is never more than the real size; a test checks that
+ * on mixed payloads.
+ */
+export function sanitizedPayloadBytesLowerBound(value: unknown): number {
+  const seen = new WeakSet<object>();
+  let total = 0;
+  const visit = (input: unknown, inArray: boolean): void => {
+    if (Array.isArray(input)) {
+      // visitDiagnosticPayload does not track arrays in `seen`; JSON writes a hole or undefined entry as null.
+      total += 2 + Math.max(0, input.length - 1);
+      for (const entry of input) {
+        visit(entry, true);
+      }
+      return;
+    }
+    switch (typeof input) {
+      case "string":
+        total += 2 + Math.min(input.length, MIN_MASKED_STRING_CHARS);
+        return;
+      case "number":
+        total += Number.isFinite(input) ? String(input).length : 4;
+        return;
+      case "boolean":
+        total += input ? 4 : 5;
+        return;
+      case "bigint":
+        total += 2 + input.toString().length;
+        return;
+      case "function":
+        total += ENCODED_FUNCTION_BYTES;
+        return;
+      case "undefined":
+      case "symbol":
+        total += inArray ? 4 : 0;
+        return;
+    }
+    if (input === null) {
+      total += 4;
+      return;
+    }
+    const record = input as Record<string, unknown>;
+    if (seen.has(record)) {
+      total += ENCODED_CIRCULAR_BYTES;
+      return;
+    }
+    seen.add(record);
+    // An own toJSON function survives the copy and decides the output by itself: count nothing for this object.
+    if (
+      Object.prototype.propertyIsEnumerable.call(record, "toJSON") &&
+      typeof record.toJSON === "function"
+    ) {
+      return;
+    }
+    const redactValueField = hasSensitiveNameValuePair(record);
+    const imageData = shouldRedactImageData(record);
+    let members = 0;
+    total += 2;
+    for (const [key, val] of Object.entries(record)) {
+      // An own "__proto__" (JSON.parse makes one) hits the prototype setter in the sanitizer's `out[key] = …`
+      // and is not in the output.
+      if (key === "__proto__" || isCredentialFieldName(key)) {
+        continue;
+      }
+      if (imageData && (key === "data" || key === "bytes" || key === "sha256")) {
+        continue;
+      }
+      if (redactValueField && key === "value") {
+        members += 1;
+        total += key.length + 3 + ENCODED_REDACTED_BYTES;
+        continue;
+      }
+      if (val === undefined || typeof val === "symbol") {
+        continue;
+      }
+      members += 1;
+      total += key.length + 3;
+      visit(val, false);
+    }
+    total += Math.max(0, members - 1);
+  };
+  visit(value, false);
+  return total;
+}
+
 /**
  * The detector half. Takes a tree made by sanitizeDiagnosticPayloadWithoutDetector (plain objects, arrays and
  * strings, no cycles) and masks every string. finishDetectorPass(sanitizeDiagnosticPayloadWithoutDetector(x)) equals

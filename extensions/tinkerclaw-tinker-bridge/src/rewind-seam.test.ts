@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { BridgeRewindSeam } from "./rewind-seam.js";
 import type { WorkerSpawnParams } from "./worker.js";
 
 // FORK 2026-10-22 (Rewind): after `amygdala2.rewind` moves a tab to a truncated copy of its claude-cli session, the
@@ -45,7 +46,7 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-async function load(map: Record<string, unknown>) {
+async function load(map: Record<string, unknown>, realWorkers = false) {
   writeFileSync(mapFile, JSON.stringify(map));
   const sessionMap = await import("./session-map.js");
   const { SessionWorkerPool } = await import("./worker-pool.js");
@@ -54,11 +55,17 @@ async function load(map: Record<string, unknown>) {
   const pool = new SessionWorkerPool({
     sweepIntervalMs: 0,
     freeMemBytes: () => 64 * GiB,
-    createWorker: (params) => {
-      const w = new FakeWorker(params);
-      created.push(w);
-      return w as unknown as ReturnType<InstanceType<typeof SessionWorkerPool>["getOrCreate"]>;
-    },
+    ...(realWorkers
+      ? {}
+      : {
+          createWorker: (params: WorkerSpawnParams) => {
+            const w = new FakeWorker(params);
+            created.push(w);
+            return w as unknown as ReturnType<
+              InstanceType<typeof SessionWorkerPool>["getOrCreate"]
+            >;
+          },
+        }),
   });
   return { sessionMap, pool, created, seam: createRewindSeam(() => pool) };
 }
@@ -117,6 +124,59 @@ describe("Rewind seam", () => {
     expect(onDisk().a.sessionId).toBe(OLD);
   });
 
+  // FORK 2026-12-22 (bug id rewind-under-starting-worker): a new process names its session in its first line only, and that line
+  // writes the session back into the map. Until then the pool did not know what it was on.
+  describe("while the process of a prompt is still starting", () => {
+    async function starting(spawn: Partial<WorkerSpawnParams>) {
+      const { pool, seam } = await load(
+        { a: { sessionId: OLD, updatedAt: 1, openclawSessionId: OC } },
+        true,
+      );
+      const { ClaudeCodeWorker } = await import("./worker.js");
+      const start = vi.spyOn(ClaudeCodeWorker.prototype, "start");
+      let started = () => {};
+      start.mockReturnValue(
+        new Promise((resolve) => {
+          started = resolve;
+        }),
+      );
+      const worker = pool.getOrCreate({ ...params("a"), ...spawn });
+      const stop = new AbortController();
+      const turn = worker.send({ userText: "next", signal: stop.signal });
+      const end = async () => {
+        stop.abort();
+        await expect(turn).rejects.toThrow();
+        start.mockRestore();
+      };
+      return { pool, seam, worker, end, started: () => started() };
+    }
+
+    it("refuses when it resumes that session", async () => {
+      const { seam, worker, end } = await starting({});
+      expect(worker.sessionId).toBeNull();
+      expect(seam.busy(OLD)).toBe(true);
+      expect(seam.rebind(OLD, FORK).ok).toBe(false);
+      expect(onDisk().a.sessionId).toBe(OLD);
+      await end();
+    });
+
+    it("stops the process when its prompt was stopped before it named the session", async () => {
+      const { pool, seam, worker, end, started } = await starting({});
+      await end();
+      started();
+      await vi.waitFor(() => expect(worker.isBusy()).toBe(false));
+      expect(seam.rebind(OLD, FORK).ok).toBe(true);
+      expect(pool.get("a")).toBeUndefined();
+    });
+
+    it("CONTROL: goes on when it only copies that session, as a Fractal does", async () => {
+      const { seam, end } = await starting({ resumeSessionId: OLD, forkSession: true });
+      expect(seam.busy(OLD)).toBe(false);
+      expect(seam.rebind(OLD, FORK).ok).toBe(true);
+      await end();
+    });
+  });
+
   it("says so when the bridge holds nothing for that session", async () => {
     const { seam } = await load({ a: { sessionId: OLD, updatedAt: 1 } });
     expect(seam.rebind("44444444-4444-4444-4444-444444444444", FORK).ok).toBe(false);
@@ -153,5 +213,56 @@ describe("Rewind seam", () => {
       "utf8",
     );
     expect(amygdala).toContain(`BRIDGE_REWIND_SLOT = "${BRIDGE_REWIND_SLOT}"`);
+  });
+
+  // The keys agreeing says nothing about anybody publishing: this one goes through the plugin's own register().
+  it("the plugin publishes a seam that moves a tab, where the amygdala looks for it", async () => {
+    const globals = globalThis as Record<symbol, unknown>;
+    // Every slot register() publishes outlives this file: put them back as they were.
+    const slots = () =>
+      Object.getOwnPropertySymbols(globals).filter((s) =>
+        Symbol.keyFor(s)?.startsWith("openclaw."),
+      );
+    const held = new Map(slots().map((s) => [s, globals[s]]));
+    vi.doMock("./restart-reattach.js", () => ({
+      adoptionMayBring: () => false,
+      armAdoptionScan: () => {},
+      ensureAdoptionScan: async () => undefined,
+      registerBridgeDrainParticipant: () => {},
+    }));
+    try {
+      const amygdala = readFileSync(
+        join(__dirname, "../../tinkerclaw-amygdala/src/bridge-session-map.ts"),
+        "utf8",
+      );
+      const slot = Symbol.for(/BRIDGE_REWIND_SLOT = "([^"]+)"/.exec(amygdala)![1]);
+      await load({ a: { sessionId: OLD, updatedAt: 1, openclawSessionId: OC } });
+      delete globals[slot];
+
+      const { default: plugin } = await import("../index.js");
+      plugin.register({
+        // As the gateway loads it: a lookup load returns before any of the process's setup (bug id
+        // transport-falls-back-to-pipes), and the seam is part of that setup.
+        registrationMode: "full",
+        pluginConfig: { workerMcp: "stdio" },
+        config: {},
+        registerProvider: () => {},
+        registerHttpRoute: () => {},
+        on: () => {},
+      } as never);
+
+      const seam = globals[slot] as BridgeRewindSeam;
+      expect(seam.busy(OLD)).toBe(false);
+      expect(seam.rebind(OLD, FORK)).toEqual({ ok: true });
+      expect(onDisk().a.sessionId).toBe(FORK);
+    } finally {
+      vi.doUnmock("./restart-reattach.js");
+      for (const s of slots()) {
+        delete globals[s];
+      }
+      for (const [s, value] of held) {
+        globals[s] = value;
+      }
+    }
   });
 });

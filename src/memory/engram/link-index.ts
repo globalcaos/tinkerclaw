@@ -95,7 +95,12 @@ export function createLinkIndex(options: LinkIndexOptions): LinkIndex {
     }
     const lines = readFileSync(filePath, "utf-8").trim().split("\n").filter(Boolean);
     for (const line of lines) {
-      indexRecord(JSON.parse(line) as LinkRecord);
+      try {
+        indexRecord(JSON.parse(line) as LinkRecord);
+      } catch {
+        // FORK 2026-12-23: skip a damaged line (a crash during an append). Thrown from here, it failed
+        // the first read and left every link after it out of the index until a restart.
+      }
     }
   }
 

@@ -3,6 +3,7 @@ import {
   evidenceLines,
   missingFor,
   provenByOutput,
+  reportedDefects,
   showsACheck,
   splitClaims,
   splitSentences,
@@ -219,6 +220,11 @@ describe("uncheckedAdmissions (2026-11-10)", () => {
       [],
     );
   });
+  it("reads past inline code, which names a value, and keeps it in the sentence it returns", () => {
+    expect(uncheckedAdmissions("Use `unverified` as the initial account status.")).toEqual([]);
+    expect(uncheckedAdmissions("The column holds `not checked` until the job runs.")).toEqual([]);
+    expect(uncheckedAdmissions("I did not check `foo.ts`.")).toEqual(["I did not check `foo.ts`."]);
+  });
   // 2026-11-11: the three send-backs on these sentences were judged harmful; one ended in an unasked live WhatsApp send.
   it("leaves alone a sentence saying work was not tested: its check is a run, not a read", () => {
     for (const line of [
@@ -251,5 +257,15 @@ describe("uncheckedAdmissions (2026-11-10)", () => {
       "The plan lapsed (inferred).",
       "I haven't confirmed the revert.",
     ]);
+  });
+});
+
+describe("reportedDefects", () => {
+  it("reads the report off its own line, and an empty one is no report", () => {
+    expect(
+      reportedDefects("report-defect: a.test.ts: it asserts nothing\nThe rest is fine."),
+    ).toEqual(["a.test.ts: it asserts nothing"]);
+    expect(reportedDefects("report-defect:\nNo issue found.")).toEqual([]);
+    expect(reportedDefects("report-defect:   \n\nNo issue found.")).toEqual([]);
   });
 });

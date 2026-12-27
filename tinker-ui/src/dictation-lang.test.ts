@@ -53,7 +53,7 @@ describe("dictation language", () => {
     const opts = [...document.querySelectorAll<HTMLElement>(".dict-lang-opt")].map(
       (o) => o.dataset.lang,
     );
-    expect(opts).toEqual(["en-US", "es-ES", "ca-ES"]);
+    expect(opts).toEqual(["en-US", "es-ES", "ca-ES", "pt-BR", "fr-FR", "de-DE", "zh-CN"]);
     document.querySelector<HTMLElement>('[data-lang="ca-ES"]')!.click();
     expect(document.querySelector(".dict-lang-menu")).toBeNull();
     expect(localStorage.getItem(DICTATION_LANG_KEY)).toBe("ca-ES");
@@ -99,7 +99,8 @@ describe("dictation language", () => {
     expect(defaultDictationLang("es-ES")).toBe("es-ES");
     expect(defaultDictationLang("ca")).toBe("ca-ES");
     expect(defaultDictationLang("en-GB")).toBe("en-US");
-    expect(defaultDictationLang("fr-FR")).toBe("en-US");
+    expect(defaultDictationLang("fr-FR")).toBe("fr-FR");
+    expect(defaultDictationLang("xx-XX")).toBe("en-US");
     setDictationLang("xx-XX");
     expect(localStorage.getItem(DICTATION_LANG_KEY)).toBeNull();
   });

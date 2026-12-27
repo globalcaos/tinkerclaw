@@ -26,6 +26,11 @@ export type EmbeddedRunTrigger = "cron" | "heartbeat" | "manual" | "memory" | "o
 
 export type RunEmbeddedPiAgentParams = {
   sessionId: string;
+  /**
+   * FORK 2026-12-24 (s17): the prompt key whose source ranks this run in its lanes (run-priority.ts). A follow-up run
+   * names it because its own run id is a fresh UUID (followup-runner.ts followupPriorityKey). Absent: the run id.
+   */
+  priorityKey?: string;
   sessionKey?: string;
   /** Session-like key for sandbox and tool-policy resolution. Defaults to sessionKey. */
   sandboxSessionKey?: string;
@@ -99,10 +104,10 @@ export type RunEmbeddedPiAgentParams = {
   transcriptPrompt?: string;
   /**
    * FORK 2026-10-01 (`[chat-divergence]` cause 1): the prompt keys this run answers (for webchat,
-   * the chat.send idempotencyKey). The attempt writes an `openclaw.prompt-key` marker for each key
-   * the session holds none for yet, just before pi persists the user row
-   * (gateway/prompt-key-marker.ts appendMissingPromptKeyMarkers), so a brand-new session's first
-   * prompt is keyed in pi's first flush. Omitted: no marker is written.
+   * the chat.send idempotencyKey). The attempt sees to it that their `openclaw.prompt-key` marker is
+   * the last one before the user row that pi persists (gateway/prompt-key-marker.ts
+   * appendMissingPromptKeyMarkers), so a brand-new session's first prompt is keyed in pi's first
+   * flush. Omitted: the run answers no prompt.
    */
   promptKeys?: readonly string[];
   images?: ImageContent[];

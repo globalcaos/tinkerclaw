@@ -83,6 +83,15 @@ describe("gateway sends reach the history DB", () => {
     expect(row(res.key.id)).toMatchObject({ text_content: "answer", quoted_id: "Q1" });
   });
 
+  it("keeps the quoted id of a photo sent as a reply", async () => {
+    const res = await adapter().sendMessage(
+      GROUP,
+      { image: Buffer.from("jpeg bytes"), mimetype: "image/jpeg", caption: "this one" },
+      { quoted: { key: { remoteJid: GROUP, id: "Q2", participant: CHAT, fromMe: false } } },
+    );
+    expect(row(res.key.id)).toMatchObject({ text_content: "this one", quoted_id: "Q2" });
+  });
+
   it("archives a media send with its caption and the media keys", async () => {
     const res = await adapter().sendMessage(GROUP, {
       image: Buffer.from("jpeg bytes"),

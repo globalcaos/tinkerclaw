@@ -25,6 +25,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { nodeCommand } from "./node-command.mjs";
 
 export const GUARD_MARK = "⟦AGENT:🧭 Stuck guard⟧";
 export const BACKFILL_RE = /\(filled from history\)/;
@@ -57,7 +58,8 @@ const oneLine = (s, n = LABEL_MAX) => {
  *   stopped   going or todo, dropped (its ticket stopped, nothing runs)
  *   backfill  parked by the 12-11 backfill, waiting for the butler to read the ticket's last answer
  *   overdue   parked past its until date
- * Cards done or dismissed are skipped. Each entry: { card, step, label, ticket, proof, waitsFor, quietMs }.
+ * Cards done or dismissed are skipped. Each entry: { card, step, label, ticket, proof, cardLine, waitsFor, quietMs };
+ * `proof` is the step's own ("" when none), `cardLine` the card's sentence and link, never shown as proof.
  */
 export function stuckGroups(feed) {
   const out = { check: [], stopped: [], backfill: [], overdue: [] };
@@ -71,8 +73,10 @@ export function stuckGroups(feed) {
         step: s.id,
         label: oneLine(s.label || s.ask),
         ticket: s.ticket?.key ?? "",
-        // A claim stores no proof of its own (`--proof` goes with --done): the card's sentence and link carry it.
-        proof: s.proof || [c.line, c.link?.href].filter(Boolean).join(" · "),
+        // FORK 2026-12-25: the step's own proof only (`--claimed --proof`). The card's sentence was shown here as the
+        // proof of a bare claim, and it was about another step; it now rides separately, marked as the card's line.
+        proof: typeof s.proof === "string" ? s.proof.trim() : "",
+        cardLine: [c.line, c.link?.href].filter(Boolean).join(", "),
         waitsFor: s.waitsFor ?? "",
         quietMs: s.dropped?.quietMs ?? 0,
       };
@@ -101,7 +105,9 @@ const hours = (ms) =>
 export function stuckLine(kind, e) {
   const tail =
     kind === "check"
-      ? `proof: ${oneLine(e.proof || "none given", 140)}`
+      ? e.proof
+        ? `proof: ${oneLine(e.proof, 140)}`
+        : `no proof given${e.cardLine ? ` (card's line, not proof: ${oneLine(e.cardLine, 100)})` : ""}`
       : kind === "stopped"
         ? `quiet ${hours(e.quietMs)}`
         : kind === "overdue"
@@ -129,7 +135,7 @@ export function stuckLines(g, max = LISTED_MAX) {
 export function sweepText({ area, cli }) {
   return [
     `Stuck sweep for ${area} (the owner, 2026-12-14: tasks must not stay stuck). Hand it to ONE triage ticket of this area in your first action, and post one visible line naming that ticket; never answer NO_REPLY after starting it.`,
-    `Every stuck step: \`node ${cli} card stuck ${area}\`. Per kind:`,
+    `Every stuck step: \`${nodeCommand(cli)} card stuck ${area}\`. Per kind:`,
     `- check: verify the proof where the owner sees it (develop, live bundle, file). Proven: \`card step <card> <s> --done --proof "…"\`. Not proven: \`--again "<what is missing>"\` and send that to the ticket.`,
     `- stopped: read the ticket's last answer (\`read <ticket> 2\`). Done and proven: --done. Overtaken: --done with the proof of what replaced it. Unfinished: send the ticket a full brief (his words + definition of done) and \`card reopen\`.`,
     `- backfill: the same as stopped; never leave it parked "filled from history".`,
@@ -159,7 +165,7 @@ export function claimedBlock({ check, fromTicket, notes = [], cli }) {
     out.push(
       "## Claimed steps waiting for YOUR check (stuck guard)",
       "Each step below is reported done and its proof is unchecked. Check it now on the live surface, then close the step.",
-      `\`node ${cli} card step <card> <s> --done --proof "…"\`, or \`--again "<what is missing>"\` and send that to the ticket.`,
+      `\`${nodeCommand(cli)} card step <card> <s> --done --proof "…"\`, or \`--again "<what is missing>"\` and send that to the ticket.`,
     );
     if (mine.length) {
       out.push("From the ticket that woke you:", ...mine.map((e) => stuckLine("check", e)));
@@ -216,7 +222,7 @@ export function nudgeMessage(steps, cli) {
     `${GUARD_MARK} Your turn ended and nothing runs, but ${steps.length === 1 ? "this step is" : "these steps are"} still going:`,
     ...steps.map((s) => `- ${s.card} · ${s.step} · ${s.label}`),
     "Do one for each, now:",
-    `- finished: \`node ${cli} card step <card> <s> --claimed\`, and say in your reply where it is proven (the butler checks it and marks it done)`,
+    `- finished: \`${nodeCommand(cli)} card step <card> <s> --claimed\`, and say in your reply where it is proven (the butler checks it and marks it done)`,
     `- waiting on something outside: \`… --parked --waits-for "<what, and until when>"\``,
     "- not finished and nothing blocks it: continue the work.",
     "This wake comes once per step; the butler is told.",
@@ -333,6 +339,24 @@ export function startedLine(records) {
 }
 
 // ─── the guard's memory ───
+
+/** The owner's off switch for everything the guard SENDS (nudges, resends, orphan wakes), beside the desk file. */
+export function switchFile(deskFile) {
+  return path.join(path.dirname(deskFile), "stuck-guard-switch.json");
+}
+
+/**
+ * FORK 2026-12-16 (the owner, 19:53: no timed prompt into any chat while Opus runs on paid credits). False only when
+ * the switch file says `"send": false`; a missing or unreadable file keeps the guard sending, as before. The checks,
+ * the notes to the butler and the claimed block are not sends and run either way.
+ */
+export function sendingOn(deskFile) {
+  try {
+    return JSON.parse(fs.readFileSync(switchFile(deskFile), "utf8"))?.send !== false;
+  } catch {
+    return true;
+  }
+}
 
 export function guardFile(deskFile) {
   return path.join(path.dirname(deskFile), "stuck-guard.json");

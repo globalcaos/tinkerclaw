@@ -17,13 +17,14 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = join(HERE, "..", "hooks", "post-tool-digest.mjs");
 
 describe("the run state's session lookup", () => {
-  it("returns the newest run of the session that has a base, and nothing for a session that has none", () => {
+  it("returns the newest run of the session once it has a base, never an older run in its place", () => {
     const runs = createRunStates();
-    runs.ensure("r1", "s1");
-    runs.ensure("r2", "s1");
     runs.setBase("r1", { incumbentKey: "a" } as never, { sessionKey: "s1" });
     runs.ensure("r3", "s2");
     expect(runs.latestForSession("s1")?.runId).toBe("r1");
+    // The next run starts and has no routed call yet: the older run's model and aim are not its own.
+    runs.ensure("r2", "s1");
+    expect(runs.latestForSession("s1")).toBeUndefined();
     runs.setBase("r2", { incumbentKey: "b" } as never, { sessionKey: "s1" });
     expect(runs.latestForSession("s1")?.runId).toBe("r2");
     expect(runs.latestForSession("s2")).toBeUndefined();
@@ -127,6 +128,19 @@ describe("the Claude Code digest route", () => {
     expect((await answers({ digest: async () => "never" }, "{not json")).status).toBe(400);
   });
 
+  it.each(["null", "true", "1", '"a result"', "[]"])(
+    "answers 400 to a JSON body that is not an object: %s",
+    async (raw) => {
+      const digest = vi.fn(async () => "d");
+      const { r, out } = res();
+      expect(
+        await createDigestHandler({ digest }, () => TOKEN)(req({ token: TOKEN, body: raw }), r),
+      ).toBe(true);
+      expect(out).toEqual({ status: 400, body: JSON.stringify({ error: "json" }) });
+      expect(digest).not.toHaveBeenCalled();
+    },
+  );
+
   it("accepts a result far larger than the short-list route's prompt limit, and refuses one beyond its own", async () => {
     const digest = vi.fn(async () => "d");
     const h = createDigestHandler({ digest }, () => TOKEN, 300 * 1024);
@@ -168,7 +182,7 @@ describe("the Claude Code PostToolUse hook script", () => {
     rmSync(tmp, { recursive: true, force: true });
   });
 
-  const run = (stdin: string, env: Record<string, string> = {}) =>
+  const run = (stdin: string, env: Record<string, string> = {}, reads = true) =>
     new Promise<{ code: number | null; out: string }>((resolve) => {
       const p = spawn(process.execPath, [SCRIPT], {
         env: {
@@ -182,6 +196,9 @@ describe("the Claude Code PostToolUse hook script", () => {
       let out = "";
       p.stdout.on("data", (d) => (out += d));
       p.on("close", (code) => resolve({ code, out }));
+      if (!reads) {
+        p.stdout.destroy();
+      }
       p.stdin.end(stdin);
     });
 
@@ -226,6 +243,32 @@ describe("the Claude Code PostToolUse hook script", () => {
       type: "text",
       file: { filePath: "/a", content: "DIGEST", numLines: 3 },
     });
+  });
+
+  it("prints an answer larger than the pipe holds to the last character", async () => {
+    reply = () => ({ status: 200, body: JSON.stringify({ text: "DIGEST" }) });
+    const pages = Array.from({ length: 4 }, () => "y".repeat(500_000));
+    const r = await run(hook({ stdout: "z".repeat(600_000), pages }));
+    expect(r.code).toBe(0);
+    expect(r.out.length).toBeGreaterThan(2_000_000);
+    expect(JSON.parse(r.out).hookSpecificOutput.updatedToolOutput).toEqual({
+      stdout: "DIGEST",
+      pages,
+    });
+  });
+
+  it("hands over a response longer than a pipe holds, whole", async () => {
+    reply = () => ({ status: 200, body: JSON.stringify({ text: "DIGEST" }) });
+    const parts = Array.from({ length: 400 }, () => "p".repeat(8000));
+    const r = await run(hook({ stdout: LONG, parts }));
+    expect(r.code).toBe(0);
+    expect(r.out.length).toBeGreaterThan(400 * 8000);
+    expect(JSON.parse(r.out).hookSpecificOutput.updatedToolOutput).toEqual({
+      stdout: "DIGEST",
+      parts,
+    });
+    // A reader that went away is no failure either.
+    expect(await run(hook({ stdout: LONG, parts }), {}, false)).toEqual({ code: 0, out: "" });
   });
 
   it("makes no request for a short result, or with no session key, and prints nothing", async () => {

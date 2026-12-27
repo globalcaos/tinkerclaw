@@ -28,10 +28,12 @@ export function tasksBadgeHtml(badge: {
   total?: number;
 }): string {
   const dot = badge.dot
-    ? `<span class="tasks-btn-dot tasks-btn-dot--${badge.dot}" aria-label="${badge.dot === "red" ? "a task was dropped" : "a task needs you"}"></span>`
+    ? `<span class="tasks-btn-dot tasks-btn-dot--${badge.dot}" aria-label="${badge.dot === "red" ? "a topic is blocked" : "a topic needs you"}"></span>`
     : "";
   const total = badge.total ?? 0;
-  const label = `${total} task${total === 1 ? "" : "s"}${badge.count > 0 ? `, ${badge.count} new` : ""}`;
+  // FORK 2026-12-18 (subjects weave): a card is a subject on the Docket.
+  // FORK 2026-12-22 (docket round 2): the number is what waits for him, nothing else.
+  const label = `${total} topic${total === 1 ? "" : "s"} waiting for you${badge.count > 0 ? `, ${badge.count} new` : ""}`;
   return (
     `<span class="tasks-btn-count${badge.count > 0 ? " tasks-btn-count--new" : ""}" aria-label="${label}">${total}</span>` +
     dot
@@ -51,8 +53,8 @@ export function taskDiscussDraft(
   stepLabel: string | null,
 ): { text: string; caret: number; marker: string } {
   const marker = stepLabel
-    ? `Regarding "${stepLabel}" in the task "${title}":`
-    : `Regarding the task "${title}":`;
+    ? `Regarding the task "${stepLabel}" of "${title}":`
+    : `Regarding the topic "${title}":`;
   const kept = draft.replace(/^\s+|\s+$/g, "");
   const text = kept ? `${marker}\n${kept}` : `${marker} `;
   return { text, caret: text.length, marker };
@@ -143,6 +145,7 @@ export type TasksViewAct =
   | { kind: "done-open"; id: string }
   | { kind: "earlier" }
   | { kind: "dismissed-open" }
+  | { kind: "fold"; fold: string }
   | { kind: "more"; section: string }
   | { kind: "steps-more"; id: string };
 
@@ -172,6 +175,11 @@ export function tasksViewAfter(view: TasksView, act: TasksViewAct): TasksView {
       return { ...view, openEarlier: !view.openEarlier };
     case "dismissed-open":
       return { ...view, openDismissed: !view.openDismissed };
+    case "fold":
+      // FORK 2026-12-22 (docket clearing): "Other open topics", "N quiet topics", "Cleared for you".
+      return ["other", "quiet", "cleared"].includes(act.fold)
+        ? { ...view, openFolds: toggled(view.openFolds ?? [], act.fold) }
+        : view;
     case "more":
       return { ...view, openMore: toggled(view.openMore ?? [], act.section) };
     case "steps-more":
@@ -218,7 +226,7 @@ export function parseReminderState(v: unknown): ReminderState | null {
 }
 
 /**
- * The switch's tooltip. FORK 2026-12-13 (one Auto-remind, the architect 11:54): the one switch also carries memory recall, and
+ * The switch's tooltip. FORK 2026-12-13 (one Auto-remind, the owner 11:54): the one switch also carries memory recall, and
  * its interval sits behind a long press or a right-click.
  */
 export function reminderHint(state: ReminderState | null): string {

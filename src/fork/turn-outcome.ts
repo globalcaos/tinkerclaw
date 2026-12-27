@@ -300,6 +300,44 @@ export function splitErrorEnvelope(text: string): {
   return { before, envelope, after: text.slice(end).replace(/^\s+/, "") };
 }
 
+/** An envelope is the marker followed by a JSON object; its bare name in a sentence is not one. */
+const ENVELOPE_START_RE = new RegExp(`${ERROR_ENVELOPE_MARKER}\\s*\\{`);
+
+/** Index of the first error envelope in `text`, or -1. */
+export function indexOfErrorEnvelope(text: string): number {
+  return text.search(ENVELOPE_START_RE);
+}
+
+/**
+ * FORK 2026-12-23: a reply for a surface that cannot draw an envelope, which is every one but the
+ * control UI. Each envelope becomes one line, its icon and headline; the answer around it stays.
+ * The other fields (provider text, session key, paths, details) are for the card only. An envelope
+ * that was cut or does not parse has no headline to show and becomes the generic line; its JSON is
+ * written on one line, so a cut one ends at the next line break. A payload without one is returned
+ * as it is.
+ */
+export function renderErrorEnvelopes<T extends { text?: string }>(payload: T): T {
+  let rest = typeof payload.text === "string" ? payload.text : "";
+  const parts: string[] = [];
+  for (let at = indexOfErrorEnvelope(rest); at !== -1; at = indexOfErrorEnvelope(rest)) {
+    const brace = rest.indexOf("{", at);
+    let end = scanJsonObjectEnd(rest, brace);
+    if (end === -1) {
+      const lineEnd = rest.indexOf("\n", brace);
+      end = lineEnd === -1 ? rest.length : lineEnd;
+    }
+    const { envelope } = splitErrorEnvelope(rest.slice(at, end));
+    const icon = typeof envelope?.icon === "string" && envelope.icon.trim() ? envelope.icon : "⚠️";
+    const headline = envelope ? outcomeFromEnvelope(envelope).headline : HEADLINES.error;
+    parts.push(rest.slice(0, at).trimEnd(), `${icon} ${headline}`);
+    rest = rest.slice(end).trimStart();
+  }
+  if (parts.length === 0) {
+    return payload;
+  }
+  return { ...payload, text: [...parts, rest].filter(Boolean).join("\n\n") };
+}
+
 /**
  * ErrorCategory → TurnOutcomeKind. The envelope's own `fatal`, headline and
  * raw are authoritative for envelope-sourced outcomes; `interrupted` renders
@@ -469,6 +507,25 @@ const GATEWAY_WORDING_RE =
 
 /** Max text length for the unflagged gateway-wording rule (plan rule 7). */
 const MAX_UNFLAGGED_ERROR_TEXT_CHARS = 1200;
+
+/**
+ * A line of the gateway's own in a chat: a receipt, the reply to a command, "Model set to …". It ends no turn. What the gateway
+ * stores of a run, as the half answer that somebody has stopped, names that run and is no such line.
+ */
+export function isGatewayNotice(msg: unknown): boolean {
+  const row = msg as { provider?: unknown; model?: unknown; idempotencyKey?: unknown } | null;
+  return (
+    row?.provider === "openclaw" &&
+    row.model === "gateway-injected" &&
+    row.idempotencyKey === undefined
+  );
+}
+
+/** The copy of a message that went out to a channel. The turn at work can have sent it on its way, or a scheduled job beside it. */
+export function isSentCopy(msg: unknown): boolean {
+  const row = msg as { provider?: unknown; model?: unknown } | null;
+  return row?.provider === "openclaw" && row.model === "delivery-mirror";
+}
 
 /**
  * Classify an assistant display message into a `TurnOutcome`, or null when it

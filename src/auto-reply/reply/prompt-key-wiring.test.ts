@@ -11,13 +11,14 @@ import type { FollowupRun, QueueSettings } from "./queue.js";
 import {
   clearFollowupQueue,
   enqueueFollowupRun,
+  refreshQueuedFollowupSession,
   resetRecentQueuedMessageIdDedupe,
   scheduleFollowupDrain,
 } from "./queue.js";
 import { createDeferred } from "./queue.test-helpers.js";
 import { clearFollowupDrainCallback } from "./queue/drain.js";
 import { getExistingFollowupQueue } from "./queue/state.js";
-import { __testing as replyRunTesting } from "./reply-run-registry.js";
+import { type ReplyOperation, __testing as replyRunTesting } from "./reply-run-registry.js";
 import { createMockFollowupRun, createMockTypingController } from "./test-helpers.js";
 
 // TINKER_UI_DESIGN_BIBLE/prompt-queue.md §7 steps G3 (the coalesced half) and G5 (the wiring).
@@ -195,6 +196,134 @@ describe("prompt keys reach sessions.list pendingPrompts through the production 
       { key: "steer-a", state: "steered", since: expect.any(Number) },
     ]);
   });
+
+  it.each(["success", "failure", "abort"] as const)(
+    "backlogs wakes during preflight and automatically drains once after %s",
+    async (outcome) => {
+      const dispositions: string[] = [];
+      const send = (key: string, heartbeat = false) => {
+        const params = replyParams(TURN, promptRun(TURN, key, key), "run");
+        // Preflight owns the reply but has no embedded backend yet.
+        params.shouldSteer = true;
+        params.shouldFollowup = true;
+        params.isRunActive = () => false;
+        params.resolvedQueue.debounceMs = 0;
+        params.opts = {
+          isHeartbeat: heartbeat,
+          onPromptDisposition: (state) => {
+            dispositions.push(state);
+          },
+        };
+        return runReplyAgent(params);
+      };
+      runPreflightCompactionIfNeededMock.mockImplementationOnce(
+        async ({ replyOperation }: { replyOperation: ReplyOperation }) => {
+          replyOperation.setPhase("preflight_compacting");
+          await send("second");
+          await send("heartbeat", true);
+          replyOperation.setPhase("memory_flushing");
+          await send("third");
+          replyOperation.setPhase("running");
+          await send("fourth");
+          expect(dispositions).toEqual(["backlogged", "dropped", "backlogged", "backlogged"]);
+          expect(runPreflightCompactionIfNeededMock).toHaveBeenCalledTimes(1);
+          expect(getExistingFollowupQueue(TURN.key)?.draining).toBe(false);
+          if (outcome === "abort") {
+            replyOperation.abortByUser();
+          }
+          if (outcome !== "success") {
+            throw new Error(outcome);
+          }
+          refreshQueuedFollowupSession({
+            key: TURN.key,
+            previousSessionId: TURN.id,
+            nextSessionId: "rotated",
+            nextSessionFile: "/tmp/rotated.jsonl",
+          });
+        },
+      );
+      if (outcome === "success") {
+        runEmbeddedPiAgentMock.mockResolvedValueOnce({ payloads: [{ text: "ok" }], meta: {} });
+      }
+      const owner = send("first");
+      if (outcome === "success") {
+        await owner;
+      } else {
+        await expect(owner).rejects.toThrow(outcome);
+      }
+      await vi.waitFor(() => expect(getExistingFollowupQueue(TURN.key)).toBeUndefined());
+      const calls = runEmbeddedPiAgentMock.mock.calls;
+      const followups = outcome === "success" ? calls.slice(1) : calls;
+      if (outcome === "success") {
+        expect(calls[0][0].promptKeys).toEqual(["first"]);
+      }
+      expect(followups.map(([run]) => run.replyOperation.promptKey)).toEqual([
+        "second",
+        "third",
+        "fourth",
+      ]);
+      if (outcome === "success") {
+        for (const [run] of followups) {
+          expect(run.sessionId).toBe("rotated");
+          expect(run.sessionFile).toBe("/tmp/rotated.jsonl");
+        }
+      }
+    },
+  );
+
+  it.each(["success", "failure"] as const)(
+    "direct ticket wakes share one operation and settle every key after %s",
+    async (outcome) => {
+      const source = "agent:main:tinker:garden";
+      const keys = [`wake-${source}-123`, `wake-${source}-456-r1`];
+      const texts = keys.map(
+        (_, n) => `⟦AGENT:Garden⟧ turn finished, continue\n⟦FROM⟧ ${source}\n⟦TASK⟧ step ${n}`,
+      );
+      for (const [i, id] of keys.entries()) {
+        const item = promptRun(BATCH, `runtime\n${texts[i]}`, id);
+        item.transcriptPrompt = texts[i];
+        item.originatingChannel = "webchat";
+        item.run.messageProvider = "webchat";
+        const params = replyParams(BATCH, item, "steer");
+        params.shouldFollowup = true;
+        params.resolvedQueue.debounceMs = 0;
+        Object.assign(params.sessionCtx, {
+          Provider: "webchat",
+          SenderName: "wake-on-finish",
+          RawBody: texts[i],
+        });
+        await runReplyAgent(params);
+      }
+      const snapshot = (state: string) =>
+        keys.map((key) => ({ key, state, since: expect.any(Number) }));
+      expect(deriveSessionPendingPrompts(BATCH.key)).toEqual(snapshot("behind"));
+      let running: PendingSnapshot | undefined;
+      runEmbeddedPiAgentMock.mockImplementationOnce(async () => {
+        running = deriveSessionPendingPrompts(BATCH.key);
+        if (outcome === "failure") {
+          throw new Error("batch failed");
+        }
+        return { payloads: [], meta: {} };
+      });
+      scheduleFollowupDrain(
+        BATCH.key,
+        vi.fn(async () => {}),
+      );
+      await vi.waitFor(() => expect(getExistingFollowupQueue(BATCH.key)).toBeUndefined());
+      expect(running).toEqual(snapshot("running"));
+      const calls = runEmbeddedPiAgentMock.mock.calls.map(([run]) => run);
+      expect(calls[0].transcriptPrompt).toBe(texts.join("\n\n"));
+      expect(calls[0].replyOperation.promptKeys).toEqual(keys);
+      expect(calls[0].replyOperation.result.kind).toBe(
+        outcome === "success" ? "completed" : "failed",
+      );
+      // Only the two individual redeliveries may complete after a failed batch.
+      expect(calls.slice(1).map((run) => run.replyOperation.promptKey)).toEqual(
+        outcome === "success" ? [] : keys,
+      );
+      expect(deriveSessionPendingPrompts(BATCH.key) ?? []).toEqual([]);
+    },
+  );
 
   it("followup-runner: a collect-mode batch reports EVERY batched key PREPARING, then RUNNING, not BEHIND", async () => {
     const settings: QueueSettings = {

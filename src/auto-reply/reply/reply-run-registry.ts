@@ -260,6 +260,36 @@ function normalizeReplyPromptKeys(
   return Object.freeze(keys);
 }
 
+/**
+ * FORK 2026-12-24 (s17 review round 2, §4): told once when an operation leaves the registry (complete, fail, or an
+ * abort of a queued one), with its result and prompt keys. The prompt ledger settles a backlogged prompt from here:
+ * reading the registry every 5 s missed a follow-up that started and ended between two reads, and that prompt was
+ * never settled in the boot. A listener that throws is skipped; the others still run.
+ */
+export type ReplyOperationSettledListener = (operation: ReplyOperation) => void;
+
+const SETTLED_LISTENERS = resolveGlobalSingleton<Set<ReplyOperationSettledListener>>(
+  Symbol.for("openclaw.replyRunRegistry.settledListeners"),
+  () => new Set<ReplyOperationSettledListener>(),
+);
+
+export function onReplyOperationSettled(listener: ReplyOperationSettledListener): () => void {
+  SETTLED_LISTENERS.add(listener);
+  return () => {
+    SETTLED_LISTENERS.delete(listener);
+  };
+}
+
+function notifyReplyOperationSettled(operation: ReplyOperation): void {
+  for (const listener of SETTLED_LISTENERS) {
+    try {
+      listener(operation);
+    } catch {
+      // One listener's failure must not end the operation's cleanup or the other listeners.
+    }
+  }
+}
+
 export function createReplyOperation(params: {
   sessionKey: string;
   sessionId: string;
@@ -335,6 +365,7 @@ export function createReplyOperation(params: {
       sessionId: currentSessionId,
       operation,
     });
+    notifyReplyOperationSettled(operation);
   };
 
   const abortInternally = (reason?: unknown) => {

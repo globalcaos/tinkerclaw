@@ -4851,6 +4851,7 @@ class CommentSidebar extends Sidebar {
     const commentItem = document.createElement("li");
     commentItem.role = "button";
     commentItem.className = "sidebarComment";
+    commentItem.dataset.uid = id; // pdf-review 2026-12-23: tools.js paintLocks marks a locked comment in the list
     commentItem.tabIndex = -1;
     commentItem.style.backgroundColor = color && CommentManager._makeCommentColor(color, opacity) || "";
     const dateDiv = document.createElement("time");
@@ -4995,7 +4996,7 @@ class CommentDialog {
     cancelButton.addEventListener("click", finishBound);
     saveButton.addEventListener("click", this.#save.bind(this));
     textInput.addEventListener("input", () => {
-      // pdf-review (the architect 2026-10-23 18:30: an app restart wiped a long comment mid-typing): every
+      // pdf-review (2026-10-23 18:30: an app restart wiped a long comment mid-typing): every
       // keystroke goes onto the highlight at once; autoreload.js saves the file a second later and keeps
       // a copy on the device. The button is Done, always enabled: the text is already in.
       if (this.#editor) this.#editor.comment = textInput.value;

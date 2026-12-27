@@ -9,7 +9,7 @@
 // literally `[]`. Underneath it sits a complete failure machinery — runWithModelFallback,
 // resolveFallbackCandidates, auth-profile rotation, FallbackSummaryError — being handed an empty
 // ladder every turn. That is the whole of "we are experiencing too many rate limitations that
-// stall our thinking" (the architect, 2026-09-03): not a missing mechanism, a mechanism with no input.
+// stall our thinking" (2026-09-03): not a missing mechanism, a mechanism with no input.
 // So the router stops emitting one model and starts emitting the ladder, and the existing
 // `fallbacksOverride` seam consumes it.
 //

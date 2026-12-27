@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Phone door — the one way in from the architect's phone to the Tinker page, over the tailnet.
+ * Phone door — the one way in from the owner's phone to the Tinker page, over the tailnet.
  *
  * WHAT IT IS FOR: the phone (the Jarvis app's WebView and its native node) opens exactly what the
  * laptop browser opens: the same tinker-prod-ui, the same saved tab list, the same chats. The door
@@ -41,8 +41,9 @@ import { createTerminal } from "./term.mjs";
 
 export const DEVICE_COOKIE = "jarvis_device";
 export const DEVICE_HEADER = "x-jarvis-device";
-// The only POSTs that get the device token forwarded (behind opts.ownerAreaHistory), matched on req.url as sent.
+// Legacy POST exceptions behind opts.ownerAreaHistory. Worlds has its own stricter Origin check.
 const OWNER_POST_URLS = new Set(["/api/bring-up", "/api/pending/receipt"]);
+const ZEN_WORLDS_URL = "/api/zen-worlds";
 export const PAIR_TTL_MS = 15 * 60 * 1000;
 const COOKIE_MAX_AGE = 31536000;
 const FAIL_LIMIT = 8;
@@ -68,7 +69,7 @@ const MAX_CONNECTIONS = 256;
 const APK_RE = /^[A-Za-z0-9._-]+\.apk$/;
 // 2026-10-23 (plan "phone app self-update"): the signed content pack beside the APK (pack.mjs).
 const PACK_RE = /^pack-\d{1,12}\.zip$/;
-// 2026-10-21 (the architect): the phone app backs its pictures up through the door, one file per PUT.
+// 2026-10-21: the phone app backs its pictures up through the door, one file per PUT.
 // A file is written beside its final name with this marker and renamed only once every byte came.
 const BACKUP_PART_MARK = ".jarvis-part-";
 const MAX_BACKUP_BYTES = 4 * 1024 ** 3;
@@ -101,7 +102,7 @@ export function newPairCodeString() {
   return crypto.randomBytes(12).toString("base64url");
 }
 
-/** "the architect's flip phone" -> "oscar-s-flip-6"; never empty. */
+/** "Alex's flip phone" -> "alex-s-flip-6"; never empty. */
 export function slugify(name) {
   const s = String(name ?? "")
     .normalize("NFKD")
@@ -1363,7 +1364,7 @@ export function createDoor(opts) {
 
   /** The paired page: sets the cookie and hands over the deep link. */
   function pairedPage(req, res, dev, token) {
-    // 2026-11-26 (the architect, Spark laptop): the app buttons only make sense on an Android phone. Any
+    // 2026-11-26 (Spark laptop): the app buttons only make sense on an Android phone. Any
     // other browser is signed in and sent straight to Tinker, no menu.
     if (!/Android/i.test(req.headers["user-agent"] ?? "")) {
       res.writeHead(303, { Location: "/tinker/", "Set-Cookie": deviceCookie(token) });
@@ -1389,7 +1390,11 @@ export function createDoor(opts) {
       return;
     }
     if (foreignOrigin(req.headers, req.method)) {
-      audit({ ev: "origin_refused", ip, where: p });
+      // FORK 2026-12-23: a sandboxed card reports what the page's Content-Security-Policy would stop, with Origin "null" and
+      // no cookie, several times per chat. It is refused like any other, but no audit line is written for it.
+      if (!(p === "/tinker/api/csp-report" && req.headers.origin === "null")) {
+        audit({ ev: "origin_refused", ip, where: p });
+      }
       return json(res, 403, { error: "foreign origin" });
     }
 
@@ -1499,7 +1504,7 @@ export function createDoor(opts) {
         publicOrigin,
       });
     }
-    // The app reports each build it starts once, so the Pi can prove an update landed (the architect 2026-10-22).
+    // The app reports each build it starts once, so the Pi can prove an update landed (2026-10-22).
     if (p === "/door/app/installed") {
       const vc = Number(url.searchParams.get("versionCode"));
       if (!Number.isSafeInteger(vc) || vc <= 0) {
@@ -1706,7 +1711,7 @@ export function createDoor(opts) {
       }
       return receiveBackup(req, res, dev, url);
     }
-    // 2026-10-20 (the architect): a terminal on the Pi that still opens when the gateway hangs (term.mjs).
+    // 2026-10-20: a terminal on the Pi that still opens when the gateway hangs (term.mjs).
     if (p.startsWith("/door/term") && term.handleHttp(p, res)) {
       return;
     }
@@ -1760,17 +1765,23 @@ export function createDoor(opts) {
       /^\/api\/gantt\/area\/[a-z0-9][a-z0-9-]{0,63}$/.test(p)
         ? auth.token
         : undefined;
-    // 2026-12-14: the owner's bring-up and pending-receipt POSTs carry the same verified token, so
-    // tinker-prod-ui can check the device against its owner list (isBringUpOwner). Literal req.url
-    // only (no query, no encoded or dotted variant), a same-origin fetch, loopback upstream, no seat.
+    // The owner surfaces carry the verified token only on a literal same-origin POST to loopback.
+    // Tinker checks the enrolled device against its owner list; ordinary Zen routes never get it.
+    // Plain HTTP on the tailnet may not send Fetch Metadata. Require the exact Origin even
+    // when it is present, and don't trust client-provided X-Forwarded-Proto.
+    const zenWorldsPost =
+      req.url === ZEN_WORLDS_URL &&
+      req.headers["x-tinker-action"] === "zen-worlds" &&
+      req.headers.origin === `${req.socket.encrypted ? "https" : "http"}://${req.headers.host}` &&
+      (site === undefined || site === "same-origin") &&
+      /^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] ?? "");
     const ownerPostCredential =
       opts.ownerAreaHistory === true &&
       upHost === "127.0.0.1" &&
       req.method === "POST" &&
-      OWNER_POST_URLS.has(req.url) &&
       req.headers["x-tinker-seat"] === undefined &&
-      req.headers.origin !== "null" &&
-      site === "same-origin"
+      (zenWorldsPost ||
+        (OWNER_POST_URLS.has(req.url) && req.headers.origin !== "null" && site === "same-origin"))
         ? auth.token
         : undefined;
     proxy(req, res, dev, areaCredential ?? ownerPostCredential);

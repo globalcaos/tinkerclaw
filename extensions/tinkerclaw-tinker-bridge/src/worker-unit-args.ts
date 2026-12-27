@@ -75,11 +75,22 @@ export function isOneShotWorker(keys: {
 }
 
 /**
+ * FORK 2026-12-22: the variables that make claude bill a metered API key instead of the subscription. worker.ts never
+ * passes them on, but a transient unit also inherits the environment of the systemd user manager.
+ */
+const METERED_KEY_VARS = ["ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+
+/**
  * The fixed systemd-run flags for one worker unit.
  *
  * FILE transport (`workerDir` set): the unit owns its stdio (a FIFO and two files in the worker
  * dir, see worker-transport.ts), and `TC_WORKER_DIR` tells the unit's shell where they are.
  * PIPE transport (`workerDir` null): `--pipe` forwards the unit's stdio to the caller.
+ * Both collect the unit (FORK 2026-12-22, the pipe one too): without that the user manager keeps every unit that ended
+ * in failure, under a name nobody uses again. The exit status is not lost: with `--pipe` systemd-run holds the unit
+ * until it has read it.
+ * FORK 2026-12-23 (bug-log `stop-does-not-reach-claude`): a Stop now reaches the pipe unit too, and a claude that was
+ * told to go ends with 143, so systemd would keep that unit as failed as well.
  * Both end with `--property=OOMScoreAdjust=<WORKER_OOM_SCORE_ADJUST>`, followed, for a
  * `background` worker (a one-shot; FORK 2026-10-29), by
  * `--property=CPUWeight=<WORKER_BACKGROUND_CPU_WEIGHT>`.
@@ -90,7 +101,10 @@ export function workerUnitBaseArgs(params: {
   /** FORK 2026-10-29: a one-shot worker (isOneShotWorker) gets the background CPU weight. */
   background?: boolean;
 }): string[] {
-  const unitProperties = [`--property=OOMScoreAdjust=${WORKER_OOM_SCORE_ADJUST}`];
+  const unitProperties = [
+    `--property=OOMScoreAdjust=${WORKER_OOM_SCORE_ADJUST}`,
+    `--property=UnsetEnvironment=${METERED_KEY_VARS.join(" ")}`,
+  ];
   if (params.background) {
     unitProperties.push(`--property=CPUWeight=${WORKER_BACKGROUND_CPU_WEIGHT}`);
   }
@@ -104,5 +118,13 @@ export function workerUnitBaseArgs(params: {
         `--setenv=TC_WORKER_DIR=${params.workerDir}`,
         ...unitProperties,
       ]
-    : ["--user", "--pipe", "--quiet", "--same-dir", `--unit=${params.unitId}`, ...unitProperties];
+    : [
+        "--user",
+        "--pipe",
+        "--quiet",
+        "--collect",
+        "--same-dir",
+        `--unit=${params.unitId}`,
+        ...unitProperties,
+      ];
 }

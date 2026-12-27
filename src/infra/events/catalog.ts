@@ -468,6 +468,23 @@ export const EVENT_CATALOG: readonly CatalogEvent[] = [
     uiIngestable: true,
   },
   {
+    name: "ui.view.shift",
+    kind: "mark",
+    retention: "event",
+    paper: null,
+    question:
+      "Did the page mix two chats, or change area on its own, and which step of the page did it?",
+    label:
+      "source (boot, deep_link, offline_boot, paint, file_in_area, root_on_screen, head, tab_switch, attach, history)",
+    durMs: null,
+    n1: null,
+    n2: null,
+    n3: null,
+    n4: null,
+    fields: { part: "enum", by: "enum" },
+    uiIngestable: true,
+  },
+  {
     name: "lane.wait",
     kind: "span",
     retention: "hot",

@@ -418,6 +418,21 @@ describe("live model switch", () => {
       });
     });
 
+    it("does not switch to the default model when only the cached store still holds the pending flag", async () => {
+      // 2026-12-17: the cached object said pending, the fresh disk entry had neither the flag nor a
+      // selection, and the run was stopped with "switch requested: <default model>".
+      state.loadSessionStoreMock.mockImplementation(
+        (_path: unknown, opts?: { skipCache?: boolean }) =>
+          opts?.skipCache
+            ? { main: { sessionId: "fresh" } }
+            : { main: { sessionId: "cached", liveModelSwitchPending: true } },
+      );
+
+      const { shouldSwitchToLiveModel } = await loadModule();
+
+      expect(shouldSwitchToLiveModel(makeShouldSwitchParams())).toBeUndefined();
+    });
+
     it("returns undefined when liveModelSwitchPending is false", async () => {
       state.loadSessionStoreMock.mockReturnValue({
         main: {

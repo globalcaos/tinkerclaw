@@ -40,6 +40,7 @@ import {
 } from "../../config/sessions.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { registerAgentRunContext } from "../../infra/agent-events.js";
+import { onSessionStop, wasRunStopped } from "../../infra/bridge-reattach.js";
 import {
   resolveAgentDeliveryPlan,
   resolveAgentOutboundTarget,
@@ -66,6 +67,7 @@ import {
   normalizeOptionalLowercaseString,
   normalizeOptionalString,
 } from "../../shared/string-coerce.js";
+import { isPayPerTokenModel } from "../../shared/thalamus-supply.js";
 import { createRunningTaskRun, finalizeTaskRunByRunId } from "../../tasks/detached-task-runtime.js";
 import type { TaskStatus } from "../../tasks/task-registry.types.js";
 import {
@@ -82,6 +84,7 @@ import {
 } from "../../utils/message-channel.js";
 import { resolveAssistantIdentity } from "../assistant-identity.js";
 import {
+  abortChatRunById,
   registerChatAbortController,
   resolveAgentRunExpiresAtMs,
   type ChatAbortOps,
@@ -93,6 +96,7 @@ import {
 } from "../chat-attachments.js";
 import { resolveAssistantAvatarUrl } from "../control-ui-shared.js";
 import { ADMIN_SCOPE } from "../method-scopes.js";
+import { agentRunAnswered, getPromptLedger } from "../prompt-ledger.js";
 import { GATEWAY_CLIENT_CAPS, hasGatewayClientCap } from "../protocol/client-info.js";
 import {
   ErrorCodes,
@@ -102,7 +106,11 @@ import {
   validateAgentParams,
   validateAgentWaitParams,
 } from "../protocol/index.js";
-import { performGatewaySessionReset } from "../session-reset-service.js";
+import {
+  emitGatewaySessionEndPluginHook,
+  emitGatewaySessionStartPluginHook,
+  performGatewaySessionReset,
+} from "../session-reset-service.js";
 import { reactivateCompletedSubagentSession } from "../session-subagent-reactivation.js";
 import {
   canonicalizeSpawnedByForAgent,
@@ -136,6 +144,23 @@ function resolveAllowModelOverrideFromClient(
   client: GatewayRequestHandlerOptions["client"],
 ): boolean {
   return resolveSenderIsOwnerFromClient(client) || client?.internal?.allowModelOverride === true;
+}
+
+/**
+ * FORK 2026-12-25 (bug-log `resume-on-another-model`): the model on which the turn that a restart cut in this chat ran, from the
+ * gateway's own store (`SessionEntry.runModel`, written by the runner's own lifecycle `start`). Nothing while no run is cut or at
+ * work, and never a pay-per-token model: recovery does not start paid work by itself.
+ */
+function resolveCutRunModel(
+  entry: SessionEntry | undefined,
+): { provider: string; model: string } | undefined {
+  const run = entry?.status === "running" ? entry.runModel : undefined;
+  const provider = typeof run?.provider === "string" ? run.provider.trim() : "";
+  const model = typeof run?.model === "string" ? run.model.trim() : "";
+  if (!provider || !model || isPayPerTokenModel(provider, model)) {
+    return undefined;
+  }
+  return { provider, model };
 }
 
 function resolveCanResetSessionFromClient(client: GatewayRequestHandlerOptions["client"]): boolean {
@@ -350,6 +375,12 @@ function dispatchAgentRunFromGateway(params: {
           terminalSummary: aborted ? "aborted" : "completed",
         });
       }
+      // FORK 2026-12-20 (prompt ledger): a run started by the `agent` call reports its end too. Answered,
+      // it settles the prompts steered into it and the frozen turn it took over (prompt-ledger.ts
+      // markSteered, noteResumed). A failed run leaves them for the replay, as before.
+      if (agentRunAnswered(result)) {
+        getPromptLedger().runEnded(params.runId, { ok: true });
+      }
       const payload = {
         runId: params.runId,
         status: "ok" as const,
@@ -451,6 +482,7 @@ export const agentHandlers: GatewayRequestHandlers = {
       extraSystemPrompt?: string;
       modelRun?: boolean;
       continueFromTranscript?: boolean;
+      resumeOnRunModel?: boolean;
       promptMode?: "full" | "minimal" | "none";
       bootstrapContextMode?: "full" | "lightweight";
       bootstrapContextRunKind?: "default" | "heartbeat" | "cron";
@@ -716,6 +748,7 @@ export const agentHandlers: GatewayRequestHandlers = {
     let isNewSession = false;
     let skipTimestampInjection = false;
     let shouldPrependStartupContext = false;
+    let resumeModel: { provider: string; model: string } | undefined;
 
     const resetCommandMatch = message.match(RESET_COMMAND_RE);
     if (resetCommandMatch && requestedSessionKey) {
@@ -808,8 +841,15 @@ export const agentHandlers: GatewayRequestHandlers = {
     }
 
     if (requestedSessionKey) {
-      const { cfg, storePath, entry, canonicalKey } = loadSessionEntry(requestedSessionKey);
+      const { cfg, storePath, entry, canonicalKey, unreadError } =
+        loadSessionEntry(requestedSessionKey);
+      if (unreadError) {
+        respond(false, undefined, errorShape(ErrorCodes.UNAVAILABLE, unreadError.message));
+        return;
+      }
       cfgForAgent = cfg;
+      // Not an override: it names no model, and callers without allowModelOverride gain nothing they could choose.
+      resumeModel = request.resumeOnRunModel === true ? resolveCutRunModel(entry) : undefined;
       const now = Date.now();
       const resetPolicy = resolveSessionResetPolicy({
         sessionCfg: cfg.session,
@@ -831,7 +871,10 @@ export const agentHandlers: GatewayRequestHandlers = {
             policy: resetPolicy,
           })
         : undefined;
-      const canReuseSession = Boolean(entry?.sessionId) && (freshness?.fresh ?? false);
+      // FORK 2026-12-22 (bug-log `daily-reset-counts-as-new`): the gateway's own prompt goes on with work that is under way. In a
+      // new session nobody would know of that work: a turn that ran past four in the morning was lost at the next restart.
+      const goesOn = inputProvenance?.kind === "internal_system";
+      const canReuseSession = Boolean(entry?.sessionId) && (goesOn || (freshness?.fresh ?? false));
       const usableRequestedSessionId =
         requestedSessionId && (!entry?.sessionId || canReuseSession)
           ? requestedSessionId
@@ -966,6 +1009,39 @@ export const agentHandlers: GatewayRequestHandlers = {
           return merged;
         });
         sessionEntry = persisted;
+        if (entry?.sessionId && !canReuseSession) {
+          // FORK 2026-12-22 (same): plugins hear of it here too, as from initSessionState. Else they take it for `/new`.
+          const idle = freshness?.idleExpiresAt != null && now > freshness.idleExpiresAt;
+          emitGatewaySessionEndPluginHook({
+            cfg,
+            sessionKey: canonicalSessionKey,
+            sessionId: entry.sessionId,
+            storePath,
+            sessionFile: entry.sessionFile,
+            agentId,
+            reason: idle ? "idle" : "daily",
+            nextSessionId: sessionId,
+          });
+          emitGatewaySessionStartPluginHook({
+            cfg,
+            sessionKey: canonicalSessionKey,
+            sessionId,
+            resumedFrom: entry.sessionId,
+          });
+        }
+      }
+      // FORK 2026-12-23 (bug-log `stop-lost-at-restart`): the user has stopped the chat while recovery's call waited for the store.
+      // No run was registered yet that the Stop could find. This one is registered below, with no other wait before it.
+      if (
+        inputProvenance?.sourceTool === "restart-recovery" &&
+        wasRunStopped(canonicalSessionKey, entry?.startedAt)
+      ) {
+        respond(
+          false,
+          undefined,
+          errorShape(ErrorCodes.INVALID_REQUEST, "the user has stopped this session"),
+        );
+        return;
       }
       if (canonicalSessionKey === mainSessionKey || canonicalSessionKey === "global") {
         context.addChatRun(idem, {
@@ -976,7 +1052,7 @@ export const agentHandlers: GatewayRequestHandlers = {
           bestEffortDeliver = true;
         }
       }
-      registerAgentRunContext(idem, { sessionKey: canonicalSessionKey });
+      registerAgentRunContext(idem, { sessionKey: canonicalSessionKey, goesOn });
     }
 
     const runId = idem;
@@ -1120,7 +1196,21 @@ export const agentHandlers: GatewayRequestHandlers = {
       ownerDeviceId:
         typeof client?.connect?.device?.id === "string" ? client.connect.device.id : undefined,
       kind: "agent",
+      goesOn: inputProvenance?.kind === "internal_system",
     });
+    if (activeRunAbort.entry?.goesOn) {
+      // Before it is at work only this way leads a typed /stop to it (infra/bridge-reattach.ts).
+      const ops = createChatAbortOps(context);
+      onSessionStop({
+        stopRuns: (sessionKey) => {
+          for (const [goesOnId, run] of ops.chatAbortControllers) {
+            if (run.goesOn) {
+              abortChatRunById(ops, { runId: goesOnId, sessionKey, stopReason: "stop" });
+            }
+          }
+        },
+      });
+    }
 
     const accepted = {
       runId,
@@ -1220,6 +1310,7 @@ export const agentHandlers: GatewayRequestHandlers = {
           lane: request.lane,
           modelRun: request.modelRun === true,
           continueFromTranscript: request.continueFromTranscript === true,
+          ...(resumeModel ? { resumeModel } : {}),
           promptMode: request.promptMode,
           extraSystemPrompt: request.extraSystemPrompt,
           toolsAllow: request.allowTools,

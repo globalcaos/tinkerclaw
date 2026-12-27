@@ -96,10 +96,13 @@ async function readHead(path: string): Promise<string | undefined> {
   }
 }
 
-/** The note files of the folders, two levels deep, each folder read once even when two entries name it. */
+/**
+ * The note files of the folders, two levels deep from each, each file once even when two entries reach it.
+ * FORK 2026-12-22: files are remembered, not folders. A folder read as the child of an earlier entry counted as done, and
+ * its own second level was never listed.
+ */
 export async function listNoteFiles(dirs: readonly string[]): Promise<string[]> {
-  const seen = new Set<string>();
-  const files: string[] = [];
+  const files = new Set<string>();
   const walk = async (dir: string, depth: number): Promise<void> => {
     let real: string;
     try {
@@ -107,10 +110,6 @@ export async function listNoteFiles(dirs: readonly string[]): Promise<string[]> 
     } catch {
       return;
     }
-    if (seen.has(real)) {
-      return;
-    }
-    seen.add(real);
     let entries: Dirent[];
     try {
       entries = await readdir(real, { withFileTypes: true });
@@ -119,7 +118,7 @@ export async function listNoteFiles(dirs: readonly string[]): Promise<string[]> 
     }
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const e of entries) {
-      if (files.length >= MAX_NOTE_FILES) {
+      if (files.size >= MAX_NOTE_FILES) {
         return;
       }
       if (e.isDirectory()) {
@@ -127,14 +126,14 @@ export async function listNoteFiles(dirs: readonly string[]): Promise<string[]> 
           await walk(join(real, e.name), depth + 1);
         }
       } else if (e.isFile() && /\.md$/i.test(e.name) && !SKIP_FILE.test(e.name)) {
-        files.push(join(real, e.name));
+        files.add(join(real, e.name));
       }
     }
   };
   for (const d of dirs) {
     await walk(d, 0);
   }
-  return files;
+  return [...files];
 }
 
 /**
@@ -145,33 +144,37 @@ export async function readNoteDocs(
   dirs: readonly string[],
   lastSig?: string,
 ): Promise<{ sig: string; docs?: PointerDoc[] }> {
-  const files: Array<{ path: string; mtimeMs: number }> = [];
-  const sig: string[] = [];
+  type NoteFile = { path: string; mtimeMs: number; sig: string };
+  const files: NoteFile[] = [];
+  const signatureOf = (fs: readonly NoteFile[]) => fs.map((f) => f.sig).join("|");
   for (const path of await listNoteFiles(dirs)) {
     try {
       const st = await stat(path);
-      files.push({ path, mtimeMs: st.mtimeMs });
-      sig.push(`${path}:${st.size}:${Math.floor(st.mtimeMs)}`);
+      const sig = `${path}:${st.size}:${Math.floor(st.mtimeMs)}`;
+      files.push({ path, mtimeMs: st.mtimeMs, sig });
     } catch {
       /* gone between the listing and now */
     }
   }
-  const signature = sig.join("|");
+  const signature = signatureOf(files);
   if (lastSig !== undefined && signature === lastSig) {
     return { sig: signature };
   }
   const docs: PointerDoc[] = [];
+  const read: NoteFile[] = [];
   for (const f of files) {
     const head = await readHead(f.path);
     if (head === undefined) {
       continue;
     }
+    read.push(f);
     const doc = noteDoc(f.path, head, f.mtimeMs);
     if (doc) {
       docs.push(doc);
     }
   }
-  return { sig: signature, docs };
+  // A file that could not be read now is left out of the signature, so the next refresh tries it again.
+  return { sig: signatureOf(read), docs };
 }
 
 export type PointerFind =
@@ -225,11 +228,16 @@ export function createPointerSources(d: {
   let chatBuilds = 0;
 
   const buildChats = (path: string, mtime: number | undefined): void => {
+    const rows = path && mtime !== undefined ? readCatalog(path) : [];
+    if (!rows) {
+      // Locked, or not a catalogue: what is indexed stays, and with the old time on file the next check reads it again.
+      chats ??= createPointerIndex([]);
+      return;
+    }
     chatBuilds += 1;
     catalogAt = mtime;
     catalogPath = path;
     lastWork.clear();
-    const rows = path && mtime !== undefined ? (readCatalog(path) ?? []) : [];
     const docs: PointerDoc[] = [];
     for (const r of rows) {
       const doc = chatDoc({

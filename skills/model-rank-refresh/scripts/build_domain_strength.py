@@ -41,7 +41,7 @@ RECENT_MONTHS = 12
 
 # Dossier domain per Epoch benchmark (names as in benchmark_metadata.csv "benchmark").
 #
-# WIDENED 2026-09-23 (the architect: the dossier's "best at" table must be more granular and must
+# WIDENED 2026-09-23 (the owner: the dossier's "best at" table must be more granular and must
 # finally influence Thalamus). Eight domains became fifteen, and each one here is a
 # TaskDomain in src/shared/thalamus-frontier.ts. Three rules were applied:
 #

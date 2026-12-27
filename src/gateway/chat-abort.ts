@@ -17,6 +17,8 @@ export type ChatAbortControllerEntry = {
    * is active" must check `kind !== "agent"`, not just `.has(runId)`.
    */
   kind?: "chat-send" | "agent";
+  /** FORK 2026-12-22 (bug-log `stop-lost-at-restart`): it goes on with the turn that a restart cut, under a run id of its own. */
+  goesOn?: boolean;
 };
 
 export type RegisteredChatAbortController = {
@@ -75,6 +77,7 @@ export function registerChatAbortController(params: {
   ownerConnId?: string;
   ownerDeviceId?: string;
   kind?: ChatAbortControllerEntry["kind"];
+  goesOn?: boolean;
   now?: number;
   expiresAtMs?: number;
 }): RegisteredChatAbortController {
@@ -101,6 +104,7 @@ export function registerChatAbortController(params: {
     ownerConnId: params.ownerConnId,
     ownerDeviceId: params.ownerDeviceId,
     kind: params.kind,
+    goesOn: params.goesOn,
   };
   params.chatAbortControllers.set(params.runId, entry);
   return { controller, registered: true, entry, cleanup };

@@ -23,7 +23,10 @@ export type VarScope = "global" | string;
 export interface VarStore {
   /** Resolved value for (scope,name), or undefined. Does NOT fall back across scopes — the caller does precedence. */
   read(scope: VarScope, name: string): string | undefined;
-  /** Persist a value; chmods the backing file 600 on write; if secret, records it in the secret-name set for masking. */
+  /**
+   * Persist a value; chmods the backing file 600 on write. `secret` true records the name for masking, false takes it
+   * out again; left out, a name that was secret stays secret.
+   */
   set(scope: VarScope, name: string, value: string, secret?: boolean): void;
   /** All (name→value) for a scope, for the precedence merge. Secret values returned RAW (caller masks for emit). */
   readScope(scope: VarScope): Record<string, string>;
@@ -46,8 +49,13 @@ function secretKey(scope: VarScope, name: string): string {
   return `${scope}.${name}`;
 }
 
+/** A map with no inherited members: a scope or a parameter named `constructor` reads as absent. */
+function bareMap<T>(entries: Record<string, T> = {}): Record<string, T> {
+  return Object.assign(Object.create(null) as Record<string, T>, entries);
+}
+
 function emptyFile(): VarStoreFile {
-  return { version: 1, scopes: {}, secrets: [] };
+  return { version: 1, scopes: bareMap(), secrets: [] };
 }
 
 /**
@@ -71,12 +79,15 @@ export function createVarStore(baseDir: string): VarStore {
     try {
       const parsed = JSON.parse(raw) as Partial<VarStoreFile> | null;
       if (!parsed || typeof parsed !== "object") return emptyFile();
+      const scopes = bareMap<Record<string, string>>();
+      if (parsed.scopes && typeof parsed.scopes === "object" && !Array.isArray(parsed.scopes)) {
+        for (const [scope, values] of Object.entries(parsed.scopes)) {
+          scopes[scope] = bareMap(values);
+        }
+      }
       return {
         version: 1,
-        scopes:
-          parsed.scopes && typeof parsed.scopes === "object" && !Array.isArray(parsed.scopes)
-            ? (parsed.scopes as Record<string, Record<string, string>>)
-            : {},
+        scopes,
         secrets: Array.isArray(parsed.secrets)
           ? parsed.secrets.filter((s): s is string => typeof s === "string")
           : [],
@@ -114,12 +125,12 @@ export function createVarStore(baseDir: string): VarStore {
 
     set(scope, name, value, secret) {
       const data = load();
-      if (!data.scopes[scope]) data.scopes[scope] = {};
+      data.scopes[scope] ??= bareMap();
       data.scopes[scope][name] = value;
       const key = secretKey(scope, name);
       if (secret) {
         if (!data.secrets.includes(key)) data.secrets.push(key);
-      } else {
+      } else if (secret === false) {
         data.secrets = data.secrets.filter((k) => k !== key);
       }
       persist(data);
@@ -172,7 +183,7 @@ export function mergePrecedence(
 
   for (const name of Object.keys(decls)) {
     // 1. call-site
-    const callSite = provided?.[name];
+    const callSite = provided && Object.hasOwn(provided, name) ? provided[name] : undefined;
     if (callSite !== undefined && callSite !== "") {
       resolvedParams[name] = callSite;
       provenance[name] = "call-site";

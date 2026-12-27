@@ -2,7 +2,8 @@
 // expert agent"): watch decides and records, on wakes only when the pointer is shown, the answer is handed over once,
 // and the catalogue is refreshed by the gateway when nobody installed the timer.
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -84,9 +85,11 @@ function waker(
     script?: string | undefined;
     files?: string[];
     results?: Record<string, WakeResultFile>;
+    memoryPath?: string;
+    at?: number;
   } = {},
 ) {
-  let t = T0;
+  let t = o.at ?? T0;
   const spawned: Array<{ cmd: string; args: readonly string[]; child: FakeChild }> = [];
   const files = o.files ?? [];
   const w = createSessionWaker({
@@ -101,6 +104,7 @@ function waker(
     },
     listWakes: () => files,
     readResult: (p) => o.results?.[p],
+    ...(o.memoryPath ? { memoryPath: o.memoryPath } : {}),
   });
   return { w, spawned, files, advance: (ms: number) => (t += ms), at: () => t };
 }
@@ -177,8 +181,8 @@ describe("the wake decision", () => {
       ownText: "get me the link we used last time",
       canStart: true,
     });
-    const wakeId = wakeIdFor(STRONG.id, T0);
-    expect(wakeId).toBe("20261025-140212-95c8c758");
+    const wakeId = wakeIdFor(STRONG.id, T0, "s1");
+    expect(wakeId).toBe("20261025-140212-95c8c758-e8bc163c");
     expect(r.outcome).toBe("started");
     expect(r.line).toContain("session 95c8c758");
     expect(r.line).toContain(`python3 -I ${SCRIPT} answer ${wakeId}`);
@@ -217,7 +221,7 @@ describe("the wake decision", () => {
   });
 
   it("the daily cap is counted from today's result files on disk; no script, no wake", () => {
-    const today = wakeIdFor("x", T0).slice(0, 8);
+    const today = wakeIdFor("x", T0, "s1").slice(0, 8);
     const files = [
       `${today}-090000-aaaaaaaa.json`,
       `${today}-100000-bbbbbbbb.json`,
@@ -236,11 +240,66 @@ describe("the wake decision", () => {
   });
 });
 
+describe("the daily cap and wakes that have only just started", () => {
+  it("counts a wake whose result file is not written yet, and counts it once when it is", () => {
+    const h = waker({ cfg: { dailyCap: 1 } });
+    const ask = (sessionKey: string) =>
+      h.w.consider({ sessionKey, hits: [STRONG], ownText: "x", canStart: true }).outcome;
+    expect(ask("s1")).toBe("started");
+    expect(ask("s2")).toBe("capped");
+    expect(h.spawned).toHaveLength(1);
+    h.files.push(`${wakeIdFor(STRONG.id, T0, "s1")}.json`);
+    expect(h.w.stats()).toEqual({ today: 1, pending: 1 });
+  });
+});
+
+describe("wakes that start close together, and wakes that fail", () => {
+  const go = (w: ReturnType<typeof waker>["w"], sessionKey: string, hit = STRONG) =>
+    w.consider({ sessionKey, hits: [hit], ownText: `asked by ${sessionKey}`, canStart: true });
+  const idOf = (s: { args: readonly string[] }) => s.args[s.args.indexOf("--wake-id") + 1];
+
+  it("a script that could not start is as if nothing was asked: the next prompt may try again", () => {
+    const { w, spawned } = waker({ cfg: { dailyCap: 1 } });
+    expect(go(w, "s1").outcome).toBe("started");
+    spawned[0].child.emit("error", new Error("spawn python3 ENOENT"));
+    expect(w.stats()).toEqual({ today: 0, pending: 0 });
+    expect(go(w, "s1").outcome).toBe("started");
+  });
+
+  it("a refused wake asked nobody and may be tried again; one that failed is not repeated", () => {
+    const results: Record<string, WakeResultFile> = {};
+    const { w, spawned } = waker({ results });
+    go(w, "s1");
+    results[join(WAKES, `${idOf(spawned[0])}.json`)] = { state: "refused", refused: "busy" };
+    spawned[0].child.emit("close", 2);
+    expect(go(w, "s1").outcome).toBe("started");
+    results[join(WAKES, `${idOf(spawned[1])}.json`)] = { state: "failed" };
+    spawned[1].child.emit("close", 1);
+    expect(go(w, "s1").outcome).toBe("repeat");
+    // It no longer stands in the way of another past chat either.
+    expect(go(w, "s1", { ...STRONG, id: "aaaaaaaa-1111" }).outcome).toBe("started");
+  });
+
+  it("an answer that came stays there for the chat after the script has ended", () => {
+    const results: Record<string, WakeResultFile> = {};
+    const { w, spawned } = waker({ results });
+    go(w, "s1");
+    results[join(WAKES, `${idOf(spawned[0])}.json`)] = { state: "done", text: "the link" };
+    spawned[0].child.emit("close", 0);
+    expect(w.collect("s1")).toContain("the link");
+  });
+
+  it("the line for the agent quotes a script path with spaces", () => {
+    const script = "/opt/my skills/ask-session/scripts/sessions.py";
+    expect(go(waker({ script }).w, "s1").line).toContain(`python3 -I '${script}' answer `);
+  });
+});
+
 describe("handing the answer over", () => {
   const started = (results: Record<string, WakeResultFile>) => {
     const h = waker({ results });
     h.w.consider({ sessionKey: "s1", hits: [STRONG], ownText: "the link", canStart: true });
-    return { ...h, file: join(WAKES, `${wakeIdFor(STRONG.id, T0)}.json`) };
+    return { ...h, file: join(WAKES, `${wakeIdFor(STRONG.id, T0, "s1")}.json`) };
   };
 
   it("a finished, unread answer is handed over once, as testimony", () => {
@@ -257,6 +316,21 @@ describe("handing the answer over", () => {
     expect(block).toContain("https://sede.example/form-123");
     expect(h.w.collect("s1")).toBeUndefined();
     expect(h.w.collect("other")).toBeUndefined();
+  });
+
+  it("two chats that wake the same past chat in the same second each get their own answer", () => {
+    const results: Record<string, WakeResultFile> = {};
+    const { w, spawned } = waker({ results });
+    for (const sessionKey of ["s1", "s2"]) {
+      w.consider({ sessionKey, hits: [STRONG], ownText: `asked by ${sessionKey}`, canStart: true });
+    }
+    // As the script does: each ask writes its answer under the wake id it was given.
+    for (const { args } of spawned) {
+      const wakeId = args[args.indexOf("--wake-id") + 1];
+      results[join(WAKES, `${wakeId}.json`)] = { state: "done", text: `Answer to ${args[4]}` };
+    }
+    expect(w.collect("s1")).toContain("«asked by s1»");
+    expect(w.collect("s2")).toContain("«asked by s2»");
   });
 
   it("an answer the agent already read, a refusal, a failure or a stale wake is dropped", () => {
@@ -277,6 +351,38 @@ describe("handing the answer over", () => {
     h.advance(PENDING_MS + 1);
     expect(h.w.collect("s1")).toBeUndefined();
     expect(h.w.stats().pending).toBe(0);
+  });
+
+  it("a restart keeps the unread answer for its chat, and does not ask the same past chat again", () => {
+    const dir = mkdtempSync(join(tmpdir(), "thalamus-wakes-"));
+    try {
+      const memoryPath = join(dir, "data", "wakes.json");
+      const results: Record<string, WakeResultFile> = {};
+      const ask = (h: ReturnType<typeof waker>, sessionKey: string, hit = STRONG) =>
+        h.w.consider({ sessionKey, hits: [hit], ownText: "the link", canStart: true }).outcome;
+      const first = waker({ memoryPath, results });
+      expect(ask(first, "s1")).toBe("started");
+      results[join(WAKES, `${wakeIdFor(STRONG.id, T0, "s1")}.json`)] = {
+        state: "done",
+        text: "/form-7",
+      };
+      first.spawned[0].child.emit("close", 0);
+      // Another chat's wake is still running when the gateway stops: that answer will never come.
+      const other: PointerHit = { ...STRONG, id: "aaaaaaaa-1111" };
+      expect(ask(first, "s2", other)).toBe("started");
+      first.w.stop();
+
+      const second = waker({ memoryPath, results, at: T0 + 60_000 });
+      expect(ask(second, "s1")).toBe("repeat");
+      expect(second.w.collect("s1")).toContain("/form-7");
+      expect(second.w.stats().pending).toBe(0);
+      const third = waker({ memoryPath, results, at: T0 + 120_000 });
+      expect(third.w.collect("s1")).toBeUndefined();
+      expect(ask(third, "s2")).toBe("started");
+      expect(ask(waker({ memoryPath, results, at: T0 + REPEAT_MS + 1 }), "s1")).toBe("started");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("stop() ends the wakes still running", () => {
@@ -304,7 +410,11 @@ const input = (over: Partial<PrepareInput> = {}): PrepareInput => ({
   ...over,
 });
 
-function seamWith(wakeMode: "watch" | "on", results: Record<string, WakeResultFile> = {}) {
+function seamWith(
+  wakeMode: "watch" | "on",
+  results: Record<string, WakeResultFile> = {},
+  inject: () => boolean = () => true,
+) {
   const store = new ThalamusStore(":memory:");
   const tracker = createUseTracker({
     store: () => store,
@@ -322,6 +432,7 @@ function seamWith(wakeMode: "watch" | "on", results: Record<string, WakeResultFi
     }),
     cards: () => cards,
     mode: () => "enforce",
+    inject,
     budgetMs: () => 500,
     tracker,
     pointers: { mode: () => "inject", find: () => ({ notes: [], chats: [STRONG] }) },
@@ -350,7 +461,7 @@ describe("the seam with the wake leg", () => {
     const results: Record<string, WakeResultFile> = {};
     const { seam } = seamWith("on", results);
     await seam.prepare(input());
-    results[join(WAKES, `${wakeIdFor(STRONG.id, T0)}.json`)] = {
+    results[join(WAKES, `${wakeIdFor(STRONG.id, T0, input().sessionKey)}.json`)] = {
       state: "done",
       text: "Session 95c8c758 (2026-03-12) says:\n\nhttps://sede.example/form-123",
     };
@@ -365,6 +476,27 @@ describe("the seam with the wake leg", () => {
       input({ runId: "run-3", text: "thanks, now the other form for the yearly filing" }),
     );
     expect(third.text ?? "").not.toContain("form-123");
+  });
+
+  it("a turn that cannot show the owner the answer leaves it for the one that can", async () => {
+    const results: Record<string, WakeResultFile> = {};
+    let inject = true;
+    const { seam } = seamWith("on", results, () => inject);
+    await seam.prepare(input());
+    results[join(WAKES, `${wakeIdFor(STRONG.id, T0, input().sessionKey)}.json`)] = {
+      state: "done",
+      text: "https://sede.example/form-123",
+    };
+    const text = "and fill it in for me please, same as last year";
+    const beat = await seam.prepare(input({ runId: "run-2", text, trigger: "heartbeat" }));
+    const agent = await seam.prepare(
+      input({ runId: "run-3", text, provenanceKind: "inter_session" }),
+    );
+    inject = false;
+    const quiet = await seam.prepare(input({ runId: "run-4", text }));
+    for (const out of [beat, agent, quiet]) expect(out.text ?? "").not.toContain("form-123");
+    inject = true;
+    expect((await seam.prepare(input({ runId: "run-5", text }))).text).toContain("form-123");
   });
 
   it("watch: the note is exactly what it was, and the ledger row says watched", async () => {
@@ -407,11 +539,48 @@ describe("the catalogue keeps itself", () => {
       why: "overdue",
       args: ["catalog", "--since", "6"],
     });
-    expect(refreshDue({ now, localHour: 3, catalogExists: true, stampAt: undefined })).toEqual({
-      why: "overdue",
-      args: ["catalog", "--since", "3"],
-    });
     expect(OVERDUE_MS).toBeGreaterThan(STALE_MS);
+  });
+
+  it("leaves no gap: a scan reaches back to the last one, and looks at every chat when nobody knows when that was", () => {
+    const o = { now: T0, localHour: 3, catalogExists: true };
+    expect(refreshDue({ ...o, stampAt: T0 - 40 * 24 * H })).toEqual({
+      why: "overdue",
+      args: ["catalog", "--since", "41"],
+    });
+    expect(refreshDue({ ...o, stampAt: undefined })).toEqual({ why: "overdue", args: ["catalog"] });
+  });
+
+  it("stops a scan that does not listen to a polite stop, and tries again an hour later", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "catalog-refresh-"));
+    const stubborn = join(dir, "stubborn");
+    // It ignores SIGTERM; the wait is short, so nothing stays behind when the stop does not come.
+    writeFileSync(
+      stubborn,
+      "#!/bin/sh\ntrap '' TERM\necho started\nn=0\nwhile [ $n -lt 40 ]; do sleep 0.1; n=$((n+1)); done\n",
+    );
+    chmodSync(stubborn, 0o755);
+    try {
+      const r = createCatalogRefresh({
+        enabled: () => true,
+        script: () => SCRIPT,
+        catalogPath: () => "/state/ask-session/catalog.sqlite",
+        defaultPath: () => "/state/ask-session/catalog.sqlite",
+        now: () => T0,
+        localHour: () => 3,
+        exists: () => false,
+        mtime: () => undefined,
+        python: stubborn,
+        limitMs: 300,
+        killAfterMs: 100,
+      });
+      const t0 = Date.now();
+      await r.tick();
+      expect(Date.now() - t0).toBeLessThan(2_500);
+      expect(r.stats()).toMatchObject({ running: false, last: { why: "first", ok: false } });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   function refresher(

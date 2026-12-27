@@ -16,9 +16,8 @@
  *      src/gateway/server-methods/agent-timestamp.ts: chat.send, the agent RPC, the TUI), matched by
  *      core's own strip regex (LEADING_TIMESTAMP_PREFIX_RE, src/auto-reply/reply/strip-inbound-meta.ts);
  *   2. a block appended after a `---` rule (the Tinker UI's fractal doctrine or briefing, from
- *      tinker-ui/src/app.ts buildInjectedPrompt, or a matched recipe), cut only when RECOGNISED by the
- *      sentinels the UI itself classifies such blocks by (tinker-ui/src/injected-prompt.ts), never
- *      merely because it follows a `---`;
+ *      tinker-ui/src/app.ts buildInjectedPrompt, or a matched recipe), cut only when RECOGNISED by
+ *      how its producer opens it, never merely because it follows a `---`;
  *   3. this bridge's own chat-row contract (stream.ts NARRATION_USER_DIRECTIVE), from the marker
  *      exported below, which stream.ts writes, so the literal exists once.
  * Measured 2026-09-25 on the 12 latest human-typed Tinker rows of the gateway transcripts: each is
@@ -56,30 +55,27 @@ const LEADING_TIMESTAMP_STAMP = /^\[[A-Za-z]{3} \d{4}-\d{2}-\d{2} \d{2}:\d{2}[^\
 const SEPARATOR_ALL = /\n[ \t]*-{3,}[ \t]*\n/g;
 const SEPARATOR = /\n[ \t]*-{3,}[ \t]*\n/;
 
-/** What marks an appended block as machine-authored: the UI's own labels (injected-prompt.ts). */
-const INJECTED_BLOCK_SENTINELS = [
-  "append a \u{1F33F} FRACTAL reflection section",
-  "FRACTAL reflection section",
+/**
+ * How each injector opens its block (the same producers as tinker-ui/src/injected-prompt.ts). FORK 2026-12-22 (bug id
+ * compact-drops-instructions): only the opening counts. The owner's own instructions can name any of these.
+ */
+const INJECTED_BLOCK_OPENERS = [
+  /^\*\*After your reply, append a \u{1F33F} FRACTAL reflection section/u,
   // FORK 2026-10-09 (Fractal v2, charter C4): new prompts open the doctrine with this neutral marker
   // instead of "After your reply…" (core: FRACTAL_DOCTRINE_MARKER, src/shared/appended-prompt-blocks.ts).
-  "\u27E6FRACTAL-DOCTRINE\u27E7",
-  "Structure this turn's reply as labelled sections",
-  "Execute the morning briefing NOW",
-  "Read and follow whichever of these briefing files exists",
-];
-const INJECTED_BLOCK_PATTERNS = [
-  /<active_recipe\b/,
-  /\bkind:\s*["']?(?:kit|recipe)\/1\.0/,
-  /^\s*#{1,3}\s*RECIPE\b/im,
-  /\bBROCA recipe\b/i,
+  /^\u27E6FRACTAL-DOCTRINE\u27E7/,
+  /^\**Structure this turn's reply as labelled sections/,
+  /^\*\*Execute the morning briefing NOW/,
+  /^\*\*Session Startup\.\*\* Read and follow whichever of these briefing files exists/,
+  /^<active_recipe\b/,
+  /^kind:\s*["']?(?:kit|recipe)\/1\.0/,
+  /^#{1,3}\s*RECIPE\b/i,
+  /^\[System\]/,
 ];
 
 function isInjectedBlock(block: string): boolean {
-  return (
-    INJECTED_BLOCK_SENTINELS.some((sentinel) => block.includes(sentinel)) ||
-    INJECTED_BLOCK_PATTERNS.some((pattern) => pattern.test(block)) ||
-    block.trimStart().startsWith("[System]")
-  );
+  const opening = block.trimStart();
+  return INJECTED_BLOCK_OPENERS.some((opener) => opener.test(opening));
 }
 
 /** Where the LAST recognised block begins (its `---` rule), or null. Tried last-first, as the UI does. */

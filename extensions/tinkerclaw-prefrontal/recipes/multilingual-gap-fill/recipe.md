@@ -29,6 +29,8 @@ parallelism:
     - [4]
     - [5]
     - [6]
+    - [7]
+    - [8]
 params:
   dataset: { type: "string", description: "Path to the record set being filled (JSON/JSONL/CSV)." }
   gap_field:

@@ -290,7 +290,7 @@ describe("panelHtml", () => {
       '<article class="pd-item pd-item--guard" data-pending-id="guard:iv1" data-guard-kind="hold">',
     );
     expect(html).toContain('<span class="pd-item-title">the shelf labels</span>');
-    expect(html).toContain('<span class="pd-ticket-name">Open the ticket</span>');
+    expect(html).toContain('<span class="pd-ticket-name">Open the worker</span>');
     expect(html).toContain('<p class="pd-why">Allow publishing to the web?</p>');
     expect(html).toContain(
       '<button type="button" class="choice-btn choice-btn--rec pd-opt" data-pending-allow>Allow</button>',
@@ -346,7 +346,7 @@ describe("Discuss", () => {
   it("names the title, the ticket, the question and every option with the words a tap sends", () => {
     const d = pendingDiscussDraft(store(), "Parts", "");
     expect(d.text).toBe(
-      'Regarding "the parts list" from the ticket Parts:\n' +
+      'Regarding "the parts list" from the worker Parts:\n' +
         "Question: Two suppliers quoted; one is faster, one is cheaper.\n" +
         "Options:\n" +
         "- Faster: Take the faster supplier\n" +
@@ -354,7 +354,7 @@ describe("Discuss", () => {
         "My answer: ",
     );
     expect(d.caret).toBe(d.text.length);
-    expect(d.marker).toBe('Regarding "the parts list" from the ticket Parts:');
+    expect(d.marker).toBe('Regarding "the parts list" from the worker Parts:');
   });
 
   it("keeps his draft first, on its own paragraph; the marker is still the card's line", () => {
@@ -367,7 +367,7 @@ describe("Discuss", () => {
   it("a title or an option text that reads as a command is not typed into his prompt", () => {
     for (const title of ["/clear the list", "allow JEV-AB12CD", "do it !now"]) {
       expect(pendingDiscussDraft(store({ title }), "Parts", "").marker).toBe(
-        "Regarding this task from the ticket Parts:",
+        "Regarding this task from the worker Parts:",
       );
     }
     const d = pendingDiscussDraft(
@@ -382,7 +382,7 @@ describe("Discuss", () => {
   it("a guard's card: its question, and the Allow named as his own button; never the grant words", () => {
     const d = pendingDiscussDraft({ kind: "guard", guard: guard() }, "Labels", "");
     expect(d.text).toBe(
-      'Regarding "the shelf labels" from the ticket Labels:\n' +
+      'Regarding "the shelf labels" from the worker Labels:\n' +
         "Question: Allow publishing to the web?\n" +
         "The guard holds this step until I press Allow on its card.\n" +
         "My answer: ",
@@ -401,7 +401,7 @@ describe("FORK 2026-12-08 (needs undo): the Discuss link closes a card only on t
     area: "one",
     id: "p1",
     root: "agent:main:tinker:root",
-    marker: 'Regarding "the parts list" from the ticket Parts:',
+    marker: 'Regarding "the parts list" from the worker Parts:',
     title: "the parts list",
     ...over,
   });
@@ -416,7 +416,7 @@ describe("FORK 2026-12-08 (needs undo): the Discuss link closes a card only on t
     // he rewrote the draft: the marker is gone
     expect(linksAnsweredBy([l], l.root, "the faster one", eq).hit).toEqual([]);
     // two links, one hit
-    const m = link({ id: "p2", marker: 'Regarding "beds" from the ticket Parts:' });
+    const m = link({ id: "p2", marker: 'Regarding "beds" from the worker Parts:' });
     expect(linksAnsweredBy([l, m], l.root, text, eq)).toEqual({ hit: [l], rest: [m] });
   });
 
@@ -449,7 +449,7 @@ describe("FORK 2026-12-08 (needs undo): Undo", () => {
   it("the line says a sent message stays sent", () => {
     expect(
       undoLabel({ kind: "answer", area: "a", id: "i", at: "t", title: "beds", sent: true }),
-    ).toBe('Answered "beds". Undo reopens the card; the message already sent stays in the ticket.');
+    ).toBe('Answered "beds". Undo reopens the card; the message already sent stays in the worker.');
     expect(
       undoLabel({ kind: "answer", area: "a", id: "i", at: "t", title: "beds", sent: false }),
     ).toBe('Answered "beds" in the chat. Undo reopens the card.');
@@ -646,7 +646,7 @@ describe("need dismiss: the list leaves a dismissed card out, and every count fo
 
 describe("need dismiss: the markup", () => {
   const DISMISS =
-    '<button type="button" class="pd-discuss" data-pending-discuss>Discuss</button><button type="button" class="pd-dismiss" data-pending-dismiss title="Close this card. Nothing is sent to the ticket. Undo puts it back.">Dismiss</button></div></article>';
+    '<button type="button" class="pd-discuss" data-pending-discuss>Discuss</button><button type="button" class="pd-dismiss" data-pending-dismiss title="Close this card. Nothing is sent to the worker. Undo puts it back.">Dismiss</button></div></article>';
 
   it("every store card ends with Dismiss after Discuss, a card with a closing time and a refused one too", () => {
     const now = new Date(2026, 11, 8, 10, 0).getTime();

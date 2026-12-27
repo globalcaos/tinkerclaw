@@ -6,9 +6,9 @@
 // it has none, its `tags`). The card's `structure` line starts empty and is filled by the nightly writer or the
 // owner, so the seed makes no claim about how an enhancement works.
 //
-// Reads only the head of each file. Nothing is sent anywhere from here.
+// Reads only the head of each file (a plugin's manifest whole: it is JSON). Nothing is sent anywhere from here.
 
-import { closeSync, openSync, readSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync } from "node:fs";
 import {
   seedCards,
   type EnhancementCard,
@@ -35,13 +35,21 @@ export function readHead(file: string): string | undefined {
   }
 }
 
+function readWhole(file: string): string | undefined {
+  try {
+    return readFileSync(file, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
 const unquote = (s: string): string =>
   s
     .trim()
     .replace(/^(["'])([\s\S]*)\1$/, "$2")
     .trim();
 
-/** Split on commas that are not inside quotes. */
+/** Split on commas that are not inside quotes. A quote opens one only at the start of an item: "owner's" does not. */
 function splitOutsideQuotes(text: string): string[] {
   const parts: string[] = [];
   let cur = "";
@@ -50,7 +58,7 @@ function splitOutsideQuotes(text: string): string[] {
     if (quote) {
       cur += ch;
       if (ch === quote) quote = undefined;
-    } else if (ch === '"' || ch === "'") {
+    } else if ((ch === '"' || ch === "'") && !cur.trim()) {
       quote = ch;
       cur += ch;
     } else if (ch === ",") {
@@ -82,7 +90,7 @@ function listFrom(text: string): string[] {
 
 /** The top-level `key: value` pairs of a `---` block. Values are a string or, for lists, an array. */
 export function parseFrontmatter(text: string): Record<string, string | string[]> {
-  const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text);
+  const m = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/.exec(text);
   if (!m) return {};
   const lines = m[1].split(/\r?\n/);
   const out: Record<string, string | string[]> = {};
@@ -118,21 +126,20 @@ const asText = (v: string | string[] | undefined): string | undefined =>
 const asList = (v: string | string[] | undefined): string[] | undefined =>
   Array.isArray(v) ? v : v ? listFrom(v) : undefined;
 
-/** A plugin manifest is JSON that may be longer than the head we read, so its description is found by pattern. */
+/** What the manifest itself says the plugin is. A description further in belongs to one of its settings. */
 export function manifestDescription(text: string | undefined): string | undefined {
-  const m = /"description"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(text ?? "");
-  if (!m) return undefined;
   try {
-    return JSON.parse(`"${m[1]}"`) as string;
+    const said = (JSON.parse(text ?? "") as { description?: unknown } | null)?.description;
+    return typeof said === "string" ? said : undefined;
   } catch {
-    return m[1];
+    return undefined;
   }
 }
 
 /** Add the text each card needs to a registry listing. A file that cannot be read still gets its name. */
 export function listingWithText(
   list: readonly RegistryListing[],
-  read: (path: string) => string | undefined = readHead,
+  read?: (path: string) => string | undefined,
 ): EnhancementListing[] {
   return list.map((l) => {
     if (l.kind === "plugin") {
@@ -140,10 +147,10 @@ export function listingWithText(
         kind: "plugin" as const,
         name: l.name,
         ...(l.path ? { path: l.path } : {}),
-        description: l.path ? manifestDescription(read(l.path)) : undefined,
+        description: l.path ? manifestDescription((read ?? readWhole)(l.path)) : undefined,
       };
     }
-    const fm = parseFrontmatter(read(l.path) ?? "");
+    const fm = parseFrontmatter((read ?? readHead)(l.path) ?? "");
     if (l.kind === "skill") {
       return {
         kind: "skill" as const,
@@ -152,12 +159,13 @@ export function listingWithText(
         description: asText(fm.description),
       };
     }
+    const triggers = asList(fm.triggers);
     return {
       kind: "recipe" as const,
       name: l.name,
       path: l.path,
       description: asText(fm.summary) ?? asText(fm.description),
-      triggers: (asList(fm.triggers) ?? asList(fm.tags))?.slice(0, MAX_TRIGGERS),
+      triggers: (triggers?.length ? triggers : asList(fm.tags))?.slice(0, MAX_TRIGGERS),
     };
   });
 }

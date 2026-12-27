@@ -6,9 +6,11 @@
 //   --source github     target = "owner/repo"; uses `gh api .../traffic/popular/referrers`
 //                        (repo-scoped REFERRERS = traffic proxy, not raw backlinks)
 //   --source backlinks  target = "domain"; uses backlinks.sh API (Common Crawl webgraph);
-//                        needs env BACKLINKS_SH_API_KEY (3 free calls, then paid)
+//                        needs env BACKLINKS_SH_API_KEY, or "api_key" in
+//                        ~/.config/backlinks-sh/credentials.json (3 free calls, then paid)
 //   --source gsc-csv    target = "domain"; parses a Google Search Console "linking sites"
 //                        CSV export (--csv path); authoritative for sites we OWN
+//   --source urls       links you found yourself: --urls "a,b,c" or --urls-file <path>
 //
 // Classification: a link is "ours" if its source host/url matches a rule in the
 // allowlist (default assets/ours-allowlist.json); hosts in ambiguous_domains that
@@ -187,7 +189,7 @@ const target = args._[0];
 const source = args.source ?? (target && /^[^/]+\/[^/]+$/.test(target) ? "github" : null);
 if (!target || !source) {
   console.error(
-    "usage: backlink-audit <target> --source github|backlinks|gsc-csv [--csv f] [--json] [--write-state --target-key k]",
+    "usage: backlink-audit <target> --source github|backlinks|gsc-csv|urls [--csv f] [--urls a,b|--urls-file f] [--json] [--write-state --target-key k]",
   );
   process.exit(2);
 }

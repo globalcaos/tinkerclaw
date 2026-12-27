@@ -136,7 +136,7 @@ const WOMEN = new Set(
 const MEN = new Set(
   [
     "jorge,juan,diego,carlos,pablo,raul,alvaro,tomas,marcelo,lorenzo,gonzalo,manuel,luis,rodrigo,alonso,andres",
-    "javier,federico,roberto,mario,alex,victor,emilio,mateo,sebastian,sam,enric",
+    "javier,federico,roberto,mario,alex,victor,emilio,mateo,sebastian,jordi,enric",
     "evan,nathan,tom,aaron,jamie,oliver,daniel,arthur,lee,gordon,aman,rishi,david,mark,george,richard,ravi,sean",
     "andrew,brian,guy,eric,steffan,christopher,roger,ryan,thomas,william,liam,prabhat,connor,luke,sam,chilemba",
     "mitchell,abeo,james,wayne,elimu",

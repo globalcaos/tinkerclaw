@@ -84,6 +84,18 @@ export function restartGatewayProcessWithFreshPid(): GatewayRespawnResult {
 }
 
 /**
+ * Does restartGatewayProcessWithFreshPid leave it to this process to start the next server in itself ("disabled")? FORK
+ * 2026-12-22: asked before anything is torn down.
+ */
+export function restartKeepsThisProcess(): boolean {
+  return (
+    isTruthy(process.env.OPENCLAW_NO_RESPAWN) ||
+    (!detectRespawnSupervisor(process.env) &&
+      (process.platform === "win32" || isContainerEnvironment()))
+  );
+}
+
+/**
  * Update restarts must replace the OS process so the new code runs from a
  * fresh module graph after package files have changed on disk.
  *

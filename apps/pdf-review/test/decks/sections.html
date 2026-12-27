@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><head><title>Woodland walks</title>
+<style>
+html{scroll-snap-type:y mandatory}body{margin:0;color:#153f38;font:24px/1.5 Georgia,serif}
+.slide{min-height:100vh;box-sizing:border-box;padding:8vw;scroll-snap-align:start;background:#e6eee0}
+.slide:nth-child(even){background:#f8e6bd}
+.slide.arrived h1{animation:rise .3s ease-out}
+@keyframes rise{from{transform:translateY(12px)}to{transform:none}}
+</style></head><body>
+<section class="slide"><h1>Woodland walks</h1><p>Look up. Count the wings.</p></section>
+<section class="slide"><h1>Before sunrise</h1><p>Follow the <em>north</em> shore.</p></section>
+<section class="slide"><h1>At the lake</h1><p>Café by the lagoon. Another café. Cafés close early.</p></section>
+<script>
+const observer = new IntersectionObserver((entries) => {
+  for (const e of entries) e.target.classList.toggle("arrived", e.intersectionRatio > .5);
+}, { threshold: .5 });
+document.querySelectorAll("section").forEach((el) => observer.observe(el));
+</script></body></html>

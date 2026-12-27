@@ -595,6 +595,11 @@ export type PluginHookGatewayContext = {
   config?: OpenClawConfig;
   workspaceDir?: string;
   getCron?: () => PluginHookGatewayCronService | undefined;
+  /**
+   * Sends an event to the connected pages. Set for `gateway_start`. A name that neither begins with `plugin.` nor has
+   * its scope in `EVENT_SCOPE_GUARDS` reaches nobody.
+   */
+  broadcast?: (event: string, payload: unknown) => void;
 };
 
 export type PluginHookGatewayStartEvent = {

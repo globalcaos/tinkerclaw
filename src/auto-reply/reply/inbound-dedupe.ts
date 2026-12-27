@@ -129,6 +129,20 @@ export function releaseInboundDedupe(key: string, opts?: { inFlight?: Set<string
   inFlight.delete(key);
 }
 
+/**
+ * FORK 2026-12-17 (bug-log ledger-retry-swallowed-by-inbound-dedupe): forget one message id so a
+ * prompt-ledger re-dispatch of the same key reaches the reply pipeline again. The first attempt
+ * (refused for capacity, or failed) committed the id here; without this, a retry in the same
+ * process was skipped as a duplicate in 36 ms, ran no turn, and the ledger counted that empty end
+ * as an answer. Only chat.send calls it, and only under the ledger's own one-use pass.
+ */
+export function forgetInboundDedupe(ctx: MsgContext): void {
+  const key = buildInboundDedupeKey(ctx);
+  if (key) {
+    inboundDedupeCache.delete(key);
+  }
+}
+
 export function resetInboundDedupe(): void {
   inboundDedupeCache.clear();
   inboundDedupeInFlight.clear();

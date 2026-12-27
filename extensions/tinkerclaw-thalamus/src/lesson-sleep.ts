@@ -65,6 +65,8 @@ const SKIP_DIRS = new Set([
 export const LESSON_WORDS_MAX = 240;
 const SLIP_WORDS_MAX = 160;
 export const LESSONS_HEADING = "## Lessons from the nightly pass";
+/** The heading as a line of its own, wherever it is in the file and whatever ends the line. */
+const LESSONS_HEADING_RE = new RegExp(`^${LESSONS_HEADING}[ \\t]*$`, "m");
 
 export type LessonSleepDeps = {
   store: () => ThalamusStore | undefined;
@@ -188,16 +190,18 @@ export function appendLessonLine(
   if (text.includes(line)) {
     return "present";
   }
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
   const item = `- ${line} ${note}`;
-  const at = text.indexOf(`\n${LESSONS_HEADING}\n`);
+  const heading = LESSONS_HEADING_RE.exec(text);
   let next: string;
-  if (at < 0) {
-    next = `${text.replace(/\n*$/, "\n")}\n${LESSONS_HEADING}\n\nAdded by the nightly lesson pass (Thalamus \`lessons.mode: apply\`): each line is a rule the owner had to give again.\n\n${item}\n`;
+  if (!heading) {
+    const section = `\n${LESSONS_HEADING}\n\nAdded by the nightly lesson pass (Thalamus \`lessons.mode: apply\`): each line is a rule the owner had to give again.\n\n${item}\n`;
+    next = `${text.replace(/[\r\n]*$/, eol)}${section.replaceAll("\n", eol)}`;
   } else {
-    const after = text.indexOf("\n## ", at + LESSONS_HEADING.length + 1);
-    const end = after < 0 ? text.length : after;
-    const head = text.slice(0, end).replace(/\n*$/, "\n");
-    next = `${head}${item}\n${after < 0 ? "" : `\n${text.slice(after + 1)}`}`;
+    const body = heading.index + heading[0].length;
+    const after = text.slice(body).search(/^## /m);
+    const head = text.slice(0, after < 0 ? text.length : body + after);
+    next = `${head.replace(/[\r\n]*$/, eol)}${item}${eol}${after < 0 ? "" : `${eol}${text.slice(body + after)}`}`;
   }
   writeAtomic(real, next);
   return "added";
@@ -232,7 +236,7 @@ export function createLessonSleep(d: LessonSleepDeps) {
     };
   };
 
-  return {
+  const pass = {
     ledgerPath,
     dir,
     async run(o: { dry: boolean }): Promise<LessonsRunResult | { ok: false; error: string }> {
@@ -307,8 +311,14 @@ export function createLessonSleep(d: LessonSleepDeps) {
               continue;
             }
             const note = `_(nightly lesson ${day}: corrected ${e.slipCount} times)_`;
-            if (appendLessonLine(p.target, r.text, note) === "added") {
-              applied.add(`${v.id}|${r.kind}|${r.text}`);
+            // FORK 2026-12-22: a target that cannot be read or written (a folder, a read-only place) ended the pass
+            // before its ledger and report. The line now stays in the report as a repair to make.
+            try {
+              if (appendLessonLine(p.target, r.text, note) === "added") {
+                applied.add(`${v.id}|${r.kind}|${r.text}`);
+              }
+            } catch (err) {
+              console.warn(`[thalamus] lesson line not added to ${p.target}: ${String(err)}`);
             }
           }
         }
@@ -324,15 +334,20 @@ export function createLessonSleep(d: LessonSleepDeps) {
       let reportPath: string | undefined;
       if (!o.dry) {
         ledger.lastRunTs = now;
-        // Lessons not corrected for a year leave the ledger; their rule text stays wherever it was written.
+        // Lessons not corrected for a year leave the ledger; their rule text stays wherever it was written. One with a
+        // drafted check stays: the entry is the only record that the owner declined it.
         for (const [id, e] of Object.entries(ledger.lessons)) {
-          if ((e.slips.at(-1)?.ts ?? 0) < now - 365 * DAY_MS) {
+          if (!e.check && (e.slips.at(-1)?.ts ?? 0) < now - 365 * DAY_MS) {
             delete ledger.lessons[id];
           }
         }
         writeAtomic(ledgerPath, `${JSON.stringify(ledger, null, 2)}\n`);
         reportPath = join(dir, "reports", `${day}.md`);
-        writeAtomic(reportPath, `${report}\n`);
+        // A second pass on one day adds to the day's file: the first one's verdicts are kept nowhere else.
+        const earlier = existsSync(reportPath) ? readFileSync(reportPath, "utf8").trimEnd() : "";
+        if (!earlier || rows.length > 0) {
+          writeAtomic(reportPath, `${earlier ? `${earlier}\n\n` : ""}${report}\n`);
+        }
       }
       return {
         ok: true,
@@ -350,6 +365,22 @@ export function createLessonSleep(d: LessonSleepDeps) {
         report,
         ...(reportPath ? { reportPath } : {}),
       };
+    },
+  };
+
+  // FORK 2026-12-22: a call that timed out may be repeated while its pass still runs. Both then read the same ledger, and
+  // the second report replaced the first, with the lines it had added. A second real pass now joins the one that runs.
+  let running: ReturnType<typeof pass.run> | undefined;
+  return {
+    ...pass,
+    run(o: { dry: boolean }): ReturnType<typeof pass.run> {
+      if (o.dry) {
+        return pass.run(o);
+      }
+      running ??= pass.run(o).finally(() => {
+        running = undefined;
+      });
+      return running;
     },
   };
 }

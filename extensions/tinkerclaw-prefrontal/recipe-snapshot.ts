@@ -61,13 +61,24 @@ export async function snapshotKit(
   stamp: string,
   lineage?: RecipeLineage,
 ): Promise<string> {
+  if (/[/\\]/.test(slug + stamp) || /^\.*$/.test(slug)) {
+    throw new Error(`recipe-snapshot: "${slug}" at "${stamp}" leads out of the archive`);
+  }
   const date = stamp.slice(0, 10); // YYYY-MM-DD
   const dir = path.join(recipeArchiveDir(ownRecipesDir), date);
   await fs.mkdir(dir, { recursive: true });
-  const safeStamp = stamp.replace(/[:.]/g, "-");
-  const file = path.join(dir, `${slug}-${safeStamp}.md`);
+  const name = `${slug}-${stamp.replace(/[:.]/g, "-")}`;
   // SS3: stamp compose/promote lineage into the snapshot frontmatter when present.
   const body = lineage ? injectLineageFrontmatter(text, lineage) : text;
-  await fs.writeFile(file, body, "utf-8");
-  return file;
+  for (let n = 1; ; n++) {
+    const file = path.join(dir, `${name}${n === 1 ? "" : `-${n}`}.md`);
+    try {
+      await fs.writeFile(file, body, { encoding: "utf-8", flag: "wx" });
+      return file;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
+        throw err;
+      }
+    }
+  }
 }

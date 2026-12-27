@@ -1,6 +1,6 @@
 # Thalamus, fully on: pass 1, architecture choices
 
-2026-10-02. Source: the architect's request of 12:57 (memory `project_thalamus_full_deploy_requirements`), the J19 paper,
+2026-10-02. Source: The owner's request of 12:57 (memory `project_thalamus_full_deploy_requirements`), the J19 paper,
 and the v4 design (`docs/plans/2026-09-30-thalamus-v4-design.md`, cited as "v4 §n"). This pass explains the
 choices. The detailed tests come with the build.
 
@@ -25,14 +25,14 @@ choices. The detailed tests come with the build.
 
 Thalamus stays two layers. The **router** decides each Auto turn of every chat. The **v4 plugin** decides calls
 inside background runs, asks Jev, detects refusals and learns at night. Turning Thalamus on means four things:
-the router treats the architect's picks as suggestions; the router remembers limits; the plugin goes from shadow to
+the router treats the owner's picks as suggestions; the router remembers limits; the plugin goes from shadow to
 enforce for background calls; and a detected refusal shows two buttons in the chat.
 
 ## Choices
 
 | #   | Choice                                                                                                                                                                                                                                                                                                                                                                                                                            | Why                                                                                                                                                        | Instead of                                                         |
 | --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| 1   | The dial reads **budget · default · smart**. An unset dial sits on **default**, the middle stop (bias 3).                                                                                                                                                                                                                                                                                                                         | the architect's words.                                                                                                                                             | fast · balanced · smart, unset = smart.                            |
+| 1   | The dial reads **budget · default · smart**. An unset dial sits on **default**, the middle stop (bias 3).                                                                                                                                                                                                                                                                                                                         | The owner's words.                                                                                                                                         | fast · balanced · smart, unset = smart.                            |
 | 2   | Each stop holds a **suggestion: model and effort**, in the same file: `{"smart": {"model": "…", "effort": "max"}, …}`. The old string form is still read, as model with no effort.                                                                                                                                                                                                                                                | One file, written by the picker as today.                                                                                                                  | A second file for efforts.                                         |
 | 3   | **A suggestion is a prior, not a pin.** The router scores every rung as it does now and gives the suggested rung a bonus of 10 % of its own score. The suggestion runs unless another rung still beats it for this task's domain, or the suggestion cannot run (limit, cooling, context too small, outside the allowlist). The THALAMUS card says which: "kept your Opus 5.5" or "moved to Fable 5: +14 % on research".           | Autonomy with his preference weighted, and one number to tune. A relative bonus survives a vendor rescaling its index; a fixed number of points would not. | The pin beating everything (today), or ignoring the picks.         |
 | 4   | When the suggestion runs, so does its effort. When another rung wins, its effort comes from the dial, as today.                                                                                                                                                                                                                                                                                                                   | His example: smart = Opus 5.5 at max.                                                                                                                      | One effort per stop for every model.                               |
@@ -74,13 +74,13 @@ enforce flags go in the staged config and apply at the same restart. Rolling bac
 ## Lines not to cross
 
 - A model chosen on a tab (not Auto) stays chosen. Suggestions apply only on Auto.
-- Never route outside the agent's allowlist, and never to OpenRouter (unfunded by the architect's policy).
+- Never route outside the agent's allowlist, and never to OpenRouter (unfunded by the owner's policy).
 - No automatic retry after a refusal.
 - WhatsApp and other channel sources stay away from Jev (`privacy.privateSources`).
 
 ## Open items
 
-**the architect decides (defaults taken, nothing waits):**
+**The owner decides (defaults taken, nothing waits):**
 
 1. The prior: 10 % of the suggestion's own score.
 2. Cooling when the error gives no reset time: 30 minutes.
@@ -91,7 +91,7 @@ enforce flags go in the staged config and apply at the same restart. Rolling bac
 - Whether every vendor's limit error carries a reset time (the Claude subscription message, the Codex plan limit).
 - How often Jev's refusal read is wrong on real turns: 35 outcome reads so far, none refused.
 
-## UI choices (pass 2, the architect's answers of 2026-10-02 13:29)
+## UI choices (pass 2, the owner's answers of 2026-10-02 13:29)
 
 Page: `~/Documents/AI_reports/Papers/J19_maestro/design-full-deploy/`, answers in `feedback/latest.json`.
 
@@ -123,26 +123,26 @@ finds a row wrong writes the correction in its own status file.
    own (the call's auth and API shape follow the provider, so a cross-provider swap inside a streaming call is not
    a one-line change); `orchestrateAuto` (the leaf resolver) is the part of enforce that really acts today.
    **Master's ruling, 2026-10-02 14:44:** `perCall` stays off and unbuilt (the staged file says `false`; none of
-   the architect's asks needs a model change inside a running call, the turn router picks before each run), and the short
+   the owner's asks needs a model change inside a running call, the turn router picks before each run), and the short
    list (correction 6) ships on behind its own switch `enforce.shortlist` (default true; false = enforce routes but
    injects no list and the hook route answers empty, as shadow does).
 2. **The prior is beaten only by measured, task-specific evidence.** The prior is 10 % of the suggestion's own
    score, and the score is the measured domain strength `p` of the task's domain. A `general` task, or a suggestion
    with no measured row for the domain, has nothing to move it and keeps the turn. Comparing on the AA index instead
    (tried first, dropped before commit) lets every rung at least as smart as the anchor beat a suggestion set at a low
-   effort by well over 10 % (Sonnet@low against Opus@max), so the "default" stop would almost never run what the architect
+   effort by well over 10 % (Sonnet@low against Opus@max), so the "default" stop would almost never run what the owner
    picked. Pass 1's "another rung still better for this task" is read as exactly that: better _for this task_.
    Rivals are the dial's own band (its floor, its cost cap) and never the suggestion's own model at another effort.
 3. **Cooling is per supply, as the planner already is.** A limit on Opus alone (a model-specific weekly cap) cools
    the whole `anthropic` supply for the reset time, so Sonnet is skipped too. `supplyOfKey` has no finer unit and
    decision 3 says "their supply". Unverified: whether Claude's message names a model when only one is capped.
 4. **"Another family" for the retry button means another vendor** (`supplyOfKey` differs from the refusing model's),
-   not another model line. Same-vendor models share the policy that refused (the architect's own observation), and the
+   not another model line. Same-vendor models share the policy that refused (the owner's own observation), and the
    vendor is the unit the cooling store and the allowlist already use.
 5. **Turning the plugin to `enforce` does more than the three flags.** The shortlist seam hands the agent the
    enhancement short list (which skills, recipes and plugins fit the task) on every prompt in enforce mode, and answers
    the Claude Code hook's route too; in shadow it answers empty. Pass 1 and decision 7 do not mention it. Not changed
-   here (it is the mode's definition, v4 §11.2); listed as a decision for the architect in the C status.
+   here (it is the mode's definition, v4 §11.2); listed as a decision for the owner in the C status.
 6. **Private sources never retry elsewhere.** If the session's source is private (`privacy.privateSources`), the
    retry pick is limited to `privacy.approvedProviders`; with only `claude-code` approved the pick is `null` and the
    page shows Rewind only.

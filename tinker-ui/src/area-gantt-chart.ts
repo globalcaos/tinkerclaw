@@ -1,4 +1,23 @@
 import "./area-gantt-chart.css";
+import { savedCopyTime, showSavedNote } from "./offline-cache.js";
+import {
+  subjectBadgeHtml,
+  subjectLook,
+  subjectOfAsk,
+  subjectTexture,
+  type SubjectLook,
+} from "./subject-groups.js";
+
+/** The page's subjects as the chart draws them (subjects weave 2026-12-18, tinker-ui/SUBJECTS-WEAVE.md
+ * §5): the looks by card id, the Tasks cards with each step's worker and ask time, and the shared focus. */
+export type GanttSubjects = {
+  looks: ReadonlyMap<string, SubjectLook>;
+  cards: readonly {
+    id: string;
+    steps: readonly { ticket: { key: string } | null; askedAt: number }[];
+  }[];
+  focus: string | null;
+};
 
 type Picture = { at: number; url: string; title: string };
 type Cue = { kind: string; at: number; label: string; ref: string | null };
@@ -174,7 +193,7 @@ export function foldedScale(from: number, to: number, work: [number, number][]) 
   }
   return { x, bands };
 }
-// One bar per task (the architect 2026-12-11 12:31): what was done, what is still to do, and where the
+// One bar per task (2026-12-11 12:31): what was done, what is still to do, and where the
 // butler split work off and merged it back, with the reason for each split. Pictures stay out of it.
 type Link = Feed["links"][number];
 export type Task = {
@@ -182,6 +201,8 @@ export type Task = {
   start: number | null;
   end: number;
   why: string;
+  /** When the ask behind `why` was sent (the first split, else that ask's start): the time its subject is found by. */
+  askAt: number | null;
   split: Link | null;
   merge: Link | null;
   rounds: number;
@@ -221,10 +242,10 @@ export function taskOf(l: Lane, links: Link[], now: number): Task {
     for (const c of s.cues ?? []) counts[c.kind] = (counts[c.kind] ?? 0) + 1;
     if (s.pictures.length) counts.picture = (counts.picture ?? 0) + s.pictures.length;
   }
-  const brief =
-    splits[0]?.note ??
-    l.asks.find((a) => ["butler", "owner"].includes(a.origin) && !a.text.startsWith(">>"))?.text ??
-    "";
+  const briefAsk = l.asks.find(
+      (a) => ["butler", "owner"].includes(a.origin) && !a.text.startsWith(">>"),
+    ),
+    brief = splits[0]?.note ?? briefAsk?.text ?? "";
   return {
     status: running
       ? "running"
@@ -240,6 +261,7 @@ export function taskOf(l: Lane, links: Link[], now: number): Task {
     start: segs.length ? segs[0].start : null,
     end: running ? now : Math.max(0, ...segs.map((s) => s.end ?? now)),
     why: whyLine(brief),
+    askAt: splits[0]?.from.at ?? briefAsk?.start ?? segs[0]?.start ?? null,
     split: splits[0] ?? null,
     merge: running ? null : (merges[merges.length - 1] ?? null),
     rounds: splits.length,
@@ -257,7 +279,31 @@ export function outcomeLine(counts: Record<string, number>) {
     .map((k) => `${counts[k]} ${k}${counts[k] > 1 ? "s" : ""}`)
     .join(" \u00b7 ");
 }
-// ── Families (the architect 2026-12-11 18:13): colour is the family and nothing else. A bar takes its family's hue,
+// ── Subjects (subjects weave 2026-12-18, tinker-ui/SUBJECTS-WEAVE.md §5): subjects that share a family
+// hue are told apart by texture. A bar keeps its family hue and takes its subject's texture and icon; the legend
+// gains a row of subject badges.
+export const MAX_SUBJECTS = 12;
+/** The legend's subjects: one per subject with bars in view, with its bar count, the most recent bar first. */
+export function subjectsInView(bars: readonly { subject: string | null; end: number }[]) {
+  const by = new Map<string, { id: string; tasks: number; last: number }>();
+  for (const b of bars) {
+    if (!b.subject) continue;
+    const s = by.get(b.subject) ?? { id: b.subject, tasks: 0, last: -Infinity };
+    s.tasks++;
+    s.last = Math.max(s.last, b.end);
+    by.set(b.subject, s);
+  }
+  return [...by.values()].sort((a, b) => b.last - a.last || (a.id < b.id ? -1 : 1));
+}
+export const taskWords = (n: number) => `${n} task${n === 1 ? "" : "s"}`;
+const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+/** A subject badge as an element: subject-groups.ts draws the badges of every view. */
+function badgeEl(look: SubjectLook, opts: Parameters<typeof subjectBadgeHtml>[2]) {
+  const t = document.createElement("template");
+  t.innerHTML = subjectBadgeHtml(look, esc, opts);
+  return t.content.firstElementChild as HTMLElement;
+}
+// ── Families (2026-12-11 18:13): colour is the family and nothing else. A bar takes its family's hue,
 // each piece inside it the hue of the ask it served, and state is drawn by fill, stripes or outline.
 export const OTHER = "other";
 export const BURN = "burn";
@@ -663,17 +709,21 @@ export function mountAreaGantt(
   /** The house token for the gateway's route (megachat-api-headers.ts); the page server needs none. */
   authHeaders: () => Record<string, string>,
   openSession: (session: string, turn: string | null) => void,
-): () => void {
+  /** The page's subjects, read at every draw; absent = bars draw as before the weave. */
+  subjects?: () => GanttSubjects | undefined,
+): (() => void) & { repaint: () => void } {
   const root = el("section", "ag-chart"),
     tip = el("aside", "ag-tip");
   tip.hidden = true;
   host.append(root);
   document.body.append(tip);
+  let copyAt: number | null = null; // phone app offline: the time of the saved answer drawn
   let data: Feed | undefined,
     preset = "week",
     sort = "recent",
     quiet = false,
     focus: string | null = null,
+    allSubjects = false,
     zoom = 1,
     offset = 0,
     aborted = false,
@@ -819,11 +869,14 @@ export function mountAreaGantt(
     click?: () => void,
     extra: () => HTMLElement[] = () => [],
     pins = false,
+    /** Drawn under the title, above the lines (a bar's subject badge). */
+    lead: () => HTMLElement[] = () => [],
   ) {
     const show = (x: number, y: number) => {
       hide();
       tip.replaceChildren(
         el("strong", "", title),
+        ...lead(),
         ...lines.filter(Boolean).map((s) => el("div", "", s)),
         ...extra(),
       );
@@ -890,6 +943,7 @@ export function mountAreaGantt(
       if (d.contract !== 1 || !Array.isArray(d.lanes)) throw Error("Timeline unavailable");
       if (n === seq && !aborted) {
         data = d;
+        copyAt = savedCopyTime(r);
         draw();
       }
     } catch (e) {
@@ -1023,6 +1077,10 @@ export function mountAreaGantt(
       e.style.setProperty("--ink", inkFor(hue));
       e.style.setProperty("--wash", mix(hue, paper, 0.84));
     };
+    // The page's subjects and its one shared focus (app.ts subjectFocusNow); bars and badges draw from them.
+    const subj = subjects?.(),
+      subjectFocus = subj?.focus ?? null,
+      subjectBars: { subject: string | null; end: number }[] = [];
     // The legend acts: a chip per family with its open work; a click shows that family alone (the rest dimmed).
     const legend = el("div", "ag-families");
     legend.setAttribute("role", "toolbar");
@@ -1239,9 +1297,18 @@ export function mountAreaGantt(
       const kids = children.get(l.id),
         t = tasks.get(l.id)!,
         trunk = l.kind === "trunk",
-        hue = laneHue(l),
         group = trunk ? "" : fams.groupOf(l),
-        dim = !!focus && !trunk && group !== focus,
+        // The subject of the ask this bar answers (burn rows and the butler have none).
+        sid =
+          subj && !trunk && l.source !== "burn-queue"
+            ? subjectOfAsk(subj.cards, l.id, t.askAt ?? t.start ?? NaN)
+            : null,
+        // FORK 2026-12-22 (one colour per topic, owner 09:19): a bar that answers a topic is drawn in the topic's
+        // colour, the same as its chip, Docket card and Workers badge; the rest keep the family hue.
+        hue = sid ? subjectLook(sid, subj!.looks).color : laneHue(l),
+        dim =
+          (!!focus && !trunk && group !== focus) ||
+          (!!subjectFocus && !trunk && sid !== subjectFocus),
         label = button(
           `${kids?.length ? (expanded.has(l.id) ? "▾ " : "▸ ") : ""}${l.title}`,
           () => {
@@ -1328,9 +1395,21 @@ export function mountAreaGantt(
             piece = el("i", "ag-piece" + (s.evidence === "transcript" ? " transcript" : ""));
           piece.style.left = ((a - left) / barW) * 100 + "%";
           piece.style.width = ((z - a) / barW) * 100 + "%";
-          piece.style.background = fams.hue(s.domain);
+          // A topic's bar is its topic colour throughout; the family drift stays in the purity mark and its card.
+          piece.style.background = sid ? hue : fams.hue(s.domain);
           b.append(piece);
         }
+        // The subject: its texture over the pieces (under the running stripes), its icon at the bar's head.
+        const look = sid ? subjectLook(sid, subj!.looks) : null;
+        if (sid && look) {
+          b.dataset.subject = sid;
+          b.dataset.texture = look.texture ?? subjectTexture(sid);
+          b.style.setProperty("--subject", look.color);
+          b.append(el("i", "ag-texture"), el("i", "ag-subject-icon", look.icon));
+          b.ariaLabel = `${l.title}: ${t.status} · ${look.name}`;
+          b.classList.toggle("ag-lit", sid === subjectFocus);
+        }
+        subjectBars.push({ subject: sid, end: t.end });
         if (t.outcome) {
           const icon = cueIcon(t.outcome);
           icon.classList.add("ag-outcome");
@@ -1369,6 +1448,13 @@ export function mountAreaGantt(
             const chip = el("div", "ag-tip-domain", v.name);
             chip.style.setProperty("--ink", fams.hue(v.id));
             return [chip];
+          },
+          false,
+          () => {
+            if (!sid || !look) return [];
+            const line = el("div", "ag-tip-subject");
+            line.append(badgeEl(look, { focus: sid === subjectFocus }));
+            return [line];
           },
         );
       }
@@ -1459,6 +1545,44 @@ export function mountAreaGantt(
       if (t.status === "todo" && !l.pending.length && !ctxIn(l))
         future.append(el("span", "ag-pending todo", "Not started"));
     }
+    // The subjects row above the families: one badge per subject with bars in view, its task count, most recent
+    // first, 12 then "+N". A tap focuses the subject for the whole page (app.ts, the shared [data-subject-focus]).
+    if (subj) {
+      const listed = subjectsInView(subjectBars),
+        shown = allSubjects ? listed : listed.slice(0, MAX_SUBJECTS);
+      // The subject in focus keeps its badge, so the tap that clears it is always on screen.
+      if (subjectFocus && !shown.some((s) => s.id === subjectFocus))
+        shown.push(
+          listed.find((s) => s.id === subjectFocus) ?? { id: subjectFocus, tasks: 0, last: 0 },
+        );
+      if (shown.length) {
+        const line = el("div", "ag-subjects");
+        line.setAttribute("role", "toolbar");
+        line.ariaLabel = "Topics";
+        line.append(el("small", "", "Topics"));
+        for (const s of shown) {
+          const look = subjectLook(s.id, subj.looks);
+          line.append(
+            badgeEl(look, {
+              count: s.tasks ? taskWords(s.tasks) : "none in view",
+              focus: s.id === subjectFocus,
+              title: `${look.name}: ${taskWords(s.tasks)} in this view`,
+            }),
+          );
+        }
+        const rest = listed.filter((s) => !shown.includes(s));
+        if (rest.length || (allSubjects && listed.length > MAX_SUBJECTS)) {
+          const more = button(
+            rest.length ? `+${rest.length}` : "Fewer",
+            () => ((allSubjects = rest.length > 0), draw()),
+          );
+          more.className = "ag-subjects-more";
+          more.title = rest.map((s) => subjectLook(s.id, subj.looks).name).join(", ");
+          line.append(more);
+        }
+        legend.before(line);
+      }
+    }
     const overlay = el("div", "ag-overlay");
     board.append(overlay);
     const top = rows.length ? rowEls.get(rows[0].id)!.offsetTop : 0;
@@ -1506,6 +1630,7 @@ export function mountAreaGantt(
           range: width,
         };
     };
+    showSavedNote(root, copyAt); // slice b: drawn from the phone's saved copy
   }
   const move = (e: PointerEvent) => {
     if (!drag || pinch || (Math.abs(e.clientX - drag.x) < 4 && !suppress)) return;
@@ -1528,7 +1653,7 @@ export function mountAreaGantt(
   const tick = setInterval(() => {
     if (data?.totals.running && tip.hidden && !drag) draw();
   }, 5000);
-  return () => {
+  const dispose = () => {
     aborted = true;
     ctrl?.abort();
     clearInterval(poll);
@@ -1546,4 +1671,27 @@ export function mountAreaGantt(
     tip.remove();
     root.remove();
   };
+  // The page calls repaint when the shared subject focus changes (app.ts subjectFocusRepaints).
+  // FORK 2026-12-18 (subjects weave F4): a newly focused subject brings its first lit bar into view, as the Docket
+  // brings its entry; otherwise the first screen can read as "everything went grey".
+  let shownFocus: string | null = null;
+  const bringLit = () => {
+    const lit = root.querySelector<HTMLElement>(".ag-lit");
+    if (!lit) return;
+    const sc = root.querySelector<HTMLElement>(".ag-scroll");
+    const box = sc && sc.scrollHeight > sc.clientHeight + 1 ? sc : root;
+    const r = lit.getBoundingClientRect(),
+      b = box.getBoundingClientRect();
+    if (r.top < b.top || r.bottom > b.bottom) box.scrollTop += r.top - b.top - b.height / 3;
+    if (sc && (r.left < b.left || r.right > b.right) && sc.scrollWidth > sc.clientWidth + 1)
+      sc.scrollLeft += r.left - b.left - b.width / 3;
+  };
+  const repaint = () => {
+    if (aborted) return;
+    draw();
+    const now = subjects?.()?.focus ?? null;
+    if (now && now !== shownFocus) bringLit();
+    shownFocus = now;
+  };
+  return Object.assign(dispose, { repaint });
 }

@@ -47,6 +47,9 @@ except ImportError:
 from importlib import util as _u
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import marked_copy  # noqa: E402  the -marques-<tag>-N rule, one place
+
 _spec = _u.spec_from_file_location("pdf_comments", Path(__file__).with_name("pdf-comments.py"))
 _pc = _u.module_from_spec(_spec)
 _spec.loader.exec_module(_pc)
@@ -288,7 +291,7 @@ ROUND_TTL = 30 * 60
 
 
 def round_copy(pdf):
-    """This Apply round's marked copy of pdf: the newest <stem>-marques-oscar-N.pdf beside it made after Apply was
+    """This Apply round's marked copy of pdf: the newest <stem>-marques-<tag>-N.pdf beside it (any tag, marked_copy.py) made after Apply was
     pressed (the first time the server wrote inside state/applying/<name>.flag, the oldest press still pending; its
     mtime when it holds none), or in the
     last 30 minutes when the flag is gone. None when there is none.
@@ -303,11 +306,8 @@ def round_copy(pdf):
         since = min(since, time.mktime(time.strptime(flag.read_text(encoding="utf-8").strip()[:19], "%Y-%m-%d %H:%M:%S")) - 5)
     except (OSError, ValueError):
         pass
-    best, n_best = None, -1
-    for c in pdf.parent.glob(f"{glob_escape(pdf.stem)}-marques-oscar-*.pdf"):
-        m = re.fullmatch(re.escape(pdf.stem) + r"-marques-oscar-(\d+)\.pdf", c.name)
-        if m and int(m.group(1)) > n_best:
-            best, n_best = c, int(m.group(1))
+    found = marked_copy.copies(pdf)
+    best = found[-1][1] if found else None
     if best and best.stat().st_ctime >= since:
         return best
     return None

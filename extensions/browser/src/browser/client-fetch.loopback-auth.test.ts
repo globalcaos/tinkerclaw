@@ -43,6 +43,7 @@ const mocks = vi.hoisted(() => ({
   getBridgeAuthForPort: vi.fn(() => null),
   startBrowserControlServiceFromConfig: vi.fn(async () => ({ ok: true })),
   dispatch: vi.fn(async (): Promise<BrowserDispatchResponse> => okDispatchResponse()),
+  forceDisconnectPlaywrightForTarget: vi.fn(async (_opts: unknown) => true),
 }));
 
 vi.mock("../config/config.js", async () => {
@@ -57,6 +58,10 @@ vi.mock("../config/config.js", async () => {
 vi.mock("./control-service.js", () => ({
   createBrowserControlContext: vi.fn(() => ({})),
   startBrowserControlServiceFromConfig: mocks.startBrowserControlServiceFromConfig,
+}));
+
+vi.mock("./pw-session.js", () => ({
+  forceDisconnectPlaywrightForTarget: mocks.forceDisconnectPlaywrightForTarget,
 }));
 
 vi.mock("./control-auth.js", () => ({
@@ -269,6 +274,64 @@ describe("fetchBrowserJson loopback auth", () => {
       ],
       omits: ["Restart the OpenClaw gateway", "Do NOT retry the browser tool"],
     });
+  });
+
+  it("resets the cached Playwright connection when a chrome-relay call times out", async () => {
+    mocks.loadConfig.mockReturnValue({
+      browser: {
+        defaultProfile: "chrome-relay",
+        profiles: {
+          "chrome-relay": {
+            driver: "existing-session",
+            cdpUrl: "http://127.0.0.1:18792",
+            attachOnly: true,
+            color: "#00AA00",
+          },
+        },
+      },
+    });
+    mocks.forceDisconnectPlaywrightForTarget.mockResolvedValueOnce(true);
+    mocks.dispatch.mockRejectedValueOnce(new Error("timed out"));
+
+    await expectThrownBrowserFetchError(
+      () =>
+        fetchBrowserJson<{ ok: boolean }>("/act", {
+          method: "POST",
+          body: JSON.stringify({ kind: "evaluate", targetId: "T1" }),
+        }),
+      { contains: ["was reset"], omits: ["Restart the OpenClaw gateway"] },
+    );
+    expect(mocks.forceDisconnectPlaywrightForTarget).toHaveBeenCalledWith(
+      expect.objectContaining({
+        cdpUrl: "http://127.0.0.1:18792",
+        targetId: "T1",
+        source: "client-fetch.dispatch-timeout",
+        profile: "chrome-relay",
+      }),
+    );
+  });
+
+  it("does not claim a reset when no Playwright connection was cached", async () => {
+    mocks.loadConfig.mockReturnValue({
+      browser: {
+        defaultProfile: "chrome-relay",
+        profiles: {
+          "chrome-relay": {
+            driver: "existing-session",
+            cdpUrl: "http://127.0.0.1:18792",
+            attachOnly: true,
+            color: "#00AA00",
+          },
+        },
+      },
+    });
+    mocks.forceDisconnectPlaywrightForTarget.mockResolvedValueOnce(false);
+    mocks.dispatch.mockRejectedValueOnce(new Error("timed out"));
+
+    await expectThrownBrowserFetchError(
+      () => fetchBrowserJson<{ ok: boolean }>("/act", { method: "POST", body: "{}" }),
+      { contains: ["timed out"], omits: ["was reset"] },
+    );
   });
 
   it("avoids restart-gateway guidance for remote CDP dispatcher timeouts", async () => {

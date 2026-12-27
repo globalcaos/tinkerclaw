@@ -59,11 +59,18 @@ export function startRankingEarly(t: {
   sessionKey: string;
   prompt: string;
   trigger?: string;
+  provenanceKind?: string;
 }): boolean {
   if (!t.runId) {
     return false;
   }
-  if (!recommendable({ text: t.prompt, sessionKey: t.sessionKey, trigger: t.trigger }).ok) {
+  const gate = recommendable({
+    text: t.prompt,
+    sessionKey: t.sessionKey,
+    trigger: t.trigger,
+    provenanceKind: t.provenanceKind,
+  });
+  if (!gate.ok) {
     return false;
   }
   const basis = rankTextFor(t.prompt, undefined, () => false);

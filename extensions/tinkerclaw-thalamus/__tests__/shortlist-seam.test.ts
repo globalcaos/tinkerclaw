@@ -108,7 +108,7 @@ describe("the short-list seam: shadow computes and records, only enforce hands o
     expect(store.getUse("run-1")!.shown[0].cardId).toBe("skill:translation-checker");
   });
 
-  // 2026-10-02 18:20: the gateway's restart resume went to the agent behind this advice, and the architect saw a prompt he
+  // 2026-10-02 18:20: the gateway's restart resume went to the agent behind this advice, and the owner saw a prompt he
   // never wrote. A note from the gateway, a skill or another agent is not a task from the user: no list for it.
   it("an agent's or the gateway's message gets no advice, in enforce too", async () => {
     const { seam } = setup("enforce");
@@ -337,6 +337,43 @@ describe("the short-list seam on the shared ranking", () => {
     expect(out.list.entries[0]?.cardId).toBe("skill:translation-checker");
     tracker.finish("run-1", "done");
     expect(store.getUse("run-1")?.skipReason).toBe("timeout");
+  });
+
+  it("a ranking that fails is recorded as an error, not as a late one", async () => {
+    const ranking = () => Promise.reject(new Error("ranker down"));
+    const { seam, tracker, store } = setup("shadow", { ranking });
+    const out = await seam.prepare(input(tinker));
+    expect(out.list.entries[0]?.cardId).toBe("skill:translation-checker");
+    tracker.finish("run-1", "done");
+    expect(store.getUse("run-1")?.skipReason).toBe("error");
+  });
+
+  it("a late ranking of a follow-up falls back on the request it follows, unless the follow-up names a card", async () => {
+    const ranking = () => new Promise<TaskRanking>(() => undefined);
+    const { seam } = setup("enforce", { ranking, budgetMs: 20 });
+    const before = {
+      ...tinker,
+      previousUserText: "Restarts the gateway and checks the chats continue afterwards.",
+    };
+    const next = await seam.prepare({ ...input({ ...tinker, text: "yes do it" }), ...before });
+    expect(next.list.entries[0]?.cardId).toBe("skill:gateway-restart");
+    expect(next.text).toContain("gateway-restart");
+    const named = await seam.prepare({
+      ...input({ ...tinker, runId: "run-2", text: "run translation-checker" }),
+      ...before,
+    });
+    expect(named.list.entries[0]?.cardId).not.toBe("skill:gateway-restart");
+  });
+
+  it("records no Jev time for a prompt the ranking never asked Jev about", async () => {
+    const ranking = async (): Promise<TaskRanking> => {
+      await new Promise((r) => setTimeout(r, 15));
+      return { ranked: false, runId: "run-1", why: "follow-up-no-context" };
+    };
+    const { seam, tracker, store } = setup("shadow", { ranking });
+    await seam.prepare(input({ ...tinker, text: "yes do it" }));
+    tracker.finish("run-1", "done");
+    expect(store.getUse("run-1")?.jevMs).toBeUndefined();
   });
 
   it("keeps the flat read for a session that is not interactive, and never asks the ranking", async () => {

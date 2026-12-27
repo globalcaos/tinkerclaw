@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createMSTeamsConversationStoreFs } from "./conversation-store-fs.js";
 import type { StoredConversationReference } from "./conversation-store.js";
 import { setMSTeamsRuntime } from "./runtime.js";
@@ -70,5 +70,37 @@ describe("msteams conversation store (fs-only)", () => {
       "19:legacy@thread.tacv2",
       "19:new@thread.tacv2",
     ]);
+  });
+
+  it("keeps the stored conversations when the file is damaged or cannot be read", async () => {
+    const stateDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "openclaw-msteams-store-"));
+    const filePath = path.join(stateDir, "msteams-conversations.json");
+    const store = createMSTeamsConversationStoreFs({ storePath: filePath });
+    const ref = (id: string): StoredConversationReference => ({
+      conversation: { id },
+      channelId: "msteams",
+      serviceUrl: "https://service.example.com",
+      user: { id: "u1", aadObjectId: "aad1" },
+    });
+    await store.upsert("19:first@thread.tacv2", ref("19:first@thread.tacv2"));
+
+    const failing = vi
+      .spyOn(fs.promises, "access")
+      .mockRejectedValueOnce(Object.assign(new Error("EIO: i/o error"), { code: "EIO" }));
+    await expect(
+      store.upsert("19:second@thread.tacv2", ref("19:second@thread.tacv2")),
+    ).rejects.toThrow("EIO");
+    failing.mockRestore();
+    expect(await store.get("19:first@thread.tacv2")).not.toBeNull();
+
+    const whole = await fs.promises.readFile(filePath, "utf-8");
+    const half = whole.slice(0, Math.floor(whole.length / 2));
+    await fs.promises.writeFile(filePath, half);
+    await expect(
+      store.upsert("19:second@thread.tacv2", ref("19:second@thread.tacv2")),
+    ).rejects.toThrow(filePath);
+    expect(await fs.promises.readFile(filePath, "utf-8")).toBe(half);
+
+    await fs.promises.rm(stateDir, { recursive: true, force: true });
   });
 });

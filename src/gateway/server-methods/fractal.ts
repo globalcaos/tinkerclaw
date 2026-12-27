@@ -23,6 +23,16 @@
  * every owner prompt then shows what happened to its Fractal after a reload (infra/fractal/prompt-state.ts). Only the
  * production handlers write it, like the gate's log.
  *
+ * 2026-12-17: `fractal.clientLog` also takes an `arc` record (tinker-ui fractal-arc.ts). A mega-chat root reflects once
+ * per subject, on the answer that ends with `⟦subject:<card> final⟧`, and only on that subject's arc of messages. The
+ * page decides each root run's end (fire, skip-interim, skip-unmarked) and this writes it as one `[fractal-arc]` line
+ * naming the arc's messages (row key and role), so a log alone shows that one subject went in. A record with an arc
+ * and no `decision` is valid; with both, both lines are written.
+ *
+ * 2026-12-26: `fractal.overlays`, the install's own text for the marked sections of the Fractal doctrine
+ * (src/shared/fractal-overlay.ts): the page puts it into the core of each Fractal prompt. READ scope, a folder read. Only
+ * the production handlers read the folder; `createFractalHandlers()` with no `overlays` answers `{}`.
+ *
  * 2026-10-25: `ccBridge.backgroundTasks`, the chat's live Claude Code background tasks the page waits for and draws
  * as rows. The tinker-bridge plugin first registered it itself, but it activates on the claude-code provider after the
  * gateway built its method table, so the method was never served ("unknown method" live). The bridge now publishes
@@ -49,6 +59,7 @@ import {
   type FractalGateTutor,
 } from "../../infra/fractal/gate-tutor.js";
 import { normalizeFractalLedgerParams, readFractalLedger } from "../../infra/fractal/ledger.js";
+import { readFractalOverlays } from "../../infra/fractal/overlay.js";
 import {
   noteFractalDecision,
   normalizeFractalPromptStatesParams,
@@ -107,6 +118,42 @@ export function fractalClientLogLine(params: unknown): string | null {
 
 const fractalClientLog = createSubsystemLogger("fractal-client");
 
+export const FRACTAL_ARC_DECISIONS = ["fire", "skip-interim", "skip-unmarked"] as const;
+/** Messages named on one `[fractal-arc]` line; the rest are counted. */
+export const FRACTAL_ARC_LOG_MAX_MESSAGES = 120;
+
+/**
+ * The `[fractal-arc]` journal line for the page's `arc` record (the logger adds the prefix), or null when it has none
+ * or its decision is not one of FRACTAL_ARC_DECISIONS. `msgs` lists `<row key>:<role>` oldest first.
+ */
+export function fractalArcLogLine(params: unknown): string | null {
+  const p = (params ?? {}) as Record<string, unknown>;
+  const arc = (p.arc && typeof p.arc === "object" ? p.arc : null) as Record<string, unknown> | null;
+  if (
+    !arc ||
+    !FRACTAL_ARC_DECISIONS.includes(arc.decision as (typeof FRACTAL_ARC_DECISIONS)[number])
+  ) {
+    return null;
+  }
+  const messages = (Array.isArray(arc.messages) ? arc.messages : []).filter(
+    (m): m is Record<string, unknown> => !!m && typeof m === "object",
+  );
+  const keyTokens = messages.map((m) => logToken(m.key, 40));
+  const entries = messages.map((m, i) => `${keyTokens[i]}:${logToken(m.role, 12)}`);
+  const shown = entries.slice(0, FRACTAL_ARC_LOG_MAX_MESSAGES);
+  const more = entries.length - shown.length;
+  const keys = keyTokens.length ? `${keyTokens[0]}..${keyTokens[keyTokens.length - 1]}` : "-";
+  const subject = typeof arc.subject === "string" && arc.subject ? logToken(arc.subject, 40) : "-";
+  return (
+    `session=${logToken(p.sessionKey)} run=${logToken(p.parentRunId)} subject=${subject}` +
+    ` decision=${arc.decision as string} messages=${entries.length} keys=${keys}` +
+    ` rows=${logCount(arc.rowsRead)} page=${logToken(p.pageId, 40)}` +
+    (entries.length ? ` msgs=${shown.join(",")}${more > 0 ? `,+${more}more` : ""}` : "")
+  );
+}
+
+const fractalArcLog = createSubsystemLogger("fractal-arc");
+
 /** Must equal `BRIDGE_BACKGROUND_TASKS_SLOT` in extensions/tinkerclaw-tinker-bridge/src/background-tasks.ts. */
 export const BRIDGE_BACKGROUND_TASKS_SLOT = "openclaw.bridgeBackgroundTasks";
 
@@ -129,11 +176,15 @@ export function createFractalHandlers(
     gateLog?: FractalGateLogDeps;
     /** Where `fractal.clientLog` writes; the gateway's journal by default. */
     clientLog?: (line: string) => void;
+    /** Where its `[fractal-arc]` lines go (2026-12-17); the gateway's journal by default. */
+    arcLog?: (line: string) => void;
     /** 2026-12-13: the decision record (`decisions.jsonl`) and the gate log `fractal.promptStates` reads. Absent: the
      *  page's decisions are not recorded and the states are read from the default paths. */
     decisions?: { file: () => string; gateFile?: () => string };
     /** The bridge's background-task lookup; the published slot by default. */
     backgroundTasks?: () => BackgroundTasksLookup | undefined;
+    /** 2026-12-26: the install's doctrine sections for `fractal.overlays`; absent, it answers `{}`. */
+    overlays?: () => Record<string, string>;
   } = {},
 ): GatewayRequestHandlers {
   let gateDeps = deps.gate;
@@ -164,6 +215,15 @@ export function createFractalHandlers(
         );
       }
     },
+    "fractal.overlays": ({ respond }) => {
+      let overlays: Record<string, string> = {};
+      try {
+        overlays = deps.overlays?.() ?? {};
+      } catch {
+        /* unreadable: every section keeps its neutral text */
+      }
+      respond(true, { overlays });
+    },
     "fractal.ledger": async ({ params, respond }) => {
       const p = normalizeFractalLedgerParams(params);
       try {
@@ -182,15 +242,23 @@ export function createFractalHandlers(
     },
     "fractal.clientLog": ({ params, respond }) => {
       const line = fractalClientLogLine(params);
-      if (!line) {
+      const arcLine = fractalArcLogLine(params);
+      if (!line && !arcLine) {
         respond(
           false,
           undefined,
           errorShape(
             ErrorCodes.INVALID_REQUEST,
-            `decision must be one of ${FRACTAL_CLIENT_DECISIONS.join(", ")}`,
+            `decision must be one of ${FRACTAL_CLIENT_DECISIONS.join(", ")}, or arc.decision one of ${FRACTAL_ARC_DECISIONS.join(", ")}`,
           ),
         );
+        return;
+      }
+      if (arcLine) {
+        (deps.arcLog ?? ((l) => fractalArcLog.info(l)))(arcLine);
+      }
+      if (!line) {
+        respond(true, { ok: true });
         return;
       }
       (deps.clientLog ?? ((l) => fractalClientLog.info(l)))(line);
@@ -247,6 +315,7 @@ export function createFractalHandlers(
 
 export const fractalHandlers: GatewayRequestHandlers = createFractalHandlers({
   decisions: { file: () => resolveFractalDecisionsPath() },
+  overlays: () => readFractalOverlays(),
   gateLog: {
     file: () => resolveFractalGateLogPath(),
     tutor: createFractalGateTutor({

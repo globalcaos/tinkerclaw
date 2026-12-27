@@ -13,7 +13,7 @@ import {
 const OPUS = "claude-code/claude-opus-5-5";
 const SOL = "openai-codex/gpt-6.2-sol";
 const SONNET = "claude-code/claude-sonnet-5-5";
-const TERRA = "openai-codex/gpt-6.1-terra";
+const ASTRA = "openai-codex/gpt-6.3-astra";
 const TASK = "Rename the field secretFieldXYZ and run the tests with vitest";
 
 const policyCfg = (rolePolicy: Record<string, unknown>) => ({
@@ -23,7 +23,7 @@ const all = (pair: string): PolicyCandidate[] =>
   ({
     megachat: [OPUS, "openai-codex/gpt-6.3-astra"],
     worker: [OPUS, SOL],
-    slave: [SONNET, TERRA],
+    slave: [SONNET, ASTRA],
   })[pair]!.map((key) => ({ key, available: true }));
 
 function input(over: Partial<RoleShadowInput> = {}): RoleShadowInput {
@@ -304,7 +304,7 @@ describe("runRoleShadow", () => {
     const spent = (pair: string) =>
       all(pair).map((c) => (c.key === SONNET ? { ...c, available: false } : c));
     expect(runRoleShadow(input({ cfg: ENF, candidatesFor: spent }), { emit }).apply?.model).toBe(
-      TERRA,
+      ASTRA,
     );
     expect(emit).toHaveBeenCalledTimes(1);
   });

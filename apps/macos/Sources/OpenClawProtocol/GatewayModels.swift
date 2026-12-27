@@ -610,6 +610,7 @@ public struct AgentParams: Codable, Sendable {
     public let cleanupbundlemcponrunend: Bool?
     public let modelrun: Bool?
     public let continuefromtranscript: Bool?
+    public let resumeonrunmodel: Bool?
     public let promptmode: AnyCodable?
     public let extrasystemprompt: String?
     public let bootstrapcontextmode: AnyCodable?
@@ -618,6 +619,9 @@ public struct AgentParams: Codable, Sendable {
     public let internalevents: [[String: AnyCodable]]?
     public let inputprovenance: [String: AnyCodable]?
     public let voicewaketrigger: String?
+    public let allowtools: [String]?
+    public let maxtokens: Int?
+    public let maxtoolcalls: Int?
     public let idempotencykey: String
     public let label: String?
 
@@ -647,6 +651,7 @@ public struct AgentParams: Codable, Sendable {
         cleanupbundlemcponrunend: Bool?,
         modelrun: Bool?,
         continuefromtranscript: Bool?,
+        resumeonrunmodel: Bool?,
         promptmode: AnyCodable?,
         extrasystemprompt: String?,
         bootstrapcontextmode: AnyCodable?,
@@ -655,6 +660,9 @@ public struct AgentParams: Codable, Sendable {
         internalevents: [[String: AnyCodable]]?,
         inputprovenance: [String: AnyCodable]?,
         voicewaketrigger: String?,
+        allowtools: [String]?,
+        maxtokens: Int?,
+        maxtoolcalls: Int?,
         idempotencykey: String,
         label: String?)
     {
@@ -683,6 +691,7 @@ public struct AgentParams: Codable, Sendable {
         self.cleanupbundlemcponrunend = cleanupbundlemcponrunend
         self.modelrun = modelrun
         self.continuefromtranscript = continuefromtranscript
+        self.resumeonrunmodel = resumeonrunmodel
         self.promptmode = promptmode
         self.extrasystemprompt = extrasystemprompt
         self.bootstrapcontextmode = bootstrapcontextmode
@@ -691,6 +700,9 @@ public struct AgentParams: Codable, Sendable {
         self.internalevents = internalevents
         self.inputprovenance = inputprovenance
         self.voicewaketrigger = voicewaketrigger
+        self.allowtools = allowtools
+        self.maxtokens = maxtokens
+        self.maxtoolcalls = maxtoolcalls
         self.idempotencykey = idempotencykey
         self.label = label
     }
@@ -721,6 +733,7 @@ public struct AgentParams: Codable, Sendable {
         case cleanupbundlemcponrunend = "cleanupBundleMcpOnRunEnd"
         case modelrun = "modelRun"
         case continuefromtranscript = "continueFromTranscript"
+        case resumeonrunmodel = "resumeOnRunModel"
         case promptmode = "promptMode"
         case extrasystemprompt = "extraSystemPrompt"
         case bootstrapcontextmode = "bootstrapContextMode"
@@ -729,6 +742,9 @@ public struct AgentParams: Codable, Sendable {
         case internalevents = "internalEvents"
         case inputprovenance = "inputProvenance"
         case voicewaketrigger = "voiceWakeTrigger"
+        case allowtools = "allowTools"
+        case maxtokens = "maxTokens"
+        case maxtoolcalls = "maxToolCalls"
         case idempotencykey = "idempotencyKey"
         case label
     }
@@ -1768,6 +1784,7 @@ public struct SessionsCompactionRestoreResult: Codable, Sendable {
 
 public struct SessionsCreateParams: Codable, Sendable {
     public let key: String?
+    public let paidmodelok: Bool?
     public let agentid: String?
     public let label: String?
     public let model: String?
@@ -1779,6 +1796,7 @@ public struct SessionsCreateParams: Codable, Sendable {
 
     public init(
         key: String?,
+        paidmodelok: Bool?,
         agentid: String?,
         label: String?,
         model: String?,
@@ -1789,6 +1807,7 @@ public struct SessionsCreateParams: Codable, Sendable {
         seatid: String?)
     {
         self.key = key
+        self.paidmodelok = paidmodelok
         self.agentid = agentid
         self.label = label
         self.model = model
@@ -1801,6 +1820,7 @@ public struct SessionsCreateParams: Codable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case key
+        case paidmodelok = "paidModelOk"
         case agentid = "agentId"
         case label
         case model
@@ -1819,6 +1839,7 @@ public struct SessionsSendParams: Codable, Sendable {
     public let attachments: [AnyCodable]?
     public let timeoutms: Int?
     public let idempotencykey: String?
+    public let fromsessionkey: String?
 
     public init(
         key: String,
@@ -1826,7 +1847,8 @@ public struct SessionsSendParams: Codable, Sendable {
         thinking: String?,
         attachments: [AnyCodable]?,
         timeoutms: Int?,
-        idempotencykey: String?)
+        idempotencykey: String?,
+        fromsessionkey: String?)
     {
         self.key = key
         self.message = message
@@ -1834,6 +1856,7 @@ public struct SessionsSendParams: Codable, Sendable {
         self.attachments = attachments
         self.timeoutms = timeoutms
         self.idempotencykey = idempotencykey
+        self.fromsessionkey = fromsessionkey
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1843,6 +1866,7 @@ public struct SessionsSendParams: Codable, Sendable {
         case attachments
         case timeoutms = "timeoutMs"
         case idempotencykey = "idempotencyKey"
+        case fromsessionkey = "fromSessionKey"
     }
 }
 
@@ -1894,6 +1918,7 @@ public struct SessionsAbortParams: Codable, Sendable {
 
 public struct SessionsPatchParams: Codable, Sendable {
     public let key: String
+    public let paidmodelok: Bool?
     public let label: AnyCodable?
     public let thinkinglevel: AnyCodable?
     public let fastmode: AnyCodable?
@@ -1919,6 +1944,7 @@ public struct SessionsPatchParams: Codable, Sendable {
 
     public init(
         key: String,
+        paidmodelok: Bool?,
         label: AnyCodable?,
         thinkinglevel: AnyCodable?,
         fastmode: AnyCodable?,
@@ -1943,6 +1969,7 @@ public struct SessionsPatchParams: Codable, Sendable {
         cookiephraseuserset: Bool?)
     {
         self.key = key
+        self.paidmodelok = paidmodelok
         self.label = label
         self.thinkinglevel = thinkinglevel
         self.fastmode = fastmode
@@ -1969,6 +1996,7 @@ public struct SessionsPatchParams: Codable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case key
+        case paidmodelok = "paidModelOk"
         case label
         case thinkinglevel = "thinkingLevel"
         case fastmode = "fastMode"
@@ -4818,6 +4846,7 @@ public struct ChatSendParams: Codable, Sendable {
     public let originatingaccountid: String?
     public let originatingthreadid: String?
     public let attachments: [AnyCodable]?
+    public let dictation: [String: AnyCodable]?
     public let timeoutms: Int?
     public let systeminputprovenance: [String: AnyCodable]?
     public let systemprovenancereceipt: String?
@@ -4836,6 +4865,7 @@ public struct ChatSendParams: Codable, Sendable {
         originatingaccountid: String?,
         originatingthreadid: String?,
         attachments: [AnyCodable]?,
+        dictation: [String: AnyCodable]?,
         timeoutms: Int?,
         systeminputprovenance: [String: AnyCodable]?,
         systemprovenancereceipt: String?,
@@ -4853,6 +4883,7 @@ public struct ChatSendParams: Codable, Sendable {
         self.originatingaccountid = originatingaccountid
         self.originatingthreadid = originatingthreadid
         self.attachments = attachments
+        self.dictation = dictation
         self.timeoutms = timeoutms
         self.systeminputprovenance = systeminputprovenance
         self.systemprovenancereceipt = systemprovenancereceipt
@@ -4872,6 +4903,7 @@ public struct ChatSendParams: Codable, Sendable {
         case originatingaccountid = "originatingAccountId"
         case originatingthreadid = "originatingThreadId"
         case attachments
+        case dictation
         case timeoutms = "timeoutMs"
         case systeminputprovenance = "systemInputProvenance"
         case systemprovenancereceipt = "systemProvenanceReceipt"
@@ -4883,18 +4915,22 @@ public struct ChatSendParams: Codable, Sendable {
 public struct ChatAbortParams: Codable, Sendable {
     public let sessionkey: String
     public let runid: String?
+    public let requestersessionkey: String?
 
     public init(
         sessionkey: String,
-        runid: String?)
+        runid: String?,
+        requestersessionkey: String?)
     {
         self.sessionkey = sessionkey
         self.runid = runid
+        self.requestersessionkey = requestersessionkey
     }
 
     private enum CodingKeys: String, CodingKey {
         case sessionkey = "sessionKey"
         case runid = "runId"
+        case requestersessionkey = "requesterSessionKey"
     }
 }
 

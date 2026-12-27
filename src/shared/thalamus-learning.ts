@@ -17,6 +17,7 @@
 // PURE. No clock, no I/O, no randomness: `rand` is an argument.
 
 import { aaFamilyOf } from "./aa-effort-index.js";
+import { codeRuleOn, isCodeGradeKey, THALAMUS_CODE_KEY } from "./thalamus-code-rule.js";
 import {
   REFUSAL_TTL_MS,
   REFUSAL_VETO_COUNT,
@@ -173,7 +174,7 @@ export function learnedStrengthFor(
     p.wins += e.wins;
     pooled.set(k, p);
   }
-  return (key, domain) => {
+  const learned = (key: string, domain: TaskDomain): number | undefined => {
     const prior = base(key, domain);
     const rec = pooled.get(`${key}\u0000${domain}`);
     if (!rec || rec.n === 0) return prior;
@@ -181,7 +182,24 @@ export function learnedStrengthFor(
       return rec.n >= minN ? posterior(0.5, rec.wins, rec.n, kappa) : undefined;
     return posterior(prior, rec.wins, rec.n, kappa);
   };
+  // CODE RUNS ON OPUS OR ASTRA (2026-12-17, the owner's "train Thalamus"; Astra since 2026-12-21): in the code domains
+  // no other model is believed stronger than Opus, whatever the ledger or the public map says.
+  return (key, domain) => {
+    const v = learned(key, domain);
+    if (v === undefined || !CODE_DOMAINS.has(domain) || isCodeGradeKey(key) || !codeRuleOn())
+      return v;
+    const opus = learned(THALAMUS_CODE_KEY, domain);
+    return opus === undefined ? v : Math.min(v, opus - CODE_OPUS_MARGIN);
+  };
 }
+
+/** The kinds of work the code rule covers, and how far under Opus any other model is held in them. */
+export const CODE_DOMAINS: ReadonlySet<TaskDomain> = new Set<TaskDomain>([
+  "code",
+  "frontend",
+  "shell",
+]);
+export const CODE_OPUS_MARGIN = 0.01;
 
 // ─── time ───────────────────────────────────────────────────────────────────────────────────────
 

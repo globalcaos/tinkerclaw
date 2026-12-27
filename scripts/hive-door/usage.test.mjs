@@ -182,6 +182,22 @@ describe("who gets a row and what it holds", () => {
       ["Bob", "Carol", "Erin"],
     );
   });
+  it("leaves out the door checks' test people, even with calls", () => {
+    const t = usageReport({
+      groups: [g(today, "agent:main:tinker:z1", "zz-check-user", { input: 9 })],
+      people: [
+        ...people,
+        { operatorId: "zz-check-user", displayName: "ZZ-User", status: "deleted" },
+        { operatorId: "zz-check-admin", displayName: "ZZ-Admin", status: "active" },
+      ],
+      ownerOf: ctx.ownerOf,
+      viewer: "alice",
+      timeZone: TZ,
+      now,
+    });
+    assert.ok(t.rows.every((x) => !x.id.startsWith("zz-check")));
+    assert.ok(t.rows.some((x) => x.id === "bob"));
+  });
   it("a day's value is input + output + cache write + cache read; a quiet day is 0", () => {
     const by = Object.fromEntries(r.rows.map((x) => [x.name, x.daily]));
     assert.deepEqual(by.Bob, [433, 0, 50]);

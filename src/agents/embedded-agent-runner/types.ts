@@ -1,4 +1,5 @@
 import type { CliSessionBinding, SessionSystemPromptReport } from "../../config/sessions/types.js";
+import type { TurnOutcome } from "../../fork/turn-outcome.js";
 import type { DiagnosticTraceContext } from "../../infra/diagnostic-trace-context.js";
 import type { MessagingToolSend } from "../embedded-agent-messaging.types.js";
 
@@ -126,6 +127,8 @@ export type EmbeddedPiRunMeta = {
   finalPromptText?: string;
   finalAssistantVisibleText?: string;
   finalAssistantRawText?: string;
+  /** FORK 2026-12-23: the last message is no answer. A claude that has died ends its turn like one: with a card, or in words. */
+  finalOutcome?: TurnOutcome;
   replayInvalid?: boolean;
   livenessState?: EmbeddedRunLivenessState;
   agentHarnessResultClassification?: "empty" | "reasoning-only" | "planning-only";

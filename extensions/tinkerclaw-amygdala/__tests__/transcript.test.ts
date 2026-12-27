@@ -2,6 +2,7 @@ import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { splitClaims, supportedBy } from "../src/claims.js";
 import {
   narrationBefore,
   readTranscriptTail,
@@ -72,6 +73,30 @@ describe("readTranscriptTail", () => {
     expect(t.toolRecord[0]?.ts).toBe(Date.parse("2026-09-29T10:00:00.000Z"));
     expect(t.lastAssistantText).toBe("all done");
     expect(t.truncated).toBe(false);
+  });
+
+  // 2026-12-23: an upload without `-X POST` now reads as a send, but claims and later steps are judged on this record. There
+  // it keeps its old label, so it backs no claim that it did not back before.
+  it("an upload keeps the label it had, and an explicit POST is a send", () => {
+    const p = join(tmp(), "t.jsonl");
+    const up = "https://example.com/up";
+    writeFileSync(
+      p,
+      [
+        prompt("upload the report"),
+        toolUse("a", "Bash", { command: `curl -d @r.json ${up}` }),
+        result("a"),
+        toolUse("b", "Bash", { command: `wget --post-file=r.json ${up}` }),
+        result("b"),
+        toolUse("c", "Bash", { command: `curl -X POST -d @r.json ${up}` }),
+        result("c"),
+      ].join("\n") + "\n",
+    );
+    const record = readTranscriptTail(p).toolRecord;
+    expect(record.map((e) => e.effects)).toEqual([["other"], ["other"], ["send"]]);
+    const [claim] = splitClaims("I sent the report.");
+    expect(supportedBy(claim, record.slice(0, 2))).toBe(false);
+    expect(supportedBy(claim, record)).toBe(true);
   });
 
   it("a call with no result yet has exit null; a text block in a user entry is a prompt", () => {
@@ -563,6 +588,23 @@ describe("recentExchange and turnSince (2026-11-13, ambiguity screen)", () => {
     );
     expect(recentExchange(join(tmp(), "missing.jsonl"))).toBe("");
   });
+  it("leaves out his Allow of an upload stopped only as a send, which asks for nothing (2026-12-23)", () => {
+    const p = join(tmp(), "t.jsonl");
+    const tap = '\u{1F518} Sent by a tap on the button "Allow"\n';
+    writeFileSync(
+      p,
+      [
+        prompt("Put the numbers on the page"),
+        say("The upload waits for your Allow."),
+        prompt(`[Wed 2026-12-23 09:00 GMT+1] ${tap}allow JEV-UP-0A1B2C`),
+        say("The numbers are on the page."),
+        prompt("allow JEV-0A1B2C"),
+      ].join("\n"),
+    );
+    expect(recentExchange(p)).toBe(
+      "owner: Put the numbers on the page\nagent: The numbers are on the page.\nowner: allow JEV-0A1B2C",
+    );
+  });
   it("keeps the last turns within the budget, oldest first", () => {
     const p = join(tmp(), "t.jsonl");
     const lines: string[] = [];
@@ -603,14 +645,14 @@ describe("recentExchange and turnSince (2026-11-13, ambiguity screen)", () => {
       [
         sayAt("old text", "2026-11-13T10:00:00.000Z"),
         useAt("o", "Read", { file_path: "/m/old.md" }, "2026-11-13T10:00:01.000Z"),
-        prompt("Send it to Sam"),
+        prompt("Send it to Ilvar"),
         sayAt("- reading: A\n- pick: A", "2026-11-13T10:05:00.000Z"),
-        useAt("n", "Read", { file_path: "/m/people/sam.md" }, "2026-11-13T10:05:01.000Z"),
+        useAt("n", "Read", { file_path: "/m/people/ilvar.md" }, "2026-11-13T10:05:01.000Z"),
       ].join("\n"),
     );
     const t = turnSince(p, Date.parse("2026-11-13T10:04:00.000Z"));
     expect(t.said).toBe("- reading: A\n- pick: A");
-    expect(t.ran).toEqual(["Read /m/people/sam.md"]);
+    expect(t.ran).toEqual(["Read /m/people/ilvar.md"]);
   });
 });
 

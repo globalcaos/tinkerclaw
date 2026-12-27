@@ -11,8 +11,8 @@
  * oauth2.googleapis.com before the report call to analyticsdata.googleapis.com.
  *
  * source string: "ga4.sessions:<propertyId>"
- * Returns today's session count (today..today; partial-day, fine for a daily
- * gauge — dailyLast keeps the last reading of the day).
+ * Returns the session count of the date it is now in UTC, so far (partial-day,
+ * fine for a daily gauge — dailyLast keeps the last reading of the day).
  * `fetchGa4DailySessions` returns full-day totals for a past range, for the
  * boot backfill in index.ts.
  */
@@ -93,13 +93,15 @@ async function runReportRaw(
   return { rows, rowCount: json.rowCount ?? rows.length };
 }
 
+/**
+ * FORK 2026-12-24: GA4's "today" is a day of the property's own time zone, and the page files a reading
+ * under its UTC day. In a zone ahead of UTC the last reading of a day was then the first hour of the next
+ * one, shown as that day's total. So the row is picked by its date.
+ */
 export const ga4Sessions: PollerFn = async (args) => {
-  const property = parseProperty(args);
-  const rows = await runReport(property, {
-    dateRanges: [{ startDate: "today", endDate: "today" }],
-    metrics: [{ name: "sessions" }],
-  });
-  return Number(rows[0]?.metricValues?.[0]?.value ?? 0);
+  const date = new Date().toISOString().slice(0, 10);
+  const days = await fetchGa4DailySessions(args, { startDate: "yesterday", endDate: "today" });
+  return days.find((d) => d.date === date)?.sessions ?? 0;
 };
 
 /** One full day of sessions; `date` is YYYY-MM-DD in the property's time zone. */
@@ -196,7 +198,7 @@ export type Ga4ReportResult = {
 export function ga4PropertiesFromSources(sources: string[]): string[] {
   const out = new Set<string>();
   for (const s of sources) {
-    const m = /^ga4\.sessions:(\d+)$/.exec(s.trim());
+    const m = /^ga4\.sessions:\s*(\d+)$/.exec(s.trim()); // the poller allows a space there too
     if (m) {
       out.add(m[1]);
     }

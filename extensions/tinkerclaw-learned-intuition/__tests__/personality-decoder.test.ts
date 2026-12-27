@@ -61,10 +61,10 @@ describe("personality-decoder", () => {
     for (const idx of map.get("voice_consistency")!) {
       combined[idx] = 0;
     }
-    const text = decodePersonalityNudge(combined, target, 0.5, undefined, "Goku").adjustments.join(
+    const text = decodePersonalityNudge(combined, target, 0.5, undefined, "Nova").adjustments.join(
       "\n",
     );
-    expect(text).toContain("**Goku:**");
+    expect(text).toContain("**Nova:**");
     expect(text).not.toContain("Jarvis");
     expect(text).not.toContain("{name}");
   });

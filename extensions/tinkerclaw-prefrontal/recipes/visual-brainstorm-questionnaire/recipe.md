@@ -44,7 +44,7 @@ Collect all design decisions in one user pass, with visuals, without a chat ping
 ## When to Use
 
 - A feature design has 5+ open questions and visual mockups would clarify them
-- the architect says 'show me visually' or 'make a page with the choices'
+- The owner says 'show me visually' or 'make a page with the choices'
 - Any brainstorm where chat one-question-at-a-time would take many turns
 
 ## Steps
@@ -86,7 +86,7 @@ On wake, read `$STATE_DIR/events` (JSONL). The click events are the exploration 
 - 2-4 options per question, at most ~12 questions per page
 - The submit event is the ONLY wake signal — do not poll chat or ask the user to type 'done'
 - Mockups are content fragments with inline style/SVG; full <!DOCTYPE> documents only when the frame must be overridden
-- A project that already has its own questionnaire app (OrbisVision: `vms-questions/build.py` + `server.py`) reuses it in a new folder, never by overwriting the old page or its answers
+- A project that already has its own questionnaire app (for example `vms-questions/build.py` + `server.py`) reuses it in a new folder, never by overwriting the old page or its answers
 - When the owner asks for a DEFAULT, an untouched question must save its recommendation, flagged `defaulted: true`, so an untouched save is a full answer and the agent can still tell a default from a choice. A default that would loosen a rule the owner set (a merge gate, a spend) stays on his rule, and the question says why
 
 ## Safety Notes

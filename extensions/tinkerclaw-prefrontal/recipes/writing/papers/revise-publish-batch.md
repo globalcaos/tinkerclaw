@@ -37,8 +37,10 @@ Not for: a single paper (use `adversarial-review-loop`, the default single-paper
 
 Recipes are playbooks; the executable layer is **ultracode** (the `Workflow` tool). The canonical script lives at `recipes/writing/revise-publish-jseries.workflow.js` and is invoked with `args`:
 
-- `{ mode: "triage" }` — read-only. Classify every paper; return the actionable work-list. Run this FIRST, show the user, get a go.
+- `{ mode: "triage" }` — read-only. Classify every `J<number>_<name>` folder that is on disk (add `folders: [...]` to look at some only); return the actionable work-list. Run this FIRST, show the user, get a go.
 - `{ mode: "full", folders: [...] }` — for each actionable paper, `pipeline(revise → compile)` with **no barrier** (paper A compiles while paper B is still revising). Returns per-paper `{ newMdPath, pdfPath, pages, warnings }`.
+
+Any other `mode`, `folders` that is not a list of folder names, and an argument of any other name stop the run before the first agent: a typo costs nothing and rewrites nothing.
 
 ## Steps
 

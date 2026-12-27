@@ -7,6 +7,8 @@
  * opens nothing. All logic lives in `src/runtime.ts`; this file is the thin wiring into the gateway plugin API. Nothing
  * here runs at import time.
  */
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { onAgentEvent } from "openclaw/plugin-sdk/agent-harness-runtime";
@@ -16,7 +18,13 @@ import {
   type OpenClawPluginApi,
 } from "openclaw/plugin-sdk/core";
 import { configureJev } from "openclaw/plugin-sdk/fork-jev";
-import { previousUserTextOf } from "openclaw/plugin-sdk/fork-thalamus";
+import {
+  ASTRA_ADVISOR_BOARD_KEY,
+  isPayPerTokenModel,
+  previousUserTextOf,
+} from "openclaw/plugin-sdk/fork-thalamus";
+import { thalamusBillingForKey } from "openclaw/plugin-sdk/fork-usage-metrics";
+import { callGateway } from "openclaw/plugin-sdk/testing";
 import { parseConfig } from "./src/config.js";
 import { sourceOfSessionKey } from "./src/context-view.js";
 import {
@@ -25,8 +33,41 @@ import {
   DIGEST_PATH,
   SHORTLIST_PATH,
 } from "./src/http.js";
+import { createRefusalRerun, type RefusalRerun } from "./src/refusal-rerun.js";
 import { createRuntime, type ThalamusRuntime } from "./src/runtime.js";
+import { sparNote } from "./src/spar.js";
 import { defaultAgentId, embeddedTutorRun } from "./src/tutor-run.js";
+
+// FORK 2026-12-18 (src/spar.ts): the sparring helper's path, found the way the bridge finds its scripts.
+function astraSparCliPath(): string {
+  const name = "openclaw-astra-spar.mjs";
+  const bundle = process.env.OPENCLAW_BUNDLED_PLUGINS_DIR;
+  const candidates = [
+    process.env.OPENCLAW_ASTRA_SPAR_BIN ?? "",
+    bundle ? join(bundle, "..", "scripts", name) : "",
+    join(homedir(), "src", "tinkerclaw", "scripts", name),
+  ].filter(Boolean);
+  return candidates.find((p) => existsSync(p)) ?? "";
+}
+
+/** The ChatGPT seat can run Astra now, with the helper's own headroom floor (no metered fallback). */
+function astraSeatReady(cfg: Parameters<typeof thalamusBillingForKey>[0]): boolean {
+  try {
+    const view = thalamusBillingForKey(cfg, Date.now())(ASTRA_ADVISOR_BOARD_KEY) as {
+      kind?: string;
+      availability?: string;
+      headroom?: number;
+    };
+    const floor = Number(process.env.OPENCLAW_ASTRA_SPAR_MIN_HEADROOM ?? "0.05");
+    return (
+      view.kind === "subscription" &&
+      view.availability === "available" &&
+      (typeof view.headroom !== "number" || view.headroom >= floor)
+    );
+  } catch {
+    return false;
+  }
+}
 
 const HEARTBEAT_MS = 60_000;
 
@@ -40,6 +81,12 @@ function liveRuntimes(): Map<string, ThalamusRuntime> {
   const g = globalThis as { [LIVE]?: Map<string, ThalamusRuntime> };
   return (g[LIVE] ??= new Map());
 }
+
+// The ⏪ rerun keeps its in-flight jobs in memory: one per data folder, shared by every load, like the runtime.
+const RERUNS = Symbol.for("openclaw.thalamus.refusalReruns");
+const reruns: Map<string, RefusalRerun> = ((globalThis as { [RERUNS]?: Map<string, RefusalRerun> })[
+  RERUNS
+] ??= new Map());
 
 export default definePluginEntry({
   id: "tinkerclaw-thalamus",
@@ -147,6 +194,7 @@ export default definePluginEntry({
     if (!shared) {
       live.set(cfg.dataDir, runtime);
       runtime.start().catch((err) => {
+        clearInterval(timer); // no heartbeat for a runtime that never ran
         if (live.get(cfg.dataDir) === runtime) live.delete(cfg.dataDir);
         api.logger.error(`[thalamus] runtime failed to start: ${String(err)}`);
       });
@@ -161,8 +209,28 @@ export default definePluginEntry({
         source: sourceOfSessionKey(ctx.sessionKey),
         ...(ctx.trigger ? { trigger: ctx.trigger } : {}),
       });
-      const alone = architect ? { prependContext: architect } : undefined;
       const seam = runtime.shortlist();
+      // 2026-12-18: at a design, fork, stuck, review or ideas moment, point the main reasoner at its sparring partner.
+      // Like the list and the architect's note it is for a running runtime in enforce: shadow hands the agent nothing.
+      const spar =
+        seam && cfg.mode === "enforce"
+          ? sparNote(
+              {
+                ...(ctx.modelId ? { modelId: ctx.modelId } : {}),
+                source: sourceOfSessionKey(ctx.sessionKey),
+                ...(ctx.trigger ? { trigger: ctx.trigger } : {}),
+                prompt: event.prompt ?? "",
+              },
+              { astraReady: astraSeatReady(api.config), cliPath: astraSparCliPath() },
+            )
+          : undefined;
+      if (spar) {
+        console.log(
+          `[thalamus-spar] nudge session=${ctx.sessionKey ?? "(none)"} model=${ctx.modelId ?? "(unknown)"} moments=${spar.moments.join(",")}`,
+        );
+      }
+      const lead = [architect, spar?.note].filter(Boolean).join("\n\n") || undefined;
+      const alone = lead ? { prependContext: lead } : undefined;
       if (!seam) return alone;
       try {
         const runId = ctx.runId ?? `run:${ctx.sessionKey ?? "x"}:${Date.now()}`;
@@ -178,9 +246,7 @@ export default definePluginEntry({
           ...(ctx.inputProvenanceKind ? { provenanceKind: ctx.inputProvenanceKind } : {}),
           ...(prev ? { previousUserText: prev } : {}),
         });
-        return out.text
-          ? { prependContext: architect ? `${architect}\n\n${out.text}` : out.text }
-          : alone;
+        return out.text ? { prependContext: lead ? `${lead}\n\n${out.text}` : out.text } : alone;
       } catch {
         return alone;
       }
@@ -273,6 +339,60 @@ export default definePluginEntry({
     }));
     // The model the "Rewind and retry with X" button would use after a refused reply. Reads, sends nothing.
     method("thalamus.retryPick", (p) => runtime.retryPick(p));
+    // ⏪ Rewind and rerun (2026-12-20): the Spark model clarifies a refused request; one worker on the model that
+    // refused tries the clearer wording once. `refusalRerun` answers at once; the job runs on in the gateway.
+    let rerun = reruns.get(cfg.dataDir);
+    if (!rerun) {
+      const agentPaths = (): { agentDir?: string; workspace?: string } => {
+        try {
+          const c = gatewayCfg() as typeof api.config;
+          const id = defaultAgentId(c);
+          return {
+            agentDir: api.runtime.agent.resolveAgentDir(c, id),
+            workspace: api.runtime.agent.resolveAgentWorkspaceDir(c, id),
+          };
+        } catch {
+          return {};
+        }
+      };
+      rerun = createRefusalRerun({
+        dataDir: cfg.dataDir,
+        skillDir: () => {
+          const w = agentPaths().workspace;
+          return w ? join(w, "skills", "minimal-context-delegation") : undefined;
+        },
+        registry: () => {
+          const dir = agentPaths().agentDir;
+          try {
+            return dir ? JSON.parse(readFileSync(join(dir, "models.json"), "utf8")) : undefined;
+          } catch {
+            return undefined;
+          }
+        },
+        callGateway: callGateway as never,
+        fetch: (...a) => fetch(...a),
+        now: () => Date.now(),
+        broadcast,
+        modelHint: (key) => runtime.refusalModelOf(key),
+        privacy: cfg.privacy,
+        isMetered: (m) => {
+          const slash = m.indexOf("/");
+          return slash > 0 && isPayPerTokenModel(m.slice(0, slash), m.slice(slash + 1));
+        },
+        onError: (err) => console.error("[thalamus] refusal rerun", err),
+      });
+      reruns.set(cfg.dataDir, rerun);
+    }
+    const rr = rerun;
+    api.registerGatewayMethod("thalamus.refusalRerun", async ({ params, respond }) => {
+      try {
+        respond(true, await rr.start((params ?? {}) as Record<string, unknown>));
+      } catch (err) {
+        console.error("[thalamus] thalamus.refusalRerun failed", err);
+        respond(true, { ok: false, error: String(err) });
+      }
+    });
+    method("thalamus.refusalReruns", (p) => rr.list(p));
     method("thalamus.plan.preview", (p) => {
       const out = runtime.previewPlan(p);
       return out ?? { ok: false, error: "not-running" };
@@ -325,7 +445,9 @@ export default definePluginEntry({
       : setInterval(() => {
           try {
             broadcast("thalamus.status", runtime.status());
-            void runtime.maybeRefreshCards();
+            runtime.maybeRefreshCards().catch((err: unknown) => {
+              api.logger.warn(`[thalamus] card refresh failed: ${String(err)}`);
+            });
           } catch (err) {
             api.logger.warn(`[thalamus] heartbeat failed: ${String(err)}`);
           }

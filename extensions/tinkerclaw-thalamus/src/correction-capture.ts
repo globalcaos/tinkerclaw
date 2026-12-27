@@ -150,6 +150,14 @@ const USE_DIRECTIVE =
 /** "without using the browser plugin", "don't use the X skill": the opposite of an instruction to use it. */
 const NEGATED = /\b(?:without|not|never|instead of|don'?t|do not)\s+$/;
 
+/** The same phrase, or one with a bare card name: what a correction may tell the agent to leave alone. */
+const USE_PHRASE = new RegExp(
+  `${USE_DIRECTIVE.source}|\\b(?:use|using|run|apply|follow)\\s+(?:(?:the|your|our|my)\\s+)?[a-z0-9]+(?:-[a-z0-9]+)+\\b`,
+  "g",
+);
+/** "you did not use the X skill", "you never use it": the card was skipped, which is why a correction names it. */
+const SKIPPED = /\b(?:did|were|are|have|had)(?: you)? not\s+$|\byou (?:never|don'?t|do not)\s+$/;
+
 /** Says something is wrong, but not which rule: Jev reads these when no class rule fired. */
 const WEAK_CUE =
   /\b(?:again|i (?:told|said|asked)|how many times|nope|you forgot|you should have|not what i asked|i was not asking|i didn'?t ask|keep going|continue)\b/;
@@ -176,6 +184,9 @@ const KIND_WORD: Record<string, EnhancementKind> = {
   plugin: "plugin",
   plugins: "plugin",
 };
+
+const KIND_AFTER = /^\s+(skills?|recipes?|recepta|plugins?)\b/;
+const KIND_BEFORE = /\b(skills?|recipes?|recepta|plugins?)\s+(?:de\s+|called\s+|named\s+)?$/;
 
 /** Words in front of "skill" that are not a name: "the right recipe", "a skill", "your amazon skill". */
 const NOT_A_NAME = new Set([
@@ -310,9 +321,18 @@ export function namedCards(
   )) {
     add(m[2], KIND_WORD[m[1]]);
   }
-  // A bare hyphenated name: "sharepoint-download", "weather-report".
+  // A bare hyphenated name: "sharepoint-download", "weather-report". A kind said with it still counts: "the
+  // weather-report recipe" is not the skill of that name.
   for (const m of s.matchAll(/\b[a-z0-9]+(?:-[a-z0-9]+)+\b/g)) {
-    const exact = cards.filter((c) => c.status !== "retired" && c.name.toLowerCase() === m[0]);
+    const said =
+      KIND_AFTER.exec(s.slice(m.index + m[0].length)) ?? KIND_BEFORE.exec(s.slice(0, m.index));
+    const kind = said ? KIND_WORD[said[1]] : undefined;
+    const exact = cards.filter(
+      (c) =>
+        c.status !== "retired" &&
+        c.name.toLowerCase() === m[0] &&
+        (kind === undefined || c.kind === kind),
+    );
     if (exact.length === 1) {
       found.set(exact[0].id, exact[0]);
     }
@@ -346,6 +366,20 @@ function directiveCards(s: string, cards: readonly EnhancementCard[]): Enhanceme
   return [...found.values()];
 }
 
+/** The cards a correction names, without the ones it says NOT to use: a pin is a positive label. */
+function correctedCards(s: string, cards: readonly EnhancementCard[]): EnhancementCard[] {
+  let rest = "";
+  let from = 0;
+  for (const m of s.matchAll(USE_PHRASE)) {
+    const before = s.slice(Math.max(0, m.index - 20), m.index);
+    if (NEGATED.test(before) && !SKIPPED.test(before)) {
+      rest += s.slice(from, m.index);
+      from = m.index + m[0].length;
+    }
+  }
+  return namedCards(rest + s.slice(from), cards, { byPurpose: true });
+}
+
 /** The rules over the owner's words. Pure. */
 export function readCorrection(words: string, cards: readonly EnhancementCard[]): CorrectionRead {
   const s = words.toLowerCase().replace(/[’‘]/g, "'");
@@ -373,7 +407,7 @@ export function readCorrection(words: string, cards: readonly EnhancementCard[])
   return {
     classes,
     corrective,
-    named: corrective ? namedCards(words, cards, { byPurpose: true }) : directiveCards(s, cards),
+    named: corrective ? correctedCards(s, cards) : directiveCards(s, cards),
     ambiguous: classes.length === 0 && WEAK_CUE.test(s),
   };
 }
@@ -399,6 +433,8 @@ export type CorrectionInput = {
   text: string;
   source: string;
   trigger?: string;
+  /** `inputProvenance.kind` of the run, when the gateway recorded one. */
+  provenanceKind?: string;
 };
 
 export type CorrectionAsk = (
@@ -465,6 +501,10 @@ export function createCorrectionCapture<I extends CorrectionInput = CorrectionIn
         return undefined;
       }
       if (i.trigger !== undefined && i.trigger !== "user") {
+        return undefined;
+      }
+      // Another session's or the gateway's message, whatever its text looks like: not his words.
+      if (i.provenanceKind && i.provenanceKind !== "external_user") {
         return undefined;
       }
       const words = ownerWords(i.text);

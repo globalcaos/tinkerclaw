@@ -228,6 +228,18 @@ export type SessionEntry = {
   /** Final persisted subagent run status, used after in-memory run archival. */
   status?: "running" | "done" | "failed" | "killed" | "timeout";
   /**
+   * FORK 2026-12-22: where the run under way sends its answer by itself (AgentRunContext.answerTo). Written with that run's
+   * `running` and removed at its end, so boot recovery can answer a cut run there. Unlike `lastChannel` and `deliveryContext` it
+   * never names the chat of another message: a session can have several chats and the web page.
+   */
+  runAnswerTo?: DeliveryContext;
+  /**
+   * FORK 2026-12-25 (bug-log `resume-on-another-model`): the model the run under way started on, from its runner's own lifecycle
+   * `start`. Kept when a restart cuts the run and removed at its end, like `runAnswerTo`, so recovery's run goes on with the cut turn
+   * on the same model. Unlike `providerOverride`/`modelOverride` it is never a pin: on Auto each prompt has a model of its own.
+   */
+  runModel?: { provider: string; model: string };
+  /**
    * Session-level stop cutoff captured when /stop is received.
    * Messages at/before this boundary are skipped to avoid replaying
    * queued pre-stop backlog.
@@ -262,6 +274,11 @@ export type SessionEntry = {
    * Resets only preserve user-driven overrides.
    */
   modelOverrideSource?: "auto" | "user";
+  /**
+   * CODE RUNS ON OPUS (2026-12-17): "agent" when an agent pinned this model (any client but the owner's page, or a
+   * spawn that named a model). The code rule replaces such a pin on a code turn; the owner's own pick has no mark.
+   */
+  modelOverrideBy?: "agent";
   /** Role route used for an automatic spawned model, not an owner selection. */
   thalamusSpawnSite?: "subagent" | "orchestrate-auto" | "orchestrate-default";
   /** Exact provider/model from an explicit paid selection; not inferred from legacy pins. */

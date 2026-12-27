@@ -47,6 +47,54 @@ describe("checkPortWiring (plan-compile)", () => {
   });
 });
 
+// A schedule is only usable when it runs every step exactly once; otherwise the steps run in order.
+describe("parallelism.groups", () => {
+  async function schedule(frontmatter: string[], headings: string[]): Promise<number[][]> {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "kit-groups-"));
+    try {
+      const md = ["---", "slug: sched", ...frontmatter, "---"];
+      for (const h of headings) {
+        md.push(`### ${h}`, `do ${h}`);
+      }
+      await fs.mkdir(path.join(dir, "sched"));
+      await fs.writeFile(path.join(dir, "sched", "recipe.md"), md.join("\n"));
+      const res = await runRecipe({
+        kitRef: "globalcaos/sched",
+        sessionKey: "agent:main:main",
+        intent: "Sched",
+        ownRecipesDir: dir,
+        dryRun: true,
+      });
+      expect(res.ok).toBe(true);
+      return res.dryRunPlan!.groups.map((g) => g.map((s) => s.stepIndex));
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }
+  const THREE = ["1. One", "2. Two", "3. Three"];
+
+  it("runs steps side by side when the groups cover every step once", async () => {
+    expect(await schedule(["parallelism: { groups: [[0, 1], [2]] }"], THREE)).toEqual([
+      [0, 1],
+      [2],
+    ]);
+  });
+
+  it.each([
+    ["leaves a step out", "[[0], [1]]"],
+    ["repeats a step", "[[0], [1], [1], [2]]"],
+    ["repeats one step and leaves another out", "[[0], [0], [1]]"],
+    ["names a step that is not there", "[[0], [1], [2], [3]]"],
+    ["holds a fraction", "[[0], [0.5], [1, 2]]"],
+  ])("runs every step in order when the schedule %s", async (_what, groups) => {
+    expect(await schedule([`parallelism: { groups: ${groups} }`], THREE)).toEqual([[0], [1], [2]]);
+  });
+
+  it("runs every step of a recipe whose headings are numbered from 0", async () => {
+    expect(await schedule([], ["0. Zero", "1. One", "2. Two"])).toEqual([[0], [1], [2]]);
+  });
+});
+
 // ── SS-params: missing-var clear-fail gate (Unit 4) ──────────────────────────
 // Asserts (1) the missing-var kind is NON-recoverable (retry can't conjure a
 // value); (2) a recipe declaring a required param run with NO value fails CLEARLY

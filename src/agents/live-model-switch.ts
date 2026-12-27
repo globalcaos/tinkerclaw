@@ -15,7 +15,10 @@ import {
 } from "./model-selection.js";
 export { LiveSessionModelSwitchError } from "./live-model-switch-error.js";
 export type LiveSessionModelSelection = EmbeddedRunModelSwitchRequest;
+import { createSubsystemLogger } from "../logging/subsystem.js";
 import { normalizeOptionalString } from "../shared/string-coerce.js";
+
+const switchLog = createSubsystemLogger("model-switch");
 export function resolveLiveSessionModelSelection(params: {
   cfg?: { session?: { store?: string } } | undefined;
   sessionKey?: string;
@@ -201,6 +204,25 @@ export function shouldSwitchToLiveModel(params: {
     });
     return undefined;
   }
+  // FORK 2026-12-17: the flag above comes from the cached store object, the selection from a
+  // fresh disk read. Twice (16 Dec 19:16, 17 Dec 01:22) a Spark Qwen4 turn ended on "switch
+  // requested: claude-code/claude-opus-5-5" although every logged request named Qwen4: the fresh
+  // entry had no selection, so it resolved to the default model. Switch only when the fresh entry
+  // itself still asks for it, and log both reads so the next case names the writer.
+  const fresh = loadSessionStore(storePath, { skipCache: true })[sessionKey];
+  const detail =
+    `sessionKey=${sessionKey} cachedSessionId=${entry.sessionId ?? "-"} freshSessionId=${fresh?.sessionId ?? "-"} ` +
+    `freshPending=${fresh?.liveModelSwitchPending === true} ` +
+    `freshOverride=${fresh?.providerOverride ?? "-"}/${fresh?.modelOverride ?? "-"} ` +
+    `freshRuntime=${fresh?.modelProvider ?? "-"}/${fresh?.model ?? "-"} ` +
+    `current=${params.currentProvider}/${params.currentModel} target=${persisted?.provider ?? "-"}/${persisted?.model ?? "-"}`;
+  if (!fresh?.liveModelSwitchPending) {
+    switchLog.info(
+      `[model-switch] ignored a cached pending flag the store no longer holds ${detail}`,
+    );
+    return undefined;
+  }
+  switchLog.info(`[model-switch] consuming pending switch ${detail}`);
   return persisted ?? undefined;
 }
 

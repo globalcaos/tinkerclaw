@@ -1,4 +1,4 @@
-// 2026-12-14 (the architect: the read-aloud voice dies after a couple of minutes; stop, play, refresh do nothing). The page's
+// 2026-12-14 (the owner: the read-aloud voice dies after a couple of minutes; stop, play, refresh do nothing). The page's
 // Piper worker aborted after ~70 sentences (seen on the Spark: "Aborted()", then "null function" for every later line,
 // or no answer at all) and the page kept using it. The worker here is a stand-in with those two faults; the page code
 // that drives it is the real one.

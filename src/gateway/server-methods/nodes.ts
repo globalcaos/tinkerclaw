@@ -1228,7 +1228,7 @@ export const nodeHandlers: GatewayRequestHandlers = {
         getHealthCache: context.getHealthCache,
         refreshHealthSnapshot: context.refreshHealthSnapshot,
         loadGatewayModelCatalog: context.loadGatewayModelCatalog,
-        logGateway: { warn: context.logGateway.warn },
+        logGateway: context.logGateway,
       };
       const result = await handleNodeEvent(
         nodeContext,

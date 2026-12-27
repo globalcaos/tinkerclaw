@@ -10,6 +10,7 @@ import {
   resolveMainSessionKey,
 } from "../config/sessions/main-session.js";
 import { resolveStorePath } from "../config/sessions/paths.js";
+import { getSessionStoreUnread } from "../config/sessions/store-layout.js";
 import { loadSessionStore, updateSessionStore } from "../config/sessions/store.js";
 import type { SessionEntry } from "../config/sessions/types.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
@@ -30,6 +31,8 @@ type SessionMappingSnapshot = {
   canRestore: boolean;
   hadEntry: boolean;
   entry?: SessionEntry;
+  /** Set when sessions.json could not be read: whether there is an entry to restore is unknown. */
+  unreadError?: Error;
 };
 
 const log = createSubsystemLogger("gateway/boot");
@@ -82,6 +85,16 @@ function snapshotMainSessionMapping(params: {
   const storePath = resolveStorePath(params.cfg.session?.store, { agentId });
   try {
     const store = loadSessionStore(storePath, { skipCache: true });
+    const unreadError = getSessionStoreUnread(store)?.hotError;
+    if (unreadError) {
+      return {
+        storePath,
+        sessionKey: params.sessionKey,
+        canRestore: false,
+        hadEntry: false,
+        unreadError,
+      };
+    }
     const entry = store[params.sessionKey];
     if (!entry) {
       return {
@@ -164,11 +177,15 @@ export async function runBootOnce(params: {
     ? resolveAgentMainSessionKey({ cfg: params.cfg, agentId: params.agentId })
     : resolveMainSessionKey(params.cfg);
   const message = buildBootPrompt(result.content ?? "");
-  const sessionId = generateBootSessionId();
   const mappingSnapshot = snapshotMainSessionMapping({
     cfg: params.cfg,
     sessionKey,
   });
+  if (mappingSnapshot.unreadError) {
+    const reason = mappingSnapshot.unreadError.message;
+    log.error(`boot: not run, the main chat could not be looked up: ${reason}`);
+    return { status: "failed", reason };
+  }
 
   let agentFailure: string | undefined;
   try {
@@ -176,7 +193,7 @@ export async function runBootOnce(params: {
       {
         message,
         sessionKey,
-        sessionId,
+        sessionId: generateBootSessionId(),
         deliver: false,
         senderIsOwner: true,
       },

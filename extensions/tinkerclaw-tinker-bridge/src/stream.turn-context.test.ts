@@ -8,6 +8,8 @@ const harness = vi.hoisted(() => {
   const state = {
     spawns: [] as Array<{ sessionKey: string; systemPromptAppend?: string }>,
     sent: [] as string[],
+    /** A turn from before a restart still runs on the worker. */
+    resumes: false,
   };
   const result = {
     type: "result",
@@ -30,7 +32,14 @@ const harness = vi.hoisted(() => {
         listeners.delete(listener);
       },
       kill: () => undefined,
-      send: async (params: { userText: string }) => {
+      hasPendingTurn: () => state.resumes,
+      resumeTurn: async () => result,
+      steer: (text: string) => {
+        state.sent.push(text);
+        return true;
+      },
+      send: async (params: { userText: string; onOpen: () => void }) => {
+        params.onOpen();
         state.sent.push(params.userText);
         for (const listener of [...listeners]) {
           listener({ type: "stream_line", line: result });
@@ -116,6 +125,27 @@ describe("per-turn system context on a warm worker (Phase 1.5)", () => {
     );
     expect(harness.state.sent[1]).toContain("thinking=high");
     expect(harness.state.sent[1]).not.toContain("thinking=low");
+  });
+
+  // FORK 2026-12-22 (bug id steered-prompt-without-context)
+  it("sends it also with a prompt that joins a turn from before a restart", async () => {
+    harness.state.sent.length = 0;
+    harness.state.resumes = true;
+    try {
+      await turn({
+        systemPrompt: promptWith("high"),
+        stableChars: STABLE.length,
+        sessionKey: "agent:main:tinker:turn-context-resumed",
+        text: "and the docs?",
+      });
+    } finally {
+      harness.state.resumes = false;
+    }
+    expect(harness.state.sent).toEqual([
+      expect.stringMatching(
+        /^<turn_context>[\s\S]*thinking=high[\s\S]*<\/turn_context>\n\nand the docs\?/,
+      ),
+    ]);
   });
 
   it("CONTROL: without core's count the whole prompt is the key, as before, and nothing rides the turn", async () => {

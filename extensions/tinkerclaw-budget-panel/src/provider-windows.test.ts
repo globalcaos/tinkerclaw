@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { buildProviderWindows, type ExtraUsage } from "../index.js";
+import { STALE_MS } from "../../../src/shared/thalamus-quota-share.js";
+import { buildProviderWindows, copilotQuotaOf, type ExtraUsage } from "../index.js";
 
 /**
  * Guards `buildProviderWindows` — the function that turns the vendor payloads the budget panel
@@ -54,11 +55,32 @@ describe("buildProviderWindows", () => {
     expect(out.google).toEqual([{ label: "daily", usedPercent: 25 }]);
   });
 
+  it("a Copilot pool the account does not report is absent, not 0% used", () => {
+    const windowsOf = (user: Parameters<typeof copilotQuotaOf>[0]) =>
+      buildProviderWindows({ ...NO_USAGE, copilot: copilotQuotaOf(user) })["github-copilot"];
+    // A free or limited plan answers null, or sends no snapshots at all.
+    const nulls = {
+      premium_interactions: { percent_remaining: null },
+      chat: { percent_remaining: null },
+    };
+    expect(windowsOf({ copilot_plan: "free", quota_snapshots: nulls })).toBeUndefined();
+    expect(windowsOf({ copilot_plan: "free" })).toBeUndefined();
+    expect(
+      windowsOf({ quota_snapshots: { ...nulls, premium_interactions: { percent_remaining: 25 } } }),
+    ).toEqual([{ label: "monthly-premium", usedPercent: 75 }]);
+    // Really untouched is still 0% used.
+    expect(windowsOf({ quota_snapshots: { chat: { percent_remaining: 100 } } })).toEqual([
+      { label: "monthly-chat", usedPercent: 0 },
+    ]);
+    expect(copilotQuotaOf({ copilot_plan: "free" })).toMatchObject({ plan: "Free / free_limited" });
+  });
+
   it("orders Codex windows SHORTEST FIRST even when the payload lists them longest first", () => {
     // The control: the source object's own key order is Weekly-then-5h. A producer that simply
     // appended in iteration order would emit ["Weekly", "5h"] and a consumer taking the first
     // exhausted entry would wait for the WEEKLY reset while the 5-hour bucket is the real block.
     const chatgpt = {
+      fetchedAt: new Date().toISOString(),
       models: {
         Weekly: {
           rate_limits: { limit_requests: "1000", remaining_requests: "900" },
@@ -123,6 +145,7 @@ describe("buildProviderWindows", () => {
       copilot: { premium_used_pct: 50, chat_used_pct: 50 },
       gemini: { rpm_used: 1, rpm_limit: 60, rpd_used: 1, rpd_limit: 100 },
       chatgpt: {
+        fetchedAt: new Date().toISOString(),
         models: { "5h": { rate_limits: { limit_requests: "10", remaining_requests: "5" } } },
       },
       openaiCosts: { monthSpend: 42, dailyBreakdown: [] },
@@ -136,5 +159,52 @@ describe("buildProviderWindows", () => {
     expect("openrouter" in everything).toBe(false);
     // Dollars are not a window: month-to-date spend has no denominator at this layer.
     expect("openai" in everything).toBe(false);
+  });
+
+  describe("the ChatGPT file counts only as long as the router would call its reading young", () => {
+    const MIN = 60_000;
+    /** The windows of a file whose `fetchedAt` is that long ago, or is `fetchedAt` as it stands. */
+    const windowsOf = (fetchedAt: unknown, extra: object = {}) =>
+      buildProviderWindows({
+        ...NO_USAGE,
+        chatgpt: {
+          fetchedAt:
+            typeof fetchedAt === "number"
+              ? new Date(Date.now() - fetchedAt).toISOString()
+              : fetchedAt,
+          models: { Weekly: { utilization_pct: 65 } },
+          ...extra,
+        },
+      })["openai-codex"];
+
+    it("CONTROL: a young one is there, up to that limit", () => {
+      const read = [{ label: "Weekly", usedPercent: 65, resetAtMs: undefined }];
+      expect(windowsOf(0)).toEqual(read);
+      expect(windowsOf(5 * MIN)).toEqual(read);
+      expect(windowsOf(STALE_MS - MIN)).toEqual(read);
+    });
+
+    it("an older one is not, although the snapshot it would go into is new", () => {
+      expect(windowsOf(STALE_MS + MIN)).toBeUndefined();
+      expect(windowsOf(45 * MIN)).toBeUndefined();
+      expect(windowsOf(59 * MIN)).toBeUndefined();
+      expect(windowsOf(61 * MIN)).toBeUndefined();
+    });
+
+    it.each([
+      ["no time", undefined],
+      ["an empty time", ""],
+      ["a time that is no date", "not-a-date"],
+      ["a time of null", null],
+      ["a time still to come", -5 * MIN],
+    ])("nor is one with %s: nobody knows when it was read", (_what, fetchedAt) => {
+      expect(windowsOf(fetchedAt)).toBeUndefined();
+    });
+
+    it("nor is one whose last read failed: it has a new time over the windows from before", () => {
+      const failed = { api_key_status: "error", error: "oauth refresh HTTP 401" };
+      expect(windowsOf(MIN, failed)).toBeUndefined();
+      expect(windowsOf(MIN, { api_key_status: "oauth:plus" })).toHaveLength(1);
+    });
   });
 });

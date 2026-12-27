@@ -3,10 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  __flushTranscriptRereadSummaryForTest,
   __resetTranscriptIndexRegistryForTest,
   __setTranscriptIndexRegistryLimitsForTest,
   __setTranscriptIndexThrashLogForTest,
   __setTranscriptParentCycleLogForTest,
+  __setTranscriptRereadLogForTest,
   __transcriptIndexRegistryKeysForTest,
   deriveHeapShareBytes,
   getTranscriptIndex,
@@ -176,6 +178,7 @@ describe("TranscriptIndex", () => {
     const ix = new TranscriptIndex(tmp([H, m("a", null)]));
     ix.refresh();
     expect(Object.keys(ix.allEntries()[0]).toSorted()).toEqual([
+      "branchAt", // FORK 2026-12-23: a number, its place on the branch
       "end",
       "hasParentKey",
       "id",
@@ -462,12 +465,16 @@ describe("getTranscriptIndex registry byte bound (R20)", () => {
   const files = (count: number) =>
     Array.from({ length: count }, (_, i) => tmp([H, m(`x${i}`, null)]));
 
-  it("exports the ceilings (1024 files, 256 MiB of rows) and derives the budgets from the heap limit", () => {
+  it("exports the ceilings (1024 files, 768 MiB of rows) and derives the budgets from the heap limit", () => {
     expect(TRANSCRIPT_INDEX_REGISTRY_MAX_ENTRIES).toBe(1024);
-    expect(TRANSCRIPT_INDEX_REGISTRY_MAX_BYTES).toBe(256 * 1024 * 1024);
+    expect(TRANSCRIPT_INDEX_REGISTRY_MAX_BYTES).toBe(768 * 1024 * 1024);
     const GiB = 1024 * 1024 * 1024;
-    // 3 % of the heap limit, within [16 MiB, 256 MiB]
-    expect(resolveTranscriptIndexMaxBytes({}, 4 * GiB)).toBe(Math.floor(4 * GiB * 0.03));
+    // FORK 2026-12-22: 8 % of the heap limit, within [16 MiB, 768 MiB]; the Pi's 8,240 MB limit
+    // gives ~659 MB, room for the ~440 MB of transcripts its open tabs poll.
+    expect(resolveTranscriptIndexMaxBytes({}, 4 * GiB)).toBe(Math.floor(4 * GiB * 0.08));
+    expect(resolveTranscriptIndexMaxBytes({}, 8240 * 1024 * 1024)).toBe(
+      Math.floor(8240 * 1024 * 1024 * 0.08),
+    );
     expect(resolveTranscriptIndexMaxBytes({}, 16 * GiB)).toBe(TRANSCRIPT_INDEX_REGISTRY_MAX_BYTES);
     expect(resolveTranscriptIndexMaxBytes({}, 128 * 1024 * 1024)).toBe(16 * 1024 * 1024);
     expect(deriveHeapShareBytes(0.01, 96 * 1024 * 1024, 8 * GiB)).toBe(Math.floor(8 * GiB * 0.01));
@@ -502,6 +509,42 @@ describe("getTranscriptIndex registry byte bound (R20)", () => {
     expect([a.isMaterialized, b.isMaterialized, c.isMaterialized]).toEqual([true, false, true]);
     expect(b.materializedBytes).toBe(0);
     expect(b.indexedBytes).toBe(n);
+  });
+
+  // FORK 2026-12-22 (bug transcript-rows-reread-churn): a re-read is counted per file with the
+  // reason its rows were dropped, and the 10-minute summary names it.
+  it("counts a re-read of rows the budget dropped, with the reason, in the re-read summary", () => {
+    const lines: string[] = [];
+    __setTranscriptRereadLogForTest((message) => lines.push(message));
+    const [pa, pb, pc] = files(3);
+    const n = fs.statSync(pa).size;
+    __setTranscriptIndexRegistryLimitsForTest({ maxBytes: Math.floor(2.5 * n) });
+    getTranscriptIndex(pa).refresh();
+    const b = getTranscriptIndex(pb);
+    b.refresh();
+    getTranscriptIndex(pc).refresh();
+    getTranscriptIndex(pa); // pb demoted by the budget
+    expect(b.isMaterialized).toBe(false);
+    expect(b.lastDropReason).toBe("budget");
+    getTranscriptIndex(pb).refresh(); // reads pb's rows back
+    expect(b.isMaterialized).toBe(true);
+    expect(b.rematerializations).toBe(1);
+    expect(lines).toEqual([]); // small file: no line of its own
+    __flushTranscriptRereadSummaryForTest();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("1 re-read(s) of 1 file(s)");
+    expect(lines[0]).toContain(`${path.basename(pb)} 1x`);
+    expect(lines[0]).toContain("(budget 1)");
+  });
+
+  it("an idle demotion is named idle when its rows are read back", () => {
+    const p = tmp([H, m("a", null)]);
+    const ix = new TranscriptIndex(p);
+    ix.refresh();
+    ix.demote("idle");
+    ix.refresh();
+    expect(ix.lastDropReason).toBe("idle");
+    expect(ix.rematerializations).toBe(1);
   });
 
   it("control: with only the count cap, the same sequence keeps all three", () => {

@@ -78,6 +78,11 @@ export function dayBounds(now: number, tz = "Europe/Madrid"): { start: number; e
   return { start, end };
 }
 
+/** FORK 2026-12-23: verdict sums already read (`AmygdalaStore.verdictDay`) as the spend they stand for. */
+export function spendOf(sums: VerdictSpend, eurPerUsd: number): Spend {
+  return combineSpend([sums], eurPerUsd);
+}
+
 export function spendToday(
   store: AmygdalaStore,
   now: number,
@@ -144,23 +149,52 @@ function combineSpend(parts: readonly VerdictSpend[], eurPerUsd: number): Spend 
 }
 
 /**
+ * FORK 2026-12-22: the heartbeat status's "today" figures (spend, checks, held, asked), read at most once per `ttlMs`
+ * per key. On 2026-12-22 the store held 74k of today's verdicts and 44k of today's decisions (11.9 GB file); the two
+ * sums go through `v_ts`/`d_ts` with one table lookup per row, so one `status()` held the event loop about 1.1 s, and
+ * the plugin ran three times in the gateway (three full registrations), each with its own 60 s heartbeat: 0.6-1.2 s
+ * blocks three times a minute, growing through the day. Keep the memo at module level so every runtime in the process
+ * shares it, keyed by the store's file. Display figures only: no gate reads them, and the feed keeps its live read.
+ * A new day, a key change, or a clock going backwards reads again.
+ */
+export function createTodayFiguresMemo<T>(
+  ttlMs: number,
+): (key: string, now: number, dayStart: number, read: () => T) => T {
+  const memo = new Map<string, { at: number; dayStart: number; value: T }>();
+  return (key, now, dayStart, read) => {
+    const hit = memo.get(key);
+    if (hit && hit.dayStart === dayStart && now >= hit.at && now - hit.at < ttlMs) {
+      return hit.value;
+    }
+    const value = read();
+    memo.set(key, { at: now, dayStart, value });
+    return value;
+  };
+}
+
+/**
  * FORK 2026-11-28: `spendLast30Days` for the feed, with the part before today kept for up to `maxAgeMs`. Summing
  * the whole days again whenever another connection had committed took 1.7 s of the gateway's event loop per feed
  * on the Pi (6 GB file). Today's part is read live on every call, so a verdict written today shows at once; a write
  * stamped before today (a replay) and the window's oldest edge show within `maxAgeMs`. A new day starts over.
  */
-export function createSpendLast30DaysMemo(
-  maxAgeMs: number,
-): (store: AmygdalaStore, now: number, eurPerUsd: number, tz?: string) => Spend {
+export function createSpendLast30DaysMemo(maxAgeMs: number): (
+  store: AmygdalaStore,
+  now: number,
+  eurPerUsd: number,
+  tz?: string,
+  /** FORK 2026-12-23: today's part, [start of today, now), when the caller has read it already (the feed). */
+  today?: VerdictSpend,
+) => Spend {
   let memo:
     | { store: AmygdalaStore; at: number; dayStart: number; before: VerdictSpend[] }
     | undefined;
-  return (store, now, eurPerUsd, tz) => {
+  return (store, now, eurPerUsd, tz, today) => {
     const dayStart = dayBounds(now, tz).start;
     const age = memo ? now - memo.at : -1;
     if (!memo || memo.store !== store || memo.dayStart !== dayStart || age < 0 || age >= maxAgeMs) {
       memo = { store, at: now, dayStart, before: spendBefore30DayToday(store, now, tz) };
     }
-    return combineSpend([...memo.before, store.verdictSpend(dayStart, now)], eurPerUsd);
+    return combineSpend([...memo.before, today ?? store.verdictSpend(dayStart, now)], eurPerUsd);
   };
 }

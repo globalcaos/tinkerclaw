@@ -42,9 +42,16 @@ def imdb(ids):
          "meterRanking{currentRank rankChange{changeDirection difference}} } }")
     for i in range(0, len(ids), 50):
         body = json.dumps({"query": q % json.dumps(ids[i:i + 50])}).encode()
-        for t in get("https://api.graphql.imdb.com/", body, IMDB_H)["data"]["titles"]:
+        try:
+            titles = get("https://api.graphql.imdb.com/", body, IMDB_H)["data"]["titles"]
+        except Exception as e:
+            print(f"imdb films {i + 1}-{min(i + 50, len(ids))} of {len(ids)}: {e}", file=sys.stderr); continue
+        for t in titles or []:
             if t: out[t["id"]] = t
     return out
+
+
+NO_FILMS = "IMDb gave no film data at all, so there are no names or ratings to show; try again later"
 
 
 def justwatch(title, imdb_id, country, lang):
@@ -123,9 +130,9 @@ def torrent_top():
             iid = it.get("imdb")
             if not iid: continue
             r = agg.setdefault(iid, {"seed": 0, "hot48": 0, "clean": 0, "cam": 0, "names": []})
+            r["cam" if CAM.search(it["name"].replace(".", " ")) else "clean"] += 1
             if window: r["hot48"] += it["seeders"]; continue
             r["seed"] += it["seeders"]; r["names"].append(it["name"])
-            r["cam" if CAM.search(it["name"].replace(".", " ")) else "clean"] += 1
     return agg
 
 
@@ -133,6 +140,7 @@ def cross(a):
     """Torrent popularity (what people actually share) x IMDb (what people rate/browse)."""
     tor = torrent_top()
     meta = imdb(list(tor))
+    if tor and not meta: sys.exit(NO_FILMS)
     excl = {g.strip().lower() for g in a.exclude.split(",") if g.strip()}
     this_year = dt.date.today().year
     rows, dropped = [], {"cam": [], "genre": []}
@@ -149,7 +157,7 @@ def cross(a):
             genres=genres, mins=((m.get("runtime") or {}).get("seconds") or 0) // 60, k4=False,
             plot=((m.get("plot") or {}).get("plotText") or {}).get("plainText") or "", img=(m.get("primaryImage") or {}).get("url") or "",
             rank=mr.get("currentRank"), trend=(mr.get("rankChange") or {}).get("changeDirection"),
-            seeders=seed, hot48=t["hot48"], old=bool(year and year < this_year - 1)))
+            seeders=t["seed"], hot48=t["hot48"], old=bool(year and year < this_year - 1)))
     rows.sort(key=lambda r: -(r["seeders"] + r["hot48"]))
     for i, r in enumerate(rows, 1): r["trank"] = i
     # A film already on disk is not a recommendation. Drop BEFORE the cut so the grid backfills.
@@ -199,6 +207,7 @@ def cross(a):
 def build(a):
     pool = yts_pool(a.pages, dt.date.today().year - a.years_back)
     meta = imdb([m["imdb_code"] for m in pool])
+    if pool and not meta and a.mode == "imdb": sys.exit(NO_FILMS)  # in cross mode the torrent grid still stands
     excl = {g.strip().lower() for g in a.exclude.split(",") if g.strip()}
     rows = []
     for m in pool:
@@ -386,14 +395,14 @@ if __name__ == "__main__":
     ap.add_argument("--country", default="ES"); ap.add_argument("--lang", default="es")
     ap.add_argument("--out", default=os.path.expanduser("~/.openclaw/workspace/renders/movie-radar"))
     a = ap.parse_args()
+    os.makedirs(a.out, exist_ok=True)
     if a.mode == "cross":
         top, diff = cross(a)
         block = render_cross(top, diff, a)
-        json.dump({k: v for k, v in diff.items() if k != "imdb_only_rows"}, open(os.path.join(a.out, "diff.json") if os.path.isdir(a.out) else "/dev/null", "w"), indent=1, ensure_ascii=False)
+        json.dump({k: v for k, v in diff.items() if k != "imdb_only_rows"}, open(os.path.join(a.out, "diff.json"), "w"), indent=1, ensure_ascii=False)
     else:
         top, n_pool, n_pass = build(a)
         block = render(top, a, n_pool, n_pass)
-    os.makedirs(a.out, exist_ok=True)
     open(f"{a.out}/block.html", "w").write(block)
     json.dump(top, open(f"{a.out}/data.json", "w"), indent=1, ensure_ascii=False)
     # preview wrapped in the SAME base reset the chat iframe injects (htmlRenderFrame in tinker-ui app.ts)

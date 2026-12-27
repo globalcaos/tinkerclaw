@@ -370,6 +370,44 @@ describe("hedging rules", () => {
     expect(new Set(d.hedges.map((h) => h.unitId)).size).toBe(2);
   });
 
+  const plan = (units: Unit[]): PlanRequest => ({
+    id: "copies",
+    task: { kind: "general", urgency: "waiting", shape: "parts" },
+    units,
+  });
+  const allSlow = (units: Unit[]) => Object.fromEntries(units.map((u) => [u.id, 500]));
+
+  it("runs the plan to its end when every copy it may make is used and other units are still slow", () => {
+    const { sched } = make({ scheduler: { providerCaps: { "claude-code": 20, xai: 20 } } });
+    const units = equal(10);
+    const d = sched.simulate(plan(units), { actualSec: allSlow(units) })!;
+    expect(d.hedges).toHaveLength(2);
+    expect(d.unplaced).toEqual([]);
+    expect(d.lengthSec).toBe(500);
+  });
+
+  it("keeps to a provider's cap when two copies are due at the same moment: the second waits for a free place", () => {
+    const { sched } = make({ scheduler: { providerCaps: { "claude-code": 1, xai: 20 } } });
+    const units = equal(10);
+    const d = sched.simulate(plan(units), { actualSec: allSlow(units) })!;
+    expect(d.hedges.map((h) => providerOf(h.to))).toEqual(["claude-code", "claude-code"]);
+    expect(peakPerProvider(d)["claude-code"]).toBe(1);
+    expect(d.unplaced).toEqual([]);
+  });
+
+  it("a copy that ends in the same moment as its original takes no other unit off the timeline", () => {
+    const { sched } = make({ scheduler: { providerCaps: { "claude-code": 20, xai: 20 } } });
+    const units = equal(5);
+    const first = sched.simulate(plan(units), { actualSec: { e0: 500 } })!;
+    const copy = of(first, "e0", 1);
+    const d = sched.simulate(plan(units), {
+      actualSec: { e0: copy.startSec + copy.timeSec, e1: 500 },
+    })!;
+    expect(d.hedges.map((h) => h.unitId)).toEqual(["e0"]);
+    expect(of(d, "e0").endSec).toBe(of(d, "e0", 1).endSec);
+    expect(d.unplaced).toEqual([]);
+  });
+
   it("waits for the margin: no copy for a unit that runs only a little long", () => {
     const { sched } = make();
     const units = equal(6);
@@ -398,11 +436,9 @@ describe("hedging rules", () => {
 
 describe("shadow spends nothing and changes nothing", () => {
   it("writes the plan down, sends no hedge, and calls nothing", () => {
-    const spawner = vi.fn();
     const { sched, store, events } = make();
     const d = sched.shadow(contract())!;
     expect(d.mode).toBe("shadow");
-    expect(spawner).not.toHaveBeenCalled();
     expect(d.hedges.every((h) => !h.sent)).toBe(true);
     const rows = store.listPlanUnits("contract");
     expect(rows.length).toBe(d.placements.length);
@@ -415,6 +451,21 @@ describe("shadow spends nothing and changes nothing", () => {
     const plan = events.find(([n]) => n === "thalamus.plan");
     expect(plan?.[1]).toMatchObject({ planId: "contract", mode: "shadow", units: 16 });
     expect(store.counts().planUnits).toBe(rows.length);
+  });
+
+  it("keeps no unit of an older plan when one is recorded again under the same id", () => {
+    const { sched, store, cfg } = make();
+    const plan = (units: Unit[]): PlanRequest => ({
+      id: "again",
+      task: { kind: "general", urgency: "waiting", shape: "parts" },
+      units,
+    });
+    sched.shadow(plan([unit("a", { outputs: ["A"] }), unit("b", { inputs: ["A"] })]));
+    expect(store.listPlanUnits("again").map((u) => u.unitId)).toEqual(["a", "b"]);
+    cfg.mode = "enforce";
+    sched.shadow(plan([unit("a", { outputs: ["A"] })]));
+    const listed = store.listPlans(5).map((p) => [p.mode, ...p.units.map((u) => u.unitId)]);
+    expect(listed).toEqual([["enforce", "a"]]);
   });
 
   it("does nothing at all when the mode is off, and refuses to execute outside enforce", async () => {
@@ -562,6 +613,26 @@ describe("execute (enforce only), through a fake spawner", () => {
       { unitId: "b", why: "failed" },
       { unitId: "c", why: "aborted" },
     ]);
+  });
+
+  it("gives up on units no provider has room for while nothing runs", async () => {
+    const h = harness(() => 5);
+    const { sched, cfg } = make({ mode: "enforce" });
+    for (const provider of Object.keys(cfg.scheduler.providerCaps)) {
+      cfg.scheduler.providerCaps[provider] = 0;
+    }
+    let waits = 0;
+    const d = await sched.execute(chainOfThree, h.spawn, {
+      sleep: async () => {
+        waits += 1;
+        if (waits > 20) {
+          throw new Error("still waiting for room");
+        }
+      },
+      clockMs: h.clockMs,
+    });
+    expect(h.started).toEqual([]);
+    expect(d?.unplaced).toEqual(["a", "b", "c"].map((unitId) => ({ unitId, why: "blocked" })));
   });
 
   it("cancels whatever is still running when the plan ends", async () => {

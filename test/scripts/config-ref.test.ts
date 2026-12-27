@@ -81,6 +81,31 @@ describe("resolveConfigRef", () => {
     };
     walk(path.join(root, "scripts"));
     walk(path.join(root, "skills"));
+    walk(path.join(root, "apps", "zen-mail"));
     expect(copies.length).toBeGreaterThanOrEqual(0);
+  });
+
+  // 2026-12-15: apps/zen-mail/gateway_rpc.mjs read gateway.auth.token raw and sent the "${NAME}" text, so every guard
+  // answer from Zen Mail was refused ("token mismatch") from 2026-11-29 on. The scan above only compares copies that
+  // exist; this one fails a script that reads the token from openclaw.json and has no copy at all.
+  it("every script that reads the gateway token from openclaw.json resolves a ${NAME} reference", () => {
+    const root = path.resolve(__dirname, "../..");
+    const missing: string[] = [];
+    const walk = (dir: string) => {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (e.name === "node_modules" || e.name.startsWith(".")) continue;
+        const p = path.join(dir, e.name);
+        if (e.isDirectory()) walk(p);
+        else if (/\.(mjs|js|cjs)$/.test(e.name) && !/\.test\./.test(e.name)) {
+          const t = fs.readFileSync(p, "utf8");
+          const readsToken = t.includes("openclaw.json") && /auth\?\.token/.test(t);
+          if (readsToken && !t.includes("resolveConfigRef")) missing.push(path.relative(root, p));
+        }
+      }
+    };
+    walk(path.join(root, "scripts"));
+    walk(path.join(root, "skills"));
+    walk(path.join(root, "apps", "zen-mail"));
+    expect(missing).toEqual([]);
   });
 });

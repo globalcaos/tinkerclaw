@@ -8,7 +8,14 @@ import {
 } from "openclaw/plugin-sdk/fork-usage-metrics";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { armSwitchRefetch } from "../index.js";
-import { readKeeperReading, vaultSeatEvidence, type KeeperReading } from "./claude-accounts.js";
+import {
+  claudeKeeperExtraUsage,
+  claudeReportExtraUsage,
+  claudeSeatEvidence,
+  readKeeperReading,
+  vaultSeatEvidence,
+  type KeeperReading,
+} from "./claude-accounts.js";
 
 /**
  * Guards the 2026-12-12 gap: at 16:10:08 the seat keeper moved Claude Code to a fresh account
@@ -92,6 +99,26 @@ describe("vaultSeatEvidence", () => {
     ).toBe(true);
   });
 
+  it("a 5-hour window past its reset no longer holds the seat", () => {
+    const five = { utilization: 1, resetsAt: s(NOW - 60_000), status: "rejected" };
+    const ev = vaultSeatEvidence(
+      fresh({ at: s(NOW - 600_000), utilization: 0.25, fiveHour: five }),
+      LIVE,
+      NOW,
+      CLAUDE_SEAT_MAX_AGE_MS,
+    );
+    expect(ev?.limitReached).toBe(false);
+    expect(ev?.windows).toEqual([{ usedPercent: 25, resetAtMs: WEEK_RESET * 1000 }]);
+  });
+
+  it("a week past its reset is no evidence, spent or empty", () => {
+    const ended = { at: s(NOW - 600_000), resetsAt: s(NOW - 60_000) };
+    for (const over of [{ utilization: 1, status: "rejected" }, { utilization: 0 }]) {
+      const reading = fresh({ ...ended, ...over });
+      expect(vaultSeatEvidence(reading, LIVE, NOW, CLAUDE_SEAT_MAX_AGE_MS)).toBeUndefined();
+    }
+  });
+
   it("readKeeperReading picks the named account only", () => {
     const dir = mkdtempSync(join(tmpdir(), "seat-vault-"));
     dirs.push(dir);
@@ -101,6 +128,47 @@ describe("vaultSeatEvidence", () => {
     );
     expect(readKeeperReading(LIVE, dir)).toBeUndefined();
     expect(readKeeperReading(OTHER, dir)?.utilization).toBe(1);
+  });
+});
+
+describe("claudeSeatEvidence: the later of the usage report and the vault's row", () => {
+  /** The panel's own report, read `ageMin` minutes ago with room left and extra usage off. */
+  const report = (ageMin: number) => ({
+    route: "claude-cli" as const,
+    account: LIVE,
+    fetchedAtMs: NOW - ageMin * 60_000,
+    overageDisabled: true,
+    windows: [{ usedPercent: 90, resetAtMs: WEEK_RESET * 1000 }],
+  });
+  const available = (reading: KeeperReading, ageMin: number, approved = false) => {
+    const evidence = claudeSeatEvidence({
+      report: report(ageMin),
+      vault: vaultSeatEvidence(reading, LIVE, NOW, CLAUDE_SEAT_MAX_AGE_MS),
+      reading,
+      approved,
+    });
+    setBillingSeatReader("claude-code", () =>
+      evidence
+        ? { route: { provider: "claude-code", auth: "cli-login", account: LIVE }, evidence }
+        : undefined,
+    );
+    return getBillingRouteView("claude-code", undefined, NOW).availability;
+  };
+  const full = (over: Partial<KeeperReading> = {}) =>
+    fresh({ utilization: 1, status: "rejected", ...over });
+
+  it("a seat that filled up after the report is not offered", () => {
+    expect(available(full(), 20)).toBe("exhausted");
+    expect(available(full(), 20, true)).toBe("exhausted");
+  });
+
+  it("a report read after the vault's row still counts", () => {
+    expect(available(full({ at: s(NOW - 25 * 60_000) }), 5)).toBe("available");
+  });
+
+  it("a newer row that does not mention extra usage keeps the report's answer", () => {
+    expect(available(fresh({ overage: undefined }), 20)).toBe("available");
+    expect(available(fresh({ overage: { status: "enabled" } }), 20)).toBe("unverified");
   });
 });
 
@@ -147,4 +215,22 @@ describe("armSwitchRefetch: 'asking again in 2 min' is now true", () => {
     vi.advanceTimersByTime(2 * 60_000 + 1_000);
     expect(run).toHaveBeenCalledTimes(2);
   });
+});
+
+it("attests usable extra credits and refuses a reached cap or newer CLI rejection", () => {
+  expect(
+    claudeKeeperExtraUsage(
+      fresh({ status: "rejected", overage: { status: "allowed", using: true } }),
+    ),
+  ).toBe("available");
+  expect(claudeKeeperExtraUsage(fresh({ lastError: "billing", errorAt: s(NOW) }))).toBe(
+    "exhausted",
+  );
+  const extra = { is_enabled: true, credits_can_pay: true, used_credits: 80, monthly_limit: 100 };
+  expect(claudeReportExtraUsage(extra)).toBe("available");
+  expect(claudeReportExtraUsage({ ...extra, used_credits: 100 })).toBe("exhausted");
+  expect(claudeReportExtraUsage({ ...extra, credits_can_pay: false })).toBe("exhausted");
+  // The words the provider really sends.
+  expect(claudeReportExtraUsage({ ...extra, credits_can_pay: "yes" })).toBe("available");
+  expect(claudeReportExtraUsage({ ...extra, credits_can_pay: "no" })).toBe("exhausted");
 });

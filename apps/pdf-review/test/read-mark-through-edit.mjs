@@ -74,6 +74,10 @@ await page.addInitScript(({ NATIVE, CLIP_MS, WAV, DARK }) => {
   const bytes = Uint8Array.from(atob(WAV), (c) => c.charCodeAt(0));
   const fetch0 = window.fetch;
   window.fetch = function (url) {
+    // Provide the silent engine's menu entry even on a host without installed voices.
+    if (String(url).endsWith("/api/voices")) {
+      return Promise.resolve(Response.json({ default: "kokoro:test", voices: ["kokoro:test"] }));
+    }
     if (String(url).endsWith("/api/tts")) return Promise.resolve(new Response(bytes, { status: 200, headers: { "Content-Type": "audio/wav" } }));
     return fetch0.apply(this, arguments);
   };
@@ -227,6 +231,7 @@ async function checkMark(name, still, shiftBelow = 0, shift = 0) {
 
 const pages = await page.evaluate(() => window.PDFViewerApplication.pdfViewer.pagesCount);
 check("fixture has two pages or more", pages >= 2, `${pages}`);
+await page.waitForSelector('.page[data-page-number="1"] .textLayer span:not(.markedContent)', { state: "attached" });
 const onPage1 = await page.evaluate(() => window.PDFViewerApplication.pdfViewer.getPageView(0).div.textContent);
 const lastOnPage1 = Math.max(...[...onPage1.matchAll(/item (\d+)x3/g)].map((m) => +m[1]));
 check("page 1 holds paragraphs 1 to 9 whole", lastOnPage1 >= 9, `${lastOnPage1}`);

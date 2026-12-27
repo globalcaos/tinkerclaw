@@ -1,7 +1,9 @@
+import { spawnSync } from "node:child_process";
 import type { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { buildErrorEnvelope } from "openclaw/plugin-sdk/fork-error-envelope";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // FORK 2026-12-02 — TINKER_UI_DESIGN_BIBLE/bug-log.md `bridge-no-systemd`: a machine with no
@@ -94,7 +96,7 @@ vi.mock("./prompt-loader.js", async (importOriginal) => ({
 import { armAdoptionScan, ensureAdoptionScan } from "./restart-reattach.js";
 import { setSystemdUnitAnswerForTest } from "./systemd-run.js";
 import { SessionWorkerPool } from "./worker-pool.js";
-import { setBridgeTransport } from "./worker-transport.js";
+import { setBridgeTransport, workersRoot } from "./worker-transport.js";
 import { workerUnitBaseArgs } from "./worker-unit-args.js";
 import { ClaudeCodeWorker } from "./worker.js";
 
@@ -182,6 +184,94 @@ describe("a worker start on a machine with systemd", () => {
   });
 });
 
+// FORK 2026-12-22: everybody on the machine can read a command line (`ps`), and systemd-run stays there with its own for
+// the whole life of a worker on pipes.
+describe("the credentials of a worker on pipes", () => {
+  beforeEach(() => {
+    setSystemdUnitAnswerForTest(true);
+    vi.stubEnv("OPENCLAW_GATEWAY_TOKEN", "gateway-token-fixture");
+  });
+
+  it("reach claude by file: the command line names none of them, and the files are gone", async () => {
+    const cli = path.join(runtimeDir, "claude");
+    const print = 'printf "%s|%s|%s" "$OPENCLAW_GATEWAY_TOKEN" "$TC_SESSION_KEY" "$1"';
+    fs.writeFileSync(cli, `#!/bin/sh\n${print}\n`, { mode: 0o755 });
+    await makeWorker({ binary: cli }).start();
+    const { args } = harness.spawns[0];
+    expect(args.join("\n")).not.toContain("gateway-token-fixture");
+
+    // The unit's own part, as systemd runs it: it reads `$$` as `$`.
+    const command = args
+      .slice(args.findLastIndex((a) => a.startsWith("--setenv=")) + 1)
+      .map((a) => a.replaceAll("$$", () => "$"));
+    const run = spawnSync(command[0], command.slice(1), { env: unitEnv(args), encoding: "utf8" });
+    expect(run).toMatchObject({
+      status: 0,
+      stdout: "gateway-token-fixture|agent:main:main|--input-format",
+      stderr: "",
+    });
+    expect(fs.readdirSync(workersRoot())).toEqual([]);
+  });
+
+  it.each([
+    ["ended before its shell ran", "exit", 1],
+    ["could not be started", "error", new Error("spawn systemd-run EACCES")],
+  ])("do not stay on disk when the unit %s", async (_why, event, value) => {
+    await makeWorker().start();
+    const [dir] = fs.readdirSync(workersRoot());
+    const file = path.join(workersRoot(), dir, "secret.OPENCLAW_GATEWAY_TOKEN");
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    harness.children[0].emit(event, value, null);
+    expect(fs.readdirSync(workersRoot())).toEqual([]);
+  });
+
+  // FORK 2026-12-24 (gap 1 of the bridge-check-1222 review): a refused folder used to send them back to `--setenv`,
+  // where every user of the machine could read them for the worker's whole life.
+  it.each([
+    [
+      "the workers' folder was made by somebody else, who can write to it",
+      () => {
+        fs.chmodSync(runtimeDir, 0o777); // as /tmp is
+        fs.mkdirSync(workersRoot());
+        fs.chmodSync(workersRoot(), 0o777);
+      },
+    ],
+    [
+      "there is no XDG_RUNTIME_DIR, and the folder in the shared temporary folder is somebody else's link",
+      () => {
+        vi.stubEnv("XDG_RUNTIME_DIR", "");
+        vi.stubEnv("TMPDIR", runtimeDir);
+        fs.chmodSync(runtimeDir, 0o1777); // as /tmp is
+        fs.mkdirSync(path.join(runtimeDir, "elsewhere"));
+        fs.symlinkSync(path.join(runtimeDir, "elsewhere"), workersRoot());
+      },
+    ],
+  ])("go by a fresh private folder when %s", async (_why, arrange) => {
+    arrange();
+    await makeWorker().start();
+    const { args } = harness.spawns[0];
+    expect(args.join("\n")).not.toContain("gateway-token-fixture");
+    const dir = args[args.indexOf("tc-worker") + 1];
+    expect(path.basename(dir)).toMatch(/^tinkerclaw-secrets-/);
+    expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+    expect(fs.readFileSync(path.join(dir, "secret.OPENCLAW_GATEWAY_TOKEN"), "utf8")).toBe(
+      "gateway-token-fixture",
+    );
+    expect(harness.warnings.join("\n")).toMatch(
+      /OPENCLAW_GATEWAY_TOKEN go by a fresh private folder/,
+    );
+    harness.children[0].emit("exit", 0, null);
+    expect(fs.existsSync(dir)).toBe(false);
+  });
+
+  it("stop the start when one cannot go by file, and leave no folder behind", async () => {
+    vi.stubEnv("OPENCLAW_GATEWAY_TOKEN", "gateway-token-fixture\n"); // the unit's shell would cut the newline
+    await expect(makeWorker().start()).rejects.toThrow(/OPENCLAW_GATEWAY_TOKEN.*not started/);
+    expect(harness.spawns).toEqual([]);
+    expect(fs.readdirSync(workersRoot())).toEqual([]);
+  });
+});
+
 describe("a worker start on a machine without systemd", () => {
   it("runs claude itself, with the arguments and the environment the unit would have had", async () => {
     const { unit, direct } = await startBoth();
@@ -259,6 +349,25 @@ describe("a worker start on a machine without systemd", () => {
     harness.children[0].emit("exit", 0, null);
     expect(worker.isAlive()).toBe(false);
     expect(harness.execFiles).toEqual([]);
+  });
+
+  // bug id pipe-turn-cut-at-the-signal
+  it("names the gateway's stop as what cut the turn, so that its card says the chat goes on", async () => {
+    setSystemdUnitAnswerForTest(false);
+    const pool = new SessionWorkerPool({
+      sweepIntervalMs: 0,
+      freeMemBytes: () => 64 * 2 ** 30,
+      chooseSeat: () => "primary",
+      liveLogin: () => undefined,
+    });
+    const worker = pool.getOrCreate({ sessionKey: "tinker-sp-fixture", cwd: os.tmpdir() });
+    const headline = worker
+      .send({ userText: "hello" })
+      .catch((err: unknown) => buildErrorEnvelope({ raw: String(err) }).headline);
+    await vi.waitFor(() => expect(harness.children[0]?.stdin.writes).toHaveLength(1));
+    pool.killAll({ keepFileWorkers: true }); // as at SIGTERM
+    harness.children[0].emit("exit", null, "SIGTERM");
+    expect(await headline).toBe("Gateway restarted");
   });
 
   it("tells the worker-resources owner that no unit stands behind the id", async () => {

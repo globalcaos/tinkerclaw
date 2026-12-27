@@ -135,8 +135,9 @@ Remove the entry from `P`, `CHIPS`, `PID`, the `<g class="mk …">` marker group
 **P1. Upload changed images** (skip if copy-only). thetinkerzone media is Cloudflare/WAF-blocked over REST — use **SSH/scp**, ONE connection (rapid bursts trip fail2ban):
 
 ```bash
-D=/home4/webuser/public_html/website_0a1b2c3d/wp-content/uploads/2026/06
-scp -i ~/.ssh/web_ed25519_old -P 2222 glows/web/glow-J19-wernicke.webp webuser@203.0.113.10:$D/
+# host, user, port, key and site folder: from your own hosting note
+D=<site-folder>/wp-content/uploads/2026/06
+scp -i <ssh-key> -P <port> glows/web/glow-J19-wernicke.webp <user>@<web-host>:$D/
 ```
 
 **If you edited `brain-neuron.png` itself, re-upload it too** and bump its `?v=N` in P2 — the glows are derived from it; a stale/mismatched base shows as a "hover jump" (the 2026-06-26 miss).

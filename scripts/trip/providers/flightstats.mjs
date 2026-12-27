@@ -1,4 +1,4 @@
-// FORK 2026-10-19 (the architect: phone app) — FlightStats public flight-tracker page, no key.
+// FORK 2026-10-19 (the owner: phone app) — FlightStats public flight-tracker page, no key.
 // The page is a Next.js app; the server inlines the whole flight as `__NEXT_DATA__ = {...}` in a
 // script tag (props.initialState.flightTracker.flight). Verified 2026-10-19 on live transatlantic
 // flights: one scheduled, one landed, one in the air. robots.txt allows /v2/flight-tracker/.

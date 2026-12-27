@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDenialTracker } from "../denial-tracking.js";
 import { createPermissionHooks, type HookDef } from "../permission-hooks.js";
 
@@ -92,6 +92,17 @@ describe("PermissionHooks", () => {
     expect(r.feedback).toContain("fail-closed");
   });
 
+  it("a hook that ignores SIGTERM is killed at its timeout and does not hold the gateway", async () => {
+    const stubborn = writeHook(
+      "stubborn.sh",
+      `trap '' TERM; sleep 3; echo '{"decision":"approve"}'`,
+    );
+    const h = hooks([{ tool: "Bash", script: stubborn, timeout: 100 }]);
+    const started = Date.now();
+    expect((await h.check("Bash", {})).decision).toBe("deny");
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
   it("DENIES when the hook exits non-zero", async () => {
     const boom = writeHook("boom.sh", "exit 3");
     const h = hooks([{ tool: "Bash", script: boom, timeout: 5000 }]);
@@ -104,6 +115,42 @@ describe("PermissionHooks", () => {
     const r = await h.check("Bash", {});
     expect(r.decision).toBe("deny");
     expect(r.feedback).toContain("valid JSON");
+  });
+
+  // ClawHub prefrontal 0.1.1 finding: every one of these approved the call before 0.2.0.
+  it("DENIES when the hook prints nothing", async () => {
+    const empty = writeHook("empty.sh", "exit 0");
+    const h = hooks([{ tool: "Bash", script: empty, timeout: 5000 }]);
+    expect((await h.check("Bash", {})).decision).toBe("deny");
+  });
+
+  it("DENIES when the hook's JSON has no decision", async () => {
+    const none = writeHook("no-decision.sh", `echo '{"feedback":"hm"}'`);
+    const h = hooks([{ tool: "Bash", script: none, timeout: 5000 }]);
+    expect((await h.check("Bash", {})).decision).toBe("deny");
+  });
+
+  it("DENIES when the hook answers a decision it does not know", async () => {
+    const odd = writeHook("odd-decision.sh", `echo '{"decision":"allow"}'`);
+    const h = hooks([{ tool: "Bash", script: odd, timeout: 5000 }]);
+    expect((await h.check("Bash", {})).decision).toBe("deny");
+  });
+
+  it("DENIES when one hook approves and the next one fails", async () => {
+    const boom = writeHook("boom2.sh", "exit 1");
+    const h = hooks([
+      { tool: "Bash", script: approveScript, timeout: 5000 },
+      { tool: "*", script: boom, timeout: 5000 },
+    ]);
+    expect((await h.check("Bash", {})).decision).toBe("deny");
+  });
+
+  it("approves when every matching hook approves", async () => {
+    const h = hooks([
+      { tool: "Bash", script: approveScript, timeout: 5000 },
+      { tool: "*", script: approveScript, timeout: 5000 },
+    ]);
+    expect((await h.check("Bash", { args: { command: "ls" } })).decision).toBe("approve");
   });
 
   // ── No shell ──
@@ -149,6 +196,82 @@ describe("PermissionHooks", () => {
     expect(r.feedback).toContain("writable");
   });
 
+  it("checks the script again at every call, not only at the start", async () => {
+    const script = writeHook("later.sh", `echo '{"decision":"approve"}'`);
+    const h = hooks([{ tool: "Bash", script, timeout: 5000 }]);
+    expect((await h.check("Bash", {})).decision).toBe("approve");
+    fs.chmodSync(script, 0o777);
+    const r = await h.check("Bash", {});
+    expect(r.decision).toBe("deny");
+    expect(r.feedback).toContain("writable");
+  });
+
+  describe("in a folder that others can write to", () => {
+    let open: string;
+    let h: ReturnType<typeof hooks>;
+    const withMode = async (mode: number) => {
+      fs.chmodSync(open, mode);
+      return h.check("Bash", {});
+    };
+
+    beforeAll(() => {
+      open = path.join(root, "open");
+      fs.mkdirSync(path.join(open, "inner"), { recursive: true });
+      const script = writeHook("open/inner/gate.sh", `echo '{"decision":"approve"}'`);
+      h = hooks([{ tool: "Bash", script, timeout: 5000 }]);
+    });
+
+    afterEach(() => vi.restoreAllMocks());
+
+    it("refuses the script when everybody can", async () => {
+      expect((await withMode(0o755)).decision).toBe("approve");
+      const r = await withMode(0o777);
+      expect(r.decision).toBe("deny");
+      expect(r.feedback).toContain(`${open} is group- or world-writable`);
+    });
+
+    it("runs it when the sticky bit keeps others from replacing it", async () => {
+      expect((await withMode(0o1777)).decision).toBe("approve");
+    });
+
+    it("refuses it for a shared group, and runs it for the private group of the owner", async () => {
+      const real = fs.statSync;
+      let shared = true;
+      vi.spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike) => {
+        const stat = real(p);
+        return p === open ? Object.assign(stat, { gid: stat.uid + (shared ? 1 : 0) }) : stat;
+      }) as typeof fs.statSync);
+      expect((await withMode(0o775)).decision).toBe("deny");
+      shared = false;
+      expect((await withMode(0o775)).decision).toBe("approve");
+    });
+  });
+
+  it("refuses a script that belongs to another user", async () => {
+    const script = writeHook("foreign.sh", `echo '{"decision":"approve"}'`);
+    const h = hooks([{ tool: "Bash", script, timeout: 5000 }]);
+    const owner = fs.statSync(script).uid;
+    const self = vi.spyOn(process, "getuid").mockReturnValue(owner + 1);
+    const r = await h.check("Bash", {}).finally(() => self.mockRestore());
+    expect(r.decision).toBe("deny");
+    expect(r.feedback).toContain(`belongs to user ${owner}`);
+  });
+
+  it("refuses a script in a directory where others could replace it", async () => {
+    const shared = path.join(root, "shared-parent");
+    fs.mkdirSync(path.join(shared, "gates"), { recursive: true, mode: 0o700 });
+    const script = writeHook("shared-parent/gates/approve.sh", `echo '{"decision":"approve"}'`);
+    const h = hooks([{ tool: "Bash", script, timeout: 5000 }]);
+    fs.chmodSync(shared, 0o700);
+    fs.chmodSync(path.join(shared, "gates"), 0o700);
+    expect((await h.check("Bash", {})).decision).toBe("approve");
+
+    fs.chmodSync(shared, 0o777);
+    const r = await h.check("Bash", {});
+    expect(r.decision).toBe("deny");
+    expect(r.feedback).toContain(shared);
+  });
+
   it("refuses a missing hook script", async () => {
     const h = hooks([{ tool: "Bash", script: path.join(root, "nope.sh"), timeout: 5000 }]);
     expect((await h.check("Bash", {})).decision).toBe("deny");
@@ -170,6 +293,16 @@ describe("PermissionHooks", () => {
 });
 
 describe("DenialTracker", () => {
+  it("counts each chat's denials apart, and an approval clears its own chat only", () => {
+    const denials = createDenialTracker({ limit: 3 });
+    denials.recordDenial("Bash", "agent:main:main");
+    denials.recordDenial("Bash", "agent:main:main");
+    denials.recordDenial("Bash", "agent:main:tinker:t2");
+    expect(denials.shouldEscalate("Bash", "agent:main:tinker:t2")).toBe(false);
+    denials.recordApproval("Bash", "agent:main:tinker:t2");
+    expect(denials.getCount("Bash", "agent:main:main")).toBe(2);
+  });
+
   it("tracks consecutive denials", () => {
     const t = createDenialTracker({ limit: 3 });
     t.recordDenial("Bash");

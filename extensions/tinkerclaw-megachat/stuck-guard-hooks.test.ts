@@ -249,3 +249,28 @@ describe("checkOrphans (cause 6: a child's result never reached its parent)", ()
     ]);
   });
 });
+
+describe("the owner's off switch (stuck-guard-switch.json send:false, 2026-12-16)", () => {
+  it("no nudge, no resend, no orphan wake is sent; the butler still gets the notes", async () => {
+    const s = setup();
+    fs.writeFileSync(G.switchFile(s.deskFile), JSON.stringify({ send: false }));
+    expect(G.sendingOn(s.deskFile)).toBe(false);
+    expect(await afterTicketTurn(TK, roleOf(TK, s.deskFile)!, s.deps)).toBe("send-off");
+    expect(
+      await afterTicketFailure(TK, "Error: 529 overloaded", roleOf(TK, s.deskFile)!, s.deps),
+    ).toBe("tell");
+    G.changeGuard(
+      s.deskFile,
+      (g) =>
+        void (g.orphans["agent:main:subagent:c|r"] = {
+          parent: TK,
+          child: "agent:main:subagent:c",
+          endedAt: NOW - G.ORPHAN_GRACE_MS - 1,
+        }),
+      NOW,
+    );
+    expect(await checkOrphans(s.deps, new Map(), 0)).toEqual([]);
+    expect(s.sent).toHaveLength(0);
+    expect(G.takeNotes(s.deskFile, ROOT, NOW).length).toBeGreaterThanOrEqual(2);
+  });
+});

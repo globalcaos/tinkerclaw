@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LOOK_PALETTES } from "./look-colors.js";
-import { LOOK_STORAGE_KEY, readLookSetting } from "./look-settings.js";
+import { LOOK_MULTI_MARK, LOOK_STORAGE_KEY, readLookSetting } from "./look-settings.js";
 import { type LookedAt, startLook } from "./look.js";
 import { mountSettingsButton } from "./settings-button.js";
 import { closeTopbarCard } from "./topbar-card.js";
@@ -118,17 +118,24 @@ describe("the menu", () => {
 
   it("shows what is on, changes it at once and keeps it for this browser", () => {
     const look = start({ layout: "simple", foldSteps: true });
+    look.setPerson(null); // a single-user install: the page knows nobody else uses it
     $("#nav-settings").click();
     const checked = () =>
       [...document.querySelectorAll('#settings-menu [aria-checked="true"]')].map(
-        (b) => b.textContent,
+        (b) => b.querySelector(".settings-switch-label")?.textContent ?? b.textContent,
       );
-    expect(checked()).toEqual(["Original", "Vista sencilla"]);
+    expect(checked()).toEqual(["Original", "Completo", "Vista sencilla", "Español"]);
     expect(look.foldSteps()).toBe(true);
     item("Letra grande").click();
     item("Ver todos los pasos").click();
     item("Vista sencilla").click();
-    expect(checked()).toEqual(["Original", "Letra grande", "Ver todos los pasos"]);
+    expect(checked()).toEqual([
+      "Original",
+      "Completo",
+      "Letra grande",
+      "Ver todos los pasos",
+      "Español",
+    ]);
     expect(document.body.className).toBe("look-big");
     expect(look.foldSteps()).toBe(false);
     expect(JSON.parse(localStorage.getItem(LOOK_STORAGE_KEY)!)).toEqual({
@@ -136,6 +143,81 @@ describe("the menu", () => {
       simple: false,
       foldSteps: false,
     });
+  });
+});
+
+describe("colour and detail, per person (2026-12-15)", () => {
+  const checked = () =>
+    [...document.querySelectorAll('#settings-menu [aria-checked="true"]')].map(
+      (b) => b.querySelector(".settings-switch-label")?.textContent ?? b.textContent,
+    );
+
+  it("sets colour and detail apart, keeps them for the person signed in, and never for another", () => {
+    const look = start();
+    look.setPerson("user-a");
+    let redraws = 0;
+    look.onDetail(() => (redraws += 1));
+    $("#nav-settings").click();
+    item("Violeta").click();
+    item("Proyectos primero").click();
+    expect(checked()).toEqual(["Violeta", "Proyectos primero", "Ver todos los pasos", "Español"]);
+    expect(document.body.classList.contains("look-projects")).toBe(true);
+    expect(document.body.classList.contains("look-themed")).toBe(true);
+    expect(look.detail()).toBe("projects");
+    expect(redraws).toBe(1);
+    // Back to Full: the colour stays.
+    item("Completo").click();
+    expect(checked()).toEqual(["Violeta", "Completo", "Ver todos los pasos", "Español"]);
+    expect(document.body.classList.contains("look-projects")).toBe(false);
+    item("Proyectos primero").click();
+    expect(JSON.parse(localStorage.getItem(`${LOOK_STORAGE_KEY}@user-a`)!)).toEqual({
+      theme: "violet",
+      detail: "projects",
+    });
+    expect(localStorage.getItem(LOOK_STORAGE_KEY)).toBeNull();
+    expect(localStorage.getItem(LOOK_MULTI_MARK)).toBe("1");
+
+    // A second person on the same browser starts from the install's look.
+    closeTopbarCard();
+    document.body.className = "";
+    document.body.innerHTML = SKELETON;
+    const other = start();
+    // Before the page knows who it is, the browser is known to be shared: nothing of user-a shows.
+    expect(other.detail()).toBe("full");
+    other.setPerson("user-b");
+    expect(other.detail()).toBe("full");
+    expect(document.body.classList.contains("look-themed")).toBe(false);
+    // And the first finds hers again.
+    other.setPerson("user-a");
+    expect(other.detail()).toBe("projects");
+  });
+
+  it("gives the look this browser kept before to the first person who signs in, and to nobody after", () => {
+    localStorage.setItem(LOOK_STORAGE_KEY, JSON.stringify({ theme: "ink", bigText: true }));
+    const look = start();
+    look.setPerson("user-a");
+    expect(JSON.parse(localStorage.getItem(`${LOOK_STORAGE_KEY}@user-a`)!)).toEqual({
+      theme: "ink",
+      bigText: true,
+    });
+    expect(document.body.classList.contains("look-big")).toBe(true);
+    look.setPerson("user-b");
+    expect(localStorage.getItem(`${LOOK_STORAGE_KEY}@user-b`)).toBeNull();
+    expect(document.body.classList.contains("look-big")).toBe(false);
+  });
+
+  it("keeps nothing while nobody is known on a shared browser", () => {
+    localStorage.setItem(LOOK_MULTI_MARK, "1");
+    localStorage.setItem(LOOK_STORAGE_KEY, JSON.stringify({ theme: "ink" }));
+    const look = start();
+    expect(document.body.classList.contains("look-themed")).toBe(false);
+    look.setPerson(null);
+    $("#nav-settings").click();
+    item("Noche").click();
+    expect(JSON.parse(localStorage.getItem(LOOK_STORAGE_KEY)!)).toEqual({ theme: "ink" });
+    expect(Object.keys(localStorage).filter((k) => k.startsWith(`${LOOK_STORAGE_KEY}@`))).toEqual(
+      [],
+    );
   });
 });
 
@@ -385,8 +467,11 @@ describe("look.css", () => {
       [...css.matchAll(/[.#]([a-z][a-z0-9_-]+)(?=[^{}]*\{)/gi)].map((m) => m[1]),
     );
     // `jev-chip--on` is written there as "jev-chip--" and the state's name.
+    // `dict-low` is written there as "dict-" and the level's name, and the level is a quoted word of its own.
     const known = (name: string) =>
-      page.includes(name) || page.includes(name.replace(/--\w+$/, "--${"));
+      page.includes(name) ||
+      page.includes(name.replace(/--\w+$/, "--${")) ||
+      (page.includes(name.replace(/-\w+$/, "-${")) && page.includes(`"${name.split("-").pop()}"`));
     expect([...names].filter((name) => !known(name))).toEqual([]);
   });
 });

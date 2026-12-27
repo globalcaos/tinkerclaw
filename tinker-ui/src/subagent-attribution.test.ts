@@ -45,7 +45,7 @@ describe("subagentBelongsToViewedTab", () => {
     expect(subagentBelongsToViewedTab(other, TAB_A, deps())).toBe(false);
   });
 
-  // REGRESSION (2026-07-28, the architect): typing in one tab showed Sol/Grok "thinking" because a
+  // REGRESSION (2026-07-28): typing in one tab showed Sol/Grok "thinking" because a
   // subagent dispatched from elsewhere matched on the shared agent root alone.
   it("does NOT claim another tab's subagent when ownership is known", () => {
     const d = deps({ ownerOf: () => TAB_B, attachedTabCount: () => 2 });

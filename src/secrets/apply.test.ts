@@ -523,6 +523,36 @@ describe("secrets apply", () => {
     });
   });
 
+  it("does not write over a login file that cannot be parsed", async () => {
+    const damaged = '{ "version": 1, "profiles": { "openai:work": { "key": "sk-work" } }';
+    await fs.writeFile(fixture.authStorePath, damaged, "utf8");
+    const plan: SecretsApplyPlan = {
+      version: 1,
+      protocolVersion: 1,
+      generatedAt: new Date().toISOString(),
+      generatedBy: "manual",
+      targets: [
+        {
+          type: "auth-profiles.token.token",
+          path: "profiles.openai:bot.token",
+          pathSegments: ["profiles", "openai:bot", "token"],
+          agentId: "main",
+          authProfileProvider: "openai",
+          ref: OPENAI_API_KEY_ENV_REF,
+        },
+      ],
+      options: {
+        scrubEnv: false,
+        scrubAuthProfilesForProviderTargets: false,
+        scrubLegacyAuthJson: false,
+      },
+    };
+    await expect(runSecretsApply({ plan, env: fixture.env, write: true })).rejects.toThrow(
+      /auth-profiles\.json/,
+    );
+    expect(await fs.readFile(fixture.authStorePath, "utf8")).toBe(damaged);
+  });
+
   it("is idempotent on repeated write applies", async () => {
     const plan = createPlan({
       targets: [createOpenAiProviderTarget()],

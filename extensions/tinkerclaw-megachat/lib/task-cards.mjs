@@ -31,6 +31,18 @@ export const LIMITS = Object.freeze({
   cards: 300,
 });
 export const LINK_KINDS = Object.freeze(["doc", "page", "app", "picture", "draft", "answer"]);
+/**
+ * Spoken aliases accepted on input; stored as the listed kind. 2026-12-23: 28 calls in nine days were refused for the
+ * word alone. Fifteen links said "image", nine "file", "pdf" or "document", one "web".
+ */
+const LINK_KIND_ALIASES = Object.freeze({
+  url: "page",
+  web: "page",
+  image: "picture",
+  file: "doc",
+  pdf: "doc",
+  document: "doc",
+});
 export const STEP_STATES = Object.freeze([
   "todo",
   "going",
@@ -62,6 +74,40 @@ const canon = (k) => {
   const t = clean(k);
   return !t || t.startsWith("agent:") ? t : `agent:main:${t}`;
 };
+
+// ─── the subject's look (FORK 2026-12-17, mega-chat subjects, tinker-ui.md §5.8CA) ───
+// A card is the subject the mega-chat groups its messages by: its id, its title (the name), an icon the butler
+// picks and a colour. The colour is the card's Gantt family colour when it has one, else one of these, chosen by
+// the card id so a card keeps its colour on every page and device.
+
+/** One emoji (a ZWJ sequence or a flag included): no letters, digits, spaces or the ⟦ ⟧ marks, 16 code units at most. */
+const ICON_RE = /^(?=.*(?:\p{Extended_Pictographic}|\p{Regional_Indicator}))[^\s⟦⟧A-Za-z0-9]+$/u;
+export const isIcon = (s) => typeof s === "string" && s.length <= 16 && ICON_RE.test(s);
+export const SUBJECT_PALETTE = Object.freeze([
+  "#b5651d",
+  "#2e7d6b",
+  "#7b5ea7",
+  "#c0392b",
+  "#2f6fa3",
+  "#8a7a1f",
+  "#a3487a",
+  "#3f8f3f",
+  "#d07a2b",
+  "#5a6b7d",
+]);
+
+/** A topic colour a card may store: #rgb to #rrggbbaa. */
+export const isColor = (x) => typeof x === "string" && /^#[0-9a-f]{3,8}$/i.test(x);
+
+/** The fallback colour of a card id (FNV-1a over its UTF-16 units). */
+export function subjectColor(id) {
+  let h = 0x811c9dc5;
+  for (const ch of String(id)) {
+    h ^= ch.codePointAt(0);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return SUBJECT_PALETTE[h % SUBJECT_PALETTE.length];
+}
 
 export function taskCardsDirFor(deskFile) {
   return path.join(path.dirname(deskFile), "task-cards");
@@ -105,7 +151,9 @@ export function parseLink(spec) {
   if (b < 0) {
     return null;
   }
-  const link = { kind: s.slice(0, a).trim(), label: s.slice(a + 1, b), href: s.slice(b + 1) };
+  const rawKind = s.slice(0, a).trim().toLowerCase();
+  const kind = LINK_KIND_ALIASES[rawKind] ?? rawKind;
+  const link = { kind, label: s.slice(a + 1, b), href: s.slice(b + 1) };
   return checkLink(link) ? null : linkOf(link);
 }
 
@@ -143,10 +191,23 @@ function normCard(c) {
     unchecked: c.unchecked === true,
     dropped: isObj(c.dropped) && isNum(c.dropped.at) ? c.dropped : null,
     by: typeof c.by === "string" ? c.by : "",
+    icon: isIcon(c.icon) ? c.icon : "",
+    // FORK 2026-12-22 (one colour per topic, owner 09:19): the colour the card keeps for life; "" = not stored yet.
+    color: isColor(c.color) ? c.color : "",
     reopened: Array.isArray(c.reopened) ? c.reopened.filter(isObj) : [],
     discussed: Array.isArray(c.discussed) ? c.discussed.filter(isObj) : [],
+    // FORK 2026-12-22 (docket clearing, docket-clear.mjs): what the clearing pass did to the card, and when he
+    // put it back by hand (restore, Undo): a card he kept is never cleared again.
+    cleared: isCleared(c.cleared) ? c.cleared : null,
+    keepOpen: isNum(c.keepOpen) ? c.keepOpen : null,
   };
 }
+
+const isCleared = (x) =>
+  isObj(x) &&
+  (x.outcome === "closed" || x.outcome === "joined") &&
+  isNum(x.at) &&
+  typeof x.why === "string";
 
 /** { status: "absent" | "ok" | "malformed" | "unreadable", cards }. */
 function readDoc(file) {
@@ -194,10 +255,21 @@ export function readBoard(dir, area) {
   return { v: 1, area, cards };
 }
 
-export function findCard(dir, cardId) {
+/**
+ * The card of that id in any area. FORK 2026-12-22 (docket clearing): a card joined into another opens the card it
+ * went into (`joinedFrom` says which id was asked); `{ follow: false }` gives the joined card itself (Undo).
+ */
+export function findCard(dir, cardId, { follow = true } = {}) {
   for (const area of areasOf(dir)) {
-    const card = readBoard(dir, area).cards.find((c) => c.id === cardId);
+    const cards = readBoard(dir, area).cards;
+    const card = cards.find((c) => c.id === cardId);
     if (card) {
+      if (follow && card.cleared?.outcome === "joined") {
+        const into = cards.find((c) => c.id === card.cleared.into);
+        if (into) {
+          return { area, card: into, joinedFrom: cardId };
+        }
+      }
       return { area, card };
     }
   }
@@ -321,6 +393,11 @@ function mutateCard(dir, area, cardId, now, fn, { touch = true } = {}) {
     if (!card) {
       return { refuse: "no-such" };
     }
+    // FORK 2026-12-22 (docket clearing): the butler's writes go to the card a joined card went into (findCard follows
+    // the join); a closed card that gets work again is open again.
+    if (touch && card.cleared?.outcome === "joined") {
+      return { refuse: "joined" };
+    }
     const r = fn(card);
     if (typeof r === "string") {
       return { refuse: r };
@@ -331,6 +408,9 @@ function mutateCard(dir, area, cardId, now, fn, { touch = true } = {}) {
     settleDone(card, now);
     if (touch) {
       card.changedAt = now;
+      if (card.cleared?.outcome === "closed") {
+        card.cleared = null;
+      }
     }
     const out = { ok: true, card: { ...card, area } };
     if (r?.step) {
@@ -373,6 +453,10 @@ export function addCard(dir, area, input, now) {
   if (bad) {
     return { ok: false, why: bad };
   }
+  const icon = clean(input?.icon);
+  if (icon && !isIcon(icon)) {
+    return { ok: false, why: "bad-icon" };
+  }
   return mutateArea(dir, area, now, (cards) => {
     let kept = prune(cards, now);
     if (kept.length >= LIMITS.cards) {
@@ -381,8 +465,9 @@ export function addCard(dir, area, input, now) {
         return { refuse: "full" };
       }
     }
+    const id = newId(now);
     const card = {
-      id: newId(now),
+      id,
       area,
       title,
       line: "",
@@ -397,8 +482,13 @@ export function addCard(dir, area, input, now) {
       unchecked: input?.unchecked === true,
       dropped: null,
       by: clean(input?.by),
+      icon,
+      // FORK 2026-12-22: picked once, here, and never again (a ticket joining a family does not recolour it).
+      color: subjectColor(id),
       reopened: [],
       discussed: [],
+      cleared: null,
+      keepOpen: null,
     };
     kept.push(card);
     return { cards: kept, result: { ok: true, card: { ...card } } };
@@ -479,12 +569,23 @@ function checkChange(change, now) {
     if (ask !== null && ask.length > LIMITS.ask) {
       return { why: "too-long" };
     }
+    // FORK 2026-12-20 (stuck sweep): a repeat sent to another ticket moves the step to it. The step kept the
+    // finished ticket, so the sweep read that one's quiet clock and flagged s1 of t-mxvmniek7r0r "stopped" while the
+    // ticket it had been sent to (mxvrgz63) was busy.
+    const t = change.ticket;
+    const ticket =
+      isObj(t) && clean(t.key)
+        ? { key: clean(t.key), title: clean(t.title) || clean(t.key) }
+        : null;
     return {
       apply(s) {
         s.asked += 1;
         s.askedAt = now;
         if (ask) {
           s.ask = ask;
+        }
+        if (ticket) {
+          s.ticket = ticket;
         }
         if (s.state === "done" || s.state === "parked") {
           toState(s, "going");
@@ -493,6 +594,14 @@ function checkChange(change, now) {
     };
   }
   const st = change.state;
+  if (st === "claimed" && clean(change.proof)) {
+    // FORK 2026-12-25: a claim may carry its own short proof note (`card step … --claimed --proof "<check>"`).
+    const proof = clean(change.proof);
+    if (proof.length > LIMITS.proof) {
+      return { why: "too-long" };
+    }
+    return { apply: (s) => toState(s, "claimed", { proof }) };
+  }
   if (OPEN_STATES.has(st)) {
     return { apply: (s) => toState(s, st) };
   }
@@ -568,6 +677,17 @@ export function setLink(dir, area, cardId, link, now) {
   });
 }
 
+/** The card's icon (FORK 2026-12-17, mega-chat subjects); "" takes it away (the page then shows its default). */
+export function setIcon(dir, area, cardId, icon, now) {
+  const want = clean(icon);
+  if (want && !isIcon(want)) {
+    return { ok: false, why: "bad-icon" };
+  }
+  return mutateCard(dir, area, cardId, now, (card) => {
+    card.icon = want;
+  });
+}
+
 export function sayCard(dir, area, cardId, input, now) {
   const line = clean(input?.line);
   if (line.length > LIMITS.line) {
@@ -621,6 +741,8 @@ export function restoreCard(dir, area, cardId, now) {
     (card) => {
       card.dismissedAt = null;
       card.dismissedBy = null;
+      // FORK 2026-12-22: he put it back by hand; the clearing pass never touches it again.
+      card.keepOpen = now;
     },
     { touch: false },
   );
@@ -705,6 +827,7 @@ export function openCardForTicket(dir, area, ticketKey) {
   const hits = readBoard(dir, area).cards.filter(
     (c) =>
       !c.dropped &&
+      !c.cleared &&
       c.doneAt === null &&
       c.dismissedAt === null &&
       c.steps.some((s) => s.ticket && canon(s.ticket.key) === k),
@@ -724,7 +847,7 @@ export function linkNeed(dir, area, ticketKey, needId, now) {
   }
   let best = null;
   for (const c of readBoard(dir, area).cards) {
-    if (c.dropped || c.doneAt !== null || c.dismissedAt !== null) {
+    if (c.dropped || c.cleared || c.doneAt !== null || c.dismissedAt !== null) {
       continue;
     }
     for (const s of c.steps) {
@@ -805,6 +928,148 @@ export function dismissedSimilar(dir, area, ask) {
     }
   }
   return best ? { card: best.card, step: best.step } : null;
+}
+
+// ─── clearing (FORK 2026-12-22, docket-clear.mjs decides; these only write) ───
+// A clearing never deletes a card or a step and never changes a step's state: it writes `cleared` on the card with
+// the reason, the dated source and a copy of the card as it was (`before`), so Undo puts it back exactly.
+
+const SOURCE_MAX = 300;
+const okSource = (src) =>
+  isObj(src) &&
+  typeof src.kind === "string" &&
+  src.kind.length <= 40 &&
+  isNum(src.at) &&
+  typeof src.ref === "string" &&
+  src.ref.length <= SOURCE_MAX;
+
+/** What the page needs of a clearing: no `before` copy. */
+export function clearedView(cl) {
+  const { before: _before, ...rest } = cl;
+  return rest;
+}
+
+/** Why a card may not be cleared now (null: it may). He decides on his own cards; work in hand stays. */
+function clearRefusal(card) {
+  if (card.cleared) {
+    return "already-cleared";
+  }
+  if (card.dropped) {
+    return "dropped";
+  }
+  if (card.dismissedAt !== null) {
+    return "dismissed";
+  }
+  if (card.keepOpen !== null) {
+    return "kept-open";
+  }
+  return null;
+}
+
+/** Close a card on a dated proof: { why, source: { kind, ref, at } }. */
+export function clearCard(dir, area, cardId, input, now) {
+  const why = clean(input?.why);
+  if (!why || why.length > WHY_MAX) {
+    return { ok: false, why: why ? "too-long" : "no-why" };
+  }
+  if (!okSource(input?.source)) {
+    return { ok: false, why: "bad-source" };
+  }
+  return mutateCard(
+    dir,
+    area,
+    cardId,
+    now,
+    (card) => {
+      const no = clearRefusal(card);
+      if (no) {
+        return no;
+      }
+      const before = structuredClone(card);
+      card.cleared = { outcome: "closed", at: now, why, source: { ...input.source }, before };
+      return null;
+    },
+    { touch: false },
+  );
+}
+
+/**
+ * Join card `fromId` into card `intoId` (same area): every step of the first moves to the second, as it is, with a
+ * new id and `from: { card, step }`; the first keeps no steps and `cleared.into` names the second.
+ */
+export function joinCards(dir, area, fromId, intoId, input, now) {
+  const why = clean(input?.why);
+  if (!why || why.length > WHY_MAX) {
+    return { ok: false, why: why ? "too-long" : "no-why" };
+  }
+  if (!okSource(input?.source)) {
+    return { ok: false, why: "bad-source" };
+  }
+  if (fromId === intoId) {
+    return { ok: false, why: "same-card" };
+  }
+  return mutateArea(dir, area, now, (cards) => {
+    const from = cards.find((c) => c.id === fromId);
+    const into = cards.find((c) => c.id === intoId);
+    if (!from || !into) {
+      return { refuse: "no-such" };
+    }
+    const no = clearRefusal(from) ?? (into.cleared || into.dropped ? "into-cleared" : null);
+    if (no) {
+      return { refuse: no };
+    }
+    if (into.steps.length + from.steps.length > LIMITS.steps) {
+      return { refuse: "too-many-steps" };
+    }
+    const before = structuredClone(from);
+    let n = into.steps.reduce((m, s) => Math.max(m, Number(/^s(\d+)$/.exec(s.id)?.[1] ?? 0)), 0);
+    const moved = [];
+    for (const s of from.steps) {
+      const id = `s${++n}`;
+      into.steps.push({ ...structuredClone(s), id, from: { card: from.id, step: s.id } });
+      moved.push({ from: s.id, to: id });
+    }
+    from.steps = [];
+    from.cleared = {
+      outcome: "joined",
+      at: now,
+      into: into.id,
+      why,
+      source: { ...input.source },
+      moved,
+      before,
+    };
+    settleDone(into, now);
+    return { cards, result: { ok: true, card: { ...from, area }, into: { ...into, area } } };
+  });
+}
+
+/**
+ * Undo a clearing: the card as it was before (a joined card takes its steps back from the card it went into), and
+ * `keepOpen` set, as it is his hand: the pass never clears it again.
+ */
+export function undoClear(dir, area, cardId, now) {
+  return mutateArea(dir, area, now, (cards) => {
+    const card = cards.find((c) => c.id === cardId);
+    if (!card) {
+      return { refuse: "no-such" };
+    }
+    const cl = card.cleared;
+    if (!cl || !isObj(cl.before)) {
+      return { refuse: "not-cleared" };
+    }
+    if (cl.outcome === "joined") {
+      const into = cards.find((c) => c.id === cl.into);
+      if (into) {
+        const gone = new Set((cl.moved ?? []).map((m) => m.to));
+        into.steps = into.steps.filter((s) => !(gone.has(s.id) && s.from?.card === card.id));
+        settleDone(into, now);
+      }
+    }
+    const back = { ...structuredClone(cl.before), cleared: null, keepOpen: now };
+    cards[cards.indexOf(card)] = back;
+    return { cards, result: { ok: true, card: { ...back, area } } };
+  });
 }
 
 // ─── seen ───
@@ -891,6 +1156,60 @@ export function runningJobChats(root, now) {
       }
     } catch {} // a job writing its state right now; the next sweep reads it
   }
+  return out;
+}
+
+/**
+ * FORK 2026-12-20 (stuck sweep): where the minion hub is, as hubclient.py finds it (MINION_HUB_URL, the token file
+ * MINION_HUB_TOKEN_FILE, else the system file, else the user file).
+ */
+export function minionHubOf(env = process.env, home = env.HOME ?? "") {
+  const system = "/etc/minion-clients/hub.token";
+  const tokenFile =
+    env.MINION_HUB_TOKEN_FILE ||
+    (fs.existsSync(system) || fs.existsSync(path.dirname(system))
+      ? system
+      : path.join(home, ".config", "minion-hub", "hub.token"));
+  return { url: (env.MINION_HUB_URL || "http://127.0.0.1:7606").replace(/\/+$/, ""), tokenFile };
+}
+
+/**
+ * FORK 2026-12-20 (stuck sweep): chats with a minion job in flight (queued, placing, running, collecting). The job
+ * names its chat in `labels.session` (hubclient.submit sets it from TC_SESSION_KEY). 11:19 today: a ticket's tests ran
+ * on the Spark and its step read "stopped". No hub, no token or a slow answer: an empty set, so nothing changes.
+ */
+export async function minionJobChats({
+  url,
+  tokenFile,
+  fetchImpl = fetch,
+  timeoutMs = 3_000,
+} = {}) {
+  const out = new Set();
+  let token = "";
+  try {
+    token = fs.readFileSync(tokenFile, "utf8").trim();
+  } catch {
+    return out;
+  }
+  try {
+    const res = await fetchImpl(
+      `${url}/v1/jobs?state=queued,placing,running,collecting&limit=200`,
+      {
+        headers: { authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(timeoutMs),
+      },
+    );
+    if (!res.ok) {
+      return out;
+    }
+    const doc = await res.json();
+    for (const j of Array.isArray(doc?.jobs) ? doc.jobs : []) {
+      const s = j?.labels?.session;
+      if (typeof s === "string" && s.trim()) {
+        out.add(canon(s));
+      }
+    }
+  } catch {} // the hub is down or slow: no minion jobs counted, as before this change
   return out;
 }
 
@@ -1014,7 +1333,9 @@ export function stepOutcome(step, card, now, live) {
   if (step.state === "needs-you") {
     return {
       outcome: "decision",
-      reason: cut(step.need ? `Needs you: ${step.need}` : "Needs you"),
+      // FORK 2026-12-22 (docket round 2): `need` is a decision id (n-…), a word he should not read; the question
+      // itself is drawn under the step.
+      reason: step.need ? "Waits for your answer" : "Needs you",
     };
   }
   if (step.state === "done") {
@@ -1080,6 +1401,24 @@ export function cardOutcome(card, now, live) {
   return { outcome: worst.o.outcome, reason: cut(`${worst.s.label}: ${worst.o.reason}`) };
 }
 
+/**
+ * FORK 2026-12-22 (one colour per topic): store each listed colour on a card that has none yet. Idempotent; it never
+ * changes a stored colour, `changedAt` or anything else, so nothing turns unread. Returns the number stored.
+ */
+export function freezeColors(dir, area, colors, now) {
+  const r = mutateArea(dir, area, now, (cards) => {
+    let n = 0;
+    for (const c of cards) {
+      if (!isColor(c.color) && isColor(colors[c.id])) {
+        c.color = colors[c.id];
+        n++;
+      }
+    }
+    return n ? { cards, result: { ok: true, n } } : { unchanged: true, result: { ok: true, n: 0 } };
+  });
+  return r?.n ?? 0;
+}
+
 // ─── the feed ───
 
 const isFamily = (f) =>
@@ -1100,7 +1439,16 @@ function familiesSafe(familiesOf, area) {
 }
 
 /** The Feed v1 of one area or of all (DESIGN section 4). openNeeds: openNeedSet's ids (readStep), or none. */
-export function boardFeed({ dir, areas, area, now, live, familiesOf, openNeeds = null }) {
+export function boardFeed({
+  dir,
+  areas,
+  area,
+  now,
+  live,
+  familiesOf,
+  openNeeds = null,
+  withCleared = false,
+}) {
   const seenAt = readSeen(dir);
   const shown = (Array.isArray(areas) ? areas : []).filter(
     (a) => isObj(a) && isAreaId(a.id) && (area === "all" || a.id === area),
@@ -1116,8 +1464,16 @@ export function boardFeed({ dir, areas, area, now, live, familiesOf, openNeeds =
         families.set(d.id, { id: d.id, name: d.name, color: d.color });
       }
     }
+    const colorNow = (id, famId) =>
+      typeof famId === "string" && ids.has(famId) ? families.get(famId).color : subjectColor(id);
+    const unfrozen = {};
     for (const stored of readBoard(dir, a.id).cards) {
       if (stored.dropped) {
+        continue;
+      }
+      // FORK 2026-12-22 (docket clearing): a cleared card is out of the work (reminders, the stuck sweep, the
+      // Gantt); only the page asks for it (withCleared), for its "Cleared for you" fold, and only for 14 days.
+      if (stored.cleared && (!withCleared || now - stored.cleared.at >= DONE_KEEP_MS)) {
         continue;
       }
       const c = { ...stored, steps: stored.steps.map((s) => readStep(s, openNeeds)) };
@@ -1129,6 +1485,9 @@ export function boardFeed({ dir, areas, area, now, live, familiesOf, openNeeds =
       }
       const withTicket = c.steps.findLast((s) => s.ticket);
       const famId = withTicket ? fam?.lanes[withTicket.ticket.key] : undefined;
+      if (!c.color && fam) {
+        unfrozen[c.id] = colorNow(c.id, famId);
+      }
       const steps = [];
       for (const s of c.steps) {
         steps.push({ ...s, dropped: stepDropped(s, now, live), ...stepOutcome(s, c, now, live) });
@@ -1143,6 +1502,11 @@ export function boardFeed({ dir, areas, area, now, live, familiesOf, openNeeds =
         lineAt: c.lineAt,
         link: c.link,
         family: typeof famId === "string" && ids.has(famId) ? famId : null,
+        // FORK 2026-12-17 (mega-chat subjects): the subject's look; colour always set.
+        // FORK 2026-12-22 (one colour per topic): the stored colour; a card without one gets the colour it showed
+        // until now (its family's, else its id's), frozen below so it never moves again.
+        icon: c.icon,
+        color: c.color || colorNow(c.id, famId),
         createdAt: c.createdAt,
         changedAt: c.changedAt,
         doneAt: c.doneAt,
@@ -1153,7 +1517,12 @@ export function boardFeed({ dir, areas, area, now, live, familiesOf, openNeeds =
         new: c.changedAt > seenAt,
         unchecked: c.unchecked,
         steps,
+        ...(c.cleared ? { cleared: clearedView(c.cleared) } : {}),
       });
+    }
+    // Only with the families read: a failed lookup would freeze the id colour over a family one.
+    if (fam && Object.keys(unfrozen).length) {
+      freezeColors(dir, a.id, unfrozen, now);
     }
   }
   cards.sort(

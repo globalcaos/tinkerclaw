@@ -55,6 +55,21 @@ describe("redactText tokens", () => {
     expect(redactText("the sk_test_ prefix", o)).toBe("the sk_test_ prefix");
   });
 
+  it("removes every address, also the second one of two that touch", () => {
+    for (const between of ["+", "...", ",", " "]) {
+      expect(redactText(`to jane+a@example.com${between}joe@mail.example.org now`, o)).toBe(
+        `to Address 1${between.replace(/[.+]/g, "")}Address 2 now`,
+      );
+    }
+  });
+
+  it("takes no seconds for one long word", () => {
+    const from = performance.now();
+    redactText(`What is in this dump? ${"0123456789abcdef".repeat(6_250)}`, o);
+    redactText(`What is in this dump? @${"a.".repeat(50_000)}`, o);
+    expect(performance.now() - from).toBeLessThan(1_000);
+  }, 120_000);
+
   it("strips URL query strings and userinfo", () => {
     expect(redactText("see https://user:pw@example.com/a/b?token=1&x=2 ok", {})).toBe(
       "see https://example.com/a/b?[redacted] ok",

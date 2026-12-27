@@ -29,6 +29,8 @@ class FakeWorker {
   readonly toolsOff?: boolean;
   sessionId: string | null = null;
   killed = false;
+  /** False: its process has not started yet, or has exited. */
+  up = true;
   private busy: boolean;
   constructor(params: WorkerSpawnParams, busy = false) {
     this.sessionKey = params.sessionKey;
@@ -37,7 +39,7 @@ class FakeWorker {
     this.busy = busy;
   }
   isAlive(): boolean {
-    return !this.killed;
+    return this.up && !this.killed;
   }
   isBusy(): boolean {
     return this.busy;
@@ -231,6 +233,7 @@ describe("SessionWorkerPool eviction policy", () => {
     // off / "" / undefined all mean "no thinking budget" — treat as equal so
     // a no-op toggle doesn't pointlessly kill a warm worker.
     expect(same).toBe(first);
+    expect(pool.getOrCreate(makeParams("A", "  "))).toBe(first);
     expect(first.killed).toBe(false);
     expect(created).toHaveLength(1);
   });
@@ -698,6 +701,169 @@ describe("SessionWorkerPool 2026-10-19 rules: one-shot sessions, timed sweep, me
     expect(defaultMaxWorkers(2 * GiB)).toBe(4);
     expect(defaultMaxWorkers(15.84 * GiB)).toBe(15); // the Pi
     expect(defaultMaxWorkers(128 * GiB)).toBe(32);
+  });
+});
+
+// FORK 2026-12-22 (bug id pool-cap-not-held): the cap was applied after the new worker had started, and never to a
+// busy one, so nothing bounded the processes of a gateway whose chats were all at work.
+describe("SessionWorkerPool cap", () => {
+  let clock: number;
+  let events: string[];
+
+  class Chat extends FakeWorker {
+    readonly openclawSessionKey?: string;
+    readonly openclawSessionId?: string;
+    /** A turn a restart froze waits on it for its run. */
+    heldTurn = false;
+    constructor(params: WorkerSpawnParams) {
+      super(params);
+      this.openclawSessionKey = params.openclawSessionKey;
+      this.openclawSessionId = params.openclawSessionId;
+      this.sessionId = `cli-${params.sessionKey}`;
+    }
+    override kill(): void {
+      events.push(`stop ${this.sessionKey}`);
+      super.kill();
+    }
+    override isBusy(): boolean {
+      return this.heldTurn || super.isBusy();
+    }
+    hasPendingTurn(): boolean {
+      return this.heldTurn;
+    }
+    /** Its prompt waits for its process, which takes some seconds to start. */
+    starting(): void {
+      this.up = false;
+      this.setBusy(true);
+    }
+  }
+
+  const chat = (name: string, over: Partial<WorkerSpawnParams> = {}): WorkerSpawnParams => ({
+    sessionKey: name,
+    cwd: "/tmp",
+    openclawSessionKey: `agent:main:tinker:${name}`,
+    openclawSessionId: `oc-${name}`,
+    ...over,
+  });
+
+  beforeEach(() => {
+    clock = 0;
+    events = [];
+  });
+
+  function makePool(maxWorkers: number) {
+    const pool = new SessionWorkerPool({
+      ...QUIET,
+      now: () => clock,
+      maxWorkers,
+      idleTtlMs: 60 * 60_000,
+      createWorker: (params) => {
+        events.push(`start ${params.sessionKey}`);
+        return new Chat(params);
+      },
+    });
+    const run = (name: string, over: Partial<WorkerSpawnParams> = {}): Chat => {
+      clock += 1;
+      return pool.getOrCreate(chat(name, over)) as unknown as Chat;
+    };
+    return { pool, run };
+  }
+
+  it("with every worker busy it starts no other", () => {
+    const { run } = makePool(2);
+    const a = run("a");
+    a.setBusy(true);
+    run("b").setBusy(true);
+    expect(() => run("c")).toThrow(/\b2\b/);
+    expect(events).toEqual(["start a", "start b"]);
+
+    a.setBusy(false); // its turn is over: its place goes to the next one
+    run("c");
+    expect(events).toEqual(["start a", "start b", "stop a", "start c"]);
+  });
+
+  it("stops the least recently used idle worker before the new one starts, not after", () => {
+    const { run } = makePool(2);
+    run("a");
+    run("b");
+    run("c");
+    expect(events).toEqual(["start a", "start b", "stop a", "start c"]);
+  });
+
+  it("counts a worker whose process is still starting", () => {
+    const { run } = makePool(1);
+    run("a").starting();
+    expect(() => run("b")).toThrow(/\b1\b/);
+    expect(events).toEqual(["start a"]);
+  });
+
+  it("gives a worker that is still starting to the next run of its conversation: no second process", () => {
+    const { run } = makePool(4);
+    const a = run("a");
+    a.starting(); // and its run was stopped meanwhile
+    expect(run("a") === a).toBe(true);
+    // The same when the prompt, and so the pool key, changed in between.
+    expect(run("a", { sessionKey: "a-new-prompt" }) === a).toBe(true);
+    expect(events).toEqual(["start a"]);
+  });
+
+  it("does not count a worker whose process has exited: no idle one is stopped for it", () => {
+    const { run } = makePool(2);
+    const a = run("a");
+    run("b").up = false;
+    run("c");
+    expect(a.killed).toBe(false);
+  });
+
+  it("CONTROL: a conversation gets its own worker, however full the pool is", () => {
+    const { run } = makePool(1);
+    const a = run("a");
+    a.setBusy(true);
+    expect(run("a") === a).toBe(true);
+  });
+
+  it("adoption is never refused; a new conversation starts once the pool is under its cap again", () => {
+    const { pool, run } = makePool(1);
+    const left = ["x", "y"].map((name) => new Chat(chat(name)));
+    for (const worker of left) {
+      worker.setBusy(true);
+      pool.adopt(worker, {});
+    }
+    expect(pool.all()).toHaveLength(2);
+    expect(() => run("a")).toThrow(/\b1\b/);
+    left[0].setBusy(false);
+    expect(() => run("a")).toThrow(/\b1\b/); // y alone fills it
+    left[1].setBusy(false);
+    run("a");
+    expect(events.at(-1)).toBe("start a");
+    expect(left.map((worker) => worker.killed)).toEqual([true, true]);
+  });
+
+  // Nobody asks again for a one-shot or a cron run that a restart cut. Its worker stays frozen, from one restart to the
+  // next, and a few of them would leave no place for a chat.
+  it("a turn a restart froze takes no place until its run comes", () => {
+    const { pool, run } = makePool(1);
+    const left = new Chat(chat("x"));
+    left.heldTurn = true;
+    pool.adopt(left, {});
+    run("a").setBusy(true);
+    expect(left.killed).toBe(false);
+
+    expect(run("x") === left).toBe(true); // its run takes it, however full the pool is
+    left.heldTurn = false;
+    left.setBusy(true);
+    expect(() => run("b")).toThrow(/\b1\b/); // and from now on it counts
+  });
+
+  it("CONTROL: a replacement takes the place of the worker it replaces, also over the cap", () => {
+    const { pool, run } = makePool(1);
+    run("a", { model: "m1" });
+    const left = new Chat(chat("x"));
+    left.setBusy(true);
+    pool.adopt(left, {}); // now two, and one of them busy
+    run("a", { model: "m2" }); // the model changed
+    run("a", { model: "m2", sessionKey: "a-new-prompt" }); // the prompt changed
+    expect(events).toEqual(["start a", "stop a", "start a", "stop a", "start a-new-prompt"]);
   });
 });
 

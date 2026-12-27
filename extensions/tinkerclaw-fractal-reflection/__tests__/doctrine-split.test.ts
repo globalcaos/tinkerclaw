@@ -40,7 +40,7 @@ describe("fractal doctrine split (core + chapters)", () => {
     expect(CHAPTER_NAMES).toEqual(["correction", "friction", "delivery", "channel"]);
   });
 
-  // Cap raised 8,000 → 9,500 on 2026-10-27: the architect's own 2ef243ae111 (10-26) put
+  // Cap raised 8,000 → 9,500 on 2026-10-27: commit 2ef243ae111 (10-26) put
   // "Make the next run cheaper" in the core (8,835 chars). It must stay there: a
   // clean but costly turn gets no chapter. The cap still guards the v4 regression.
   it("keeps the core between 6,000 and 9,500 chars (v4 sent 49.5k on every call)", () => {
@@ -119,7 +119,7 @@ describe("fractal doctrine split (core + chapters)", () => {
       "fractal-census",
       "longjob",
       "ls -li",
-      "orbis-coding",
+      "the coding recipe's diagram step",
       "[embed ref=...]",
       // ch.3
       "next time: N calls → 1",

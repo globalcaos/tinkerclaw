@@ -276,7 +276,7 @@ describe("reorderChain — the error tells you the DIRECTION of the reroute", ()
   });
 });
 
-// the architect, 2026-10-02 (full deploy): his picks are suggestions; a limit cools its supply.
+// The owner, 2026-10-02 (full deploy): his picks are suggestions; a limit cools its supply.
 describe("a suggestion in the plan", () => {
   const COOL_UNTIL = NOW + 90 * 60 * 1000;
 
@@ -346,7 +346,7 @@ describe("a suggestion in the plan", () => {
     // DEFECT (fixed): when a provider's weekly limit is spent, thalamusCandidates excludes its
     // models BEFORE pricing, so the suggestion never appears in vetoes and fell to the else branch:
     // `{ state: "ignored", reason: "not-on-board" }`. The card then showed "bias" as the why-reason
-    // with no suggestion block — hiding the real cause from the architect.
+    // with no suggestion block — hiding the real cause from the owner.
     // Fix: check params.excluded for "provider-exhausted" before emitting "ignored".
     const RESET_MS = NOW + 2 * HOUR;
     const s = supplies();

@@ -1,7 +1,7 @@
 /**
  * FORK 2026-09-10 — Pulse graphs: linked X axis + pointer reorder.
  *
- * the architect: stretch every chart to the longest series, then zoom/pan one and
+ * The owner: stretch every chart to the longest series, then zoom/pan one and
  * the rest follow; drag the cards to change their order. These specs pin
  * the helpers the UI calls; the SVG paint is a look, not a string match.
  */

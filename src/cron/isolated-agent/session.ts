@@ -6,6 +6,7 @@ import {
   evaluateSessionFreshness,
   resolveSessionResetPolicy,
 } from "../../config/sessions/reset-policy.js";
+import { getSessionStoreUnread } from "../../config/sessions/store-layout.js";
 import { loadSessionStore } from "../../config/sessions/store-load.js";
 import type { SessionEntry } from "../../config/sessions/types.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
@@ -112,6 +113,10 @@ export function resolveCronSession(params: {
     agentId: params.agentId,
   });
   const store = loadSessionStore(storePath);
+  const hotError = getSessionStoreUnread(store)?.hotError;
+  if (hotError) {
+    throw hotError;
+  }
   const entry = store[params.sessionKey];
 
   // Check if we can reuse an existing session

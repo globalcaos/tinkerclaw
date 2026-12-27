@@ -112,7 +112,7 @@ class TestTheAgentAsks(OwnedBase):
         a = Authenticator()
         self.enrol(a)
         self.keep(a, "test vm", VALUE)
-        out = keeper_client.call({"op": "request_reveal", "name": "test vm", "reason": "the architect asked for the test login\x07", "client": "tester"}, sock=self.sock)
+        out = keeper_client.call({"op": "request_reveal", "name": "test vm", "reason": "Alex asked for the test login\x07", "client": "tester"}, sock=self.sock)
         rid = out["request"]
         self.assertEqual(set(out), {"ok", "request", "door"})
         card = self.door("GET", "/api/state")[1]["owned"]["requests"][0]

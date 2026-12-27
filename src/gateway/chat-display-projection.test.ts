@@ -7,7 +7,7 @@ import {
 
 // Regression: duplicated assistant bubbles after a gateway restart mid-turn.
 // The restart persists a streamed partial as an abort echo (openclawAbort.aborted),
-// then the resumed reply is persisted separately. suppressSupersededAbortEchoes
+// then the resumed reply is persisted separately. isSupersededEcho
 // drops the echo when the resumed reply begins with it — but it compared with a
 // bare .trim(), so a respawn that re-streamed the reply with different newlines/
 // indentation defeated startsWith() and BOTH bubbles leaked. The compare now

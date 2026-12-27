@@ -1,5 +1,5 @@
 // Contract 2: an Apply rebuild removes ONLY the marks it applied, the ones in the marked copy
-// <name>-marques-oscar-N.pdf taken at Apply, and carries every newer mark onto the rebuilt file: one saved after the
+// <name>-marques-<tag>-N.pdf taken at Apply, and carries every newer mark onto the rebuilt file: one saved after the
 // copy was taken, and one whose save was still on its way when the clean rebuild landed.
 //   MODE=desktop|phone node test/contract-2-apply.mjs
 import { testServer, makeDoc, rebuild, count, pdfText, launch, context, open, comment, shown, holdSaves, waitingOnDevice, check, finish, until, wait, ROOT, PHONE, copyFileSync, writeFileSync, mkdirSync, rmSync } from "./contract-lib.mjs";
@@ -10,7 +10,7 @@ await srv.start();
 const doc = makeDoc(srv);
 const name = doc.pdf.split("/").pop();
 const flag = `${ROOT}state/applying/${name}.flag`;
-const copy = doc.pdf.replace(/\.pdf$/, "-marques-oscar-1.pdf");
+const copy = doc.pdf.replace(/\.pdf$/, "-marques-reviewer-1.pdf");
 rmSync(copy, { force: true });
 const browser = await launch();
 const errors = [];

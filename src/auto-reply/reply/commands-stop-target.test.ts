@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../../config/config.js";
+import { __testing as bridgeReattach } from "../../infra/bridge-reattach.js";
 import { handleStopCommand } from "./commands-session-abort.js";
 import "./commands-session-abort.test-support.js";
 import type { HandleCommandsParams } from "./commands-types.js";
@@ -91,13 +92,17 @@ describe("handleStopCommand target fallback", () => {
 
   it("does not fall back to the wrapper session when a distinct target session is missing from store", async () => {
     const params = buildStopParams();
+    const held = vi.fn();
+    bridgeReattach.setStop(held);
 
     const result = await handleStopCommand(params, true);
 
+    bridgeReattach.reset();
     expect(result).toEqual({
       shouldContinue: false,
       reply: { text: "⚙️ Agent was aborted." },
     });
+    expect(held.mock.calls).toEqual([["agent:target:telegram:direct:123"]]);
     expect(replyRunAbortMock).toHaveBeenCalledWith("agent:target:telegram:direct:123");
     expect(abortEmbeddedPiRunMock).not.toHaveBeenCalledWith("wrapper-session-id");
     expect(persistAbortTargetEntryMock).toHaveBeenCalledWith(

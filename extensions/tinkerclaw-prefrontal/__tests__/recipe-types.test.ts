@@ -10,6 +10,7 @@ import {
   validateTypedNote,
   parseKitRefValue,
   isRecoverableKind,
+  maskCodeFences,
   classifyError,
   type ErrorKind,
 } from "../recipe-types.js";
@@ -76,6 +77,28 @@ describe("parseStepIoDirectives", () => {
     expect(parseStepIoDirectives(body).out).toEqual({ type: "object" });
   });
 
+  it.each([
+    "keep: {{item}} == 1",
+    "allow-tools: read",
+    "max-tokens: 500",
+    "max-tool-calls: 3",
+    "model: small",
+    "thinking: high",
+  ])("still reads out: after a leading `%s` line, and strips it", (line) => {
+    const body = `${line}\nout: {"type":"object"}\n\nprose`;
+    expect(parseStepIoDirectives(body).out).toEqual({ type: "object" });
+    expect(stripStepIoDirectives(body)).toBe(`${line}\n\nprose`);
+  });
+
+  it.each([
+    'in: {"name":"repo","from":"steps.1.out.repo"}',
+    'in: ["repo"]',
+    'in: [{"name":"repo"}]',
+    'in: [{"name":"repo","from":1}]',
+  ])("refuses `%s`: input ports are a list of {name, from}", (line) => {
+    expect(() => parseStepIoDirectives(`${line}\n\nprose`)).toThrow(/in: .*list of ports/);
+  });
+
   it("treats a prose line that merely starts with out:/in: as prose, never throwing", () => {
     expect(parseStepIoDirectives("out: of scope for this step, skip it")).toEqual({});
     expect(parseStepIoDirectives("in: the previous run we saw a flake")).toEqual({});
@@ -95,6 +118,25 @@ describe("stripStepIoDirectives", () => {
     expect(out).toContain("uses: foo");
     expect(out).toContain("Do it.");
     expect(out).not.toContain("out:");
+  });
+});
+
+describe("maskCodeFences", () => {
+  it("blanks what is inside a closed fence and moves nothing else", () => {
+    const md = "a\n```md\n### 1. Sample\n```\nb `c` ```d```\n~~~\nx\n```\ny\n~~~\ne";
+    const masked = maskCodeFences(md);
+    expect(masked.length).toBe(md.length);
+    expect(
+      masked
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean),
+    ).toEqual(["a", "b `c` ```d```", "e"]);
+  });
+
+  it("leaves a fence that is never closed as it is", () => {
+    const md = "```\n### 2. Still a heading";
+    expect(maskCodeFences(md)).toBe(md);
   });
 });
 
@@ -124,6 +166,16 @@ describe("dotGet", () => {
   });
   it("returns undefined for a missing path", () => {
     expect(dotGet({ a: 1 }, "a.b.c")).toBeUndefined();
+  });
+  it("does not read members every object inherits", () => {
+    expect(dotGet({ a: 1 }, "toString")).toBeUndefined();
+    expect(dotGet({ a: {} }, "a.constructor")).toBeUndefined();
+    expect(dotGet([1, 2], "map")).toBeUndefined();
+  });
+  it("still reads an own field with such a name, and an array's length", () => {
+    expect(dotGet({ constructor: "acme" }, "constructor")).toBe("acme");
+    expect(dotGet({ items: [1, 2, 3] }, "items.length")).toBe(3);
+    expect(dotGet({ items: ["x", "y"] }, "items.1")).toBe("y");
   });
 });
 

@@ -1,6 +1,8 @@
 # Tinkerclaw Fork Setup Guide
 
-> **For agents:** Read this file completely before taking any action. This is your onboarding guide for the Tinkerclaw fork of OpenClaw. Follow each section in order. Ask your human operator for confirmation before making changes to auth credentials or systemd services.
+> **Getting TinkerClaw?** [Clone the repository first](README.md#quick-start). Your agent can change your copy and, with your approval, [send us a pull request](skills/tinkerclaw-change-request/SKILL.md).
+>
+> The steps below cover manual fork maintenance. Skip them for a normal installation. Ask your operator before changing credentials or system services.
 
 ## The git-pull contract: personalize in the workspace, never in the repo
 

@@ -297,6 +297,22 @@ describe("error-finalize partial preservation", () => {
     expect(persistErrorPartial).not.toHaveBeenCalled();
   });
 
+  // bug-log `stop-lost-at-restart`: a run that the user stopped by its name was not cut by a restart that comes with it.
+  it.each([
+    ["stopped", true],
+    ["not stopped", undefined],
+  ])("tells the session store when the user has stopped the run: %s", (_name, stopped) => {
+    const { chatRunState, handler } = addRun1(createHarness());
+    if (stopped) {
+      chatRunState.abortedRuns.set("client-1", Date.now());
+    }
+    handler({ runId: "run-1", seq: 1, stream: "lifecycle", ts: 1_000, data: { phase: "end" } });
+    expect(persistGatewaySessionLifecycleEventMock.mock.calls[0]?.[0]).toMatchObject({
+      sessionKey: "session-1",
+    });
+    expect(persistGatewaySessionLifecycleEventMock.mock.calls[0]?.[0].stopped).toBe(stopped);
+  });
+
   describe("persistPreservedErrorPartial (transcript-level idempotency)", () => {
     let tmpDir: string;
 

@@ -1,7 +1,9 @@
 import { describe, it, expect } from "vitest";
 import {
   extractLastAssistantText,
+  lastAssistantError,
   createProductionOrchestrationRuntime,
+  waitForReply,
   type CallGateway,
 } from "../orchestration-deps.js";
 
@@ -198,6 +200,17 @@ describe("spawn refused for max active children", () => {
     expect(g.spawns()).toBe(1);
   });
 
+  it("asks for no slot that would come after the unit's own time", async () => {
+    const g = refusingGateway(1, "sessions_spawn has reached max active children");
+    const rt = createProductionOrchestrationRuntime({
+      callGateway: g.call,
+      runTimeoutSeconds: 0.05,
+      spawnRetryDelayMs: 100,
+    });
+    await expect(rt.agent("q")).rejects.toThrow(/max active children/);
+    expect(g.spawns()).toBe(1);
+  });
+
   it("passes maxInFlight to the runtime", async () => {
     let now = 0;
     let peak = 0;
@@ -243,12 +256,39 @@ describe("a child that ended in a provider error", () => {
     await expect(rt.agent("task")).rejects.toThrow(/weekly limit/);
   });
 
+  it.each([
+    ["ends with a tool call", [{ role: "assistant", content: [{ type: "tool_use" }] }]],
+    ["ends with an empty text", [{ role: "assistant", content: " \n" }]],
+    ["never answered", [{ role: "user", content: "task" }]],
+  ])("fails the unit when the child %s: an empty text is no answer", async (_what, history) => {
+    const { call } = mockGateway(history);
+    const rt = createProductionOrchestrationRuntime({ callGateway: call });
+    await expect(rt.agent("task")).rejects.toThrow(/without an answer/);
+  });
+
   it("still returns a normal answer", async () => {
     const { call } = mockGateway([
       { role: "assistant", model: "claude-opus-5-5", stopReason: "stop", content: "the answer" },
     ]);
     const rt = createProductionOrchestrationRuntime({ callGateway: call });
     expect(await rt.agent("task")).toBe("the answer");
+  });
+});
+
+describe("a child whose last message is the bridge's error envelope (2026-12-21)", () => {
+  it("is an error, and an answer that quotes the marker is not", () => {
+    const envelope = '__ERR_ENV__:{"kind":"error","headline":"Turn cut"}';
+    const message = (text: string) => [
+      {
+        role: "assistant",
+        stopReason: "stop",
+        model: "claude-opus-5-5",
+        content: [{ type: "text", text }],
+      },
+    ];
+    expect(lastAssistantError(message(envelope))).toBe(envelope);
+    expect(lastAssistantError(message(`Half of it is done.${envelope}`))).toContain("Turn cut");
+    expect(lastAssistantError(message(`I found ${envelope} in the log`))).toBe("");
   });
 });
 
@@ -291,5 +331,99 @@ describe("a fan-out launched from a chat (2026-11-25: a chat shows every child i
     const rt = createProductionOrchestrationRuntime({ callGateway: t.call });
     await rt.agent("a");
     expect(t.spawns[0]).not.toHaveProperty("chatSessionKey");
+  });
+});
+
+describe("the reply of a child that was spawned before", () => {
+  const CHILD = { runId: "r1", childSessionKey: "cs" };
+  const ANSWER = [{ role: "assistant", stopReason: "stop", content: "the answer" }];
+  /** The gateway's answers to each method, one after the other; the last one stays. An error is thrown. */
+  const gateway = (waits: unknown[], histories: unknown[] = [ANSWER]) => {
+    const calls: Array<{ method: string; params?: unknown }> = [];
+    const next = (list: unknown[]) => (list.length > 1 ? list.shift() : list[0]);
+    const call = (async ({ method, params }: { method: string; params?: unknown }) => {
+      calls.push({ method, params });
+      const answer = next(method === "agent.wait" ? waits : histories);
+      if (answer instanceof Error) {
+        throw answer;
+      }
+      return method === "agent.wait" ? answer : { messages: answer };
+    }) as unknown as CallGateway;
+    return { call, calls };
+  };
+
+  it("is the last text of the child", async () => {
+    const { call, calls } = gateway([{ status: "ok" }]);
+    expect(await waitForReply(call, CHILD, 60_000)).toBe("the answer");
+    expect(calls).toEqual([
+      { method: "agent.wait", params: { runId: "r1", timeoutMs: expect.any(Number) } },
+      { method: "chat.history", params: { sessionKey: "cs", limit: 30 } },
+    ]);
+  });
+
+  it.each([
+    ["the connection breaks", new Error("gateway closed (1006)")],
+    ["the gateway only says that the run goes on", { status: "timeout" }],
+    ["the child waits for agents of its own", { status: "ok", yielded: true, endedAt: 1 }],
+  ])("is waited for when %s", async (_what, first) => {
+    const { call, calls } = gateway([first, { status: "ok" }]);
+    expect(await waitForReply(call, CHILD, 60_000, 1)).toBe("the answer");
+    expect(calls.map(({ method }) => method)).toEqual(["agent.wait", "agent.wait", "chat.history"]);
+  });
+
+  const READING = {
+    role: "assistant",
+    stopReason: "toolUse",
+    content: [{ type: "text", text: "I read the notes first." }, { type: "toolCall" }],
+  };
+
+  it.each([
+    ["nothing", []],
+    ["a remark beside a tool call", [READING, { role: "toolResult", content: "notes" }]],
+  ])("is waited for when the history still ends with %s", async (_what, before) => {
+    const { call } = gateway(
+      [{ status: "ok" }],
+      [[{ role: "user", content: "task" }, ...before], ANSWER],
+    );
+    expect(await waitForReply(call, CHILD, 60_000)).toBe("the answer");
+  });
+
+  it("is looked for again when a look at the history fails, but not for ever", async () => {
+    const busy = new Error("gateway timeout after 10000ms");
+    const once = gateway([{ status: "ok" }], [busy, ANSWER]);
+    expect(await waitForReply(once.call, CHILD, 60_000, 1)).toBe("the answer");
+    expect(once.calls.map(({ method }) => method)).toEqual([
+      "agent.wait",
+      "chat.history",
+      "chat.history",
+    ]);
+    const always = gateway([{ status: "ok" }], [busy]);
+    await expect(waitForReply(always.call, CHILD, 60_000, 1)).rejects.toThrow("gateway timeout");
+  });
+
+  it("does not come from a run that a limit cut off, though the gateway calls it ok", async () => {
+    const half = [READING, { role: "assistant", stopReason: "aborted", content: "The notes s" }];
+    const { call } = gateway([{ status: "ok", stopReason: "toolUse" }], [half]);
+    await expect(waitForReply(call, CHILD, 60_000)).rejects.toThrow(/cut off/);
+  });
+
+  it("is no remark beside a tool call, for a unit of a fan-out either", async () => {
+    const { call } = mockGateway([READING, { role: "toolResult", content: "notes" }]);
+    const rt = createProductionOrchestrationRuntime({ callGateway: call });
+    await expect(rt.agent("q")).rejects.toThrow(/without an answer/);
+  });
+
+  it.each([
+    ["the run failed", { status: "error", error: "no such model" }, /no such model/],
+    ["the run was cut off", { status: "timeout", endedAt: 1 }, /cut off/],
+  ])("does not come when %s", async (_what, wait, reason) => {
+    await expect(waitForReply(gateway([wait]).call, CHILD, 60_000)).rejects.toThrow(reason);
+  });
+
+  it("does not come when the time is over, and the reason is named", async () => {
+    const { call } = gateway([new Error("gateway closed (1006)")]);
+    await expect(waitForReply(call, CHILD, 30, 1)).rejects.toThrow(
+      /no answer within .*gateway closed \(1006\)/,
+    );
   });
 });

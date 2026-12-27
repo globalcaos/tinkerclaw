@@ -13,7 +13,10 @@
  *   2. Non-secret local usage counters under
  *      ~/.openclaw/workspace/memory/*-usage.json, which the agent writes.
  *
- *   It does NOT read other applications' credential stores. Two such reads were
+ *   It does NOT use other applications' credentials. One look into such a store is
+ *   left: `accountOfToken` (src/claude-accounts.ts) compares the token in the Claude
+ *   Code CLI's login file with the one a usage report was fetched with, to name the
+ *   report's account. That token is never sent, stored or logged. Two reads were
  *   removed in this version: the Claude Code CLI's own ~/.claude/.credentials.json
  *   (used as a token fallback) and gcloud's ~/.config/gcloud/service-account.json
  *   (used for the Gemini quota query, now operator-supplied via
@@ -48,6 +51,8 @@ import {
   setBillingSeatReader,
   setUsageSnapshot,
   thalamusBillingForKey,
+  readThalamusCooling,
+  claudeCoolingApplies,
 } from "openclaw/plugin-sdk/fork-usage-metrics";
 import { resolveStateDir } from "openclaw/plugin-sdk/state-paths";
 import {
@@ -57,13 +62,19 @@ import {
   knownLimits,
   readCooling,
   readKeeperReading,
+  refreshVaultHealth,
+  snapshotSeats,
   readLiveAccount,
   readReports,
   readVault,
+  claudeSeatEvidence,
   claudeSeatWindows,
+  claudeExtraUsageApproved,
+  claudeReportExtraUsage,
   rememberReport,
   vaultSeatEvidence,
   weekOwner,
+  type AccountLimits,
 } from "./src/claude-accounts.js";
 import { codexSubscriptionEvidence } from "./src/codex-subscription.js";
 import { grokCreditsUsagePercent } from "./src/grok-credits.js";
@@ -107,13 +118,34 @@ export function usageProfiles(): Record<string, string> {
 /** The gateway profile that mirrors Claude Code's own login file (src/agents/auth-profiles/constants.ts). */
 const CLAUDE_CLI_PROFILE_ID = "anthropic:claude-cli";
 
-/** Per-profile cache: profile → { data, ts }. null data = rate-limited / failed.
+/** FORK 2026-12-24: may this report be another account's than the one in use? After a change of login the gateway goes
+ *  on with the one from before for a while, and so does the profile that mirrors it: its report counts only once its
+ *  `owner` is known to be the account in use. A profile with a token of its own rightly reports its own account. On a
+ *  Mac the login is in the Keychain, where this plugin does not look, so a report there seldom has an owner: only one
+ *  known to be another account's is left out. */
+function mayBeAnothers(label: string, owner: string | undefined): boolean {
+  const live = readLiveAccount();
+  if (!live || `anthropic:${label}` !== CLAUDE_CLI_PROFILE_ID) {
+    return false;
+  }
+  return owner ? owner !== live : process.platform !== "darwin";
+}
+
+/** One profile's last answer: `data` was read at `ts`; null data = rate-limited / failed.
  *  FORK 2026-11-14: `email` is the Claude account the data belongs to, when the token that
- *  fetched it is the one in Claude Code's login file (`accountOfToken`); absent otherwise. */
-const usageCache: Record<
-  string,
-  { data: Record<string, any> | null; ts: number; email?: string; verifiedEmail?: string }
-> = {};
+ *  fetched it is the one in Claude Code's login file (`accountOfToken`); absent otherwise.
+ *  FORK 2026-12-22: `retryAt` is set when a later read failed: ask again from then on. `data` may
+ *  still be the report from before, under its own `ts`. */
+type ClaudeReport = {
+  data: Record<string, any> | null;
+  ts: number;
+  email?: string;
+  verifiedEmail?: string;
+  retryAt?: number;
+};
+
+/** The last answer per profile label. An entry is replaced, never changed. */
+const usageCache: Record<string, ClaudeReport> = {};
 
 /** Last usage report per Claude account (src/claude-accounts.ts `rememberReport`). */
 const claudeReportsFile = (): string =>
@@ -123,10 +155,18 @@ const claudeReportsFile = (): string =>
 const CACHE_TTL_MS = 30 * 60_000;
 // Shorter TTL for failed fetches — allows quick recovery after boot-time token races.
 const CACHE_TTL_FAILED_MS = 2 * 60_000;
-/** How long a COLD `budget.usage` (no snapshot published yet) may wait on the first poll.
- *  Only the very first call after a gateway start can hit this; every later call is answered
- *  from the cached snapshot. Sized well inside the browser's 60s REQ_TIMEOUT_MS so the handler
- *  always answers — with partial data if need be — rather than letting the tab time out. */
+/** How old a report may get while no newer one can be read. Past it the row says "no data"; the
+ *  billing gate, too, calls a reading older than an hour no reading (src/agents/billing-gate.ts). */
+const KEPT_REPORT_MAX_AGE_MS = 60 * 60_000;
+/** From when on the router calls a reading old (`STALE_MS` in src/shared/thalamus-quota-share.ts). It goes by the time
+ *  of the snapshot, so a reading that is older itself must not get into one. */
+const ROUTER_STALE_MS = 30 * 60_000;
+/** How often the usage of every provider is read. */
+const POLL_MS = 10 * 60_000;
+/** How long a COLD `budget.usage` (no snapshot published yet) may wait on the first poll, and a
+ *  call with `forceRefresh` on the poll it asked for. Every other call is answered from the cached
+ *  snapshot. Sized well inside the browser's 60s REQ_TIMEOUT_MS so the handler always answers —
+ *  with partial or older data if need be — rather than letting the tab time out. */
 const COLD_START_WAIT_MS = 10_000;
 
 /**
@@ -151,6 +191,13 @@ const FETCH_TIMEOUT_MS = 8_000;
  * when something is genuinely stuck rather than merely slow.
  */
 const SNAPSHOT_REFRESH_TIMEOUT_MS = 60_000;
+
+/**
+ * How long a poll that outlived the deadline above is still waited for. Refreshes inside this
+ * time join it instead of sending every fetch a second time. Far above any real poll and half the
+ * 10-minute timer, so a poll that never finishes costs one tick: the next one starts fresh.
+ */
+const SNAPSHOT_POLL_ABANDON_MS = 5 * 60_000;
 
 /** Per-profile "already warned" guard for resolveToken failures.
  *  Anthropic OAuth refresh can fail every poll cycle (e.g. a stale refresh token on a
@@ -182,14 +229,23 @@ export function armSwitchRefetch(
   return true;
 }
 
-/** Resolve a fresh token for a profile using the gateway's own auth system (with auto-refresh). */
+/** The providers whose logins may be sent to Anthropic. Claude Code's own is filed as `claude-cli`. */
+const ANTHROPIC_LOGINS: ReadonlySet<string> = new Set(["anthropic", "claude-cli"]);
+
+/** Resolve a fresh token for a profile using the gateway's own auth system (with auto-refresh).
+ *  `providers`: whose logins the caller may send on; any other profile answers null, so an id
+ *  mistyped in the plugin config never hands one vendor's key to another. */
 async function resolveToken(
   profileId: string,
   log: (...args: any[]) => void = console.log,
+  providers?: ReadonlySet<string>,
 ): Promise<string | null> {
   try {
     const store = ensureAuthProfileStore();
     const result = await resolveApiKeyForProfile({ store, profileId });
+    if (result && providers && !providers.has(result.provider)) {
+      throw new Error(`a ${result.provider} login, not one of ${[...providers].join(", ")}`);
+    }
     const apiKey = result?.apiKey ?? null;
     if (apiKey) {
       // Recovered — clear the guard so a future failure logs once again.
@@ -207,13 +263,74 @@ async function resolveToken(
   }
 }
 
-/** Fetch live usage for a single OAuth profile. Read-only: on 429 we serve cache
- *  rather than rotating a token, because rotation would mutate the credential the
- *  agent runner is using. */
-async function fetchProfileUsage(
+function scopedLimits(
+  list: unknown,
+): Record<string, { utilization: number; resets_at: string | null }> {
+  const out: Record<string, { utilization: number; resets_at: string | null }> = {};
+  for (const lim of Array.isArray(list) ? list : []) {
+    const name = String(lim?.scope?.model?.display_name ?? "").toLowerCase();
+    const used = Number(lim?.percent ?? Number.NaN);
+    const window = windowOf({ utilization: used, resets_at: lim?.resets_at });
+    if (lim?.kind === "weekly_scoped" && name && Number.isFinite(used) && window) {
+      out[name] = window;
+    }
+  }
+  return out;
+}
+
+type ReportWindow = { utilization?: number; resets_at?: string | null } | null;
+
+/** A usage report's windows, as the page shows them and `rememberReport` keeps them. */
+function reportLimits(live: {
+  five_hour?: ReportWindow;
+  seven_day?: ReportWindow;
+  seven_day_sonnet?: ReportWindow;
+  limits?: unknown;
+}): AccountLimits {
+  return {
+    five_hour: windowOf(live.five_hour),
+    seven_day: windowOf(live.seven_day),
+    seven_day_sonnet: windowOf(live.seven_day_sonnet),
+    // 2026-11-13: a model's own weekly cap (the report lists Fable at half the week). Without it
+    // the page saw only the seat's week (62 %) while Fable's share sat at 100 %, uncrossed.
+    scoped: scopedLimits(live.limits),
+  };
+}
+
+/** The question under way for each login. The gateway registers its plugins four or five times in
+ *  one start, and every registration has a poll of its own. */
+const asking = new Map<string, { since: number; answer: Promise<ClaudeReport> }>();
+
+/** Fetch live usage for a single OAuth profile. `force` reads again although the last answer is
+ *  still young.
+ *  FORK 2026-12-23: one question at a time, since a token has about five (see CACHE_TTL_MS), and a
+ *  refused one took the number away that the other one had just read. A forced read does not join:
+ *  the question under way may still have the login from before. Nor does anyone wait for one that hangs. */
+function fetchProfileUsage(
   label: string,
   log: (...args: any[]) => void = console.log,
-): Promise<Record<string, any> | null> {
+  force = false,
+): Promise<ClaudeReport> {
+  const running = asking.get(label);
+  if (running && !force && Date.now() - running.since < SNAPSHOT_REFRESH_TIMEOUT_MS) {
+    return running.answer;
+  }
+  const answer = askProfileUsage(label, log, force).finally(() => {
+    if (asking.get(label)?.answer === answer) {
+      asking.delete(label);
+    }
+  });
+  asking.set(label, { since: Date.now(), answer });
+  return answer;
+}
+
+/** Read-only: on 429 we serve cache rather than rotating a token, because rotation would mutate the
+ *  credential the agent runner is using. */
+async function askProfileUsage(
+  label: string,
+  log: (...args: any[]) => void,
+  force: boolean,
+): Promise<ClaudeReport> {
   const cached = usageCache[label];
   // FORK 2026-11-14: once the seat keeper has moved Claude Code to another account, a report
   // fetched for the previous one is that account's, not the live one's: fetch again, and on an
@@ -228,22 +345,34 @@ async function fetchProfileUsage(
       ? weekOwner(report, readVault().readings)
       : undefined;
   const cachedOwner = cached?.email ?? byWeek(cached?.data);
-  const switched = !!(cachedOwner && liveEmail && cachedOwner !== liveEmail);
-  const prior = switched ? null : (cached?.data ?? null);
-  const priorEmail = switched ? undefined : cached?.email;
+  const switched =
+    !!(cachedOwner && liveEmail && cachedOwner !== liveEmail) ||
+    (!!cached?.data && mayBeAnothers(label, cachedOwner));
   const ttl = cached?.data ? CACHE_TTL_MS : CACHE_TTL_FAILED_MS;
-  if (cached && !switched && Date.now() - cached.ts < ttl) {
-    return cached.data;
+  if (cached && !switched && !force && Date.now() < (cached.retryAt ?? cached.ts + ttl)) {
+    return cached;
   }
+  // FORK 2026-12-22: no new report. The last one stays, but under its own time and for an hour at
+  // most: stamped anew, a login refused for days showed last week's number as read just now, and
+  // the billing gate believed it.
+  const keepPrior = (retryMs: number): ClaudeReport => {
+    if (usageCache[label] !== cached) {
+      return usageCache[label]; // a forced read has had its answer meanwhile
+    }
+    const now = Date.now();
+    const end = !switched && cached?.data ? cached.ts + KEPT_REPORT_MAX_AGE_MS : 0;
+    // The last poll before that hour is over asks in any case, a minute early at least, as an answer takes a moment:
+    // one refusal alone left the row empty and the billing gate shut for ten minutes.
+    const lastPoll = end - POLL_MS - 60_000;
+    return (usageCache[label] =
+      cached && now < end
+        ? { ...cached, retryAt: Math.min(now + retryMs, now < lastPoll ? lastPoll : end) }
+        : { data: null, ts: now, retryAt: now + retryMs });
+  };
   const profileId = usageProfiles()[label];
-  if (!profileId) {
-    return prior;
-  }
-
-  let token = await resolveToken(profileId, log);
+  const token = profileId ? await resolveToken(profileId, log, ANTHROPIC_LOGINS) : null;
   if (!token) {
-    usageCache[label] = { data: null, ts: Date.now() };
-    return null;
+    return keepPrior(CACHE_TTL_FAILED_MS);
   }
 
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -262,14 +391,14 @@ async function fetchProfileUsage(
         // Token rotation invalidates the old refresh token (Anthropic strict
         // rotation) which kills the agent runner's in-memory credentials.
         log(`[budget-panel] ${label}: 429 on usage API, using cached data`);
-        usageCache[label] = { data: prior, ts: Date.now(), email: priorEmail };
-        return prior;
+        // Asked again after the usual half hour, a token has about 5 questions (see CACHE_TTL_MS); without a number to
+        // show meanwhile, at the next poll.
+        return keepPrior(cached?.data && !switched ? CACHE_TTL_MS : CACHE_TTL_FAILED_MS);
       }
       if (!res.ok) {
         const body = await res.text().catch(() => "");
         log(`[budget-panel] ${label}: HTTP ${res.status} ${body.slice(0, 120)}`);
-        usageCache[label] = { data: prior, ts: Date.now(), email: priorEmail };
-        return prior;
+        return keepPrior(CACHE_TTL_FAILED_MS);
       }
       const data = (await res.json()) as Record<string, any>;
       // FORK 2026-11-27: the gateway re-reads Claude Code's login at most every 15 min, so just
@@ -282,34 +411,51 @@ async function fetchProfileUsage(
         log(
           `[budget-panel] ${label}: usage report is ${accountLabel(owner)}'s week but the live account is ${accountLabel(liveEmail)} (the gateway still holds the login from before the switch); not shown as live, asking again in 2 min`,
         );
-        usageCache[label] = { data: null, ts: Date.now() };
         armSwitchRefetch(label, refetchAfterSwitch ?? (() => void fetchProfileUsage(label, log)));
-        return null;
+        return (usageCache[label] = { data: null, ts: Date.now() });
       }
-      usageCache[label] = { data, ts: Date.now(), email: owner, verifiedEmail };
-      return data;
+      // FORK 2026-12-24: nor is one filed that nothing tells the owner of. The last report of the account in use stays
+      // for its hour meanwhile: a token that was only renewed looks no different.
+      if (liveEmail && mayBeAnothers(label, owner)) {
+        const kept = keepPrior(CACHE_TTL_FAILED_MS);
+        if (!kept.data) {
+          log(
+            `[budget-panel] ${label}: nothing tells whose usage report this is, and the live account is ${accountLabel(liveEmail)}; not shown as live, asking again in 2 min`,
+          );
+          armSwitchRefetch(label, refetchAfterSwitch ?? (() => void fetchProfileUsage(label, log)));
+        }
+        return kept;
+      }
+      const entry = (usageCache[label] = { data, ts: Date.now(), email: owner, verifiedEmail });
+      if (owner) {
+        // Kept here, not when a page asks: with no page open, a seat switch would lose the figures
+        // of the account that goes to reserve. Not awaited: the poll does not wait for the file's lock.
+        void rememberReport(claudeReportsFile(), owner, reportLimits(data), entry.ts);
+      }
+      return entry;
     } catch (e) {
       log(`[budget-panel] ${label}: ${e}`);
-      usageCache[label] = { data: prior, ts: Date.now(), email: priorEmail };
-      return prior;
+      return keepPrior(CACHE_TTL_FAILED_MS);
     }
   }
-  return prior;
+  return keepPrior(CACHE_TTL_FAILED_MS);
 }
 
 /** Fetch live usage from all profiles sequentially. */
 async function fetchAllClaudeUsage(
   log: (...args: any[]) => void = console.log,
-): Promise<Record<string, Record<string, any> | null>> {
-  const result: Record<string, Record<string, any> | null> = {};
+  force = false,
+): Promise<Record<string, ClaudeReport>> {
+  const result: Record<string, ClaudeReport> = {};
   for (const p of Object.keys(usageProfiles())) {
-    result[p] = await fetchProfileUsage(p, log);
+    result[p] = await fetchProfileUsage(p, log, force);
   }
   // FORK 2026-09-08: the old fallback here read the Claude Code CLI's own
   // ~/.claude/.credentials.json when every configured profile failed. That is
   // another application's credential store, so it is gone. When a profile's
-  // refresh token dies the row now degrades to "no data" until the operator
-  // re-authenticates that profile in this gateway — which is the honest signal.
+  // refresh token dies the row now degrades to "no data" (within the hour, see
+  // KEPT_REPORT_MAX_AGE_MS) until the operator re-authenticates that profile in
+  // this gateway — which is the honest signal.
   return result;
 }
 
@@ -321,6 +467,25 @@ function isoToMs(s: unknown): number | undefined {
   if (typeof s !== "string") return undefined;
   const ms = new Date(s).getTime();
   return Number.isFinite(ms) ? ms : undefined;
+}
+
+/** One window of a Claude report, or undefined when nobody read it or it is over.
+ *  FORK 2026-11-03: `five_hour: null` means no session window is open on that account. Leave it out; a
+ *  filled-in 0% read as fresh 5h headroom on the panel.
+ *  FORK 2026-12-22: the same for every window: one without a percentage is unknown, and the page draws a
+ *  missing window as unknown. One past its reset is no reading either: its share is not the next
+ *  window's, and the provider repeats it until somebody uses the account again. */
+function windowOf(
+  w: { utilization?: unknown; resets_at?: string | null } | null | undefined,
+): { utilization: number; resets_at: string | null } | undefined {
+  if (
+    typeof w?.utilization !== "number" ||
+    !Number.isFinite(w.utilization) || // JSON.parse makes Infinity of a number too large for a double
+    (isoToMs(w.resets_at) ?? Infinity) <= Date.now()
+  ) {
+    return undefined;
+  }
+  return { utilization: w.utilization, resets_at: w.resets_at ?? null };
 }
 
 /** Structural mirror of `UsageWindowEntry` in src/infra/usage-snapshot-store.ts. Declared
@@ -343,7 +508,7 @@ export type ExtraUsage = {
 
 /** What one poll produced: the Anthropic profiles plus everything else. */
 type RefreshResult = {
-  liveProfiles: Record<string, Record<string, any> | null>;
+  liveProfiles: Record<string, ClaudeReport>;
   extras: ExtraUsage;
 };
 
@@ -361,6 +526,28 @@ function codexWindowRank(label: string): number {
   if (/week/i.test(label)) return 2;
   if (/month/i.test(label)) return 3;
   return 9;
+}
+
+/** How full one window of memory/chatgpt-usage.json is, 0-100: by its request counters, else the
+ *  file's own `utilization_pct`. Undefined when it has neither (the fetch script then writes null).
+ *  FORK 2026-12-22: one rule for the snapshot and the `budget.usage` reply; the reply had its own,
+ *  which said 0 % for every window without counters. */
+function chatgptUsedPct(
+  val:
+    | {
+        rate_limits?: { limit_requests?: string; remaining_requests?: string };
+        utilization_pct?: number | string | null;
+      }
+    | null
+    | undefined,
+): number | undefined {
+  const limitReq = Number.parseInt(val?.rate_limits?.limit_requests ?? "") || 0;
+  const remainReq = Number.parseInt(val?.rate_limits?.remaining_requests ?? "") || 0;
+  const used =
+    limitReq > 0
+      ? ((limitReq - remainReq) / limitReq) * 100
+      : Number(val?.utilization_pct ?? Number.NaN);
+  return Number.isFinite(used) ? used : undefined;
 }
 
 /** FORK 2026-08-29: fold the already-paid-for vendor payloads into the provider-agnostic
@@ -389,13 +576,18 @@ export function buildProviderWindows(extras: ExtraUsage | null): Record<string, 
   // GitHub Copilot — two pools sharing ONE monthly period, so shortest-first is a tie here and
   // the order below exists only for determinism; do not read it as a duration ranking. No reset
   // instant: /copilot_internal/user reports percent_remaining only, and inventing a month
-  // boundary would be a guess dressed as data.
+  // boundary would be a guess dressed as data. A pool without a figure is left out: absent is unknown.
   if (extras.copilot) {
     const c = extras.copilot as { premium_used_pct?: number; chat_used_pct?: number };
-    out["github-copilot"] = [
-      { label: "monthly-chat", usedPercent: clampPct(c.chat_used_pct) },
-      { label: "monthly-premium", usedPercent: clampPct(c.premium_used_pct) },
-    ];
+    const pools = [
+      { label: "monthly-chat", used: c.chat_used_pct },
+      { label: "monthly-premium", used: c.premium_used_pct },
+    ].flatMap(({ label, used }) =>
+      typeof used === "number" ? [{ label, usedPercent: clampPct(used) }] : [],
+    );
+    if (pools.length > 0) {
+      out["github-copilot"] = pools;
+    }
   }
 
   // Google / Gemini — the requests-per-day window (tinker-ui calls the same thing "rpd").
@@ -413,17 +605,23 @@ export function buildProviderWindows(extras: ExtraUsage | null): Record<string, 
 
   // OpenAI Codex / ChatGPT — memory/chatgpt-usage.json carries one entry per window
   // (live keys today: "5h", "Weekly"), each with its own resets_at.
-  if (extras.chatgpt) {
+  // FORK 2026-12-22: only while the file is young. When the script that writes it had stopped, a week
+  // that was full in its last run closed ChatGPT for good.
+  // FORK 2026-12-24: young by the router's measure, and read at a time somebody knows. After a failed read the script
+  // writes a new time and the status `error` over the windows from before: each poll made a new reading of them, and a
+  // week that ran dry looked like one nobody uses.
+  const chatgptAge = Date.now() - (isoToMs(extras.chatgpt?.fetchedAt) ?? Number.NaN);
+  if (
+    extras.chatgpt &&
+    extras.chatgpt.api_key_status !== "error" &&
+    chatgptAge >= 0 &&
+    chatgptAge <= ROUTER_STALE_MS
+  ) {
     const models = (extras.chatgpt.models ?? {}) as Record<string, any>;
     const ranked: Array<QuotaWindow & { rank: number }> = [];
     for (const [label, val] of Object.entries(models)) {
-      const limitReq = Number.parseInt(val?.rate_limits?.limit_requests) || 0;
-      const remainReq = Number.parseInt(val?.rate_limits?.remaining_requests) || 0;
-      // Same computation the RPC handler renders, so panel and snapshot cannot disagree;
-      // fall back to the file's own utilization_pct when the request counters are absent.
-      const used =
-        limitReq > 0 ? ((limitReq - remainReq) / limitReq) * 100 : Number(val?.utilization_pct);
-      if (!Number.isFinite(used)) continue;
+      const used = chatgptUsedPct(val);
+      if (used === undefined) continue;
       ranked.push({
         label,
         usedPercent: clampPct(used),
@@ -443,12 +641,13 @@ export function buildProviderWindows(extras: ExtraUsage | null): Record<string, 
   return out;
 }
 
-/** Last Anthropic block we published, and WHEN it was fetched. Retained because the Anthropic
+/** Last Anthropic block we published, and WHEN its report was fetched. Retained because the Anthropic
  *  OAuth-usage poll fails independently of the other vendors (dead refresh token, per-token rate
  *  limit) and the published SDK surface exposes only `setUsageSnapshot` — there is no read-back.
- *  Without it, a poll where only xAI answered would wipe the allocator's Anthropic signal. */
+ *  Without it, a poll where only xAI answered would wipe the allocator's Anthropic signal.
+ *  FORK 2026-12-22: no block when that report had no week, and nothing of it once it is an hour old. */
 let lastAnthropic: {
-  block: {
+  block?: {
     sevenDayUtilization: number;
     fiveHourUtilization: number;
     sevenDayResetAt?: number;
@@ -462,7 +661,13 @@ let lastAnthropic: {
     }>;
   };
   at: number;
+  /** Whose report each profile brought, as far as it is known. */
+  owners: Record<string, string | undefined>;
 } | null = null;
+
+/** FORK 2026-12-24: has the login changed since the last report of it, with none of the new account's read yet? */
+const loginChanged = (): boolean =>
+  Object.entries(lastAnthropic?.owners ?? {}).some(([label, owner]) => mayBeAnothers(label, owner));
 
 /** FORK 2026-06-18 (bible §5.84a): publish live Anthropic usage into the in-process snapshot bridge
  *  for the burn-down effort allocator (`deriveQuotaPressure` reads it synchronously). v1 simplification:
@@ -472,8 +677,9 @@ let lastAnthropic: {
  *  FORK 2026-08-29: also publishes `windows` for xAI / Copilot / Google / Codex, so quota-aware
  *  routing stops being Anthropic-only. `providers.anthropic` is unchanged — both of its readers
  *  (agents/effort-allocator.ts, agents/billing-gate.ts) see exactly what they saw before. */
+let publishedAt = 0;
 function publishUsageSnapshot(
-  liveProfiles: Record<string, Record<string, any> | null>,
+  liveProfiles: Record<string, ClaudeReport>,
   extras: ExtraUsage | null = null,
 ): void {
   let maxSeven = 0;
@@ -481,6 +687,9 @@ function publishUsageSnapshot(
   let soonestSeven: number | undefined;
   let soonestFive: number | undefined;
   let any = false;
+  let anyFive = false;
+  let anyWeek = false;
+  let readAt = 0; // of the newest report here, with a week or without; one kept for a login that fails is not read now
   // FORK 2026-06-19 (§5.84b): keep the per-account rows alongside the collapsed
   // MAX/SOONEST so the burn-down allocator can pick the BINDING (max-headroom) account.
   const accounts: Array<{
@@ -490,17 +699,32 @@ function publishUsageSnapshot(
     sevenDayResetAt?: number;
     fiveHourResetAt?: number;
   }> = [];
-  for (const [label, data] of Object.entries(liveProfiles)) {
-    if (!data) continue;
+  const owners: Record<string, string | undefined> = {};
+  for (const [label, { data, ts, email }] of Object.entries(liveProfiles)) {
+    if (!data || mayBeAnothers(label, email)) continue;
+    owners[label] = email;
     any = true;
-    const s7 = Number(data.seven_day?.utilization ?? 0);
-    const f5 = Number(data.five_hour?.utilization ?? 0);
-    maxSeven = Math.max(maxSeven, s7);
+    readAt = Math.max(readAt, ts);
+    const five = windowOf(data.five_hour);
+    anyFive ||= five !== undefined;
+    const f5 = five?.utilization ?? 0; // no session window is open: all of it is there
     maxFive = Math.max(maxFive, f5);
-    const sr = isoToMs(data.seven_day?.resets_at);
-    if (sr !== undefined && (soonestSeven === undefined || sr < soonestSeven)) soonestSeven = sr;
-    const fr = isoToMs(data.five_hour?.resets_at);
-    if (fr !== undefined && (soonestFive === undefined || fr < soonestFive)) soonestFive = fr;
+    const fr = isoToMs(five?.resets_at);
+    if (fr !== undefined && (soonestFive === undefined || fr < soonestFive)) {
+      soonestFive = fr;
+    }
+    // FORK 2026-12-22: a week nobody read is no week of 0 %.
+    const week = windowOf(data.seven_day);
+    if (!week) {
+      continue;
+    }
+    anyWeek = true;
+    const s7 = week.utilization;
+    maxSeven = Math.max(maxSeven, s7);
+    const sr = isoToMs(week.resets_at);
+    if (sr !== undefined && (soonestSeven === undefined || sr < soonestSeven)) {
+      soonestSeven = sr;
+    }
     accounts.push({
       label,
       sevenDayUtilization: s7,
@@ -512,29 +736,61 @@ function publishUsageSnapshot(
   const windows = buildProviderWindows(extras);
   if (any) {
     lastAnthropic = {
-      block: {
-        sevenDayUtilization: maxSeven,
-        fiveHourUtilization: maxFive,
-        sevenDayResetAt: soonestSeven,
-        fiveHourResetAt: soonestFive,
-        accounts,
-      },
-      at: Date.now(),
+      block: anyWeek
+        ? {
+            sevenDayUtilization: maxSeven,
+            fiveHourUtilization: maxFive,
+            sevenDayResetAt: soonestSeven,
+            fiveHourResetAt: soonestFive,
+            accounts,
+          }
+        : undefined,
+      at: readAt,
+      owners,
     };
+  }
+  // FORK 2026-12-24: the block is the account's from before; it went on opening the paid models for the new one.
+  const changed = loginChanged();
+  if (lastAnthropic && changed) {
+    lastAnthropic.block = undefined;
+  }
+  if (anyFive || anyWeek) {
     // 5-hour before 7-day: shortest first (see UsageSnapshot.windows).
     windows.anthropic = [
       { label: "5-hour", usedPercent: clampPct(maxFive), resetAtMs: soonestFive },
-      { label: "7-day", usedPercent: clampPct(maxSeven), resetAtMs: soonestSeven },
+      ...(anyWeek
+        ? [{ label: "7-day", usedPercent: clampPct(maxSeven), resetAtMs: soonestSeven }]
+        : []),
     ];
   }
   // Nothing arrived at all — keep the last good snapshot rather than zeroing on a transient
   // failure. This is the pre-2026-08-29 guard, now also satisfied by windows-only data.
-  if (!any && Object.keys(windows).length === 0) {
-    // Still revoke private Grok proof if the poll completed without fresh evidence.
-    if (extras) setUsageSnapshot(undefined);
+  // FORK 2026-12-22: for an hour, after which it says nothing of now.
+  if (!any && !changed && Object.keys(windows).length === 0) {
+    if (Date.now() - publishedAt >= KEPT_REPORT_MAX_AGE_MS) {
+      setUsageSnapshot(null);
+    } else if (extras) {
+      // Still revoke private Grok proof if the poll completed without fresh evidence.
+      setUsageSnapshot(undefined);
+    }
     return;
   }
+  publishedAt = Date.now();
 
+  // 2026-12-21: every Claude seat, not only the live one, so a router can weigh all weeks and resets.
+  const vault = readVault();
+  const seats = snapshotSeats(vault, Date.now(), CLAUDE_SEAT_MAX_AGE_MS);
+  const account = readLiveAccount();
+  const keptOfIt =
+    account && seats.find((seat) => seat.label === accountLabel(account, vault.accounts));
+  // FORK 2026-12-22: the block of a login that died days ago went on setting the effort of every agent.
+  const live =
+    lastAnthropic && Date.now() - lastAnthropic.at < KEPT_REPORT_MAX_AGE_MS
+      ? lastAnthropic.block
+      : undefined;
+  // The week of the account in use: the seats in reserve alone never speak for Claude. A spent one opened the paid
+  // models and sent Auto away while the account in use had all its room.
+  const claude = live ?? keptOfIt;
   const quota = extras?.xai;
   const grok = quota && xaiCache?.data === quota ? xaiCache.evidence : undefined;
   setUsageSnapshot(
@@ -546,7 +802,17 @@ function publishUsageSnapshot(
       lastSuccessfulFetch: lastAnthropic?.at ?? 0,
       windows,
       windowsUpdatedAt: Date.now(),
-      providers: lastAnthropic ? { anthropic: lastAnthropic.block } : {},
+      providers: claude
+        ? {
+            anthropic: {
+              sevenDayUtilization: claude.sevenDayUtilization,
+              fiveHourUtilization: claude.fiveHourUtilization,
+              sevenDayResetAt: claude.sevenDayResetAt,
+              fiveHourResetAt: claude.fiveHourResetAt,
+              accounts: keptOfIt ? seats : [...(live?.accounts ?? []), ...seats],
+            },
+          }
+        : {},
     },
     grok,
   );
@@ -575,9 +841,10 @@ async function fetchOpenAICosts(
     return null;
   }
   try {
+    // FORK 2026-12-22: the month in UTC, like the day buckets of the answer. Local midnight also
+    // counted the last day of the month before on a machine east of UTC.
     const now = new Date();
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-    const startTime = Math.floor(startOfMonth.getTime() / 1000);
+    const startTime = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1) / 1000;
     const url = `https://api.openai.com/v1/organization/costs?start_time=${startTime}&limit=31&bucket_width=1d&group_by=line_item`;
     const res = await fetch(url, {
       headers: { Authorization: `Bearer ${adminKey}` },
@@ -593,7 +860,9 @@ async function fetchOpenAICosts(
     let monthSpend = 0;
     const dailyBreakdown: { date: string; amount: number }[] = [];
     for (const bucket of data.data || []) {
-      const date = (bucket.start_time_iso || "").slice(0, 10);
+      // The API states a bucket's start in Unix seconds and nothing else.
+      const startMs = Number(bucket.start_time) * 1000;
+      const date = Number.isFinite(startMs) ? new Date(startMs).toISOString().slice(0, 10) : "";
       let dayTotal = 0;
       for (const r of bucket.results || []) {
         const amt = r.amount?.value ?? (typeof r.amount === "number" ? r.amount : 0);
@@ -709,8 +978,10 @@ async function queryRequestCount(
     headers: { Authorization: `Bearer ${token}` },
     signal: AbortSignal.timeout(10000),
   });
+  // Never 0 here: "nothing used" would be published as free headroom. The caller logs this,
+  // publishes no Gemini window and asks again on the next poll.
   if (!res.ok) {
-    return 0;
+    throw new Error(`Google monitoring answered HTTP ${res.status}`);
   }
   const data = (await res.json()) as any;
   let total = 0;
@@ -788,15 +1059,17 @@ async function fetchGeminiUsage(
   }
 }
 
-import { BudgetTracker } from "./src/tracker.js";
+import { BudgetTracker, type UsageReply } from "./src/tracker.js";
 
-// ─── GitHub Copilot quota (the architect 2026-07-30) ───
+// ─── GitHub Copilot quota (2026-07-30) ───
 // api.github.com/copilot_internal/user returns premium_interactions + chat
 // percent_remaining. Paid individual plans bill in AI credits (1 credit=$0.01):
 //   Pro $10 → 1,500 credits · Pro+ $39 → 7,000 · Max $100 → 20,000.
 // Free limited: Premium often empty; frontier models (gpt-5.5 etc.) policy-disabled.
 const COPILOT_CACHE_TTL_MS = 10 * 60_000;
-let copilotCache: { data: Record<string, unknown> | null; ts: number } | null = null;
+/** `account`: a hash of the login that asked, so a changed login never gets the last one's quota. */
+let copilotCache: { account: string; data: Record<string, unknown> | null; ts: number } | null =
+  null;
 
 // Plan → included AI credits (GitHub docs 2026-07-30). Free has no credit pool.
 const COPILOT_PLAN_CREDITS: Record<string, { price: number; credits: number; label: string }> = {
@@ -811,6 +1084,53 @@ const COPILOT_PLAN_CREDITS: Record<string, { price: number; credits: number; lab
   enterprise: { price: 39, credits: 0, label: "Enterprise (pooled)" },
 };
 
+type CopilotUser = {
+  copilot_plan?: string;
+  access_type_sku?: string;
+  quota_snapshots?: {
+    premium_interactions?: { percent_remaining?: number | null };
+    chat?: { percent_remaining?: number | null };
+  };
+};
+
+/**
+ * The account's Copilot quota as the page and the usage snapshot read it. FORK 2026-12-22: a free or limited plan answers
+ * `percent_remaining: null`, or nothing. That pool is left out: as 0 % used it read as a full quota, to a person and to the
+ * router.
+ */
+export function copilotQuotaOf(data: CopilotUser): Record<string, unknown> {
+  const planRaw = (data.copilot_plan || data.access_type_sku || "").toLowerCase();
+  const planInfo =
+    COPILOT_PLAN_CREDITS[planRaw] ||
+    (planRaw.includes("free")
+      ? COPILOT_PLAN_CREDITS.free_limited_copilot
+      : planRaw.includes("pro+") || planRaw.includes("pro_plus")
+        ? COPILOT_PLAN_CREDITS.pro_plus
+        : planRaw.includes("max")
+          ? COPILOT_PLAN_CREDITS.max
+          : planRaw.includes("pro") || planRaw.includes("individual")
+            ? COPILOT_PLAN_CREDITS.pro
+            : undefined);
+  // FORK 2026-12-22: null when GitHub sends no figure for a pool; 0 read as a pool with all its room.
+  const usedOf = (remaining: number | null | undefined): number | null =>
+    typeof remaining === "number" ? clampPct(100 - remaining) : null;
+  const premium = usedOf(data.quota_snapshots?.premium_interactions?.percent_remaining);
+  const chat = usedOf(data.quota_snapshots?.chat?.percent_remaining);
+  return {
+    premium_used_pct: premium,
+    chat_used_pct: chat,
+    plan: planInfo?.label || data.copilot_plan || data.access_type_sku || "unknown",
+    plan_raw: planRaw,
+    plan_price_usd: planInfo?.price ?? null,
+    monthly_ai_credits: planInfo?.credits ?? null,
+    fetchedAt: new Date().toISOString(),
+    note:
+      (planInfo?.credits ?? 0) > 0
+        ? `Included ≈ ${planInfo!.credits} AI credits/mo (1 credit = $0.01). GPT-5.5 burns credits at $5 in / $30 out per Mtok.`
+        : "Free/limited: frontier models (gpt-5.5, Sol, Opus 5…) policy-disabled until Pro+",
+  };
+}
+
 async function fetchCopilotQuota(
   githubToken: string | null,
   log: (...a: any[]) => void,
@@ -818,7 +1138,8 @@ async function fetchCopilotQuota(
   if (!githubToken) {
     return null;
   }
-  if (copilotCache && Date.now() - copilotCache.ts < COPILOT_CACHE_TTL_MS) {
+  const account = createHash("sha256").update(githubToken).digest("hex");
+  if (copilotCache?.account === account && Date.now() - copilotCache.ts < COPILOT_CACHE_TTL_MS) {
     return copilotCache.data;
   }
   try {
@@ -844,53 +1165,15 @@ async function fetchCopilotQuota(
     });
     if (!res.ok) {
       log(`[budget-panel] Copilot usage HTTP ${res.status}`);
-      copilotCache = { data: null, ts: Date.now() };
+      copilotCache = { account, data: null, ts: Date.now() };
       return null;
     }
-    const data = (await res.json()) as {
-      copilot_plan?: string;
-      access_type_sku?: string;
-      quota_snapshots?: {
-        premium_interactions?: { percent_remaining?: number | null };
-        chat?: { percent_remaining?: number | null };
-      };
-    };
-    const planRaw = (data.copilot_plan || data.access_type_sku || "").toLowerCase();
-    const planInfo =
-      COPILOT_PLAN_CREDITS[planRaw] ||
-      (planRaw.includes("free")
-        ? COPILOT_PLAN_CREDITS.free_limited_copilot
-        : planRaw.includes("pro+") || planRaw.includes("pro_plus")
-          ? COPILOT_PLAN_CREDITS.pro_plus
-          : planRaw.includes("max")
-            ? COPILOT_PLAN_CREDITS.max
-            : planRaw.includes("pro") || planRaw.includes("individual")
-              ? COPILOT_PLAN_CREDITS.pro
-              : undefined);
-    const premRem = data.quota_snapshots?.premium_interactions?.percent_remaining;
-    const chatRem = data.quota_snapshots?.chat?.percent_remaining;
-    const premium_used_pct =
-      typeof premRem === "number" ? Math.max(0, Math.min(100, 100 - premRem)) : 0;
-    const chat_used_pct =
-      typeof chatRem === "number" ? Math.max(0, Math.min(100, 100 - chatRem)) : 0;
-    const out: Record<string, unknown> = {
-      premium_used_pct,
-      chat_used_pct,
-      plan: planInfo?.label || data.copilot_plan || data.access_type_sku || "unknown",
-      plan_raw: planRaw,
-      plan_price_usd: planInfo?.price ?? null,
-      monthly_ai_credits: planInfo?.credits ?? null,
-      fetchedAt: new Date().toISOString(),
-      note:
-        (planInfo?.credits ?? 0) > 0
-          ? `Included ≈ ${planInfo!.credits} AI credits/mo (1 credit = $0.01). GPT-5.5 burns credits at $5 in / $30 out per Mtok.`
-          : "Free/limited: frontier models (gpt-5.5, Sol, Opus 5…) policy-disabled until Pro+",
-    };
-    copilotCache = { data: out, ts: Date.now() };
+    const out = copilotQuotaOf((await res.json()) as CopilotUser);
+    copilotCache = { account, data: out, ts: Date.now() };
     return out;
   } catch (e) {
     log(`[budget-panel] Copilot usage fetch failed: ${e}`);
-    copilotCache = { data: null, ts: Date.now() };
+    copilotCache = { account, data: null, ts: Date.now() };
     return null;
   }
 }
@@ -1235,30 +1518,29 @@ export default function register(api: OpenClawPluginApi) {
     const cached = usageCache["claude-cli"];
     const account = readLiveAccount();
     if (!account) return;
-    const data = cached?.data;
-    if (!data || cached?.verifiedEmail !== account) {
-      // FORK 2026-12-12: no report bound to the live account yet (just after a seat switch the
-      // panel refuses the old login's report). The keeper read this account's week with its own
-      // login; use that reading while it is fresh (src/claude-accounts.ts `vaultSeatEvidence`).
-      const evidence = vaultSeatEvidence(
-        readKeeperReading(account),
-        account,
-        Date.now(),
-        CLAUDE_SEAT_MAX_AGE_MS,
-      );
-      if (!evidence) return;
-      return { route: { provider: "claude-code", auth: "cli-login", account }, evidence };
+    const data = cached?.verifiedEmail === account ? cached.data : undefined;
+    const now = Date.now();
+    // With an LLM vault client this is the vault's live health row of the live seat (O4, with its
+    // reset times and extra-usage flag); without one, the keeper's readings.json.
+    const reading = readKeeperReading(account);
+    const vault = vaultSeatEvidence(reading, account, now, CLAUDE_SEAT_MAX_AGE_MS);
+    const approved = claudeExtraUsageApproved(account, resolveStateDir());
+    const report =
+      data && cached && now - cached.ts < CLAUDE_SEAT_MAX_AGE_MS
+        ? {
+            route: "claude-cli" as const,
+            account,
+            fetchedAtMs: cached.ts,
+            overageDisabled: data.extra_usage?.is_enabled === false,
+            windows: claudeSeatWindows(data, isoToMs),
+            extraUsage: approved ? claudeReportExtraUsage(data.extra_usage) : undefined,
+          }
+        : undefined;
+    const evidence = claudeSeatEvidence({ report, vault, reading, approved });
+    if (!evidence) {
+      return;
     }
-    return {
-      route: { provider: "claude-code", auth: "cli-login", account },
-      evidence: {
-        route: "claude-cli",
-        account,
-        fetchedAtMs: cached.ts,
-        overageDisabled: data.extra_usage?.is_enabled === false,
-        windows: claudeSeatWindows(data, isoToMs),
-      },
-    };
+    return { route: { provider: "claude-code", auth: "cli-login", account }, evidence };
   });
   // 0.1.2: read the plugin's own config block (plugins.entries.<id>.config) as the loader hands
   // it over. The old lookup, config.plugins["tinkerclaw-budget-panel"], never matched the real
@@ -1298,7 +1580,41 @@ export default function register(api: OpenClawPluginApi) {
   const readChatgptFile = () => readUsageFile(usageFiles.chatgpt) as Record<string, any> | null;
   let lastRefresh: RefreshResult | null = null;
   let refreshInFlight: Promise<RefreshResult | null> | null = null;
-  const refreshUsageSnapshot = (): Promise<RefreshResult | null> => {
+  // The fetches of one poll. They may outlive the refresh that started them: whatever they bring
+  // home is published when it lands, and until then the next refresh joins them. A read somebody
+  // asks for (`force`) does not: the poll under way may still have the login from before.
+  let poll: { work: Promise<void>; startedAt: number } | null = null;
+  let lastPublishedSince = 0; // when the poll began whose result was published last
+  const joinPoll = (force: boolean): Promise<void> => {
+    if (poll && !force && Date.now() - poll.startedAt < SNAPSHOT_POLL_ABANDON_MS) {
+      return poll.work;
+    }
+    const started = { work: Promise.resolve(), startedAt: Date.now() };
+    started.work = Promise.all([
+      fetchAllClaudeUsage(log, force),
+      collectExtraUsage(log, readChatgptFile),
+      refreshCodexEvidence(),
+      refreshVaultHealth(),
+    ])
+      .then(([liveProfiles, extras]) => {
+        if (started.startedAt < lastPublishedSince) {
+          return; // given up, and a newer poll has given its result by now
+        }
+        lastPublishedSince = started.startedAt;
+        publishUsageSnapshot(liveProfiles, extras);
+        lastRefresh = { liveProfiles, extras };
+      })
+      // best-effort — the allocator falls back to task-weighted when the snapshot is absent
+      .catch((e) => log(`[budget-panel] usage snapshot refresh failed: ${e}`))
+      .finally(() => {
+        if (poll === started) {
+          poll = null;
+        }
+      });
+    poll = started;
+    return started.work;
+  };
+  const refreshUsageSnapshot = (force = false): Promise<RefreshResult | null> => {
     // Collapse overlapping refreshes (a timer tick landing on top of an RPC) onto one poll.
     if (refreshInFlight) return refreshInFlight;
     const run = (async (): Promise<RefreshResult | null> => {
@@ -1329,28 +1645,15 @@ export default function register(api: OpenClawPluginApi) {
         }
       });
       try {
-        const work = Promise.all([
-          fetchAllClaudeUsage(log),
-          collectExtraUsage(log, readChatgptFile),
-          refreshCodexEvidence(),
-        ]);
-        const outcome = await Promise.race([work, deadline]);
-        if (outcome === "timeout") {
+        if ((await Promise.race([joinPoll(force), deadline])) === "timeout") {
           // Deliberately NOT fatal, and deliberately does not poison `lastRefresh`: the
-          // stranded work may still settle later and publish. Serving the previous snapshot
+          // stranded work publishes when it lands (joinPoll). Serving the previous snapshot
           // beats serving nothing — a stale bar is readable, a missing bar is not.
           setUsageSnapshot(undefined);
           log(
             `[budget-panel] usage snapshot refresh exceeded ${SNAPSHOT_REFRESH_TIMEOUT_MS}ms — serving last known snapshot`,
           );
-        } else {
-          const [liveProfiles, extras] = outcome;
-          publishUsageSnapshot(liveProfiles, extras);
-          lastRefresh = { liveProfiles, extras };
         }
-      } catch (e) {
-        // best-effort — the allocator falls back to task-weighted when the snapshot is absent
-        log(`[budget-panel] usage snapshot refresh failed: ${e}`);
       } finally {
         // Clear the deadline when the work wins the race, so a completed refresh leaves no
         // pending timer behind (unref'd already, but a 10-minute poll would still accumulate
@@ -1365,9 +1668,20 @@ export default function register(api: OpenClawPluginApi) {
     refreshInFlight = run;
     return run;
   };
+  // FORK 2026-12-22: the poll behind `forceRefresh`. One that already runs may have read the old
+  // login, so wait for it (it always settles, see above) and read again. Callers that wait
+  // together share that read.
+  let nextForcedRefresh: Promise<RefreshResult | null> | null = null;
+  const forceUsageRefresh = (): Promise<RefreshResult | null> => {
+    const read = () => {
+      nextForcedRefresh = null;
+      return refreshUsageSnapshot(true);
+    };
+    return (nextForcedRefresh ??= Promise.resolve(refreshInFlight).then(read, read));
+  };
   refetchAfterSwitch = () => void refreshUsageSnapshot();
   void refreshUsageSnapshot(); // prime on boot
-  const usageSnapshotTimer = setInterval(() => void refreshUsageSnapshot(), 10 * 60_000);
+  const usageSnapshotTimer = setInterval(() => void refreshUsageSnapshot(), POLL_MS);
   if (typeof usageSnapshotTimer.unref === "function") usageSnapshotTimer.unref();
 
   // Load budgets from config (config/pluginConfig resolved above, before the prime).
@@ -1406,17 +1720,21 @@ export default function register(api: OpenClawPluginApi) {
     }
   }
 
-  // Register gateway method: budget.usage (live API + JSON fallback)
-  api.registerGatewayMethod("budget.usage", async ({ params, respond }) => {
+  // `poll`: also start a new read of the providers. The gateway method does, off its response path.
+  const answerUsage = async (
+    {
+      params,
+      respond,
+    }: Pick<
+      Parameters<Parameters<OpenClawPluginApi["registerGatewayMethod"]>[1]>[0],
+      "params" | "respond"
+    >,
+    poll: boolean,
+  ) => {
     const startedAt = Date.now();
     try {
-      // Allow callers to bust the usage cache (e.g. after re-auth)
-      const p = (params ?? {}) as Record<string, unknown>;
-      if (p.forceRefresh) {
-        for (const label of Object.keys(usageProfiles())) {
-          delete usageCache[label];
-        }
-      }
+      // Allow callers to read past the Claude usage cache (e.g. after re-auth)
+      const force = Boolean((params as Record<string, unknown> | undefined)?.forceRefresh);
       const claudeFileData = readUsageFile(usageFiles.claude) as any;
       const manusData = readUsageFile(usageFiles.manus) as any;
       // (`geminiData` used to be read here from usageFiles.gemini and was never referenced —
@@ -1446,86 +1764,62 @@ export default function register(api: OpenClawPluginApi) {
       // redundant: that one bounds the POLL (the shared promise always settles), this one bounds
       // how long a REQUEST is willing to wait for a poll it does not need. Together the steady
       // state costs one cache read and the cold start is capped twice over.
-      if (lastRefresh) {
+      //
+      // FORK 2026-12-22: a call with `forceRefresh` waits as well, under the same deadline, and
+      // answers what that read found; past the deadline it answers the last snapshot like the rest.
+      // It used to answer the snapshot from before the read it had just asked for.
+      if (lastRefresh && !force && poll) {
         // Already collapsed by refreshInFlight when a poll is in progress — never a second fetch.
         void refreshUsageSnapshot();
       }
       const refreshed =
-        lastRefresh ??
+        (force ? null : lastRefresh) ??
         (await Promise.race([
-          refreshUsageSnapshot(),
+          force ? forceUsageRefresh() : refreshUsageSnapshot(),
           new Promise<RefreshResult | null>((r) => {
             // unref: losing this race must not keep the gateway's event loop alive.
             const t = setTimeout(() => r(null), COLD_START_WAIT_MS);
             if (typeof t.unref === "function") t.unref();
           }),
-        ]));
-      const liveProfiles = refreshed?.liveProfiles ?? {};
+        ])) ??
+        lastRefresh;
+      // FORK 2026-12-24: without a report from before a change of login, up to the next poll.
+      const liveProfiles = Object.fromEntries(
+        Object.entries(refreshed?.liveProfiles ?? {}).filter(
+          ([label, { email }]) => !mayBeAnothers(label, email),
+        ),
+      );
       const geminiLive = refreshed?.extras.gemini ?? null;
       // Fall back to a direct read if the very first poll threw: the file is local and free, and
       // rendering nothing here would be a regression against the pre-2026-08-29 handler.
       const chatgptData = refreshed?.extras.chatgpt ?? readChatgptFile();
 
-      function scopedLimits(
-        list: unknown,
-      ): Record<string, { utilization: number; resets_at: string | null }> {
-        const out: Record<string, { utilization: number; resets_at: string | null }> = {};
-        for (const lim of Array.isArray(list) ? list : []) {
-          const name = String(lim?.scope?.model?.display_name ?? "").toLowerCase();
-          if (lim?.kind === "weekly_scoped" && name) {
-            out[name] = { utilization: Number(lim.percent ?? 0), resets_at: lim.resets_at ?? null };
-          }
-        }
-        return out;
-      }
-
-      function buildClaudeProfile(live: Record<string, any> | null) {
+      function buildClaudeProfile(report: ClaudeReport | undefined) {
+        const live = report?.data;
         if (!live) {
           return null;
         }
         return {
           mode: "subscription",
           plan: "max",
-          fetchedAt: new Date().toISOString(),
-          limits: {
-            // FORK 2026-11-03: `five_hour: null` means no session window is open on that account.
-            // Leave it out; a filled-in 0% read as fresh 5h headroom on the panel.
-            ...(live.five_hour
-              ? {
-                  five_hour: {
-                    utilization: live.five_hour.utilization ?? 0,
-                    resets_at: live.five_hour.resets_at ?? null,
-                  },
-                }
-              : {}),
-            seven_day: {
-              utilization: live.seven_day?.utilization ?? 0,
-              resets_at: live.seven_day?.resets_at ?? null,
-            },
-            seven_day_sonnet: live.seven_day_sonnet
-              ? {
-                  utilization: live.seven_day_sonnet.utilization ?? 0,
-                  resets_at: live.seven_day_sonnet.resets_at ?? null,
-                }
-              : undefined, // 2026-11-13: a model's own weekly cap (the report lists Fable at half the week). Without it
-            // the page saw only the seat's week (62 %) while Fable's share sat at 100 %, uncrossed.
-            scoped: scopedLimits(live.limits),
-          },
+          fetchedAt: new Date(report.ts).toISOString(),
+          limits: reportLimits(live),
         };
       }
 
       // Per-profile usage (keyed by "cli-sv", "cli-gm")
       const claudeProfiles: Record<string, any> = {};
-      for (const [profile, data] of Object.entries(liveProfiles)) {
-        const built = buildClaudeProfile(data);
+      for (const [profile, report] of Object.entries(liveProfiles)) {
+        const built = buildClaudeProfile(report);
         if (built) {
           claudeProfiles[profile] = built;
         }
       }
 
       // Backwards-compatible "claude" key: use first available profile or file fallback
-      const firstLive = Object.values(liveProfiles).find(Boolean);
-      // If file data is older than 7 days, zero out utilization (window has fully rolled over)
+      const firstLabel = Object.keys(liveProfiles).find((k) => liveProfiles[k].data);
+      const shown = firstLabel ? liveProfiles[firstLabel] : undefined;
+      // File data older than 7 days is no reading: every window in it has rolled over since.
       const STALE_FILE_MS = 7 * 24 * 60 * 60 * 1000;
       const fileIsStale =
         claudeFileData?.fetchedAt &&
@@ -1535,19 +1829,19 @@ export default function register(api: OpenClawPluginApi) {
       // snapshot harvested from the brain's OWN Anthropic response headers — a
       // token-free source that reflects real fable/claude-code traffic. Ranked
       // above the on-disk file because it is fresher (updated every request).
+      // FORK 2026-12-22: only while they are young; the headers of a call three days ago were shown
+      // as the 5-hour window of now.
       const snap = getRateLimitSnapshot();
       const snapResult =
-        snap && (snap.h5 > 0 || snap.d7 > 0)
+        snap && Date.now() - snap.ts < KEPT_REPORT_MAX_AGE_MS
           ? {
               mode: "subscription",
               plan: "max",
               fetchedAt: new Date(snap.ts).toISOString(),
               limits: {
-                five_hour: { utilization: snap.h5, resets_at: null },
-                seven_day: { utilization: snap.d7, resets_at: null },
-                ...(snap.d7Sonnet != null
-                  ? { seven_day_sonnet: { utilization: snap.d7Sonnet, resets_at: null } }
-                  : {}),
+                five_hour: windowOf({ utilization: snap.h5 }),
+                seven_day: windowOf({ utilization: snap.d7 }),
+                seven_day_sonnet: windowOf({ utilization: snap.d7Sonnet }),
               },
             }
           : null;
@@ -1558,41 +1852,36 @@ export default function register(api: OpenClawPluginApi) {
               plan: claudeFileData.plan || "max",
               rateLimitTier: claudeFileData.rateLimitTier || "unknown",
               fetchedAt: claudeFileData.fetchedAt,
-              limits: claudeFileData.limits || {
-                five_hour: { utilization: 0, resets_at: null },
-                seven_day: { utilization: 0, resets_at: null },
+              limits: claudeFileData.limits && {
+                ...claudeFileData.limits,
+                five_hour: windowOf(claudeFileData.limits.five_hour),
+                seven_day: windowOf(claudeFileData.limits.seven_day),
+                seven_day_sonnet: windowOf(claudeFileData.limits.seven_day_sonnet),
               },
             }
           : null;
-      const claudeResult = buildClaudeProfile(firstLive) ??
-        snapResult ??
-        fileResult ?? {
+      // FORK 2026-12-22: with no source left there are no `limits` at all. Two made-up 0 % windows
+      // stood here, and the panel drew an account nobody could read as one with all its room.
+      // FORK 2026-12-24: nor are the headers or the file taken for the new account's after a change of login.
+      const claudeResult = buildClaudeProfile(shown) ??
+        (loginChanged() ? null : (snapResult ?? fileResult)) ?? {
           mode: "subscription",
           plan: "max",
-          limits: { five_hour: { utilization: 0 }, seven_day: { utilization: 0 } },
         };
 
-      // FORK 2026-11-14 (the architect): name the Claude account the top half of each bar shows, keep its
+      // FORK 2026-11-14: name the Claude account the top half of each bar shows, keep its
       // report for when it moves to reserve, and add the account in reserve for the lower half
       // (src/claude-accounts.ts). A failure here only drops the reserve, never the reply.
       let claudeReserves: ReturnType<typeof buildReserves> = [];
       try {
         const live = readLiveAccount();
         const vault = readVault();
-        const firstLabel = Object.keys(liveProfiles).find((k) => liveProfiles[k]);
-        const shown = firstLabel ? usageCache[firstLabel] : undefined;
-        if (live && firstLive && firstLabel && shown?.email === live) {
+        if (live && firstLabel && shown?.email === live) {
           const named = { account: live, accountLabel: accountLabel(live, vault.accounts) };
           Object.assign(claudeResult, named);
           if (claudeProfiles[firstLabel]) {
             Object.assign(claudeProfiles[firstLabel], named);
           }
-          rememberReport(
-            claudeReportsFile(),
-            live,
-            buildClaudeProfile(firstLive)?.limits,
-            shown.ts,
-          );
         }
         const known = {
           readings: vault.readings,
@@ -1603,12 +1892,18 @@ export default function register(api: OpenClawPluginApi) {
         };
         // FORK 2026-11-27: no usage report for the live account yet (just after a seat switch,
         // see fetchProfileUsage): show what the keeper last read of it, not an empty 0 %.
-        const liveKnown = live && !firstLive ? knownLimits(live, known) : undefined;
+        // FORK 2026-12-22: the same while no newer report can be read: the keeper may have read the
+        // account after the one kept here.
+        const kept = shown?.email === live && shown?.retryAt !== undefined;
+        const liveKnown = live && (!shown || kept) ? knownLimits(live, known) : undefined;
         if (live && liveKnown) {
           Object.assign(claudeResult, {
             account: live,
             accountLabel: accountLabel(live, vault.accounts),
             limits: liveKnown.limits,
+            // Each figure comes with its own time, so there is no one time for all.
+            notes: liveKnown.notes,
+            fetchedAt: undefined,
           });
         }
         claudeReserves = buildReserves({ live, accounts: vault.accounts, ...known });
@@ -1632,13 +1927,24 @@ export default function register(api: OpenClawPluginApi) {
           "ollama",
         ].map((provider) => [provider, billingForKey(`${provider}/`)]),
       );
+      const claudeExtraUntil = billingRoutes["claude-code"].extraUsageUntilMs;
+      const claudeExtraCooling = claudeExtraUntil
+        ? Object.entries(readThalamusCooling().entries)
+            .filter(
+              ([key, entry]) =>
+                (key === "anthropic" || key.startsWith("model:")) &&
+                claudeCoolingApplies(entry, true),
+            )
+            .map(([key]) => key)
+        : [];
       const result: Record<string, unknown> = {
         billingRoutes,
+        ...(claudeExtraUntil ? { claudeExtraCooling } : {}),
         claude: claudeResult,
         claudeProfiles,
         // `claudeReserve` (the next one) stays for a page built before 2026-12-02.
         ...(claudeReserves.length > 0 ? { claudeReserve: claudeReserves[0], claudeReserves } : {}),
-        gemini: geminiLive ?? { rpm_used: 0, rpm_limit: 0, rpd_used: 0, rpd_limit: 0 },
+        gemini: geminiLive,
         manus: (() => {
           if (!manusData) {
             return {
@@ -1697,8 +2003,9 @@ export default function register(api: OpenClawPluginApi) {
       const copilotQuota = refreshed?.extras.copilot ?? null;
       if (copilotQuota) {
         result.copilot = copilotQuota;
+        const used = (pct: unknown) => (typeof pct === "number" ? `${pct}%` : "no data");
         log(
-          `[budget-panel] Copilot: Premium ${copilotQuota.premium_used_pct}% · Chat ${copilotQuota.chat_used_pct}% · ${copilotQuota.plan}`,
+          `[budget-panel] Copilot: Premium ${used(copilotQuota.premium_used_pct)} · Chat ${used(copilotQuota.chat_used_pct)} · ${copilotQuota.plan}`,
         );
       }
 
@@ -1716,7 +2023,7 @@ export default function register(api: OpenClawPluginApi) {
           const remainTok = parseInt(rl.remaining_tokens) || 0;
           models[key] = {
             status: val?.status || "unknown",
-            utilization_pct: limitReq ? ((limitReq - remainReq) / limitReq) * 100 : 0,
+            utilization_pct: chatgptUsedPct(val),
             requests: { used: limitReq - remainReq, limit: limitReq, remaining: remainReq },
             tokens: { used: limitTok - remainTok, limit: limitTok, remaining: remainTok },
             // FORK 2026-07-31: the sol-terra-luna row lacked its reset
@@ -1763,70 +2070,29 @@ export default function register(api: OpenClawPluginApi) {
       log(`[budget-panel] budget.usage THREW after ${Date.now() - startedAt}ms: ${e}`);
       respond(false, undefined, { code: -32000, message: `budget.usage threw: ${e}` });
     }
-  });
+  };
+  // Register gateway method: budget.usage (live API + JSON fallback)
+  api.registerGatewayMethod("budget.usage", (call) => answerUsage(call, true));
+
+  /** The status of the three providers by the same reading as `budget.usage`. It asks no provider for a
+   *  new one: the page /budget loads itself again every 30 s. */
+  const currentStatus = async () => {
+    const usage = await new Promise<UsageReply | null>((resolve) => {
+      const respond = (ok: boolean, reply?: unknown) => resolve(ok ? (reply as UsageReply) : null);
+      void answerUsage({ params: {}, respond }, false);
+    });
+    return tracker.getStatus(usage);
+  };
 
   // Register gateway method: budget.status
-  api.registerGatewayMethod("budget.status", async ({ respond, client }) => {
+  api.registerGatewayMethod("budget.status", async ({ respond }) => {
     const startedAt = Date.now();
     try {
-      // Get real token usage from OpenClaw's usage.budget
-      let claudeData = {
-        fiveHourPct: 0,
-        dailyPct: 0,
-        tier: "max_20x",
-        dailyLimit: 6000000,
-        fiveHourLimit: 900000,
-      };
-
-      try {
-        // Call usage.budget internally
-        const budgetData = await new Promise<any>((resolve, reject) => {
-          const handler = (api as any).gatewayMethods?.get?.("usage.budget");
-          if (!handler) {
-            reject(new Error("usage.budget not found"));
-            return;
-          }
-          handler({
-            respond: (ok: boolean, result: any) => (ok ? resolve(result) : reject(result)),
-            params: {},
-            client,
-          });
-        });
-
-        const anthropic = budgetData?.tokenSummaries?.find((s: any) => s.provider === "anthropic");
-        if (anthropic?.estimated) {
-          claudeData = {
-            fiveHourPct: anthropic.estimated.fiveHourPercent || 0,
-            dailyPct: anthropic.estimated.dailyPercent || 0,
-            tier: anthropic.estimated.tier || "max_20x",
-            dailyLimit: anthropic.estimated.dailyLimit || 6000000,
-            fiveHourLimit: anthropic.estimated.fiveHourLimit || 900000,
-          };
-        }
-      } catch (e) {
-        // Fallback to defaults if usage.budget is unavailable
-        log(`[budget-panel] budget.status usage.budget unavailable: ${e}`);
-      }
-
-      // Build status with real Claude token data
-      const manus = tracker.getStatus();
-      const providers = [
-        {
-          name: `Claude (${claudeData.tier})`,
-          pct: claudeData.dailyPct,
-          used: `${claudeData.dailyPct.toFixed(1)}% daily`,
-          remaining: `${(100 - claudeData.dailyPct).toFixed(1)}%`,
-          unit: "",
-          budget: claudeData.dailyLimit,
-        },
-        manus.providers.find((p) => p.name === "Manus") || manus.providers[1],
-        manus.providers.find((p) => p.name === "Gemini") || manus.providers[2],
-      ].filter(Boolean);
-
+      const status = await currentStatus();
       log(
-        `[budget-panel] budget.status served ${JSON.stringify({ ms: Date.now() - startedAt, providers: providers.map((p) => p?.name), totalPct: claudeData.dailyPct })}`,
+        `[budget-panel] budget.status served ${JSON.stringify({ ms: Date.now() - startedAt, providers: status.providers.map((p) => p.name), totalPct: status.totalPct })}`,
       );
-      respond(true, { providers, totalPct: claudeData.dailyPct }, undefined);
+      respond(true, status, undefined);
     } catch (e) {
       log(`[budget-panel] budget.status THREW after ${Date.now() - startedAt}ms: ${e}`);
       respond(false, undefined, { code: -32000, message: `budget.status threw: ${e}` });
@@ -1843,8 +2109,8 @@ export default function register(api: OpenClawPluginApi) {
       return;
     }
 
-    tracker.updateUsage(provider, used);
-    respond(true, { updated: true, status: tracker.getStatus() }, undefined);
+    const updated = tracker.updateUsage(provider, used);
+    respond(true, { updated, status: await currentStatus() }, undefined);
   });
 
   // Register gateway method: budget.refresh (force refresh from sources)
@@ -1852,8 +2118,7 @@ export default function register(api: OpenClawPluginApi) {
     if (client) {
       await refreshClaudeUsage(client);
     }
-    const status = tracker.getStatus();
-    respond(true, status, undefined);
+    respond(true, await currentStatus(), undefined);
   });
 
   // OPT-IN: config.models (model list for the Tinker UI MODELS panel). Not budget tracking, so it
@@ -1928,7 +2193,17 @@ export default function register(api: OpenClawPluginApi) {
     auth: "plugin",
     match: "exact",
     handler: async (req, res) => {
-      const status = tracker.getStatus();
+      // The page asks for no login, so only a visitor on this computer sees the shares. Behind a proxy
+      // everybody seems to be on this computer: these headers tell (hasForwardedRequestHeaders in src/gateway/auth.ts).
+      const proxied = [
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-proto",
+        "x-forwarded-host",
+        "x-real-ip",
+      ].some((header) => req.headers[header]);
+      const here = !proxied && /^(::1$|(::ffff:)?127\.)/.test(req.socket.remoteAddress ?? "");
+      const status = here ? await currentStatus() : tracker.getStatus();
       const html = generateDashboardHtml(status);
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       res.end(html);
@@ -1940,10 +2215,15 @@ export default function register(api: OpenClawPluginApi) {
     api.registerTool(
       () => ({
         name: "budget_check",
+        label: "Budget check",
         description: "Check multi-provider budget status (Claude, Manus, Gemini)",
         parameters: { type: "object", properties: {} },
         execute: async () => {
-          return tracker.getStatus();
+          const status = await currentStatus();
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify(status, null, 2) }],
+            details: status,
+          };
         },
       }),
       { optional: true },
@@ -1953,33 +2233,51 @@ export default function register(api: OpenClawPluginApi) {
   log("[budget-panel] Plugin loaded - dashboard at /budget");
 }
 
+/** The usage files are written by other programs: their text goes into the page as text. */
+const escapeHtml = (text: string): string =>
+  text.replace(
+    /[&<>"']/g,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] ?? c,
+  );
+
 function generateDashboardHtml(status: ReturnType<BudgetTracker["getStatus"]>): string {
   const getEmoji = (pct: number) => (pct >= 90 ? "🔴" : pct >= 70 ? "🟠" : pct >= 50 ? "🟡" : "🟢");
   const getColor = (pct: number) =>
     pct >= 90 ? "#ef4444" : pct >= 70 ? "#f97316" : pct >= 50 ? "#eab308" : "#22c55e";
 
   const providerRows = status.providers
-    .map(
-      (p) => `
+    .map((p) =>
+      p.pct === null
+        ? `
     <div class="provider">
       <div class="provider-header">
-        <span class="provider-name">${getEmoji(p.pct)} ${p.name}</span>
+        <span class="provider-name">⚪ ${escapeHtml(p.name)}</span>
+      </div>
+      <div class="provider-detail">${escapeHtml([p.used, p.remaining].filter(Boolean).join(" · "))}</div>
+    </div>
+  `
+        : `
+    <div class="provider">
+      <div class="provider-header">
+        <span class="provider-name">${getEmoji(p.pct)} ${escapeHtml(p.name)}</span>
         <span class="provider-pct" style="color: ${getColor(p.pct)}">${p.pct.toFixed(1)}%</span>
       </div>
       <div class="bar-container">
         <div class="bar" style="width: ${Math.min(p.pct, 100)}%; background: ${getColor(p.pct)}"></div>
       </div>
-      <div class="provider-detail">${p.used} ${p.unit} used · ${p.remaining} ${p.unit} remaining</div>
+      <div class="provider-detail">${escapeHtml(`${p.used} ${p.unit} used · ${p.remaining} ${p.unit} remaining`)}</div>
     </div>
   `,
     )
     .join("");
 
   const alerts = status.providers
-    .filter((p) => p.pct >= 70)
-    .map(
-      (p) =>
-        `<div class="alert" style="border-color: ${getColor(p.pct)}">⚠️ ${p.name} at ${p.pct.toFixed(0)}%</div>`,
+    .flatMap(({ name, pct }) =>
+      pct !== null && pct >= 70
+        ? [
+            `<div class="alert" style="border-color: ${getColor(pct)}">⚠️ ${escapeHtml(name)} at ${pct.toFixed(0)}%</div>`,
+          ]
+        : [],
     )
     .join("");
 

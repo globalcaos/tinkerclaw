@@ -12,7 +12,7 @@
  * ingest only ever derives from the immutable report files, so it stays
  * operator.read:
  *   cronpanel.board.get    → {jobId} → {board}
- *   cronpanel.board.list   → {}      → {summaries} (one per registered job)
+ *   cronpanel.board.list   → {}      → {summaries, errors} (one per registered job)
  *   cronpanel.board.digest → {jobId} → {digest} plain text for the cron agent
  *
  * Mutations carry operator.write, because they change what the NEXT nightly
@@ -28,10 +28,13 @@
  * mutator's return value, so the UI can never paint a state that failed to
  * persist.
  */
+import fs from "node:fs";
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import type { OpenClawPluginApi } from "../api.js";
 import {
   acknowledgeItem,
   boardDigest,
+  boardPath,
   dismissItem,
   ingestBoard,
   markRead,
@@ -43,6 +46,7 @@ import {
 } from "./board-store.js";
 import type { CronBoardSummary } from "./board-types.js";
 import {
+  isPlainJobId,
   listJobsJoined,
   readJobs,
   readReportsForJob,
@@ -58,6 +62,8 @@ type GatewayMethodHandlerArg = Parameters<
 type GatewayParams = GatewayMethodHandlerArg["params"];
 type GatewayRespond = GatewayMethodHandlerArg["respond"];
 
+const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
 function ok(handler: (p: GatewayMethodHandlerArg) => Promise<void> | void) {
   return async (arg: GatewayMethodHandlerArg) => {
     try {
@@ -65,24 +71,42 @@ function ok(handler: (p: GatewayMethodHandlerArg) => Promise<void> | void) {
     } catch (err) {
       arg.respond(false, undefined, {
         code: "internal_error",
-        message: err instanceof Error ? err.message : String(err),
+        message: errorText(err),
       });
     }
   };
 }
 
 /**
- * A jobId names a FILE (`board/<jobId>.json`). The read-only side only ever
- * opened paths that already existed; the board side CREATES them, so a
- * traversal in the id would write outside the cron dir. Every registry id is a
- * slug or a UUID, so banning separators and `..` costs nothing real.
+ * A jobId names a FILE (`reports/<date>/<jobId>.md`, `board/<jobId>.json`), so a traversal in the
+ * id would read or write outside the cron dir. Returns the trimmed id, or null AFTER responding.
+ *
+ * FORK 2026-12-22: the job must exist. A mistyped id was answered like a job
+ * without news, and `board.read` left a board behind for it.
  */
-function requireJobId(p: GatewayParams, method: string, respond: GatewayRespond): string | null {
+function requireJobId(
+  cfg: CronPanelResolvedConfig,
+  p: GatewayParams,
+  method: string,
+  respond: GatewayRespond,
+): string | null {
   const jobId = typeof p?.jobId === "string" ? p.jobId.trim() : "";
-  if (!jobId || jobId.includes("/") || jobId.includes("\\") || jobId.includes("..")) {
+  if (!isPlainJobId(jobId)) {
     respond(false, undefined, {
       code: "invalid_argument",
       message: `${method} requires a plain \`jobId\``,
+    });
+    return null;
+  }
+  // A job that left the registry keeps its board and its reports.
+  const known =
+    fs.existsSync(boardPath(cfg, jobId)) ||
+    readJobs(cfg).some((job) => job.id === jobId) ||
+    readReportsForJob(cfg, jobId, Number.POSITIVE_INFINITY).length > 0;
+  if (!known) {
+    respond(false, undefined, {
+      code: "not_found",
+      message: `${method}: there is no cron job \`${jobId}\``,
     });
     return null;
   }
@@ -128,8 +152,8 @@ function requireBoolean(
  * which is why the three reading board methods stay on READ_SCOPE. The board
  * returned is the one that is ON DISK, not the mutator's in-memory view.
  */
-async function freshBoard(cfg: CronPanelResolvedConfig, jobId: string) {
-  await ingestBoard(cfg, jobId);
+async function freshBoard(cfg: CronPanelResolvedConfig, jobId: string, reportName?: string) {
+  await ingestBoard(cfg, jobId, reportName);
   return readBoard(cfg, jobId);
 }
 
@@ -157,15 +181,12 @@ export function registerCronPanelMethods(params: {
   api.registerGatewayMethod(
     "cronpanel.reports",
     ok(({ params: p, respond }) => {
-      if (typeof p?.jobId !== "string" || !p.jobId.trim()) {
-        respond(false, undefined, {
-          code: "invalid_argument",
-          message: "cronpanel.reports requires `jobId`",
-        });
+      const jobId = requireJobId(cfg, p, "cronpanel.reports", respond);
+      if (!jobId) {
         return;
       }
       const days = typeof p.days === "number" && p.days > 0 ? Math.min(p.days, 365) : 14;
-      respond(true, { jobId: p.jobId, reports: readReportsForJob(cfg, p.jobId, days) });
+      respond(true, { jobId, reports: readReportsForJob(cfg, jobId, days) });
     }),
     { scope: READ_SCOPE },
   );
@@ -173,7 +194,7 @@ export function registerCronPanelMethods(params: {
   api.registerGatewayMethod(
     "cronpanel.board.get",
     ok(async ({ params: p, respond }) => {
-      const jobId = requireJobId(p, "cronpanel.board.get", respond);
+      const jobId = requireJobId(cfg, p, "cronpanel.board.get", respond);
       if (!jobId) return;
       respond(true, { board: await freshBoard(cfg, jobId) });
     }),
@@ -187,10 +208,18 @@ export function registerCronPanelMethods(params: {
       // a job that runs but never reports is exactly the silence this panel
       // exists to surface, so it must not vanish from the list.
       const summaries: CronBoardSummary[] = [];
+      // One board that cannot be read or written must not take the numbers of all the others with it.
+      const errors: Array<{ jobId: string; message: string }> = [];
       for (const job of readJobs(cfg)) {
-        summaries.push(summarizeBoard(await freshBoard(cfg, job.id)));
+        // The first look at a job folds in all its nights: other requests go in between.
+        await yieldToEventLoop();
+        try {
+          summaries.push(summarizeBoard(await freshBoard(cfg, job.id, job.reportName)));
+        } catch (err) {
+          errors.push({ jobId: job.id, message: errorText(err) });
+        }
       }
-      respond(true, { summaries, count: summaries.length });
+      respond(true, { summaries, errors, count: summaries.length });
     }),
     { scope: READ_SCOPE },
   );
@@ -198,7 +227,7 @@ export function registerCronPanelMethods(params: {
   api.registerGatewayMethod(
     "cronpanel.board.digest",
     ok(async ({ params: p, respond }) => {
-      const jobId = requireJobId(p, "cronpanel.board.digest", respond);
+      const jobId = requireJobId(cfg, p, "cronpanel.board.digest", respond);
       if (!jobId) return;
       // Ingest first: a cron reading its own digest at run start may be the
       // FIRST reader since last night, and nothing else would have folded that
@@ -212,7 +241,7 @@ export function registerCronPanelMethods(params: {
   api.registerGatewayMethod(
     "cronpanel.board.read",
     ok(async ({ params: p, respond }) => {
-      const jobId = requireJobId(p, "cronpanel.board.read", respond);
+      const jobId = requireJobId(cfg, p, "cronpanel.board.read", respond);
       if (!jobId) return;
       const read = requireBoolean(p, "read", "cronpanel.board.read", respond);
       if (read === null) return;
@@ -225,7 +254,7 @@ export function registerCronPanelMethods(params: {
   api.registerGatewayMethod(
     "cronpanel.board.acknowledge",
     ok(async ({ params: p, respond }) => {
-      const jobId = requireJobId(p, "cronpanel.board.acknowledge", respond);
+      const jobId = requireJobId(cfg, p, "cronpanel.board.acknowledge", respond);
       if (!jobId) return;
       const itemId = requireItemId(p, "cronpanel.board.acknowledge", respond);
       if (!itemId) return;
@@ -245,7 +274,7 @@ export function registerCronPanelMethods(params: {
   api.registerGatewayMethod(
     "cronpanel.board.dismiss",
     ok(async ({ params: p, respond }) => {
-      const jobId = requireJobId(p, "cronpanel.board.dismiss", respond);
+      const jobId = requireJobId(cfg, p, "cronpanel.board.dismiss", respond);
       if (!jobId) return;
       const itemId = requireItemId(p, "cronpanel.board.dismiss", respond);
       if (!itemId) return;
@@ -268,7 +297,7 @@ export function registerCronPanelMethods(params: {
   api.registerGatewayMethod(
     "cronpanel.board.restore",
     ok(async ({ params: p, respond }) => {
-      const jobId = requireJobId(p, "cronpanel.board.restore", respond);
+      const jobId = requireJobId(cfg, p, "cronpanel.board.restore", respond);
       if (!jobId) return;
       const itemId = requireItemId(p, "cronpanel.board.restore", respond);
       if (!itemId) return;
@@ -281,7 +310,7 @@ export function registerCronPanelMethods(params: {
   api.registerGatewayMethod(
     "cronpanel.board.reorder",
     ok(async ({ params: p, respond }) => {
-      const jobId = requireJobId(p, "cronpanel.board.reorder", respond);
+      const jobId = requireJobId(cfg, p, "cronpanel.board.reorder", respond);
       if (!jobId) return;
       const rawIds = p?.itemIds;
       if (!Array.isArray(rawIds) || rawIds.some((id) => typeof id !== "string" || !id.trim())) {
@@ -301,7 +330,7 @@ export function registerCronPanelMethods(params: {
   api.registerGatewayMethod(
     "cronpanel.board.pin",
     ok(async ({ params: p, respond }) => {
-      const jobId = requireJobId(p, "cronpanel.board.pin", respond);
+      const jobId = requireJobId(cfg, p, "cronpanel.board.pin", respond);
       if (!jobId) return;
       const itemId = requireItemId(p, "cronpanel.board.pin", respond);
       if (!itemId) return;

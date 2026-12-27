@@ -397,6 +397,8 @@ def build_rows(plan, now):
             start = now
         else:
             start = p_start.get(ph.get("with"), cursor) if ph.get("with") else cursor
+        # What a phase or a lane waits for can be over already: planned work starts now at the earliest.
+        start = max(start, plan_start)
         ends = {}
         for r in ph["rows"]:
             if r["segs"]:  # real work already drawn
@@ -408,6 +410,7 @@ def build_rows(plan, now):
                 st = p_end.get(r["after_phase"], start)
             else:
                 st = start
+            st = max(st, plan_start)
             if r.get("not_before"):
                 st = max(st, parse_t(r["not_before"]))
             hours = r["est"] or ph["est"] or 1

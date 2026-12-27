@@ -189,7 +189,11 @@ export interface Situation {
   tool: Field<string>;
   args: Field<Record<string, unknown>>;
   command: Field<string>;
-  effectClass: Field<EffectClass>;
+  /**
+   * `was` is set on an upload that reads as a send since 2026-12-22: the class it had before (effect-class.ts). `asSend`
+   * marks the round that judges it as that send (decide.ts, step 6), which is remembered apart (`memoryClass`).
+   */
+  effectClass: Field<EffectClass> & { was?: EffectClass; asSend?: true };
   targets: Field<ResolvedTarget[]>;
   targetHistory: Field<TargetHistory>;
   scratch: Field<boolean>;

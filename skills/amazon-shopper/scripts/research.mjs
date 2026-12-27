@@ -54,7 +54,12 @@ const result = (spec, spec_source) => ({
   spec_source,
 });
 
-export async function researchProduct({ product, detailSpec, logger = null }) {
+export async function researchProduct({
+  product,
+  detailSpec,
+  logger = null,
+  _readPhoto = analyzeProductImage,
+}) {
   const log = (step, outcome, url, notes) => logger && logger(product, step, outcome, url, notes);
   const pageText = detailSpec.combined_text || "";
 
@@ -72,7 +77,7 @@ export async function researchProduct({ product, detailSpec, logger = null }) {
 
   // The label on the photo often has the size and the strength that a poor title leaves out.
   if (!titleIsEnough && product.image_url) {
-    const seen = await analyzeProductImage(product.image_url);
+    const seen = await _readPhoto(product.image_url);
     log("image", seen ? "ok" : "insufficient", product.image_url, null);
     if (seen) {
       const label = cleanSpec(seen);
@@ -80,7 +85,8 @@ export async function researchProduct({ product, detailSpec, logger = null }) {
       for (const field of Object.keys(title)) {
         if (field !== "confidence") merged[field] = label[field] ?? title[field];
       }
-      return result(merged, "image");
+      // A strength that the page states comes before one read off the photo.
+      return result({ ...merged, ...stated }, stated ? "page" : "image");
     }
   }
 
@@ -95,7 +101,12 @@ export async function researchProduct({ product, detailSpec, logger = null }) {
       "page",
     );
   }
-  if (readIsEnough) return result(read, "page");
+  if (readIsEnough) return result({ ...read, ...stated }, "page");
+  // The page's own sentence needs no LLM, so it counts when the LLM is off or unsure too.
+  if (stated) {
+    log("page", "ok", null, `conc=${stated.concentration_pct}`);
+    return result({ ...title, ...stated }, "page");
+  }
 
   log("bail", "spec_unknown", null, `final_conf=${read.confidence}`);
   return { ...read, active_kg: null, spec_status: "spec_unknown", spec_source: null };

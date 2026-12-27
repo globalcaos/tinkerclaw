@@ -10,6 +10,7 @@ import type {
 import { resolveMirroredTranscriptText } from "../../config/sessions/transcript-mirror.js";
 import type { ReplyToMode } from "../../config/types.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { renderErrorEnvelopes } from "../../fork/turn-outcome.js";
 import { fireAndForgetHook } from "../../hooks/fire-and-forget.js";
 import { createInternalHookEvent, triggerInternalHook } from "../../hooks/internal-hooks.js";
 import {
@@ -37,6 +38,7 @@ import {
   ackDelivery,
   enqueueDelivery,
   failDelivery,
+  markDeliveryPartsSent,
   withActiveDeliveryClaim,
 } from "./delivery-queue.js";
 import type { OutboundDeliveryFormattingOptions } from "./formatting.js";
@@ -371,6 +373,13 @@ type DeliverOutboundPayloadsCoreParams = {
   mirror?: DeliveryMirror;
   silent?: boolean;
   gatewayClientScopes?: readonly string[];
+  /**
+   * @internal Indices of parts (in send order) a previous attempt already delivered; they are skipped.
+   * Crash-recovery passes the queue entry's `sentParts` (bug deliver-partial-resend, 2026-12-23).
+   */
+  skipParts?: readonly number[];
+  /** @internal Called after the channel confirms one part, before the next part is sent. */
+  onPartSent?: (partIndex: number, partCount: number) => Promise<void>;
 };
 
 function collectPayloadMediaSources(plan: readonly OutboundPayloadPlan[]): string[] {
@@ -380,6 +389,11 @@ function collectPayloadMediaSources(plan: readonly OutboundPayloadPlan[]): strin
 export type DeliverOutboundPayloadsParams = DeliverOutboundPayloadsCoreParams & {
   /** @internal Skip write-ahead queue (used by crash-recovery to avoid re-enqueueing). */
   skipQueue?: boolean;
+  /**
+   * @internal Called once every channel send is confirmed, before pins, hooks and the transcript copy.
+   * Crash-recovery passes it to remove its own queue entry, since it sends with skipQueue.
+   */
+  onSendsConfirmed?: () => Promise<void>;
 };
 
 type MessageSentEvent = {
@@ -822,31 +836,104 @@ async function deliverOutboundPayloadsWithQueueCleanup(
   // without throwing — so the outer try/catch never fires. We track whether any
   // payload failed so we can call failDelivery instead of ackDelivery.
   let hadPartialFailure = false;
-  const wrappedParams = params.onError
-    ? {
-        ...params,
-        onError: (err: unknown, payload: NormalizedOutboundPayload) => {
-          hadPartialFailure = true;
-          params.onError!(err, payload);
-        },
+  // What this attempt could not send, filled together with hadPartialFailure: an entry of which nothing at all went out
+  // names the first of these errors (failureReason below).
+  const failures: unknown[] = [];
+  // Parts the channel confirmed in this attempt. Every part but the last is written to the entry at
+  // once (a crash mid-batch must not resend it); the last is followed by the ack, or by the failure
+  // record below, which writes the whole list first (bug deliver-partial-resend, 2026-12-23).
+  const sentParts: number[] = [];
+  const recordSentParts = async (parts: readonly number[] = sentParts) => {
+    if (queueId && parts.length > 0) {
+      await markDeliveryPartsSent(queueId, parts).catch((err) => {
+        log.warn("deliverOutboundPayloads: could not record the sent parts of a queue entry", {
+          queueId,
+          error: formatErrorMessage(err),
+        });
+      });
+    }
+  };
+  const onPartSent = queueId
+    ? async (partIndex: number, partCount: number) => {
+        sentParts.push(partIndex);
+        if (partIndex < partCount - 1) {
+          await recordSentParts([partIndex]);
+        }
       }
-    : params;
+    : params.onPartSent;
+  const wrappedParams = {
+    ...params,
+    onPartSent,
+    onError: (err: unknown, payload: NormalizedOutboundPayload) => {
+      // A best-effort batch can have no caller callback, including on recovery.
+      if (!settled) {
+        hadPartialFailure = true;
+        failures.push(err);
+      }
+      params.onError?.(err, payload);
+    },
+  };
+  // FORK 2026-12-22 (bug-log `phone-answer-lost-at-restart`): when nothing at all was sent, the entry says why. A channel that
+  // connects later looks for its own error there and sends at once.
+  const failureReason = (results: readonly OutboundDeliveryResult[]) =>
+    results.length === 0 && failures.length > 0
+      ? formatErrorMessage(failures[0])
+      : "partial delivery failure (bestEffort)";
+
+  // Settle the queue entry as soon as every channel send has returned, BEFORE pins, after-delivery
+  // notifications, message_sent hooks and the transcript copy. A hook that hangs, a copy that throws or
+  // a crash after the confirm must not leave a sent message queued: recovery would send it again
+  // (bug deliver-ack-after-hooks, 2026-12-23: a delivered message stayed queued while the gateway froze).
+  let settled = false;
+  const settle = async (results: readonly OutboundDeliveryResult[]) => {
+    settled = true;
+    if (!queueId) {
+      if (params.onSendsConfirmed && !hadPartialFailure) {
+        await params.onSendsConfirmed().catch((err) => {
+          log.warn(
+            "deliverOutboundPayloads: could not remove the recovered queue entry of a sent message",
+            {
+              error: formatErrorMessage(err),
+            },
+          );
+        });
+      }
+      return;
+    }
+    if (hadPartialFailure) {
+      await recordSentParts();
+      await failDelivery(queueId, failureReason(results)).catch((err) => {
+        log.warn("deliverOutboundPayloads: could not mark the queue entry failed", {
+          queueId,
+          error: formatErrorMessage(err),
+        });
+      });
+    } else {
+      await ackDelivery(queueId).catch((err) => {
+        log.warn("deliverOutboundPayloads: could not remove the queue entry of a sent message", {
+          queueId,
+          error: formatErrorMessage(err),
+        });
+      });
+    }
+  };
 
   try {
-    const results = await deliverOutboundPayloadsCore(wrappedParams);
-    if (queueId) {
-      if (hadPartialFailure) {
-        await failDelivery(queueId, "partial delivery failure (bestEffort)").catch(() => {});
-      } else {
-        await ackDelivery(queueId).catch(() => {}); // Best-effort cleanup.
-      }
+    const results = await deliverOutboundPayloadsCore(wrappedParams, settle);
+    if (!settled) {
+      await settle(results);
+    }
+    // Recovery acks a normal return. Keep failed parts queued even when the rest succeeded.
+    if (!queueId && params.onSendsConfirmed && hadPartialFailure) {
+      throw new Error(failureReason(results));
     }
     return results;
   } catch (err) {
-    if (queueId) {
+    if (queueId && !settled) {
       if (isAbortError(err)) {
         await ackDelivery(queueId).catch(() => {});
       } else {
+        await recordSentParts();
         await failDelivery(queueId, formatErrorMessage(err)).catch(() => {});
       }
     }
@@ -857,8 +944,11 @@ async function deliverOutboundPayloadsWithQueueCleanup(
 /** Core delivery logic (extracted for queue wrapper). */
 async function deliverOutboundPayloadsCore(
   params: DeliverOutboundPayloadsCoreParams,
+  onSendsSettled?: (results: readonly OutboundDeliveryResult[]) => Promise<void>,
 ): Promise<OutboundDeliveryResult[]> {
-  const { cfg, channel, to, payloads } = params;
+  const { cfg, channel, to } = params;
+  // FORK 2026-12-23: no channel can draw an error envelope, so its JSON never goes out.
+  const payloads = params.payloads.map((payload) => renderErrorEnvelopes(payload));
   const directiveOptions = await resolveChannelOutboundDirectiveOptions({ cfg, channel });
   const outboundPayloadPlan = createOutboundPayloadPlan(payloads, {
     cfg,
@@ -971,258 +1061,314 @@ async function deliverOutboundPayloadsCore(
       },
     );
   }
-  for (const payload of normalizedPayloads) {
-    let payloadSummary = buildPayloadSummary(payload);
-    let deliveryKind: DiagnosticMessageDeliveryKind = "other";
-    let deliveryStartedAt = 0;
-    let deliveryStarted = false;
-    let deliveryFinished = false;
-    const startDeliveryDiagnostics = (kind: DiagnosticMessageDeliveryKind) => {
-      deliveryKind = kind;
-      deliveryStartedAt = Date.now();
-      deliveryStarted = true;
-      deliveryFinished = false;
-      emitMessageDeliveryStarted({
-        channel,
-        deliveryKind,
-        sessionKey: diagnosticSessionKey,
-      });
-    };
-    const completeDeliveryDiagnostics = (resultCount: number) => {
-      if (!deliveryStarted) {
-        return;
-      }
-      deliveryFinished = true;
-      emitMessageDeliveryCompleted({
-        channel,
-        deliveryKind,
-        durationMs: Date.now() - deliveryStartedAt,
-        resultCount,
-        sessionKey: diagnosticSessionKey,
-      });
-    };
-    const errorDeliveryDiagnostics = (err: unknown) => {
-      if (!deliveryStarted || deliveryFinished) {
-        return;
-      }
-      deliveryFinished = true;
-      emitMessageDeliveryError({
-        channel,
-        deliveryKind,
-        durationMs: Date.now() - deliveryStartedAt,
-        error: err,
-        sessionKey: diagnosticSessionKey,
-      });
-    };
-    try {
-      throwIfAborted(abortSignal);
-
-      // Run message_sending plugin hook (may modify content or cancel)
-      const hookResult = await applyMessageSendingHook({
-        hookRunner,
-        enabled: hasMessageSendingHooks,
-        payload,
-        payloadSummary,
-        to,
-        channel,
-        accountId,
-        replyToId: resolveCurrentReplyTo(payload).replyToId,
-        threadId: params.threadId,
-      });
-      if (hookResult.cancelled) {
+  // Work that follows a confirmed send (pin, after-delivery notification, diagnostics, message_sent hook)
+  // runs after onSendsSettled, in the same order, with the same per-payload error handling.
+  const afterSend: Array<() => Promise<void>> = [];
+  // A payload that throws (not bestEffort) stops the loop, as before; the payloads already sent still
+  // get their pin, notification and message_sent below, as they did when that work ran inline.
+  let sendFailed = false;
+  let sendError: unknown;
+  try {
+    for (const [partIndex, payload] of normalizedPayloads.entries()) {
+      if (params.skipParts?.includes(partIndex)) {
         continue;
       }
-      const renderedPayload = await renderPresentationForDelivery(handler, hookResult.payload);
-      const normalizedEffectivePayload = handler.normalizePayload
-        ? handler.normalizePayload(renderedPayload)
-        : renderedPayload;
-      const effectivePayload = normalizedEffectivePayload
-        ? normalizeEmptyPayloadForDelivery(normalizedEffectivePayload)
-        : null;
-      if (!effectivePayload) {
-        continue;
-      }
-      payloadSummary = buildPayloadSummary(effectivePayload);
-      startDeliveryDiagnostics(deliveryKindForPayload(effectivePayload, payloadSummary));
-
-      params.onPayload?.(payloadSummary);
-      const replyToResolution = resolveCurrentReplyTo(effectivePayload);
-      const sendOverrides: OutboundMessageSendOverrides = {
-        replyToId: replyToResolution.replyToId,
-        replyToIdSource: replyToResolution.source,
-        ...(params.threadId !== undefined ? { threadId: params.threadId } : {}),
-        ...(effectivePayload.audioAsVoice === true ? { audioAsVoice: true } : {}),
-        ...(params.forceDocument !== undefined ? { forceDocument: params.forceDocument } : {}),
+      // Set when every send of this part is confirmed: only then is deferAfterSend reached.
+      let partConfirmed = false;
+      let payloadSummary = buildPayloadSummary(payload);
+      let deliveryKind: DiagnosticMessageDeliveryKind = "other";
+      let deliveryStartedAt = 0;
+      let deliveryStarted = false;
+      let deliveryFinished = false;
+      const startDeliveryDiagnostics = (kind: DiagnosticMessageDeliveryKind) => {
+        deliveryKind = kind;
+        deliveryStartedAt = Date.now();
+        deliveryStarted = true;
+        deliveryFinished = false;
+        emitMessageDeliveryStarted({
+          channel,
+          deliveryKind,
+          sessionKey: diagnosticSessionKey,
+        });
       };
-      const applySendReplyToConsumption = <T extends OutboundMessageSendOverrides>(
-        overrides: T,
-      ): T =>
-        applyReplyToConsumption(overrides, {
-          consumeImplicitReply: replyToResolution.source === "implicit",
-        });
-      const deliveryTarget = handler.buildTargetRef({ threadId: sendOverrides.threadId });
-      if (
-        handler.sendPayload &&
-        (hasReplyPayloadContent({
-          presentation: effectivePayload.presentation,
-          interactive: effectivePayload.interactive,
-          channelData: effectivePayload.channelData,
-        }) ||
-          effectivePayload.audioAsVoice === true)
-      ) {
-        const delivery = await handler.sendPayload(
-          effectivePayload,
-          applySendReplyToConsumption(sendOverrides),
-        );
-        results.push(delivery);
-        await maybePinDeliveredMessage({
-          handler,
-          payload: effectivePayload,
-          target: deliveryTarget,
-          messageId: delivery.messageId,
-        });
-        await maybeNotifyAfterDeliveredPayload({
-          handler,
-          payload: effectivePayload,
-          target: deliveryTarget,
-          results: [delivery],
-        });
-        completeDeliveryDiagnostics(1);
-        emitMessageSent({
-          success: true,
-          content: payloadSummary.hookContent ?? payloadSummary.text,
-          messageId: delivery.messageId,
-        });
-        continue;
-      }
-      if (payloadSummary.mediaUrls.length === 0) {
-        const beforeCount = results.length;
-        if (handler.sendFormattedText) {
-          results.push(
-            ...(await handler.sendFormattedText(
-              payloadSummary.text,
-              applySendReplyToConsumption(sendOverrides),
-            )),
-          );
-        } else {
-          await sendTextChunks(payloadSummary.text, sendOverrides);
+      const completeDeliveryDiagnostics = (resultCount: number) => {
+        if (!deliveryStarted) {
+          return;
         }
-        const deliveredResults = results.slice(beforeCount);
-        const messageId = results.at(-1)?.messageId;
-        const pinMessageId = deliveredResults.find((entry) => entry.messageId)?.messageId;
-        await maybePinDeliveredMessage({
-          handler,
-          payload: effectivePayload,
-          target: deliveryTarget,
-          messageId: pinMessageId,
+        deliveryFinished = true;
+        emitMessageDeliveryCompleted({
+          channel,
+          deliveryKind,
+          durationMs: Date.now() - deliveryStartedAt,
+          resultCount,
+          sessionKey: diagnosticSessionKey,
         });
-        await maybeNotifyAfterDeliveredPayload({
-          handler,
-          payload: effectivePayload,
-          target: deliveryTarget,
-          results: deliveredResults,
-        });
-        completeDeliveryDiagnostics(deliveredResults.length);
-        emitMessageSent({
-          success: results.length > beforeCount,
-          content: payloadSummary.hookContent ?? payloadSummary.text,
-          messageId,
-        });
-        continue;
-      }
-
-      if (!handler.supportsMedia) {
-        log.warn(
-          "Plugin outbound adapter does not implement sendMedia; media URLs will be dropped and text fallback will be used",
-          {
-            channel,
-            to,
-            mediaCount: payloadSummary.mediaUrls.length,
-          },
-        );
-        const fallbackText = payloadSummary.text.trim();
-        if (!fallbackText) {
-          throw new Error(
-            "Plugin outbound adapter does not implement sendMedia and no text fallback is available for media payload",
-          );
+      };
+      const errorDeliveryDiagnostics = (err: unknown) => {
+        if (!deliveryStarted || deliveryFinished) {
+          return;
         }
-        const beforeCount = results.length;
-        await sendTextChunks(fallbackText, sendOverrides);
-        const deliveredResults = results.slice(beforeCount);
-        const messageId = results.at(-1)?.messageId;
-        const pinMessageId = deliveredResults.find((entry) => entry.messageId)?.messageId;
-        await maybePinDeliveredMessage({
-          handler,
-          payload: effectivePayload,
-          target: deliveryTarget,
-          messageId: pinMessageId,
+        deliveryFinished = true;
+        emitMessageDeliveryError({
+          channel,
+          deliveryKind,
+          durationMs: Date.now() - deliveryStartedAt,
+          error: err,
+          sessionKey: diagnosticSessionKey,
         });
-        await maybeNotifyAfterDeliveredPayload({
-          handler,
-          payload: effectivePayload,
-          target: deliveryTarget,
-          results: deliveredResults,
-        });
-        completeDeliveryDiagnostics(deliveredResults.length);
+      };
+      const failPayload = (err: unknown) => {
+        errorDeliveryDiagnostics(err);
         emitMessageSent({
-          success: results.length > beforeCount,
+          success: false,
           content: payloadSummary.hookContent ?? payloadSummary.text,
-          messageId,
+          error: formatErrorMessage(err),
         });
-        continue;
-      }
+        if (!params.bestEffort) {
+          throw err;
+        }
+        params.onError?.(err, payloadSummary);
+      };
+      const deferAfterSend = (step: () => Promise<void>) => {
+        partConfirmed = true;
+        afterSend.push(async () => {
+          try {
+            await step();
+          } catch (err) {
+            failPayload(err);
+          }
+        });
+      };
+      try {
+        throwIfAborted(abortSignal);
 
-      let firstMessageId: string | undefined;
-      let lastMessageId: string | undefined;
-      const beforeCount = results.length;
-      const mediaUnits = planOutboundMediaMessageUnits({
-        mediaUrls: payloadSummary.mediaUrls,
-        caption: payloadSummary.text,
-        overrides: sendOverrides,
-        consumeReplyTo: applySendReplyToConsumption,
-      });
-      for (const unit of mediaUnits) {
-        if (unit.kind !== "media") {
+        // Run message_sending plugin hook (may modify content or cancel)
+        const hookResult = await applyMessageSendingHook({
+          hookRunner,
+          enabled: hasMessageSendingHooks,
+          payload,
+          payloadSummary,
+          to,
+          channel,
+          accountId,
+          replyToId: resolveCurrentReplyTo(payload).replyToId,
+          threadId: params.threadId,
+        });
+        if (hookResult.cancelled) {
           continue;
         }
-        throwIfAborted(abortSignal);
-        const delivery = handler.sendFormattedMedia
-          ? await handler.sendFormattedMedia(unit.caption ?? "", unit.mediaUrl, unit.overrides)
-          : await handler.sendMedia(unit.caption ?? "", unit.mediaUrl, unit.overrides);
-        results.push(delivery);
-        firstMessageId ??= delivery.messageId;
-        lastMessageId = delivery.messageId;
+        const renderedPayload = await renderPresentationForDelivery(handler, hookResult.payload);
+        const normalizedEffectivePayload = handler.normalizePayload
+          ? handler.normalizePayload(renderedPayload)
+          : renderedPayload;
+        const effectivePayload = normalizedEffectivePayload
+          ? normalizeEmptyPayloadForDelivery(normalizedEffectivePayload)
+          : null;
+        if (!effectivePayload) {
+          continue;
+        }
+        payloadSummary = buildPayloadSummary(effectivePayload);
+        startDeliveryDiagnostics(deliveryKindForPayload(effectivePayload, payloadSummary));
+
+        params.onPayload?.(payloadSummary);
+        const replyToResolution = resolveCurrentReplyTo(effectivePayload);
+        const sendOverrides: OutboundMessageSendOverrides = {
+          replyToId: replyToResolution.replyToId,
+          replyToIdSource: replyToResolution.source,
+          ...(params.threadId !== undefined ? { threadId: params.threadId } : {}),
+          ...(effectivePayload.audioAsVoice === true ? { audioAsVoice: true } : {}),
+          ...(params.forceDocument !== undefined ? { forceDocument: params.forceDocument } : {}),
+        };
+        const applySendReplyToConsumption = <T extends OutboundMessageSendOverrides>(
+          overrides: T,
+        ): T =>
+          applyReplyToConsumption(overrides, {
+            consumeImplicitReply: replyToResolution.source === "implicit",
+          });
+        const deliveryTarget = handler.buildTargetRef({ threadId: sendOverrides.threadId });
+        if (
+          handler.sendPayload &&
+          (hasReplyPayloadContent({
+            presentation: effectivePayload.presentation,
+            interactive: effectivePayload.interactive,
+            channelData: effectivePayload.channelData,
+          }) ||
+            effectivePayload.audioAsVoice === true)
+        ) {
+          const delivery = await handler.sendPayload(
+            effectivePayload,
+            applySendReplyToConsumption(sendOverrides),
+          );
+          results.push(delivery);
+          deferAfterSend(async () => {
+            await maybePinDeliveredMessage({
+              handler,
+              payload: effectivePayload,
+              target: deliveryTarget,
+              messageId: delivery.messageId,
+            });
+            await maybeNotifyAfterDeliveredPayload({
+              handler,
+              payload: effectivePayload,
+              target: deliveryTarget,
+              results: [delivery],
+            });
+            completeDeliveryDiagnostics(1);
+            emitMessageSent({
+              success: true,
+              content: payloadSummary.hookContent ?? payloadSummary.text,
+              messageId: delivery.messageId,
+            });
+          });
+          continue;
+        }
+        if (payloadSummary.mediaUrls.length === 0) {
+          const beforeCount = results.length;
+          if (handler.sendFormattedText) {
+            results.push(
+              ...(await handler.sendFormattedText(
+                payloadSummary.text,
+                applySendReplyToConsumption(sendOverrides),
+              )),
+            );
+          } else {
+            await sendTextChunks(payloadSummary.text, sendOverrides);
+          }
+          const deliveredResults = results.slice(beforeCount);
+          const messageId = results.at(-1)?.messageId;
+          const pinMessageId = deliveredResults.find((entry) => entry.messageId)?.messageId;
+          deferAfterSend(async () => {
+            await maybePinDeliveredMessage({
+              handler,
+              payload: effectivePayload,
+              target: deliveryTarget,
+              messageId: pinMessageId,
+            });
+            await maybeNotifyAfterDeliveredPayload({
+              handler,
+              payload: effectivePayload,
+              target: deliveryTarget,
+              results: deliveredResults,
+            });
+            completeDeliveryDiagnostics(deliveredResults.length);
+            emitMessageSent({
+              success: deliveredResults.length > 0,
+              content: payloadSummary.hookContent ?? payloadSummary.text,
+              messageId,
+            });
+          });
+          continue;
+        }
+
+        if (!handler.supportsMedia) {
+          log.warn(
+            "Plugin outbound adapter does not implement sendMedia; media URLs will be dropped and text fallback will be used",
+            {
+              channel,
+              to,
+              mediaCount: payloadSummary.mediaUrls.length,
+            },
+          );
+          const fallbackText = payloadSummary.text.trim();
+          if (!fallbackText) {
+            throw new Error(
+              "Plugin outbound adapter does not implement sendMedia and no text fallback is available for media payload",
+            );
+          }
+          const beforeCount = results.length;
+          await sendTextChunks(fallbackText, sendOverrides);
+          const deliveredResults = results.slice(beforeCount);
+          const messageId = results.at(-1)?.messageId;
+          const pinMessageId = deliveredResults.find((entry) => entry.messageId)?.messageId;
+          deferAfterSend(async () => {
+            await maybePinDeliveredMessage({
+              handler,
+              payload: effectivePayload,
+              target: deliveryTarget,
+              messageId: pinMessageId,
+            });
+            await maybeNotifyAfterDeliveredPayload({
+              handler,
+              payload: effectivePayload,
+              target: deliveryTarget,
+              results: deliveredResults,
+            });
+            completeDeliveryDiagnostics(deliveredResults.length);
+            emitMessageSent({
+              success: deliveredResults.length > 0,
+              content: payloadSummary.hookContent ?? payloadSummary.text,
+              messageId,
+            });
+          });
+          continue;
+        }
+
+        let firstMessageId: string | undefined;
+        let lastMessageId: string | undefined;
+        const beforeCount = results.length;
+        const mediaUnits = planOutboundMediaMessageUnits({
+          mediaUrls: payloadSummary.mediaUrls,
+          caption: payloadSummary.text,
+          overrides: sendOverrides,
+          consumeReplyTo: applySendReplyToConsumption,
+        });
+        for (const unit of mediaUnits) {
+          if (unit.kind !== "media") {
+            continue;
+          }
+          throwIfAborted(abortSignal);
+          const delivery = handler.sendFormattedMedia
+            ? await handler.sendFormattedMedia(unit.caption ?? "", unit.mediaUrl, unit.overrides)
+            : await handler.sendMedia(unit.caption ?? "", unit.mediaUrl, unit.overrides);
+          results.push(delivery);
+          firstMessageId ??= delivery.messageId;
+          lastMessageId = delivery.messageId;
+        }
+        const mediaResults = results.slice(beforeCount);
+        deferAfterSend(async () => {
+          await maybePinDeliveredMessage({
+            handler,
+            payload: effectivePayload,
+            target: deliveryTarget,
+            messageId: firstMessageId,
+          });
+          await maybeNotifyAfterDeliveredPayload({
+            handler,
+            payload: effectivePayload,
+            target: deliveryTarget,
+            results: mediaResults,
+          });
+          completeDeliveryDiagnostics(mediaResults.length);
+          emitMessageSent({
+            success: true,
+            content: payloadSummary.hookContent ?? payloadSummary.text,
+            messageId: lastMessageId,
+          });
+        });
+      } catch (err) {
+        failPayload(err);
+      } finally {
+        // Text, rich payloads and media fallbacks all continue directly to the next part.
+        if (partConfirmed) {
+          await params.onPartSent?.(partIndex, normalizedPayloads.length);
+        }
       }
-      await maybePinDeliveredMessage({
-        handler,
-        payload: effectivePayload,
-        target: deliveryTarget,
-        messageId: firstMessageId,
-      });
-      await maybeNotifyAfterDeliveredPayload({
-        handler,
-        payload: effectivePayload,
-        target: deliveryTarget,
-        results: results.slice(beforeCount),
-      });
-      completeDeliveryDiagnostics(results.length - beforeCount);
-      emitMessageSent({
-        success: true,
-        content: payloadSummary.hookContent ?? payloadSummary.text,
-        messageId: lastMessageId,
-      });
-    } catch (err) {
-      errorDeliveryDiagnostics(err);
-      emitMessageSent({
-        success: false,
-        content: payloadSummary.hookContent ?? payloadSummary.text,
-        error: formatErrorMessage(err),
-      });
-      if (!params.bestEffort) {
-        throw err;
-      }
-      params.onError?.(err, payloadSummary);
     }
+  } catch (err) {
+    sendFailed = true;
+    sendError = err;
+  }
+  if (sendFailed) {
+    for (const step of afterSend) {
+      // failPayload inside the step already emitted the failure; the send error is what the caller gets.
+      await step().catch(() => {});
+    }
+    throw sendError;
+  }
+  // The results tell the queue whether anything at all went out (failureReason).
+  await onSendsSettled?.(results);
+  for (const step of afterSend) {
+    await step();
   }
   if (params.mirror && results.length > 0) {
     const mirrorText = resolveMirroredTranscriptText({
@@ -1230,13 +1376,22 @@ async function deliverOutboundPayloadsCore(
       mediaUrls: params.mirror.mediaUrls,
     });
     if (mirrorText) {
-      const { appendAssistantMessageToSessionTranscript } = await loadTranscriptRuntime();
-      await appendAssistantMessageToSessionTranscript({
-        agentId: params.mirror.agentId,
-        sessionKey: params.mirror.sessionKey,
-        text: mirrorText,
-        idempotencyKey: params.mirror.idempotencyKey,
-      });
+      // The message already reached the person: a failed transcript copy is logged, never a send failure.
+      try {
+        const { appendAssistantMessageToSessionTranscript } = await loadTranscriptRuntime();
+        await appendAssistantMessageToSessionTranscript({
+          agentId: params.mirror.agentId,
+          sessionKey: params.mirror.sessionKey,
+          text: mirrorText,
+          idempotencyKey: params.mirror.idempotencyKey,
+        });
+      } catch (err) {
+        log.warn("deliverOutboundPayloads: transcript copy of a sent message failed", {
+          channel,
+          sessionKey: params.mirror.sessionKey,
+          error: formatErrorMessage(err),
+        });
+      }
     }
   }
 

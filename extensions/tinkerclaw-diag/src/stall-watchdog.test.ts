@@ -188,6 +188,81 @@ describe("garbage collection in a stall (FORK 2026-11-28)", () => {
     expect(lines[0]).toContain("gc 700 ms in it (longest major 700 ms)");
   });
 
+  it("says how much of the stall was the thread's own CPU time", () => {
+    let t = 0;
+    let cpu = 1000;
+    const lines: string[] = [];
+    const w = createStallWatchdog({
+      thresholdMs: 500,
+      log: (line) => lines.push(line),
+      now: () => t,
+      readState: () => undefined,
+      readCpuMs: () => cpu,
+    });
+    w.tick();
+    t = STALL_TICK_MS + 2000;
+    cpu = 1300;
+    w.tick();
+    expect(w.recent()[0]).toMatchObject({ stallMs: 2000, cpuMs: 300 });
+    expect(lines[0]).toContain("; cpu 300 ms of it");
+  });
+
+  it("uses the startup reading to report system CPU and major faults on the first stall", () => {
+    let t = 0;
+    let reading = { totalMs: 1000, sysMs: 200, majorFaults: 50 };
+    const lines: string[] = [];
+    const w = createStallWatchdog({
+      thresholdMs: 500,
+      log: (line) => lines.push(line),
+      now: () => t,
+      readState: () => undefined,
+      readCpu: () => reading,
+    });
+    w.start();
+    w.stop();
+    t = STALL_TICK_MS + 2000;
+    reading = { totalMs: 2800, sysMs: 1400, majorFaults: 9050 };
+    w.tick();
+    expect(w.recent()[0]).toMatchObject({ cpuMs: 1800, cpuSysMs: 1200, majorFaults: 9000 });
+    expect(lines[0]).toContain("; cpu 1800 ms of it (system 1200 ms, 9000 major faults)");
+  });
+
+  it("keeps the system share inside the capped CPU", () => {
+    let t = 0;
+    let reading = { totalMs: 0, sysMs: 0, majorFaults: 0 };
+    const w = createStallWatchdog({
+      thresholdMs: 500,
+      log: () => {},
+      now: () => t,
+      readState: () => undefined,
+      readCpu: () => reading,
+    });
+    w.tick();
+    t = STALL_TICK_MS + 1000;
+    reading = { totalMs: 5000, sysMs: 4000, majorFaults: 3 };
+    w.tick();
+    expect(w.recent()[0]).toMatchObject({ cpuMs: 1000, cpuSysMs: 1000, majorFaults: 3 });
+  });
+
+  it("reads the real thread CPU split by default", () => {
+    let t = 0;
+    const w = createStallWatchdog({
+      thresholdMs: 1,
+      log: () => {},
+      now: () => t,
+      readState: () => undefined,
+    });
+    w.tick();
+    t = STALL_TICK_MS + 5;
+    w.tick();
+    const r = w.recent()[0];
+    if (r?.cpuMs === undefined) {
+      return; // this runtime has no process.threadCpuUsage
+    }
+    expect(typeof r.cpuSysMs).toBe("number");
+    expect(typeof r.majorFaults).toBe("number");
+  });
+
   it("observes real GC entries when asked to (gc exposed)", async () => {
     const gcFn = (globalThis as { gc?: () => void }).gc;
     if (!gcFn) {

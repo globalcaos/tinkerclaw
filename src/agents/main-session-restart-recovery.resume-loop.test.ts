@@ -37,6 +37,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type SessionEntry, loadSessionStore } from "../config/sessions.js";
 import { callGateway } from "../gateway/call.js";
+import { __testing as bridgeReattach } from "../infra/bridge-reattach.js";
 import {
   RESUME_COOLDOWN_MS,
   buildResumeMessage,
@@ -66,6 +67,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  bridgeReattach.reset();
   await fs.rm(tmpDir, { recursive: true, force: true });
 });
 
@@ -306,6 +308,79 @@ describe("main-session restart recovery - the phantom resume loop", () => {
     const dispatch = agentDispatches()[0] as { params: Record<string, unknown> };
     expect(dispatch.params).not.toHaveProperty("provider");
     expect(dispatch.params).not.toHaveProperty("model");
+  });
+
+  // FORK 2026-12-25 (bug-log `resume-on-another-model`): the pin was sent as provider/model; the gateway refused it from recovery
+  // (8 of 8, 12-23..12-25), recovery sent the call again without it, and a GPT turn came back on Opus. The gateway now reads the
+  // cut turn's own model from its store.
+  describe("the model the cut turn goes on with", () => {
+    it("asks the gateway for the cut turn's own model and never sends the session's stale pin", async () => {
+      const interruptedAt = Date.now() - 30_000;
+      const sessionsDir = await seedRestartInterruptedSession(interruptedAt);
+      await writeStore(sessionsDir, {
+        "agent:main:main": runningAbortedEntry(interruptedAt, {
+          providerOverride: "claude-code",
+          modelOverride: "claude-opus-5-5",
+          runModel: { provider: "codex", model: "gpt-6.3-astra" },
+        }),
+      });
+      mockGatewayOk();
+
+      const result = await recoverRestartAbortedMainSessions({ stateDir: tmpDir });
+
+      expect(result.recovered).toBe(1);
+      expect(agentDispatches()).toHaveLength(1);
+      const { params } = agentDispatches()[0] as { params: Record<string, unknown> };
+      expect(params.resumeOnRunModel).toBe(true);
+      expect(params).not.toHaveProperty("provider");
+      expect(params).not.toHaveProperty("model");
+    });
+
+    it("sends a refused dispatch once, never again with another model", async () => {
+      const sessionsDir = await seedStuckMidToolSession("tc-refused");
+      const T = Date.now() - 10_000;
+      await writeStore(sessionsDir, {
+        "agent:main:main": runningAbortedEntry(T, {
+          providerOverride: "claude-code",
+          modelOverride: "claude-opus-5-5",
+        }),
+      });
+      vi.mocked(callGateway).mockImplementation(async (opts: unknown) => {
+        if ((opts as { method?: string }).method === "agent") {
+          throw new Error("provider/model overrides are not authorized for this caller.");
+        }
+        return {} as never;
+      });
+
+      const result = await recoverRestartAbortedMainSessions({ stateDir: tmpDir });
+
+      expect(result).toEqual({ recovered: 0, failed: 1, skipped: 0 });
+      expect(agentDispatches()).toHaveLength(1);
+    });
+
+    it("plans by the cut turn's provider: a Claude Code turn is prompted even in a chat pinned to GPT", async () => {
+      const interruptedAt = Date.now() - 30_000;
+      const seed = async (runProvider: string, pinProvider: string) => {
+        vi.mocked(callGateway).mockClear();
+        const sessionsDir = await seedRestartInterruptedSession(interruptedAt);
+        await writeStore(sessionsDir, {
+          "agent:main:main": runningAbortedEntry(interruptedAt, {
+            providerOverride: pinProvider,
+            modelOverride: pinProvider === "codex" ? "gpt-6.3-astra" : "claude-opus-5-5",
+            runModel: {
+              provider: runProvider,
+              model: runProvider === "codex" ? "gpt-6.3-astra" : "claude-opus-5-5",
+            },
+          }),
+        });
+        mockGatewayOk();
+        await recoverRestartAbortedMainSessions({ stateDir: tmpDir });
+        return (agentDispatches()[0] as { params: Record<string, unknown> }).params;
+      };
+      expect(await seed("claude-code", "codex")).not.toHaveProperty("continueFromTranscript");
+      // CONTROL: a GPT turn in a chat pinned to Claude Code goes on from its transcript.
+      expect(await seed("codex", "claude-code")).toMatchObject({ continueFromTranscript: true });
+    });
   });
 
   // DEFECT 1. The prompt is delivered before the RPC acks, so a missed ack is
@@ -573,9 +648,65 @@ describe("main-session restart recovery - the boot-storm window", () => {
     expect(store["agent:main:main"]?.status).toBe("done");
     expect(store["agent:main:main"]?.abortedLastRun).toBe(false);
   });
+
+  // FORK 2026-12-22 (bug id held-turn-left-in-window): the window keeps a prompt from being sent twice. A turn the bridge holds goes
+  // on without one, and nobody but its run thaws the worker. The sweep leaves such a session unmarked inside the window; an
+  // unclean stop marks it by its stale lock.
+  it.each([
+    ["the sweep left unmarked", false],
+    ["a stale lock marked", true],
+  ])("goes on with a turn the bridge holds, in a session %s", async (_who, marked) => {
+    const sessionsDir = await makeSessionsDir();
+    const lastResumeAt = Date.now() - THREE_MINUTES;
+    await writeStore(sessionsDir, {
+      "agent:main:main": {
+        ...runningAbortedEntry(lastResumeAt + 1_000, { lastResumeAt }),
+        abortedLastRun: marked,
+        providerOverride: "claude-code",
+      },
+    });
+    await writeTranscript(
+      sessionsDir,
+      "main-session",
+      resumedTurnEntries(lastResumeAt - 10_000, lastResumeAt + 1_000),
+    );
+    bridgeReattach.setScan(async () => {
+      bridgeReattach.set("agent:main:main", { unit: "tinkerclaw-worker-x", state: "pending" });
+    });
+    mockGatewayOk();
+
+    await markRunningMainSessionsAsInterrupted({ sessionsDir });
+    const result = await recoverRestartAbortedMainSessions({ stateDir: tmpDir });
+
+    expect(result).toEqual({ recovered: 1, failed: 0, skipped: 0 });
+    expect(agentDispatches()).toEqual([
+      expect.objectContaining({
+        params: expect.objectContaining({ continueFromTranscript: true }),
+      }),
+    ]);
+  });
+
+  it("leaves a held turn that a run has taken to that run", async () => {
+    const sessionsDir = await makeSessionsDir();
+    const lastResumeAt = Date.now() - THREE_MINUTES;
+    await writeStore(sessionsDir, {
+      "agent:main:main": {
+        ...runningAbortedEntry(lastResumeAt + 1_000, { lastResumeAt }),
+        abortedLastRun: false,
+        providerOverride: "claude-code",
+      },
+    });
+    bridgeReattach.set("agent:main:main", { unit: "tinkerclaw-worker-x", state: "claimed" });
+    mockGatewayOk();
+
+    const result = await recoverRestartAbortedMainSessions({ stateDir: tmpDir });
+
+    expect(result).toEqual({ recovered: 0, failed: 0, skipped: 0 });
+    expect(agentDispatches()).toHaveLength(0);
+  });
 });
 
-// FORK 2026-10-01 — a freeze and power-off was resumed as "The gateway restarted" (OrbisVision
+// FORK 2026-10-01 — a freeze and power-off was resumed as "The gateway restarted" (a work chat
 // worker, interrupted 06:35, back 07:13); the agent recorded the wrong cause and did not know
 // its /tmp files were gone. The turn's newest transcript entry against this boot tells them apart.
 describe("main-session restart recovery - a reboot is not a gateway restart", () => {

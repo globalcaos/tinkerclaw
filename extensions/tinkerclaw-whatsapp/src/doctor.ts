@@ -10,10 +10,11 @@ export function normalizeCompatibilityConfig({
   cfg: OpenClawConfig;
 }): ChannelDoctorConfigMutation {
   const legacyAckReaction = cfg.messages?.ackReaction?.trim();
-  if (!legacyAckReaction || cfg.channels?.whatsapp === undefined) {
+  // Doctor runs on the raw file, where the channel can also be `false` or null: leave those alone.
+  if (!legacyAckReaction || !cfg.channels?.whatsapp) {
     return { config: cfg, changes: [] };
   }
-  if (cfg.channels.whatsapp?.ackReaction !== undefined) {
+  if (cfg.channels.whatsapp.ackReaction !== undefined) {
     return { config: cfg, changes: [] };
   }
 

@@ -10,11 +10,23 @@
  *   OPENCLAW_LLM_LEDGER=0|off|false        disable
  *   OPENCLAW_LLM_LEDGER_PATH=<file>        override the database path
  *   OPENCLAW_LLM_LEDGER_DEFAULT_DRIVER=id  driver for calls no seat/cron/channel explains
+ *   OPENCLAW_LLM_LEDGER_PARTS=1|on         store each request text once (off by default, see below)
+ *
+ * FORK 2026-12-24 (ticket mxx7ukp1, point 2): the same system prompt, tools and earlier messages
+ * are re-sent on every turn, so the ledger grew by ~9.5 GB of gzip on 2026-12-09 alone. With
+ * OPENCLAW_LLM_LEDGER_PARTS on, NEW rows keep `request_gz` NULL and store `request_parts`: gzip
+ * JSON {"v":1,"systemPrompt":<id>,"messages":[<id>...],"tools":[<id>...]} naming rows of `parts`
+ * (hash = sha256 of the exact JSON text, gz = that text). A part is inserted only in the same
+ * transaction as the first call that uses it. Old rows are never converted. Joining the parts
+ * rebuilds the old request text byte for byte (`request_bytes` checks it). Readers:
+ * readLedgerRequestText / decodeLedgerRequest here, scripts/ledger-segments.py (backup and
+ * restore), secret-keeper scrubber/requests_scan.py, Mia's purge-copies.py.
  *
  * Recording must never break a model call: every write is deferred and every failure is
  * swallowed after one warning.
  */
 
+import { createHash, webcrypto } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -92,6 +104,35 @@ CREATE INDEX IF NOT EXISTS calls_session ON calls(session_key, started_at);
 CREATE INDEX IF NOT EXISTS calls_model ON calls(model, started_at);
 `;
 
+const PARTS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS parts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  hash BLOB NOT NULL UNIQUE,
+  kind TEXT,
+  bytes INTEGER,
+  gz BLOB
+);
+`;
+
+export function isLedgerPartsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = env.OPENCLAW_LLM_LEDGER_PARTS?.trim().toLowerCase();
+  return v === "1" || v === "on" || v === "true" || v === "yes";
+}
+
+function hasColumn(db: DatabaseSync, table: string, column: string): boolean {
+  return (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some(
+    (c) => c.name === column,
+  );
+}
+
+/** Adds the parts table and calls.request_parts (only when the parts layout is switched on). */
+function ensurePartsSchema(db: DatabaseSync): void {
+  db.exec(PARTS_SCHEMA);
+  if (!hasColumn(db, "calls", "request_parts")) {
+    db.exec("ALTER TABLE calls ADD COLUMN request_parts BLOB");
+  }
+}
+
 export function isLedgerEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const v = env.OPENCLAW_LLM_LEDGER?.trim().toLowerCase();
   return !(v === "0" || v === "off" || v === "false" || v === "no");
@@ -109,6 +150,7 @@ export function openLedger(file: string): DatabaseSync {
   const db = new DatabaseSync(file);
   db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
   db.exec(SCHEMA);
+  if (isLedgerPartsEnabled()) ensurePartsSchema(db);
   return db;
 }
 
@@ -264,6 +306,220 @@ export function decodeLedgerBlob(blob: Uint8Array | null | undefined): unknown {
   return JSON.parse(gunzipSync(blob).toString("utf8"));
 }
 
+// ─── Request parts (each text stored once) ───────────────────────────────────
+
+type PartsManifest = {
+  v: 1;
+  systemPrompt: number | null;
+  messages: number[];
+  tools: number[];
+};
+
+/** A request split into the JSON texts it is joined from. */
+type Bytes = Buffer<ArrayBuffer>;
+type RequestParts = { systemPrompt: Bytes; messages: Bytes[]; tools: Bytes[]; bytes: number };
+
+const PART_HEAD = Buffer.from('{"systemPrompt":');
+const PART_MESSAGES = Buffer.from(',"messages":[');
+const PART_TOOLS = Buffer.from('],"tools":[');
+const PART_END = Buffer.from("]}");
+
+function joinParts(sp: Buffer, messages: Buffer[], tools: Buffer[]): Buffer {
+  const comma = Buffer.from(",");
+  const list = (items: Buffer[]) => items.flatMap((b, i) => (i ? [comma, b] : [b]));
+  return Buffer.concat([
+    PART_HEAD,
+    sp,
+    PART_MESSAGES,
+    ...list(messages),
+    PART_TOOLS,
+    ...list(tools),
+    PART_END,
+  ]);
+}
+
+/**
+ * The parts of a request built by requestOf(), or null when it cannot be split exactly (then the
+ * whole-text layout is used). safeJsonStringify ignores keys, so the joined parts are the same
+ * bytes as safeJsonStringify of the whole request.
+ */
+function encodeRequestParts(value: unknown): RequestParts | null {
+  if (!value || typeof value !== "object") return null;
+  const v = value as Record<string, unknown>;
+  const keys = Object.keys(v);
+  if (
+    keys.length !== 3 ||
+    keys[0] !== "systemPrompt" ||
+    keys[1] !== "messages" ||
+    keys[2] !== "tools"
+  ) {
+    return null;
+  }
+  if (!Array.isArray(v.messages) || !Array.isArray(v.tools)) return null;
+  const one = (item: unknown): Bytes | null => {
+    const json = safeJsonStringify(item);
+    return json === null || json === undefined ? null : Buffer.from(json, "utf8");
+  };
+  // Array holes and undefined entries are written as null by JSON.stringify.
+  const each = (items: unknown[]) =>
+    Array.from(items, (item) => (item === undefined ? Buffer.from("null") : one(item)));
+  const sp = one(v.systemPrompt);
+  const messages = each(v.messages);
+  const tools = each(v.tools);
+  if (!sp || messages.includes(null) || tools.includes(null)) return null;
+  const m = messages as Bytes[];
+  const t = tools as Bytes[];
+  const bytes =
+    PART_HEAD.length +
+    sp.length +
+    PART_MESSAGES.length +
+    PART_TOOLS.length +
+    PART_END.length +
+    [...m, ...t].reduce((n, b) => n + b.length, 0) +
+    Math.max(0, m.length - 1) +
+    Math.max(0, t.length - 1);
+  return { systemPrompt: sp, messages: m, tools: t, bytes };
+}
+
+type PartText = { kind: "systemPrompt" | "messages" | "tools"; text: Bytes };
+
+function partTexts(parts: RequestParts): PartText[] {
+  return [
+    { kind: "systemPrompt", text: parts.systemPrompt },
+    ...parts.messages.map((text) => ({ kind: "messages" as const, text })),
+    ...parts.tools.map((text) => ({ kind: "tools" as const, text })),
+  ];
+}
+
+/** Hash, then gzip only the texts the ledger does not hold yet. `gz` maps hash hex -> blob. */
+type PreparedParts = { texts: PartText[]; hashes: Buffer[]; gz: Map<string, Uint8Array> };
+
+function missingPartHashes(db: DatabaseSync, hashes: Buffer[]): Buffer[] {
+  const find = db.prepare("SELECT 1 FROM parts WHERE hash = ?");
+  const seen = new Set<string>();
+  return hashes.filter((h) => {
+    const key = h.toString("hex");
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return find.get(h) === undefined;
+  });
+}
+
+function preparePartsSync(db: DatabaseSync, parts: RequestParts): PreparedParts {
+  ensurePartsSchema(db);
+  const texts = partTexts(parts);
+  const hashes = texts.map((p) => createHash("sha256").update(p.text).digest());
+  const gz = new Map<string, Uint8Array>();
+  const textOf = new Map(hashes.map((h, i) => [h.toString("hex"), texts[i].text]));
+  for (const h of missingPartHashes(db, hashes)) {
+    const key = h.toString("hex");
+    gz.set(key, gzipSync(textOf.get(key) as Bytes));
+  }
+  return { texts, hashes, gz };
+}
+
+/** Same as preparePartsSync, with hashing and compression off the main thread. */
+async function preparePartsAsync(parts: RequestParts): Promise<PreparedParts> {
+  const texts = partTexts(parts);
+  const hashes = await Promise.all(
+    texts.map(async (p) => Buffer.from(await webcrypto.subtle.digest("SHA-256", p.text))),
+  );
+  const db = sharedLedger();
+  const gz = new Map<string, Uint8Array>();
+  if (!db) return { texts, hashes, gz };
+  ensurePartsSchema(db);
+  const textOf = new Map(hashes.map((h, i) => [h.toString("hex"), texts[i].text]));
+  for (const h of missingPartHashes(db, hashes)) {
+    const key = h.toString("hex");
+    gz.set(key, await gzipBuffer(textOf.get(key) as Bytes));
+  }
+  return { texts, hashes, gz };
+}
+
+function gzipBuffer(buf: Buffer): Promise<Uint8Array> {
+  return new Promise((resolve, reject) =>
+    gzip(buf, (err, blob) => (err ? reject(err) : resolve(blob))),
+  );
+}
+
+/**
+ * Insert one call in the parts layout: its new parts and the call row in ONE transaction, so a
+ * part never exists without the call that first used it. A duplicate call_id inserts nothing.
+ */
+function insertPartsRow(
+  db: DatabaseSync,
+  row: LedgerRowMeta,
+  prepared: PreparedParts,
+  bytes: number,
+  res: CompressedBody,
+): void {
+  ensurePartsSchema(db);
+  const add = db.prepare("INSERT OR IGNORE INTO parts (hash, kind, bytes, gz) VALUES (?, ?, ?, ?)");
+  const idOf = db.prepare("SELECT id FROM parts WHERE hash = ?");
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const manifest: PartsManifest = { v: 1, systemPrompt: null, messages: [], tools: [] };
+    prepared.texts.forEach((p, i) => {
+      const h = prepared.hashes[i];
+      let found = idOf.get(h) as { id: number } | undefined;
+      if (!found) {
+        // Compressed above unless another writer stored it in between and then lost it: never.
+        const blob = prepared.gz.get(h.toString("hex")) ?? gzipSync(p.text);
+        add.run(h, p.kind, p.text.length, blob);
+        found = idOf.get(h) as { id: number };
+      }
+      if (p.kind === "systemPrompt") manifest.systemPrompt = Number(found.id);
+      else manifest[p.kind].push(Number(found.id));
+    });
+    // The manifest is a few hundred bytes: compressing it here costs microseconds.
+    const inserted = insertCompressedRow(
+      db,
+      row,
+      { blob: null, bytes },
+      res,
+      gzipSync(JSON.stringify(manifest)),
+    );
+    db.exec(inserted ? "COMMIT" : "ROLLBACK");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
+
+type RequestCells = {
+  request_gz?: Uint8Array | null;
+  request_parts?: Uint8Array | null;
+};
+
+/** The exact request text of a row in either layout (null when the row has none). */
+export function readLedgerRequestText(db: DatabaseSync, row: RequestCells): string | null {
+  if (row.request_gz) return gunzipSync(row.request_gz).toString("utf8");
+  if (!row.request_parts) return null;
+  const doc = JSON.parse(gunzipSync(row.request_parts).toString("utf8")) as Record<string, unknown>;
+  const { v, ...rest } = doc;
+  if (
+    v !== 1 ||
+    Object.keys(rest).some((k) => !["systemPrompt", "messages", "tools"].includes(k))
+  ) {
+    throw new Error(`ledger: unknown request_parts layout (v=${String(v)})`);
+  }
+  const m = doc as unknown as PartsManifest;
+  const get = db.prepare("SELECT gz FROM parts WHERE id = ?");
+  const text = (id: number): Buffer => {
+    const hit = get.get(id) as { gz: Uint8Array } | undefined;
+    if (!hit) throw new Error(`ledger: part ${id} is missing`);
+    return gunzipSync(hit.gz);
+  };
+  const sp = m.systemPrompt === null ? Buffer.from("null") : text(m.systemPrompt);
+  return joinParts(sp, m.messages.map(text), m.tools.map(text)).toString("utf8");
+}
+
+/** decodeLedgerBlob for the request of a row in either layout. */
+export function decodeLedgerRequest(db: DatabaseSync, row: RequestCells): unknown {
+  const text = readLedgerRequestText(db, row);
+  return text === null ? null : JSON.parse(text);
+}
+
 /** Synchronous insert. Duplicate call_ids are ignored, so a backfill can be re-run safely. */
 export function insertLedgerRow(db: DatabaseSync, row: LedgerRow): void {
   insertCompressedRow(db, row, gz(row.request), gz(row.response));
@@ -277,44 +533,51 @@ function insertCompressedRow(
   row: LedgerRowMeta,
   req: CompressedBody,
   res: CompressedBody,
-): void {
+  requestParts?: Uint8Array,
+): boolean {
   const driver = row.driver ?? resolveDriver(row, db);
-  db.prepare(
-    `INSERT OR IGNORE INTO calls (call_id, started_at, ended_at, duration_ms, source, run_id, session_key,
+  const partsCol = requestParts ? ", request_parts" : "";
+  const partsArg = requestParts ? ", ?" : "";
+  const result = db
+    .prepare(
+      `INSERT OR IGNORE INTO calls (call_id, started_at, ended_at, duration_ms, source, run_id, session_key,
        session_id, agent_id, spawned_by, trigger, origin_kind, provider, model, api, driver, driver_source,
        outcome, stop_reason, error, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-       request_bytes, response_bytes, request_gz, response_gz)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    row.callId,
-    row.startedAt,
-    row.endedAt ?? null,
-    row.durationMs ?? null,
-    row.source,
-    row.runId ?? null,
-    row.sessionKey ?? null,
-    row.sessionId ?? null,
-    row.agentId ?? null,
-    row.spawnedBy ?? null,
-    row.trigger ?? null,
-    originKindForSessionKey(row.sessionKey),
-    row.provider ?? null,
-    row.model ?? null,
-    row.api ?? null,
-    driver.id,
-    driver.source,
-    row.outcome,
-    row.stopReason ?? null,
-    row.error ?? null,
-    row.usage?.input ?? null,
-    row.usage?.output ?? null,
-    row.usage?.cacheRead ?? null,
-    row.usage?.cacheWrite ?? null,
-    req.bytes,
-    res.bytes,
-    req.blob,
-    res.blob,
-  );
+       request_bytes, response_bytes, request_gz, response_gz${partsCol})
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${partsArg})`,
+    )
+    .run(
+      row.callId,
+      row.startedAt,
+      row.endedAt ?? null,
+      row.durationMs ?? null,
+      row.source,
+      row.runId ?? null,
+      row.sessionKey ?? null,
+      row.sessionId ?? null,
+      row.agentId ?? null,
+      row.spawnedBy ?? null,
+      row.trigger ?? null,
+      originKindForSessionKey(row.sessionKey),
+      row.provider ?? null,
+      row.model ?? null,
+      row.api ?? null,
+      driver.id,
+      driver.source,
+      row.outcome,
+      row.stopReason ?? null,
+      row.error ?? null,
+      row.usage?.input ?? null,
+      row.usage?.output ?? null,
+      row.usage?.cacheRead ?? null,
+      row.usage?.cacheWrite ?? null,
+      req.bytes,
+      res.bytes,
+      req.blob,
+      res.blob,
+      ...(requestParts ? [requestParts] : []),
+    );
+  return Number(result.changes) > 0;
 }
 
 let callSeq = 0;
@@ -331,6 +594,8 @@ type PendingLedgerRow = {
   driver: LedgerDriver;
   req: EncodedBody;
   res: EncodedBody;
+  /** Set when the parts layout is on and the request splits exactly; then req.json is null. */
+  parts?: RequestParts | null;
   done: boolean;
 };
 
@@ -359,6 +624,16 @@ function writePendingRow(
   insertCompressedRow(db, { ...item.row, driver }, req, res);
 }
 
+function writePendingPartsRow(
+  db: DatabaseSync,
+  item: PendingLedgerRow,
+  prepared: PreparedParts,
+  res: CompressedBody,
+): void {
+  const driver = item.driver.source === "unknown" ? resolveDriver(item.row, db) : item.driver;
+  insertPartsRow(db, { ...item.row, driver }, prepared, (item.parts as RequestParts).bytes, res);
+}
+
 function notifyDrainedIfIdle(): void {
   if (pendingRows.length > 0 || compressing) return;
   for (const waiter of drainWaiters.splice(0)) waiter();
@@ -376,7 +651,11 @@ export function flushLedgerWritesSync(): void {
     const db = sharedLedger();
     if (!db) continue;
     try {
-      writePendingRow(db, item, gzipBodySync(item.req), gzipBodySync(item.res));
+      if (item.parts) {
+        writePendingPartsRow(db, item, preparePartsSync(db, item.parts), gzipBodySync(item.res));
+      } else {
+        writePendingRow(db, item, gzipBodySync(item.req), gzipBodySync(item.res));
+      }
     } catch (err) {
       warnOnce(err);
     }
@@ -390,6 +669,7 @@ function pumpPendingRows(): void {
   compressing = true;
   void (async () => {
     try {
+      const prepared = item.parts ? await preparePartsAsync(item.parts) : null;
       const req = await gzipAsync(item.req);
       const res = await gzipAsync(item.res);
       // A synchronous drain (exit, overflow) may have written this row meanwhile.
@@ -397,7 +677,8 @@ function pumpPendingRows(): void {
         item.done = true;
         pendingRows.shift();
         const db = sharedLedger();
-        if (db) writePendingRow(db, item, req, res);
+        if (db && prepared) writePendingPartsRow(db, item, prepared, res);
+        else if (db) writePendingRow(db, item, req, res);
       }
     } catch (err) {
       if (!item.done) {
@@ -448,11 +729,13 @@ function recordDeferred(row: Omit<LedgerRow, "callId" | "driver">): void {
     try {
       // The live request/response objects are serialised here and not kept past this point.
       const { request, response, ...meta } = row;
+      const parts = isLedgerPartsEnabled() ? encodeRequestParts(request) : null;
       enqueuePendingRow({
         row: { ...meta, callId },
         driver,
-        req: encodeBody(request),
+        req: parts ? { json: null, bytes: parts.bytes } : encodeBody(request),
         res: encodeBody(response),
+        parts,
         done: false,
       });
     } catch (err) {

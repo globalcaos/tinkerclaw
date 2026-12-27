@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { __testing as bridgeReattach } from "../infra/bridge-reattach.js";
 import { INTERNAL_RUNTIME_CONTEXT_BEGIN, INTERNAL_RUNTIME_CONTEXT_END } from "./internal-events.js";
 import { LiveSessionModelSwitchError } from "./live-model-switch-error.js";
 
@@ -25,6 +26,19 @@ const state = vi.hoisted(() => ({
   authProfileStoreMock: { profiles: {} } as { profiles: Record<string, unknown> },
   sessionEntryMock: undefined as unknown,
   sessionStoreMock: undefined as unknown,
+  pickByShareMock: vi.fn((..._args: unknown[]) => ({
+    key: "anthropic/claude",
+    why: "test share",
+    effort: undefined as string | undefined,
+  })),
+}));
+
+// FORK 2026-12-25 (bug-log `resume-on-another-model`): the quota share's pick and its note, so no test reads live quota or writes.
+vi.mock("../infra/thalamus-share-pick.js", () => ({
+  pickByShare: (...args: unknown[]) => state.pickByShareMock(...args),
+}));
+vi.mock("../infra/cron-auto-picks.js", () => ({
+  noteCronAutoPick: () => undefined,
 }));
 
 vi.mock("./model-fallback.js", () => ({
@@ -43,6 +57,17 @@ vi.mock("./command/attempt-execution.runtime.js", () => ({
   prependInternalEventContext: (_body: string) => _body,
   runAgentAttempt: (...args: unknown[]) => state.runAgentAttemptMock(...args),
   sessionFileHasContent: vi.fn(async () => false),
+}));
+
+vi.mock("./command/attempt-execution.shared.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./command/attempt-execution.shared.js")>()),
+  persistSessionEntry: async (params: {
+    sessionStore: Record<string, unknown>;
+    sessionKey: string;
+    entry: unknown;
+  }) => {
+    params.sessionStore[params.sessionKey] = params.entry;
+  },
 }));
 
 vi.mock("./command/delivery.runtime.js", () => ({
@@ -80,7 +105,8 @@ vi.mock("./command/session.js", () => ({
     sessionStore: state.sessionStoreMock,
     storePath: undefined,
     isNewSession: false,
-    persistedThinking: undefined,
+    persistedThinking: (state.sessionEntryMock as { thinkingLevel?: string } | undefined)
+      ?.thinkingLevel,
     persistedVerbose: undefined,
   }),
 }));
@@ -109,8 +135,10 @@ vi.mock("../auto-reply/thinking.js", () => ({
   formatXHighModelHint: () => "model-x",
   normalizeThinkLevel: (v?: string) => v || undefined,
   normalizeVerboseLevel: (v?: string) => v || undefined,
-  isThinkingLevelSupported: () => true,
-  resolveSupportedThinkingLevel: ({ level }: { level?: string }) => level,
+  isThinkingLevelSupported: ({ provider, level }: { provider?: string; level?: string }) =>
+    provider !== "claude-code" || level !== "adaptive",
+  resolveSupportedThinkingLevel: ({ provider, level }: { provider?: string; level?: string }) =>
+    provider === "claude-code" && level === "adaptive" ? "medium" : level,
   supportsXHighThinking: () => false,
 }));
 
@@ -304,6 +332,7 @@ vi.mock("./model-selection.js", () => ({
   buildAllowedModelSet: () => ({
     allowedKeys: new Set<string>([
       "anthropic/claude",
+      "claude-code/claude-opus-5-5",
       "codex-cli/gpt-5.4",
       "openai/claude",
       "openai/gpt-5.4",
@@ -504,6 +533,35 @@ describe("agentCommand – LiveSessionModelSwitchError retry", () => {
       return arg?.stream === "lifecycle" && arg?.data?.phase === "end";
     });
     expect(lifecycleEndCalls.length).toBeGreaterThanOrEqual(1);
+  });
+
+  // FORK 2026-12-23: a gateway that is on its way out stores every end without `answered` as cut.
+  it.each([
+    ["has answered", {}, true],
+    [
+      "told a failure in words",
+      { payloads: [{ text: "No quota left.", isError: true }] },
+      undefined,
+    ],
+    ["was aborted", { meta: { durationMs: 100, aborted: true } }, undefined],
+  ])("says in the end event when a run %s", async (_name, result, answered) => {
+    state.runWithModelFallbackMock.mockImplementation(async (params: FallbackRunnerParams) => ({
+      result: await params.run(params.provider, params.model),
+      provider: params.provider,
+      model: params.model,
+      attempts: [],
+    }));
+    state.runAgentAttemptMock.mockResolvedValue({
+      ...makeSuccessResult("openai", "gpt-5.4"),
+      ...result,
+    });
+
+    await runBasicAgentCommand();
+
+    const ends = state.emitAgentEventMock.mock.calls
+      .map(([event]) => (event as { data?: { phase?: string; answered?: unknown } }).data)
+      .filter((data) => data?.phase === "end");
+    expect(ends.map((data) => data?.answered)).toEqual([answered]);
   });
 
   it("records fallback steps to the session trajectory runtime", async () => {
@@ -799,6 +857,166 @@ describe("agentCommand – LiveSessionModelSwitchError retry", () => {
     expect(state.resolveAcpExplicitTurnPolicyErrorMock).not.toHaveBeenCalled();
     expect(state.resolveAcpDispatchPolicyErrorMock).toHaveBeenCalledTimes(1);
     expect(state.acpRunTurnMock).not.toHaveBeenCalled();
+  });
+
+  // FORK 2026-12-22 (bug-log `held-turn-on-another-model`)
+  describe("while the bridge holds a turn of this chat", () => {
+    const runsOn = { provider: "claude-code", model: "claude-opus-5-5" };
+    const hold = (state: "pending" | "claimed") =>
+      bridgeReattach.set("agent:main", { unit: "tinkerclaw-worker-x", state, runsOn });
+    const startedOn = async (continueFromTranscript: boolean, pinned = {}) => {
+      state.runWithModelFallbackMock.mockImplementation(async (params: FallbackRunnerParams) => ({
+        result: makeSuccessResult(params.provider, params.model),
+        provider: params.provider,
+        model: params.model,
+        attempts: [],
+      }));
+      await agentCommand({
+        message: "[System] The gateway restarted.",
+        to: "+1234567890",
+        senderIsOwner: true,
+        continueFromTranscript,
+        ...pinned,
+      });
+      const [{ provider, model }] = state.runWithModelFallbackMock.mock.calls[0] as [
+        FallbackRunnerParams,
+      ];
+      return { provider, model };
+    };
+    afterEach(() => bridgeReattach.reset());
+
+    it("the run that goes on with it starts on its model", async () => {
+      hold("pending");
+      expect(await startedOn(true)).toEqual(runsOn);
+    });
+
+    // The user picked another model while the turn ran. It is for the next prompt; its login and level stay with the chat.
+    it("the run starts on its model also in a chat that was switched to another one meanwhile", async () => {
+      hold("pending");
+      state.sessionStoreMock = {};
+      state.authProfileStoreMock = {
+        profiles: { "openai:work": { type: "oauth", provider: "openai" } },
+      };
+      state.sessionEntryMock = {
+        sessionId: "session-1",
+        updatedAt: Date.now(),
+        skillsSnapshot: { prompt: "", skills: [], version: 0 },
+        providerOverride: "openai",
+        modelOverride: "gpt-5.4",
+        authProfileOverride: "openai:work",
+        authProfileOverrideSource: "user",
+        thinkingLevel: "adaptive", // claude-code does not know this one
+      };
+      const pinned = { provider: "openai", model: "gpt-5.4", allowModelOverride: true };
+      expect(await startedOn(true, pinned)).toEqual(runsOn);
+      expect(state.clearSessionAuthProfileOverrideMock).not.toHaveBeenCalled();
+      expect(state.sessionStoreMock).toMatchObject({ "agent:main": { thinkingLevel: "adaptive" } });
+    });
+
+    it("CONTROL: any other run starts on the chat's own", async () => {
+      hold("pending");
+      expect(await startedOn(false)).toEqual({ provider: "anthropic", model: "claude" });
+      state.runWithModelFallbackMock.mockClear();
+      hold("claimed");
+      expect(await startedOn(true)).toEqual({ provider: "anthropic", model: "claude" });
+    });
+  });
+
+  // FORK 2026-12-25 (bug-log `resume-on-another-model`, owner order 12-21): recovery's run goes on with a cut turn on the model that
+  // turn ran on (the gateway passes it from its own store). A GPT turn came back on Opus because the session's pin said Opus.
+  describe("a run that goes on with a turn a restart cut", () => {
+    const pinnedChat = (extra: Record<string, unknown> = {}) => {
+      state.sessionStoreMock = {};
+      state.sessionEntryMock = {
+        sessionId: "session-1",
+        updatedAt: Date.now(),
+        skillsSnapshot: { prompt: "", skills: [], version: 0 },
+        providerOverride: "openai",
+        modelOverride: "gpt-5.4",
+        modelOverrideSource: "user",
+        ...extra,
+      };
+    };
+    const startedOn = async (opts: Record<string, unknown>) => {
+      state.runWithModelFallbackMock.mockImplementation(async (params: FallbackRunnerParams) => ({
+        result: makeSuccessResult(params.provider, params.model),
+        provider: params.provider,
+        model: params.model,
+        attempts: [],
+      }));
+      await agentCommand({
+        message: "[System] The gateway restarted.",
+        to: "+1234567890",
+        senderIsOwner: false,
+        allowModelOverride: false,
+        ...opts,
+      });
+      const [{ provider, model }] = state.runWithModelFallbackMock.mock.calls.at(-1) as [
+        FallbackRunnerParams,
+      ];
+      return { provider, model };
+    };
+    afterEach(() => bridgeReattach.reset());
+
+    it("starts on the model the cut turn ran on, not on the chat's pin, without the override right", async () => {
+      pinnedChat();
+      const cutTurn = { provider: "codex-cli", model: "gpt-5.4" };
+      expect(await startedOn({ resumeModel: cutTurn })).toEqual(cutTurn);
+    });
+
+    it("CONTROL: without it the run starts on the chat's pin", async () => {
+      pinnedChat();
+      expect(await startedOn({})).toEqual({ provider: "openai", model: "gpt-5.4" });
+    });
+
+    it("does not take a model this agent may not use", async () => {
+      pinnedChat();
+      expect(await startedOn({ resumeModel: { provider: "xai", model: "grok-4.5" } })).toEqual({
+        provider: "openai",
+        model: "gpt-5.4",
+      });
+    });
+
+    it("leaves a turn the bridge holds to that turn's model", async () => {
+      pinnedChat();
+      const runsOn = { provider: "claude-code", model: "claude-opus-5-5" };
+      bridgeReattach.set("agent:main", { unit: "tinkerclaw-worker-x", state: "pending", runsOn });
+      expect(
+        await startedOn({
+          continueFromTranscript: true,
+          resumeModel: { provider: "codex-cli", model: "gpt-5.4" },
+        }),
+      ).toEqual(runsOn);
+    });
+
+    // Review M1: the cut turn's model may not offer the chat's saved level; the run uses another, the chat keeps its own.
+    it("does not write a downgraded thinking level back to the chat", async () => {
+      pinnedChat({ thinkingLevel: "adaptive" }); // claude-code does not know this one
+      const cutTurn = { provider: "claude-code", model: "claude-opus-5-5" };
+      expect(await startedOn({ resumeModel: cutTurn })).toEqual(cutTurn);
+      expect(state.sessionStoreMock).toMatchObject({ "agent:main": { thinkingLevel: "adaptive" } });
+      // CONTROL: a run on a chat pinned to that model saves the level it fell back to.
+      pinnedChat({
+        thinkingLevel: "adaptive",
+        providerOverride: "claude-code",
+        modelOverride: "claude-opus-5-5",
+      });
+      expect(await startedOn({})).toEqual(cutTurn);
+      expect(state.sessionStoreMock).toMatchObject({ "agent:main": { thinkingLevel: "medium" } });
+    });
+
+    it("is not re-picked by the quota share for code work", async () => {
+      const code = "fix the failing vitest in the repo and commit the patch";
+      pinnedChat({ modelOverrideBy: "agent", modelOverrideSource: "auto" });
+      state.pickByShareMock.mockClear();
+      const cutTurn = { provider: "codex-cli", model: "gpt-5.4" };
+      expect(await startedOn({ message: code, resumeModel: cutTurn })).toEqual(cutTurn);
+      expect(state.pickByShareMock).not.toHaveBeenCalled();
+      // CONTROL: the same code run without a cut turn is the quota share's to pick.
+      pinnedChat({ modelOverrideBy: "agent", modelOverrideSource: "auto" });
+      await startedOn({ message: code });
+      expect(state.pickByShareMock).toHaveBeenCalled();
+    });
   });
 
   it("flips hasSessionModelOverride on provider-only switch with same model", async () => {

@@ -209,7 +209,7 @@ describe("seed prompt files (one .md per prompt, 2026-09-30)", () => {
     mkdirSync(join(dir, rel, ".."), { recursive: true });
     writeFileSync(join(dir, rel), text);
   };
-  // The human-first layout (the architect 2026-10-01): title, the idea, examples, then the question, its answers and the
+  // The human-first layout (2026-10-01): title, the idea, examples, then the question, its answers and the
   // settings at the bottom.
   const md = (
     id: string,

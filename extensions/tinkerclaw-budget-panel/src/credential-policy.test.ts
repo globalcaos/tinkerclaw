@@ -8,7 +8,7 @@
  * plausible-looking conveniences, which is exactly why they need a test — the
  * next person to hit a dead refresh token will be tempted to add them back.
  */
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
@@ -20,7 +20,15 @@ import {
 } from "../index.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const SOURCE = readFileSync(path.join(here, "..", "index.ts"), "utf-8");
+/** The entry point and every module beside this test, not the entry point alone. */
+const SOURCE = [
+  path.join(here, "..", "index.ts"),
+  ...readdirSync(here)
+    .filter((file) => file.endsWith(".ts") && !file.endsWith(".test.ts"))
+    .map((file) => path.join(here, file)),
+]
+  .map((file) => readFileSync(file, "utf-8"))
+  .join("\n");
 
 /** Strip block and line comments so prose ABOUT a removed path can't pass for code. */
 function code(src: string): string {
@@ -34,12 +42,16 @@ afterEach(() => {
 });
 
 describe("no foreign credential stores", () => {
-  it("never references the Claude Code CLI credential file in code", () => {
-    expect(code(SOURCE)).not.toMatch(/\.claude\/\.credentials\.json/);
+  it("opens the Claude Code CLI credential file in one place only: to tell whose report it holds", () => {
+    // accountOfToken compares the token it was given with the one in that file, in memory, and answers with an
+    // account name. A second mention, in one string or in parts, is a new read.
+    const accountOfToken = /export function accountOfToken\([\s\S]*?\n\}/.exec(SOURCE)?.[0] ?? "";
+    expect(code(accountOfToken)).toContain(".credentials.json");
+    expect(code(SOURCE).match(/\.credentials\.json/g)).toHaveLength(1);
   });
 
   it("never references gcloud's credential directory in code", () => {
-    expect(code(SOURCE)).not.toMatch(/\.config\/gcloud/);
+    expect(code(SOURCE)).not.toMatch(/\bgcloud\b/);
   });
 
   it("never reads openclaw.json from disk", () => {

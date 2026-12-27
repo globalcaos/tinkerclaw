@@ -387,3 +387,170 @@ describe("the page is told", () => {
     }
   });
 });
+
+// 2026-12-22, from Zen's page (Mia), INVENTORY rows 15-17 (look part projectEdit): "＋ New project", "Convert to project"
+// and "Rename" ask the server; it writes only inside the folder of the sheets, never over a file, never a second name.
+describe("making and renaming a project", () => {
+  it("off: create and rename answer 404 and write nothing", async () => {
+    await start({ enabled: false });
+    expect((await post({ action: "create", name: "Tea" })).status).toBe(404);
+    expect((await post({ action: "rename", name: "Garden book", to: "Yard" })).status).toBe(404);
+    expect(fs.readdirSync(at("memory/projects"))).toEqual(["garden.md"]);
+    expect(read("memory/projects/garden.md")).toBe(SHEET);
+  });
+
+  it("create writes a new sheet with the name as its title and an empty instructions section; the list has it", async () => {
+    await start({ enabled: true });
+    const r = await post({ action: "create", name: "  Té   verde  " });
+    expect(r).toEqual({ status: 201, body: { ok: true, name: "Té verde" } });
+    expect(read("memory/projects/te-verde.md")).toBe("# Té verde\n\n## Fixed instructions\n\n");
+    expect(await names()).toEqual(["Garden book", "Té verde"]);
+    expect((await get("Té verde")).body).toEqual({
+      name: "Té verde",
+      parts: [{ part: "sheet", text: "" }],
+    });
+  });
+
+  it("create makes the folder when there is none, and uses the setting's folder and heading", async () => {
+    await start({ enabled: true, dir: "notes/projects", instructionsHeading: "Rules" });
+    expect((await post({ action: "create", name: "Tea" })).status).toBe(201);
+    expect(read("notes/projects/tea.md")).toBe("# Tea\n\n## Rules\n\n");
+  });
+
+  it("a name that is a project already is refused, in any case or spacing, and nothing is written", async () => {
+    await start({ enabled: true, items: [{ name: "Herbs", instructionsFile: "herbs.md" }] });
+    put("herbs.md", "Dry them.");
+    for (const name of ["Garden book", "garden BOOK", " Garden  book ", "herbs"]) {
+      expect(await post({ action: "create", name })).toEqual({
+        status: 409,
+        body: { error: "exists" },
+      });
+    }
+    expect(fs.readdirSync(at("memory/projects"))).toEqual(["garden.md"]);
+  });
+
+  it("never writes over a file: a taken file name gets a number", async () => {
+    put("memory/projects/garden.md", "# Garden book\n");
+    put("memory/projects/_garden.md", "template");
+    await start({ enabled: true });
+    expect((await post({ action: "create", name: "Garden" })).status).toBe(201);
+    expect(read("memory/projects/garden.md")).toBe("# Garden book\n");
+    expect(read("memory/projects/garden-2.md")).toBe("# Garden\n\n## Fixed instructions\n\n");
+  });
+
+  it("a name that is no name, or would read back as another, is refused", async () => {
+    await start({ enabled: true });
+    for (const name of ["", "   ", "a\u0000b", "x".repeat(81), 7, undefined, null]) {
+      expect((await post({ action: "create", name })).status).toBe(400);
+    }
+    expect((await post({ action: "create", name: "Notes #" })).status).toBe(422);
+    expect((await post({ action: "delete", name: "Garden book" })).status).toBe(400);
+    expect(fs.readdirSync(at("memory/projects"))).toEqual(["garden.md"]);
+  });
+
+  it("a path in the name stays a name: the file lands in the folder of the sheets", async () => {
+    await start({ enabled: true });
+    expect((await post({ action: "create", name: "../../outside/x" })).status).toBe(201);
+    expect(fs.readdirSync(at("memory/projects")).toSorted()).toEqual(["garden.md", "outside-x.md"]);
+    expect(fs.existsSync(path.join(top, "outside"))).toBe(false);
+    expect((await post({ action: "create", name: "中文" })).status).toBe(201);
+    expect(read("memory/projects/project.md")).toBe("# 中文\n\n## Fixed instructions\n\n");
+  });
+
+  it("a folder of sheets outside the workspace, or a link out of it, is refused and nothing is written there", async () => {
+    fs.mkdirSync(path.join(top, "outside"));
+    fs.symlinkSync(path.join(top, "outside"), at("linked"));
+    // "linked/projects" does not exist yet: making it would follow the link out, so it is refused before mkdir.
+    for (const dir of ["../outside", "linked", "linked/projects", path.join(top, "outside")]) {
+      await start({ enabled: true, dir });
+      expect((await post({ action: "create", name: "Tea" })).status).toBe(403);
+      await new Promise((r) => server!.close(r));
+    }
+    server = undefined;
+    expect(fs.readdirSync(path.join(top, "outside"))).toEqual([]);
+  });
+
+  it("a project named README gets a file the list reads, and shows", async () => {
+    await start({ enabled: true });
+    expect(await post({ action: "create", name: "README" })).toEqual({
+      status: 201,
+      body: { ok: true, name: "README" },
+    });
+    expect(fs.readdirSync(at("memory/projects")).toSorted()).toEqual(["garden.md", "readme-2.md"]);
+    expect(await names()).toEqual(["Garden book", "README"]);
+    expect((await post({ action: "create", name: "readme" })).status).toBe(409);
+  });
+
+  it("rename of a project the install config names is refused: it would split in two", async () => {
+    put("herbs.md", "Dry them.");
+    put("memory/projects/herbs.md", "# Herbs\n");
+    await start({
+      enabled: true,
+      items: [
+        { name: "Herbs", icon: "leaf", instructionsFile: "herbs.md" },
+        { name: "garden BOOK", icon: "tree" },
+      ],
+    });
+    for (const name of ["Herbs", "Garden book"]) {
+      expect(await post({ action: "rename", name, to: "Dried herbs" })).toEqual({
+        status: 422,
+        body: { error: "configured" },
+      });
+    }
+    expect(read("memory/projects/herbs.md")).toBe("# Herbs\n");
+    expect(read("memory/projects/garden.md")).toBe(SHEET);
+    expect(copies()).toEqual([]);
+    expect(await names()).toEqual(["Herbs", "Garden book"]);
+  });
+
+  it("rename changes the sheet's title alone, keeps a copy, and the list has the new name", async () => {
+    await start({ enabled: true });
+    const r = await post({ action: "rename", name: "garden book", to: "Yard book" });
+    expect(r).toEqual({ status: 200, body: { ok: true, name: "Yard book" } });
+    expect(read("memory/projects/garden.md")).toBe(SHEET.replace("# Garden book", "# Yard book"));
+    expect(fs.readdirSync(at("memory/projects"))).toEqual(["garden.md"]);
+    expect(copies()).toHaveLength(1);
+    expect(await names()).toEqual(["Yard book"]);
+    expect((await get("Yard book")).body.parts).toEqual([{ part: "sheet", text: TEXT }]);
+  });
+
+  it("rename of a sheet with no title puts one on top, and keeps its line ends", async () => {
+    put("memory/projects/tea.md", "## Fixed instructions\r\n\r\nGreen.\r\n");
+    await start({ enabled: true });
+    expect((await post({ action: "rename", name: "tea", to: "Green tea" })).status).toBe(200);
+    expect(read("memory/projects/tea.md")).toBe(
+      "# Green tea\r\n\r\n## Fixed instructions\r\n\r\nGreen.\r\n",
+    );
+  });
+
+  it("rename to a name another project has, to no name, or of an unknown project, writes nothing", async () => {
+    put("memory/projects/tea.md", "# Tea\n");
+    await start({ enabled: true });
+    expect((await post({ action: "rename", name: "Garden book", to: "TEA" })).status).toBe(409);
+    expect((await post({ action: "rename", name: "Garden book", to: " " })).status).toBe(400);
+    expect((await post({ action: "rename", name: "Garden book", to: "Notes #" })).status).toBe(422);
+    expect((await post({ action: "rename", name: "Nope", to: "Yard" })).status).toBe(404);
+    expect((await post({ action: "rename", to: "Yard" })).status).toBe(400);
+    expect(read("memory/projects/garden.md")).toBe(SHEET);
+    expect(copies()).toEqual([]);
+  });
+
+  it("rename of a project with no sheet (its own file only) is refused", async () => {
+    put("herbs.md", "Dry them.");
+    await start({ enabled: true, items: [{ name: "Herbs", instructionsFile: "herbs.md" }] });
+    expect((await post({ action: "rename", name: "Herbs", to: "Dried herbs" })).status).toBe(422);
+    expect(read("herbs.md")).toBe("Dry them.");
+  });
+
+  it("the same name in another case is allowed, and the same name again writes nothing", async () => {
+    await start({ enabled: true });
+    expect((await post({ action: "rename", name: "Garden book", to: "Garden book" })).status).toBe(
+      200,
+    );
+    expect(copies()).toEqual([]);
+    expect((await post({ action: "rename", name: "Garden book", to: "Garden Book" })).status).toBe(
+      200,
+    );
+    expect(await names()).toEqual(["Garden Book"]);
+  });
+});

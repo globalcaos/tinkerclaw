@@ -178,7 +178,7 @@ export function legacyDefaultsView(defaults: ThalamusTierDefaults): Record<strin
 /**
  * Set or clear one stop and write the WHOLE file in the new shape (so the legacy keys are gone after the first
  * write). `suggestion: null` clears the stop. A model with no effort named gets none here; the picker passes
- * `effort: "low"` for a newly assigned model (the architect, 2026-10-02). Written through a temp file and a rename, so a
+ * `effort: "low"` for a newly assigned model (2026-10-02). Written through a temp file and a rename, so a
  * reader never sees half a file. Returns the file's new content.
  */
 export function writeThalamusSuggestion(
@@ -217,7 +217,7 @@ function tierFromParam(raw: unknown): ThalamusTier | undefined {
   return THALAMUS_TIERS.find((t) => LEGACY_KEY[t] === raw);
 }
 
-/** The effort a newly assigned model gets until the architect refines it (2026-10-02). */
+/** The effort a newly assigned model gets until the owner refines it (2026-10-02). */
 export const NEW_ROLE_EFFORT = "low";
 
 export type ThalamusDefaultsReply =

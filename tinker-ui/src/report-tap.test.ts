@@ -142,9 +142,11 @@ describe("app.ts wires Read and Discuss under a report (source check)", () => {
     expect(list).toContain("ticketsRailAsleep(areaId)");
     // the rail draws its cards and its asleep chips from the same two
     const rail = slice("function updateTicketsRail(", "\n}\n");
+    // (since 2026-12-19 an asleep one whose worker is busy is a card in Working, so it left the chips, not the rail)
     expect(rail).toContain(
-      "const chats: TicketChat[] = tabsInArea(book, tabs, areaId)\n    .filter((t) => !isRootTab(t, book))",
+      "...tabsInArea(book, tabs, areaId)\n      .filter((t) => !isRootTab(t, book))\n      .map((t) => cardOf(t, false)),",
     );
+    expect(rail).toContain("...sleepers.busy.map((a) =>");
     expect(rail).toContain("visible ? ticketsRailAsleep(areaId) : [],");
   });
 

@@ -61,7 +61,7 @@ try {
   await until(async () => (await pageNo()) === 3, 5000);
   check((await pageNo()) === 3, "it stays on the same page", `page ${await pageNo()}`);
 
-  // The reload never asks (2026-10-16). Case 1, the one the architect hit: the document already holds SAVED
+  // The reload never asks (2026-10-16). Case 1, the one the owner hit: the document already holds SAVED
   // marks (annotationStorage.size > 0, nothing unsaved). A changed file must reopen by itself, no bar.
   const second = await fp();
   const savedAt = fs.statSync(FILE).mtimeMs;

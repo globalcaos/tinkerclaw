@@ -5,6 +5,7 @@
 //
 // The slot is read by its `Symbol.for` key (extensions cannot import each other); the amygdala falls back to rewriting
 // the file when no bridge published it.
+import { adoptionMayBring, WORKERS_COMING_BACK } from "./restart-reattach.js";
 import { rebindResumeSessionId } from "./session-map.js";
 import { getPool } from "./worker-pool.js";
 
@@ -20,9 +21,12 @@ export function createRewindSeam(
   pool: () => ReturnType<typeof getPool> = getPool,
 ): BridgeRewindSeam {
   return {
-    busy: (id) => pool().isBusyOnSession(id),
+    busy: (id) => adoptionMayBring(id) || pool().isBusyOnSession(id),
     rebind: (from, to) => {
       const p = pool();
+      if (adoptionMayBring(from)) {
+        return { ok: false, reason: WORKERS_COMING_BACK };
+      }
       if (p.isBusyOnSession(from)) {
         return { ok: false, reason: "a reply is still running in this tab" };
       }

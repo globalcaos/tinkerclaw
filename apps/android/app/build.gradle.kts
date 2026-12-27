@@ -21,7 +21,7 @@ val resolvedAndroidStoreFile =
 val hasAndroidReleaseSigning =
   listOf(resolvedAndroidStoreFile, androidStorePassword, androidKeyAlias, androidKeyPassword).all { it != null }
 
-// FORK 2026-10-19 (the architect: phone app) — the Jarvis (thirdParty) build signs every variant with one
+// FORK 2026-10-19 (phone app) — the Jarvis (thirdParty) build signs every variant with one
 // local key so a newer APK installs over an older one whichever machine built it. The key and its
 // passwords stay outside the repo; without the file the build falls back to stock signing.
 val jarvisSigningFile =
@@ -44,7 +44,7 @@ val jarvisStoreFile =
     }
   }
 
-// FORK 2026-10-19 (the architect: phone app) — versionCode must always grow so the self-updater can install
+// FORK 2026-10-19 (phone app) — versionCode must always grow so the self-updater can install
 // over the previous build: JARVIS_VERSION_CODE when set, else minutes since 2026-01-01T00:00Z.
 val jarvisEpochMillis = Instant.parse("2026-01-01T00:00:00Z").toEpochMilli()
 val jarvisVersionCode =
@@ -55,13 +55,13 @@ val jarvisVersionCode =
     ?.toInt()
     ?: ((System.currentTimeMillis() - jarvisEpochMillis) / 60_000L).toInt()
 
-// FORK 2026-10-19 (the architect: phone app) — JARVIS_DEV=1 makes a test build: loopback doors (emulator +
+// FORK 2026-10-19 (phone app) — JARVIS_DEV=1 makes a test build: loopback doors (emulator +
 // adb reverse) and WebView remote debugging. Off by default, so the APK that goes on the phone has
 // neither. JARVIS_TAILNET_SUFFIX (e.g. "tailXXXX.ts.net") lets pair links name doors on our own
 // tailnet by MagicDNS; it stays out of the repo.
 val jarvisDev = providers.environmentVariable("JARVIS_DEV").orNull == "1"
 
-// FORK 2026-10-22 (the architect: wake the sleeping phone app) — Firebase push for the Jarvis build. The
+// FORK 2026-10-22 (wake the sleeping phone app) — Firebase push for the Jarvis build. The
 // project file stays out of the repo: JARVIS_GOOGLE_SERVICES or ~/.config/jarvis-fcm/google-services.json.
 // Without it the app builds as before and simply never registers for push.
 val jarvisFirebase: Map<String, String> =
@@ -107,7 +107,7 @@ val wantsAndroidReleaseBuild =
       Regex("""(^|:)(bundle|assemble)$""").containsMatchIn(taskName)
   }
 
-// FORK 2026-10-19 (the architect: phone app) — a thirdParty-only release build is fine with the Jarvis key alone.
+// FORK 2026-10-19 (phone app) — a thirdParty-only release build is fine with the Jarvis key alone.
 val wantsOnlyThirdPartyRelease =
   gradle.startParameter.taskNames
     .filter { it.contains("Release", ignoreCase = true) || Regex("""(^|:)(bundle|assemble)$""").containsMatchIn(it) }
@@ -127,7 +127,7 @@ if (
     "Missing Android release signing properties. Set OPENCLAW_ANDROID_STORE_FILE, " +
       "OPENCLAW_ANDROID_STORE_PASSWORD, OPENCLAW_ANDROID_KEY_ALIAS, and " +
       "OPENCLAW_ANDROID_KEY_PASSWORD in ~/.gradle/gradle.properties. " +
-      // FORK 2026-10-19 (the architect: phone app)
+      // FORK 2026-10-19 (phone app)
       "For a thirdParty (Jarvis) release alone, scripts/jarvis-signing-init.sh is enough.",
   )
 }
@@ -153,7 +153,7 @@ android {
         keyPassword = checkNotNull(androidKeyPassword)
       }
     }
-    // FORK 2026-10-19 (the architect: phone app) — see jarvisSigning above.
+    // FORK 2026-10-19 (phone app) — see jarvisSigning above.
     if (jarvisSigning != null) {
       create("jarvis") {
         storeFile = checkNotNull(jarvisStoreFile)
@@ -187,7 +187,7 @@ android {
   productFlavors {
     create("play") {
       dimension = "store"
-      // FORK 2026-10-19 (the architect: phone app) — false keeps the stock OpenClaw screens.
+      // FORK 2026-10-19 (phone app) — false keeps the stock OpenClaw screens.
       buildConfigField("boolean", "JARVIS_APP", "false")
       buildConfigField("boolean", "JARVIS_DEV", "false")
       buildConfigField("String", "JARVIS_TAILNET_SUFFIX", "\"\"")
@@ -195,12 +195,12 @@ android {
     }
     create("thirdParty") {
       dimension = "store"
-      // FORK 2026-10-19 (the architect: phone app) — ships as "Jarvis" (name + icon in src/thirdParty/res);
+      // FORK 2026-10-19 (phone app) — ships as "Jarvis" (name + icon in src/thirdParty/res);
       // the code namespace stays ai.openclaw.app.
       applicationId = "ai.tinkerclaw.jarvis"
       versionCode = jarvisVersionCode
       versionNameSuffix = "-jarvis"
-      // FORK 2026-10-19 (the architect: phone app) — true turns on the Tinker home, the door pairing and the updater.
+      // FORK 2026-10-19 (phone app) — true turns on the Tinker home, the door pairing and the updater.
       buildConfigField("boolean", "JARVIS_APP", "true")
       buildConfigField("boolean", "JARVIS_DEV", jarvisDev.toString())
       buildConfigField("String", "JARVIS_TAILNET_SUFFIX", "\"$jarvisTailnetSuffix\"")
@@ -272,7 +272,7 @@ android {
 }
 
 androidComponents {
-  // FORK 2026-10-19 (the architect: phone app) — a build type's signingConfig outranks the flavor's (debug
+  // FORK 2026-10-19 (phone app) — a build type's signingConfig outranks the flavor's (debug
   // always carries the debug key), so pin the Jarvis key on every thirdParty variant here.
   if (jarvisSigning != null) {
     onVariants(selector().withFlavor("store" to "thirdParty")) { variant ->

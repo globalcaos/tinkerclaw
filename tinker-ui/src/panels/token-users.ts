@@ -1,16 +1,16 @@
 // FORK 2026-11-18 (requested: in the left HUD with the graphs, a graph comparing the model tokens
 // the other people spent; then a time graph with a coloured line per person, like the other Pulse
 // graphs; 2026-11-20: cumulative, starting again every Monday at 07:00, and the same chart on the
-// owner's own agent with his own use next to the others').
+// owner's own agent with his own use next to the others'; 2026-12-16: tokens per day, no running
+// total, no weekly reset, on a logarithmic Y axis).
 //
 // The "Tokens per person" chart in the Graphs section of the 🎯 HUD's Pulse tab, drawn by the same
 // renderer as every other Pulse graph (presence-graph.ts): one coloured line per person, one point
-// per day, zoom, pan, hover and the shared time link. Each line is the person's RUNNING TOTAL OF
-// THE WEEK: it climbs as they spend and starts again on the report's reset day (Monday, 07:00 on
-// the viewer's clock), so the right end is "this week so far". The chart opens on last week and
-// this one, from last week's reset day, so no older week's peak sets the scale; zooming out
-// reaches the older weeks. The owner chose this over tokens per day (spiky: on
-// the first host one person's days swung between 0 and 109 M) and over a 7-day sum.
+// per day, zoom, pan, hover and the shared time link. Each point is the tokens that person spent
+// on that day. The Y axis is logarithmic (a tick per power of ten), so a day of 50 k and a day of
+// 100 M both read on one chart; a day with no use sits on the bottom line. The chart opens on the
+// last two weeks; zooming out reaches the older days. (2026-11-20 to 2026-12-16 it was a running
+// total that restarted every Monday; the owner replaced it with this.)
 //
 // Data, by where the page runs:
 //   - behind the hive door, for an admin: /tinker/door/api/usage (scripts/hive-door/usage.mjs).
@@ -34,15 +34,15 @@ export type TokenReport = {
   generatedAt: string;
   today: string;
   timeZone?: string;
-  /** When a running total starts again: weekday 0 Sunday … 6 Saturday, and the hour the day starts. */
+  /** Sent by the server for the old weekly total; the chart no longer uses it. */
   reset?: { weekday: number; hour: number };
   days: string[];
   rows: TokenRow[];
   ledger: { found: boolean; calls: number; since: string | null };
 };
 
-const DEFAULT_RESET = { weekday: 1, hour: 7 };
-const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+/** The first view: the last two weeks. */
+const FIRST_VIEW_DAYS = 14;
 
 /**
  * The report for this page. "door": the hive door's admin route; a failure throws. "local": the
@@ -70,18 +70,6 @@ function dayTs(day: string): number {
   return Date.UTC(y, m - 1, d, 12);
 }
 
-/** For each day, the sum since the last `resetWeekday` (that day included): the week so far. */
-export function weeklyRunningTotals(days: string[], daily: number[], resetWeekday = 1): number[] {
-  let run = 0;
-  return days.map((day, i) => {
-    if (new Date(dayTs(day)).getUTCDay() === resetWeekday) {
-      run = 0;
-    }
-    run += daily[i] ?? 0;
-    return run;
-  });
-}
-
 /**
  * The report as one Pulse graph: a line per person in the report's order (the order people were
  * added, so a person keeps their colour). null when there is nothing to draw.
@@ -90,24 +78,17 @@ export function tokenUsageGroup(report: TokenReport): GGroup | null {
   if (!report.ledger.found || !report.rows.length || !report.days.length) {
     return null;
   }
-  const reset = report.reset ?? DEFAULT_RESET;
-  const others = report.rows.some((r) => !r.self);
-  // Days since this week's reset day (0 on the day itself), plus the week before it.
-  const lastDay = new Date(dayTs(report.days[report.days.length - 1])).getUTCDay();
-  const spanDays = ((lastDay - reset.weekday + 7) % 7) + 7;
   return {
     key: "tokens",
     title: "Tokens per person",
-    accent: `resets ${WEEKDAYS[reset.weekday] ?? "Mon"} ${String(reset.hour).padStart(2, "0")}:00`,
+    accent: "per day · log scale",
     first: true,
-    spanDays,
-    series: report.rows.map((r) => {
-      const totals = weeklyRunningTotals(report.days, r.daily, reset.weekday);
-      return {
-        id: `tokens.${r.id}`,
-        label: r.status && r.status !== "active" ? `${r.name} (${r.status})` : r.name,
-        points: report.days.map((day, i) => ({ ts: dayTs(day), value: totals[i] })),
-      };
-    }),
+    spanDays: FIRST_VIEW_DAYS,
+    logY: true,
+    series: report.rows.map((r) => ({
+      id: `tokens.${r.id}`,
+      label: r.status && r.status !== "active" ? `${r.name} (${r.status})` : r.name,
+      points: report.days.map((day, i) => ({ ts: dayTs(day), value: r.daily[i] ?? 0 })),
+    })),
   };
 }

@@ -201,6 +201,26 @@ describe("the board builder gives the answer v2's inline block gave", () => {
     ).toBe(false);
   });
 
+  it("keeps the Auto board unchanged when a higher-scoring manual Opus arrives", () => {
+    const current = "claude-code/claude-opus-5-5";
+    const manual = "claude-code/claude-opus-5-6";
+    const board = (includeManual: boolean) =>
+      buildThalamusBoardParts({
+        catalog: {
+          [current]: { intelligenceIndex: 55 },
+          ...(includeManual ? { [manual]: { intelligenceIndex: 99 } } : {}),
+        },
+        thalamusCandidates,
+        snapshot: undefined,
+        nowMs: NOW,
+        windowRows: [],
+        billingForKey: () => ({ kind: "subscription", availability: "available" }),
+      }).rungs;
+    const original = board(false);
+    expect(original.some((r) => r.key === current)).toBe(true);
+    expect(board(true)).toEqual(original);
+  });
+
   it("excludes Fable even if it is the only allowed model and the dial suggests it", () => {
     const key = "claude-code/claude-fable-5-2";
     const parts = buildThalamusBoardParts({

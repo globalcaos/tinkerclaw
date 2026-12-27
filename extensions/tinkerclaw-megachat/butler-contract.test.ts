@@ -1,11 +1,14 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { slaveContractFor } from "../tinkerclaw-prefrontal/slave-contract.js";
 import {
+  butlerContractBlock,
   butlerContractFor,
   butlerViewOf,
+  defaultTicketToolPath,
   MASTER_SHEET_FILE,
   MASTER_SHEET_MAX_CHARS,
   MASTER_SHEET_REFRESHER,
@@ -15,6 +18,7 @@ import {
   STANDING_RULES_FILE,
   ticketContractFor,
 } from "./butler-contract.js";
+import { LINK_KINDS } from "./lib/task-cards.mjs";
 
 // The shared vectors of "root and ticket: one definition" (the gateway's tab-chain-contract.areas test uses the same).
 const deskTabs = [
@@ -180,6 +184,29 @@ describe("butler contract", () => {
     ]);
   });
 
+  // 2026-12-17: a ticket filed a GitLab deploy-key question on the panel and the owner sent it back. Repo
+  // plumbing (a remote, a deploy key, how a copy updates) is decided by the agents, never a panel item.
+  it("keeps repo plumbing off the panel", () => {
+    const block = butlerContractFor("tinker:root1", desk, tool)!.block;
+    expect(block).toContain("repo plumbing (a remote, a deploy key, how a copy updates)");
+  });
+
+  // 2026-12-17: an answer typed on a panel card about one judge's fallback model was split into a "standing order"
+  // and briefed to a second ticket as a reroute of all light model work, with a new card. The owner narrowed it back
+  // to the card's subject 48 minutes later. Rule 2b's "general order" had given the split a name.
+  it("keeps his answer on a card inside that card's subject (rule 2c), and 2b's general order is never one", () => {
+    const lines = butlerContractFor("tinker:root1", desk, tool)!.block.split("\n");
+    const rule2b = lines.find((l) => l.startsWith("2b. "))!;
+    const rule2c = lines.find((l) => l.startsWith("2c. "))!;
+    expect(rule2b).toContain(
+      "Words inside his answer on a card are never a general order (rule 2c).",
+    );
+    expect(rule2c).toContain('A prompt that opens `Regarding "<title>"`');
+    expect(rule2c).toContain("Do not split out a standing order.");
+    expect(rule2c).toContain("do the card's part now and ask one `choices` question");
+    expect(lines.indexOf(rule2c)).toBe(lines.indexOf(rule2b) + 1);
+  });
+
   it("names the ticket tool by its absolute path", () => {
     const block = butlerContractFor("tinker:root1", desk, tool)!.block;
     const dir = path.dirname(tool);
@@ -201,24 +228,24 @@ describe("butler contract", () => {
   it("opens with the sweep and rule 0 as project management, panel first", () => {
     const block = butlerContractFor("tinker:root1", desk, tool)!.block;
     const lines = block.split("\n");
-    const start = lines.indexOf("Every turn, first");
+    const start = lines.indexOf("Maintenance and ticket-wake turns, first");
     expect(start).toBeGreaterThan(0);
     expect(start).toBeLessThan(lines.indexOf("Every reply"));
     const rule0 = lines.slice(start + 1, lines.indexOf("Every reply")).join("\n");
     expect(rule0.startsWith("0. Sweep, then keep every ticket moving.")).toBe(true);
     for (const s of [
-      "One `sweep` call prints the last answer of each ticket that moved since your previous sweep and one line, marked unchanged, for each other ticket active in the last 7 days, open or asleep (you read those answers then; `sweep --all` prints every answer again, for when you no longer hold them), then the panel",
-      "You are this area's project manager; a ticket that slows down or stops is yours to start again.",
-      "For each ticket that is idle but not done, decide which case it is:",
-      "   - It stopped unfinished and asked him nothing: push it on yourself, now.",
-      "   - It needs him, a question only he can answer or a choice that is his: unless the panel already holds it, file ONE panel item for it with `need add`.",
-      "he will not open the ticket: the item must stand alone.",
-      "Each option's text is the plain sentence he would type to that ticket",
+      "Run `sweep` once: board first, latest answers for tickets changed since last sweep",
+      "unchanged lines for the rest active in the last 7 days (open or asleep)",
+      "`sweep --all` repeats every answer",
+      "Push idle unfinished work on now (rule 5)",
+      "Only he decides money, sends to people, deletes and book text",
+      "file ONE stand-alone `need add` unless already on the panel",
+      "why now and option costs in 2–3 sentences, 2–4 options (mark your pick `*`), deadline if any",
+      "Each tap sends the plain sentence he would type to that ticket",
       "Never a command and never a guard's `allow`.",
-      "   - A step held for his Allow: file nothing. The panel shows the guard's own card. Rule 7 stands.",
-      "   Keep the panel true. `need add` with the same ticket and title replaces an item; `need drop <id>` removes one",
-      "Never ask him again what the panel already asked.",
-      '   In your reply, do not list what waits: the panel carries it. One line is enough, for example "Panel: 2 new, 5 waiting".',
+      "A step held for his Allow: file nothing. The panel shows the guard's own card. Rule 7 stands.",
+      "`need add` with the same ticket and title replaces an item; `need drop <id>` removes an obsolete one",
+      "Never repeat a panel question or resend his answer.",
     ]) {
       expect(rule0).toContain(s);
     }
@@ -229,45 +256,69 @@ describe("butler contract", () => {
     expect(block).not.toContain("the tickets rarely");
   });
 
-  it("rule 6 names a decision for him in one line and leaves its options to the panel", () => {
-    const lines = butlerContractFor("tinker:root1", desk, tool)!.block.split("\n");
-    const rule6 = lines.find((l) => l.startsWith("6. "))!;
-    expect(rule6).toContain(
-      "what he needs to know, and in one line the decision it needs, if any (rule 0 puts it on the panel; do not repeat its options)",
+  it("keeps the rendered contract within 70% of its previous UTF-8 byte size", () => {
+    const block = butlerContractBlock(
+      {
+        areaId: "garden",
+        areaName: "Garden",
+        tickets: [{ key: "tinker:plants", title: "Plants", open: true }],
+      },
+      "/opt/tc/openclaw-ticket.mjs",
+      null,
+      new Date(2026, 11, 24, 10, 0).getTime(),
     );
-    expect(rule6).not.toContain("He can open the ticket");
+    expect(Buffer.byteLength(block)).toBeLessThanOrEqual(Math.floor(29_621 * 0.7));
   });
 
-  // 2026-12-06 (report open): the answer to a result has no fixed length; it holds only what is news to him, and the
-  // Full answer button under it shows the whole answer over the mega-chat, so the butler does not repeat what is there.
-  // 2026-12-08: a show-it-to-me page still belongs in this reply; Full answer is extra, not a substitute.
-  it("rule 6 sizes the answer to a result by what is news to him and points to the Full answer button", () => {
-    const lines = butlerContractFor("tinker:root1", desk, tool)!.block.split("\n");
-    const rule6 = lines.find((l) => l.startsWith("6. "))!;
-    for (const s of [
-      "The ticket keeps the rest. The length of your answer to a result is not fixed: size it by what it tells him.",
-      "Keep a sentence only if it gives him something he does not already hold and that could change what he decides or does; judge what he already holds from what you know of him: what he said, what he has seen in this chat, the sheet.",
-      "Nothing new for him: one line. A decision with real costs: as long as it needs, and no longer.",
-      "A heading, a table or a list copied from the ticket tells him nothing: leave it out.",
-      "Structure that is yours (what you compare, rank or count) goes in the text as a markdown table, not in a run of sentences.",
-      "End every answer with a closing card, an `html-render` block with a bold title and one row for each thing the text does not carry as structure: status, open items, numbers.",
-      "The card never repeats a sentence of the text; with nothing of that kind, the title alone.",
-      "It goes after your text and any `choices` block, before the `points` block of 6b.",
-      "He opens the whole answer with the Full answer button under yours, which shows it over the mega-chat; what is there need not be said here.",
-      "when he asked to be shown a page, a document or a picture, that artifact belongs in this reply; the Full answer button is extra, not a substitute.",
-      "The same when he says a change did not arrive: paste the current artifact here first.",
+  it("rule 6 reports changes once per task, never burying bad news or decisions", () => {
+    const block = butlerContractFor("tinker:root1", desk, tool)!.block;
+    const rule = block.slice(block.indexOf("6. Report only"), block.indexOf("6b. "));
+    for (const text of [
+      "Report only a change for him since the last line about that task",
+      "Outcome first, one line per changed task even across several wakes, at most 25 words per line by default",
+      "STARTED: the hand-over line (4)",
+      'FINISHED: "<what> is done" and the link to the new version, page or app, only after 5b and 5d',
+      "STUCK or FAILED: say at once what broke and what you are doing about it",
+      "NEEDS HIM: immediately name the panel item in one line. Keep options and real costs on the panel",
+      "MILESTONE: only one he would want mid-way",
+      "Never suppress or fold unresolved STUCK, FAILED or NEEDS HIM under a later routine report",
+      "Newer is not resolved. Always tell him when resolved",
+      "partial result after three rounds and exactly what is missing in full, even beyond 25 words",
+      "full before/after counts so far (tries and failures)",
+      "Answer his own questions at the length needed",
+      "No tables, closing card, account of what changed or opinion paragraph in reports",
     ]) {
-      expect(rule6).toContain(s);
+      expect(rule).toContain(text);
     }
-    // 2026-12-11: the card holds what the text lacks as structure and never repeats it; the old ban on "a closing summary card that repeats the text" is kept in that sense
-    expect(rule6).not.toContain("a closing summary card that repeats the text tells him nothing");
-    // 2026-12-07 (mega-chat only): a ticket's chat is never put on his screen
-    expect(rule6).not.toContain("ticket's chat on screen");
-    expect(rule6.endsWith("paste the current artifact here first.")).toBe(true);
-    // no cap on its length, in lines or in words
-    expect(rule6).not.toMatch(/lines of text at most|words at most/);
-    // still one line: 6b follows it directly
-    expect(lines.findIndex((l) => l.startsWith("6b. "))).toBe(lines.indexOf(rule6) + 1);
+    expect(block).not.toMatch(
+      /Nothing new for him: one line|End every answer with a closing card|your opinion;|Panel: 2 new/,
+    );
+  });
+
+  // 2026-12-22: a send-back ordered five messages to people that he had not asked for; nine later briefs worked on them.
+  it("rule 5 reads what is missing from his words and orders no deliverable he did not ask for", () => {
+    const lines = butlerContractFor("tinker:root1", desk, tool)!.block.split("\n");
+    const rule5 = lines.find((l) => l.startsWith("5. "))!;
+    for (const s of [
+      "Check the answer against his words",
+      "up to three rounds",
+      "Never call partial work done",
+      "A deliverable he did not request is not missing: never order it, especially messages to people or reminders",
+      "Offer it in one line and start only on his yes",
+    ]) {
+      expect(rule5).toContain(s);
+    }
+  });
+
+  it("keeps routine wakes silent, with no visible-answer decorations", () => {
+    const block = butlerContractFor("tinker:root1", desk, tool)!.block;
+    expect(block).toContain(
+      "Omit worker steps, retries, repeats and wakes overtaken on the same subject.",
+    );
+    expect(block).toContain(
+      "If nothing remains to report on a wake or maintenance turn, reply with exactly `NO_REPLY` and nothing else: no purple line, points, subject line or narration.",
+    );
+    expect(block).not.toContain("Every answer you write in this chat");
   });
 
   // 2026-12-07 (mega-chat only): he never opens a ticket; what waits for him is a panel card or a report here.
@@ -276,7 +327,7 @@ describe("butler contract", () => {
     const lines = block.split("\n");
     const rule9 = lines.find((l) => l.startsWith("9. "));
     expect(rule9).toBe(
-      "9. Never ask him to open a ticket: everything that waits for him is a panel card or a report here. An unread answer of a ticket is yours to read and report, not his.",
+      "9. Never ask him to open a ticket: everything that waits for him is a panel card or a report here. Read unread answers yourself; report per rule 6.",
     );
     // it is a limit: after rule 8, before the tools
     expect(lines.indexOf(rule9!)).toBe(lines.findIndex((l) => l.startsWith("8. ")) + 1);
@@ -295,33 +346,54 @@ describe("butler contract", () => {
     expect(at("5b. ")).toBe(at("5. ") + 1);
     expect(at("5c. ")).toBe(at("5b. ") + 1);
     expect(lines[at("5b. ")]).toContain("A lane's own picture or a test page is not that check.");
+    // 2026-12-20: a model's repair was closed on one live turn and a replay, by that same model.
+    expect(lines[at("5b. ")]).toContain("counts real use before and after the repair");
+    expect(lines[at("5b. ")]).toContain("A repair of the model you run on is not yours to close");
     expect(lines[at("5c. ")]).toContain("ask the answer to confirm each one still works");
     const keep = lines.indexOf("Keeping the work moving");
-    expect(keep).toBeGreaterThan(at("6c. "));
+    expect(keep).toBeGreaterThan(at("6c-bis. "));
     expect(keep).toBeLessThan(lines.indexOf("Limits"));
     expect(at("6d. ")).toBe(keep + 1);
     expect(lines[at("6d. ")]).toContain("`⚠ open work, quiet …, no job running`");
     expect(lines[at("6e. ")]).toContain("`NO ROOM`");
   });
 
-  it("rule 6b ends every answer, prompted or not, with a points block: a title, then one line per topic", () => {
+  // 2026-12-17 (mega-chat subjects): the page groups a subject's messages and Fractal reflects on its result; both
+  // read the answer's last line, so the rule must name both forms and come after the points block.
+  it("rule 6c-bis ends every visible answer with its subject line, final only on the result, and asks for an icon", () => {
+    const lines = butlerContractFor("tinker:root1", desk, tool)!.block.split("\n");
+    const at = (p: string) => lines.findIndex((l) => l.startsWith(p));
+    const r = lines[at("6c-bis. ")];
+    expect(at("6c-bis. ")).toBe(lines.indexOf("```points") + 5);
+    expect(at("6c-bis. ")).toBeLessThan(lines.indexOf("Keeping the work moving"));
+    expect(r).toContain(
+      "Every visible answer ends after `points` with `⟦subject:<card id>⟧` for the main card",
+    );
+    expect(r).toContain(
+      "`⟦subject:<card id> final⟧` only for the checked result after step done or true closure, never unresolved work",
+    );
+    expect(r).toContain('--icon "<one emoji that fits the subject>"');
+    expect(lines.some((l) => l.includes('card icon <card> "<emoji>"   the subject\'s icon'))).toBe(
+      true,
+    );
+  });
+
+  it("rule 6b marks every visible answer, prompted or not, with a points block: a title, then one line per topic", () => {
     const block = butlerContractFor("tinker:root1", desk, tool)!.block;
     const lines = block.split("\n");
     const at = lines.findIndex((l) => l.startsWith("6b. "));
-    expect(at).toBe(lines.findIndex((l) => l.startsWith("6. ")) + 1);
+    expect(at).toBeGreaterThan(lines.findIndex((l) => l.startsWith("6. ")));
     expect(at).toBeGreaterThan(lines.indexOf("A result"));
     expect(at).toBeLessThan(lines.indexOf("Limits"));
     const rule = lines[at];
     for (const s of [
-      "Every answer you write in this chat, to his prompt or without one (a ticket's result, a wake), even one line, ends with a fenced block whose language is `points`.",
-      "Why: this chat carries several subjects at once, and the block lets him answer the subject of this answer with Discuss without retyping which one it is, and fold it with Dismiss once read.",
-      "First line: a title for the answer, eight words at most; he sees it when he folds the answer.",
-      "Then one line per topic he may want to answer, twelve words at most each, worded so that his decision can follow it.",
-      "A topic that is an item on the panel ends with that item's id in square brackets.",
-      "With a single topic, write the title line alone.",
-      "his Dismiss button folds the answer to its title, and his Discuss button types the title and the topics into his prompt, for him to fill in.",
-      "Never a command in a line.",
-      "A `choices` block may stand in the same answer; the `points` block goes after it, last.",
+      "Every visible answer, prompted or not, starts with the purple spoken line",
+      "humour only there; outside the 25 words",
+      "After the text and any `choices`, add fenced `points` for Dismiss and Discuss",
+      "title (eight words at most)",
+      "one line per topic he may answer (twelve words at most each)",
+      "append panel ids in square brackets",
+      "Single topic: title alone. Never a command.",
     ]) {
       expect(rule).toContain(s);
     }
@@ -336,25 +408,22 @@ describe("butler contract", () => {
 
   // 2026-12-06 (report acts, round 2): his Dismiss tells the butler what he has seen; the butler folds a report that
   // no longer needs him, and names his ask on the send so the report's blue row says which task ended.
-  it("a dismissed report is seen, --ask names his ask, and 6c folds a report with its command", () => {
+  it("a dismissed report is seen, --ask names his ask, and only obsolete, answered or overtaken reports fold", () => {
     const block = butlerContractFor("tinker:root1", desk, tool)!.block;
     const lines = block.split("\n");
     const rule0 = lines
-      .slice(lines.indexOf("Every turn, first") + 1, lines.indexOf("Every reply"))
+      .slice(
+        lines.indexOf("Maintenance and ticket-wake turns, first") + 1,
+        lines.indexOf("Every reply"),
+      )
       .join("\n");
     expect(rule0).toContain("then the reports he dismissed since then.");
-    expect(rule0).toContain(
-      "   A report he dismissed is seen, not answered. Do not raise its matter again, except when it blocks work or has a closing time; then say why it is back.",
-    );
+    expect(rule0).toContain("A report he dismissed is seen, not answered");
+    expect(rule0).toContain("Raise either again only for a block or deadline; say why");
     const rule2 = lines.find((l) => l.startsWith("2. "))!;
-    expect(rule2).toContain(
-      'When you hand work to a ticket, pass `--ask "<one line>"` to `send`: what he asked for, in his own words. It becomes the title of the report when the ticket ends.',
-    );
-    const at = lines.findIndex((l) => l.startsWith("6c. "));
-    expect(at).toBe(lines.indexOf("```points") + 5);
-    expect(at).toBeLessThan(lines.indexOf("Limits"));
-    expect(lines[at]).toBe(
-      "6c. Fold an answer in this chat, to his prompt or to a wake, that is obsolete, already answered or overtaken: `report collapse <key> --why obsolete|answered|overtaken` (keys: `report list`). He opens it with a tap.",
+    expect(rule2).toContain('Pass `--ask "<one line>"` in his words for the report title');
+    expect(block).toContain(
+      "Use `report collapse` only for obsolete, answered or overtaken reports (`report list` for keys)",
     );
     const t = `  node ${path.dirname(tool)}/openclaw-ticket.mjs`;
     for (const cmd of [
@@ -374,14 +443,17 @@ describe("butler contract", () => {
   it("a card he dismissed on the panel is not filed again without --again, and a hidden guard card still holds", () => {
     const block = butlerContractFor("tinker:root1", desk, tool)!.block;
     const lines = block.split("\n");
-    const rule0 = lines.slice(lines.indexOf("Every turn, first") + 1, lines.indexOf("Every reply"));
-    expect(rule0[0]).toContain(
-      "then the panel: the decisions that wait for him, the ones he answered since your last sweep and the cards he dismissed there; then the reports he dismissed since then.",
+    const rule0 = lines.slice(
+      lines.indexOf("Maintenance and ticket-wake turns, first") + 1,
+      lines.indexOf("Every reply"),
     );
-    const report = rule0.findIndex((l) => l.startsWith("   A report he dismissed is seen"));
-    expect(rule0[report + 1]).toBe(
-      '   A card he dismissed on the panel is seen, not answered. Do not file it again. Where the work allows, the ticket goes on with the option it recommended or its own default; otherwise it waits. File it again only when it blocks work or has a closing time, with `need add … --again "<why it is back>"`; he sees the reason on the card. A guard\'s card he dismissed is only hidden: the step is still held, and rule 7 does not change.',
+    expect(rule0[0]).toContain("then the panel (waiting, answered and dismissed since last sweep)");
+    const dismissed = rule0.find((l) => l.includes("dismissed panel item"))!;
+    expect(dismissed).toContain(
+      "proceed with a recommended/default option only where allowed, otherwise wait",
     );
+    expect(dismissed).toContain('`need add … --again "<why it is back>"`');
+    expect(dismissed).toContain("A dismissed guard card is only hidden: the step stays held");
     // rule 7 itself is unchanged
     expect(lines.find((l) => l.startsWith("7. "))).toBe(
       "7. A guard question raised in a ticket is his to answer. Never answer it for him, and never send a ticket the word that releases a held step.",
@@ -465,16 +537,35 @@ describe("butler contract", () => {
     for (const s of [
       "No stock phrase",
       "Answer the concern behind his words",
-      "Reassurance is a claim",
-      "No flattery",
+      "Reassure only from the sweep, sheet or one cheap check",
+      "No stock phrase, repeated opening or flattery",
       "When he only informs you, send nothing",
-      "A complaint that a change did not arrive wants the artifact pasted in this chat, not another send.",
+      "optional `? question`, then 2–4 options, one per line",
     ]) {
       expect(section).toContain(s);
     }
     expect(lines).toContain("```choices");
     expect(lines.some((l) => l.startsWith("? "))).toBe(true);
     expect(lines.some((l) => l.startsWith("* ") && l.includes(" => "))).toBe(true);
+  });
+
+  // 2026-12-18 (subjects weave): the page shows tickets as Workers and spawned runs as helpers; the butler talks to
+  // him in the page's words, in one sentence of the Every reply section, and its tools keep "ticket".
+  it("tells the butler to say worker and helper to him, and keeps ticket for tools and keys", () => {
+    const lines = butlerContractFor("tinker:root1", desk, tool)!.block.split("\n");
+    const at = lines.indexOf("Every reply");
+    const section = lines.slice(at, lines.indexOf("An ask"));
+    const names = section.filter((l) => l.startsWith("- Names:"));
+    expect(names).toHaveLength(1);
+    expect(names[0]).toContain("a ticket is a worker");
+    expect(names[0]).toContain("is a helper");
+    expect(names[0]).toContain("a card (a subject) is a topic");
+    expect(names[0]).toContain(
+      "tool names, commands, keys and the `⟦subject:…⟧` line keep their words",
+    );
+    // One sentence: a single full stop, at its end.
+    expect(names[0].split(". ")).toHaveLength(1);
+    expect(names[0].endsWith(".")).toBe(true);
   });
 
   // 2026-12-06: a butler should know the date and the owner's calendar without spending a tool call.
@@ -574,29 +665,27 @@ describe("butler contract", () => {
   it("keeps the turn on an ask short and says how to choose a ticket's model and effort", () => {
     const lines = butlerContractFor("tinker:root1", desk, tool)!.block.split("\n");
     const lead = lines[lines.indexOf("An ask") + 1];
-    expect(lead).toContain("Keep this turn short");
-    expect(lead).toContain("about two tool calls");
-    expect(lead).toContain("The ticket does the reading and the research, not you.");
-    expect(lead).toContain("he asked to be shown a page, a document or a picture");
-    expect(lead).toContain("paste it in this chat in this turn, then send any rewrite");
-    expect(lead).toContain("Do not hand the showing to a ticket.");
     expect(lead).toContain("claude-seat-vault.py status");
     expect(lead).toContain("If it prints UNPAID or STOP");
     expect(lead).toContain(
       "Do not open thalamus-cooling.json, budget.usage, or photograph the picker.",
     );
     expect(lines.find((l) => l.startsWith("1. "))).toContain("to fan out itself");
-    expect(lines.find((l) => l.startsWith("2. "))).toContain("Never read the notes through");
-    expect(lines.find((l) => l.startsWith("3. "))).toContain(
-      "A page, a document or a picture he asked to be shown",
+    expect(lines.find((l) => l.startsWith("2. "))).toContain("The ticket reads and researches");
+    const show = lines.find((l) => l.startsWith("3. "))!;
+    expect(show).toContain("a page, document or picture accessible in two calls");
+    expect(show).toContain(
+      "says a change did not arrive, paste it here first this turn, then route any rewrite",
     );
-    expect(lines.find((l) => l.startsWith("5. "))).toContain(
-      "If he says a change did not arrive, this chat still does not hold the artifact: paste it here.",
-    );
+    expect(show).toContain("Full answer button");
+    expect(show).toContain("never substitutes for the artifact");
+    expect(lines.find((l) => l.includes("plan <file.json>"))).toContain("first run");
+    expect(lines.find((l) => l.includes("dispatchNow"))).toContain("replan only unverified work");
     const guide = lines[lines.indexOf("Model and effort") + 1];
     expect(guide).toContain("the owner's default and Thalamus decide");
     expect(guide).toContain("model × effort table in your system prompt");
     expect(guide).toContain("Raise the model before the effort");
+    expect(lines.find((l) => l.startsWith("CODE (the owner"))).toContain("Opus review of the diff");
   });
 
   // 2026-12-11 (tasks panel): the board is his view of the area; the sweep opens with it, every send names its
@@ -605,20 +694,23 @@ describe("butler contract", () => {
     const block = butlerContractFor("tinker:root1", desk, tool)!.block;
     const lines = block.split("\n");
     const rule = (p: string) => lines.find((l) => l.startsWith(p))!;
-    const rule0 = lines.slice(lines.indexOf("Every turn, first") + 1, lines.indexOf("Every reply"));
+    const rule0 = lines.slice(
+      lines.indexOf("Maintenance and ticket-wake turns, first") + 1,
+      lines.indexOf("Every reply"),
+    );
 
     it("rule 0a: the sweep opens with the board, and a dropped step is started again or parked this turn", () => {
       const at = rule0.findIndex((l) => l.startsWith("0a. "));
-      // after the rule 0 lines, still inside "Every turn, first"
-      expect(at).toBeGreaterThan(rule0.findIndex((l) => l.startsWith("   In your reply")));
+      // after the rule 0 lines, still inside "Maintenance and ticket-wake turns, first"
+      expect(at).toBeGreaterThan(0);
       const r = rule0[at];
       for (const s of [
-        "The sweep opens with this area's Tasks board, before the tickets and the panel",
-        "Read it before anything else.",
+        "Read the Tasks board first",
         "`✋ dismissed by him`",
         "`💬 discussed by him`",
         "`⚠ dropped`",
-        "in this same turn, start it again",
+        "For each dropped step this turn, send its ticket one line naming it and saying continue",
+        "`card step <card> <step> --going`",
         '`card step <card> <step> --parked --waits-for "<what>" [--until <when>]`',
       ]) {
         expect(r).toContain(s);
@@ -665,22 +757,22 @@ describe("butler contract", () => {
       for (const s of [
         "Every send carries its card. `--ask` always; `--card <id>` when the card is known",
         '`--card-new "<title>"` for a new subject',
-        "A prompt with several asks becomes one step per ask",
+        "One step per ask",
+        "Forward a general order across tickets without `--ask` (no step)",
         "goes with `--step <id> --again`, never as a new step",
       ]) {
         expect(r).toContain(s);
       }
     });
 
-    it("rule 5d: the step moves and card say is written before the report, which is one sentence and the link", () => {
+    it("rule 5d: move the step and write card say before choosing whether to report", () => {
       const at = lines.findIndex((l) => l.startsWith("5d. "));
       expect(at).toBe(lines.findIndex((l) => l.startsWith("5c. ")) + 1);
       expect(at).toBeLessThan(lines.findIndex((l) => l.startsWith("6. ")));
       const r = lines[at];
       const say = r.indexOf("`card say <card>");
-      const report = r.indexOf(
-        "THEN the report in this chat is that one sentence and the link, nothing more",
-      );
+      expect(r).toContain("Board first, even when silent");
+      const report = r.indexOf("Only then apply rule 6");
       expect(
         r.indexOf(
           'FIRST move the step: `card step <card> <step> --done --proof "<the check made on the address he uses>"`',
@@ -692,37 +784,25 @@ describe("butler contract", () => {
         "`--needs <pending id>`",
         '`--parked --waits-for "<what>"`',
         "140 characters at most",
-        "a butler who has known him for decades",
-        "No reason, no method, no list, no number unless the number is the result; new words every time",
-        '"exactly as you want it" only after the check of rule 5b',
-        "no closing card, no table, no account of what changed",
-        "A document: the link to the new version. A page or an app: the link; the steps are on the card.",
-        "Longer only when something is broken that he must know, or a decision has real cost",
-        "In this root chat the task card takes the place of the persona's closing summary card for a report.",
+        "only after 5b",
+        "`--going` on return",
+        "No reason, method, list or number unless the number is the result",
+        "Fresh wording; claim satisfaction only after 5b",
       ]) {
         expect(r).toContain(s);
       }
-      // the summary-card exception reaches rule 6, whose closing card stays for every other answer
-      expect(rule("6. ")).toContain(
-        "before the `points` block of 6b. A report of a ticket's result has none: its task card takes that place (rule 5d).",
-      );
-    });
-
-    it("keeps the points block of 6b, which the page needs for Dismiss and Discuss on a report", () => {
-      expect(rule("5d. ")).toContain("(the `points` block of 6b still ends it)");
-      expect(rule("6b. ")).toContain("ends with a fenced block whose language is `points`");
-      expect(lines).toContain("```points");
+      expect(block).toContain("The task card replaces the persona’s closing summary");
     });
 
     it("lists the board verbs of the tool, and the sweep says it opens with the board", () => {
       const t = `  node ${path.dirname(tool)}/openclaw-ticket.mjs`;
       for (const cmd of [
-        `${t} send … --ask "<his words>" [--card <id> | --card-new "<title>"] [--step <id> --again]`,
+        `${t} send … --ask "<his words>" [--card <id> | --card-new "<title>" --icon "<emoji>"] [--step <id> --again]`,
         `${t} card list `,
         `${t} card add --title "<title>"`,
         `${t} card step <card> add --label "<label>" --ask "<his words>" [--ticket <key>]`,
         `${t} card step <card> <step> --going | --claimed | --done --proof "<check>" | --parked --waits-for "<what>" [--until <when>] | --needs <pending id> | --again ["<words>"]`,
-        `${t} card say <card> "<one sentence>" [--link "<kind>|<label>|<href>"]`,
+        `${t} card say <card> "<one sentence>" [--link "<kind>|<label>|<href>"]   the card's line (rule 5d); kind: ${LINK_KINDS.slice(0, -1).join(", ")} or ${LINK_KINDS.at(-1)}`,
         `${t} card drop <card> --why "<why>"`,
         `${t} card reopen <card> --why "<reason>"`,
       ]) {
@@ -807,15 +887,30 @@ describe("butler contract", () => {
     expect(slaveContractFor(K("root1"), chained, skill)).toContain('role="master"');
   });
 
-  it("lists at most 30 tickets and says none yet when there are none", () => {
-    const many = { ...book, chats: { ...book.chats } };
-    for (let i = 0; i < 35; i++) {
-      many.chats[K(`bulk${i}`)] = "garden";
-    }
-    const c = butlerContractFor(K("root1"), writeDesk({ bookChoice: JSON.stringify(many) }), tool);
-    expect(c!.tickets).toBe(39);
-    expect(ticketLines(c!.block)).toHaveLength(30);
+  it("lists at most 30 tickets and says how many it left out and what prints them", () => {
+    const listed = (bulk: number) => {
+      const many = { ...book, chats: { ...book.chats } };
+      for (let i = 0; i < bulk; i++) {
+        many.chats[K(`bulk${i}`)] = "garden";
+      }
+      const desk = writeDesk({ bookChoice: JSON.stringify(many) });
+      const c = butlerContractFor(K("root1"), desk, tool)!;
+      return { tickets: c.tickets, lines: ticketLines(c.block) };
+    };
+    const cut = listed(35);
+    expect(cut.tickets).toBe(39);
+    expect(cut.lines.slice(29)).toEqual([
+      `${K("bulk26")} · asleep`,
+      "Not listed here: 9 more. `list` prints every ticket.",
+    ]);
+    // 30 fit: nothing is left out, so nothing is said.
+    const full = listed(26);
+    expect(full.tickets).toBe(30);
+    expect(full.lines).toHaveLength(30);
+    expect(full.lines[29]).toBe(`${K("new1")} · New · asleep`);
+  });
 
+  it("says none yet when there are no tickets", () => {
     const lonely = {
       ...book,
       areas: [...book.areas, { id: "attic", name: "Attic", icon: "A" }],
@@ -844,7 +939,7 @@ describe("ticket contract", () => {
     expect(c!.block.split("\n")).toEqual([
       '<ticket_contract area="Garden">',
       'You are a ticket of the area "Garden". The owner reads the area\'s mega-chat and the panel of pending decisions at its top; he does not open this chat.',
-      "When you stop on a question only he can answer, or a choice that is his, file it before you end the turn:",
+      "When you stop on a question only he can answer (money, a send to another person, deleting his data, or changing book chapter text), file it before you end the turn. A reversible choice (variant, name, size, which round goes live, a cosmetic check) is decided by you, and so is repo plumbing (a remote, a deploy key, how a copy updates): take the road you can open yourself, or its fallback; report it in one line; do not file it:",
       `  ${t} need add --title "<short title>" --why "<two or three sentences that stand alone>" --option "* <label> => <the sentence he would type to you>" --option "<label>" [--before "<YYYY-MM-DD HH:MM>"]`,
       "Two to four options, the one you recommend marked `*`. His tap sends that option's text here as his next prompt. Never a command and never a guard's `allow`.",
       `When the question is overtaken, remove it: ${t} need drop <id> (ids: ${t} need list).`,
@@ -956,5 +1051,87 @@ describe("ticket contract", () => {
     expect(readDesk(path.join(tempDir(), "none.json"))).toBeNull();
     expect(butlerContractFor(K("root1"), null, tool)).toBeNull();
     expect(ticketContractFor(K("tka"), null, tool)).toBeNull();
+  });
+});
+
+// 2026-12-15: in the live build this code sits in a chunk at the root of dist/, where the old "two or three folders
+// up" missed the checkout; the path was "" and no area root got its contract for four days.
+describe("ticket tool path", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "bc-tool-"));
+  const cli = path.join(root, "extensions", "tinkerclaw-megachat", "cli", "openclaw-ticket.mjs");
+  fs.mkdirSync(path.dirname(cli), { recursive: true });
+  fs.writeFileSync(cli, "");
+  afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  for (const [where, here] of [
+    ["a chunk at the root of dist/", path.join(root, "dist")],
+    [
+      "dist/extensions/tinkerclaw-megachat",
+      path.join(root, "dist", "extensions", "tinkerclaw-megachat"),
+    ],
+    ["the source plugin", path.join(root, "extensions", "tinkerclaw-megachat")],
+  ] as const) {
+    it(`finds the checkout's tool from ${where}`, () => {
+      expect(defaultTicketToolPath({}, here)).toBe(cli);
+    });
+  }
+
+  it("prefers OPENCLAW_TICKET_BIN when it exists", () => {
+    expect(defaultTicketToolPath({ OPENCLAW_TICKET_BIN: cli }, "/nowhere")).toBe(cli);
+  });
+});
+
+// 2026-12-15: the hand-over rule leads the contract, with a one-call example, so any model weighs it first.
+describe("front desk", () => {
+  const desk = writeDesk();
+  it("opens with the gated handoff, before rule 0, and ends the routed turn on receipt", () => {
+    const lines = butlerContractFor("agent:main:tinker:root1", desk, tool)!.block.split("\n");
+    const at = lines.indexOf("His prompt: read if required, hand off, reply");
+    expect(at).toBeGreaterThan(0);
+    expect(at).toBeLessThan(lines.indexOf("Maintenance and ticket-wake turns, first"));
+    const section = lines
+      .slice(at, lines.indexOf("Maintenance and ticket-wake turns, first"))
+      .join("\n");
+    // 2026-12-17: the exploration gate sees only the gateway's own `exec`. A Claude Code root that read "for the gate"
+    // paid one more model call on every hand-over.
+    expect(section).toContain(
+      "In a Claude Code chat (your shell tool is named `Bash`) no read is required: your first tool call is the hand-over.",
+    );
+    expect(section).toContain(
+      "When your shell tool is `exec`, use the native read tool once before it",
+    );
+    expect(section).not.toContain("First make the required native Read");
+    expect(section).toContain("Immediately hand off in one Bash/exec call");
+    expect(section).toContain("After the receipt, give the rule 4 line and end.");
+    expect(section).toContain("Never use sessions_spawn");
+    expect(section).toContain("write the brief and dispatch (`delegate` new, `send` listed)");
+    expect(section).toContain("No sweep, poll, verification or separate voice call");
+    expect(
+      lines.some((l) => /openclaw-ticket\.mjs delegate "<short title>" <file> --ask/.test(l)),
+    ).toBe(true);
+  });
+});
+
+// A checkout in a folder with a space, or a tool under another name (OPENCLAW_TICKET_BIN): what the blocks tell a
+// chat to run is run here by a shell, against a tool that prints the arguments it got.
+describe("the ticket command in the blocks", () => {
+  it.each([
+    ["a plain folder", ["tools", "openclaw-ticket.mjs"]],
+    ["a folder with a space", ["My Tools", "openclaw-ticket.mjs"]],
+    ["a folder with a quote and a dollar", ["Ann's $HOME", "openclaw-ticket.mjs"]],
+    ["a tool under another name", ["tools", "ticket.mjs"]],
+  ])("runs the tool in %s", (_name, parts) => {
+    const at = path.join(tempDir(), ...parts);
+    fs.mkdirSync(path.dirname(at), { recursive: true });
+    fs.writeFileSync(at, "console.log(JSON.stringify(process.argv.slice(2)));\n");
+    const desk = writeDesk();
+    for (const contract of [
+      butlerContractFor(K("root1"), desk, at),
+      ticketContractFor(K("tka"), desk, at),
+    ]) {
+      const command = contract?.block.match(/^ {2}(node .*?) (?:sweep|need add) /m)?.[1];
+      const out = execFileSync("sh", ["-c", `${command} card list`], { encoding: "utf8" });
+      expect(JSON.parse(out)).toEqual(["card", "list"]);
+    }
   });
 });

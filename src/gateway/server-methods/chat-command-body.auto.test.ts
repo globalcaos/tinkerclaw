@@ -1,6 +1,6 @@
 /**
  * FORK 2026-09-08 -- the per-turn model directive must also reach a message the user began with an
- * inline `/think`. the architect's failing turns were literally "/think xhigh keep going": the old builder
+ * inline `/think`. The owner's failing turns were literally "/think xhigh keep going": the old builder
  * treated any leading slash as "a user command, leave it alone", so neither a picker pin nor the
  * picker's Auto reset ever reached those turns.
  */
@@ -9,9 +9,9 @@ import { buildChatSendCommandBody } from "./chat-command-body.js";
 
 describe("buildChatSendCommandBody -- /think-leading messages", () => {
   it("prepends the model directive in front of a user-typed /think", () => {
-    expect(
-      buildChatSendCommandBody({ message: "/think xhigh keep going", model: "auto" }),
-    ).toBe("/model auto /think xhigh keep going");
+    expect(buildChatSendCommandBody({ message: "/think xhigh keep going", model: "auto" })).toBe(
+      "/model auto /think xhigh keep going",
+    );
   });
 
   it("does NOT add a second /think when the user already typed one", () => {

@@ -5,6 +5,7 @@ import type { ThinkSource } from "../../agents/embedded-agent-runner/run/types.j
 import { resolveEmbeddedFullAccessState } from "../../agents/embedded-agent-runner/sandbox-info.js";
 import type { EmbeddedFullAccessBlockedReason } from "../../agents/embedded-agent-runner/types.js";
 import { resolveFastModeState } from "../../agents/fast-mode.js";
+import { LOCAL_MODEL_KEPT_NOTICE } from "../../agents/local-model-host.js";
 import { resolveIngressWorkspaceOverrideForSpawnedRun } from "../../agents/spawned-context.js";
 import type { SilentReplyPromptMode } from "../../agents/system-prompt.types.js";
 import { normalizeChatType } from "../../channels/chat-type.js";
@@ -26,6 +27,7 @@ import {
 } from "../../routing/session-key.js";
 import type { SilentReplyConversationType } from "../../shared/silent-reply-policy.js";
 import { normalizeOptionalString } from "../../shared/string-coerce.js";
+import { codeWaitText } from "../../shared/thalamus-code-rule.js";
 import { isReasoningTagProvider } from "../../utils/provider-utils.js";
 import { hasControlCommand } from "../command-detection.js";
 import { resolveEnvelopeFormatOptions } from "../envelope.js";
@@ -56,6 +58,7 @@ import {
 } from "./groups.js";
 import { hasInboundMedia } from "./inbound-media.js";
 import { buildInboundMetaSystemPrompt, buildInboundUserContextPrefix } from "./inbound-meta.js";
+import { ledgerHandoverQueueSettings } from "./ledger-handover.js";
 import type { createModelSelectionState } from "./model-selection.js";
 import { resolveOriginMessageProvider } from "./origin-routing.js";
 import { buildReplyPromptBodies } from "./prompt-prelude.js";
@@ -539,6 +542,24 @@ export async function runPreparedReply(
       // Kept, and the chat already says so: a retry refused again adds no line.
       return undefined;
     }
+    // CODE RUNS ON OPUS OR ASTRA (2026-12-21; Opus alone with the quota share off): nothing else stands in.
+    if (pair === "code") {
+      return {
+        text: `${codeWaitText("no seat with room")}. ${
+          kept
+            ? "This prompt is kept and will run by itself when one of them can serve."
+            : "Send it again after the next reset."
+        }`,
+      };
+    }
+    // FORK 2026-12-20: the local model's computer is off. The prompt waits for that model (2026-12-21).
+    if (pair === "local") {
+      return {
+        text: kept
+          ? LOCAL_MODEL_KEPT_NOTICE
+          : "The computer that runs this chat's local model does not answer. Your prompt was not sent to another model. Pick another model, or send it again when that computer is back.",
+      };
+    }
     return {
       text: kept
         ? `No subscription model in the ${pair} pair is available right now. This prompt is kept and will run by itself when a model can serve.`
@@ -727,7 +748,7 @@ export async function runPreparedReply(
     };
   };
   let preparedSessionState = resolvePreparedSessionState();
-  const resolvedQueue = useFastReplyRuntime
+  const configuredQueue = useFastReplyRuntime
     ? {
         mode: "collect" as const,
         debounceMs: 0,
@@ -741,6 +762,11 @@ export async function runPreparedReply(
         inlineMode: perMessageQueueMode,
         inlineOptions: perMessageQueueOptions,
       });
+  // FORK 2026-12-24 (s17 review round 2, §2): a ledger handover never interrupts the running turn.
+  const resolvedQueue = ledgerHandoverQueueSettings(
+    configuredQueue,
+    sessionCtx.MessageSidFull ?? sessionCtx.MessageSid,
+  );
   const piRuntime = useFastReplyRuntime ? null : await loadPiEmbeddedRuntime();
   const sessionLaneKey = piRuntime
     ? piRuntime.resolveEmbeddedSessionLane(sessionKey ?? sessionIdFinal)
@@ -849,6 +875,7 @@ export async function runPreparedReply(
     originatingAccountId: sessionCtx.AccountId,
     originatingThreadId: ctx.MessageThreadId,
     originatingChatType: ctx.ChatType,
+    answerTo: opts?.answerTo,
     run: {
       agentId,
       agentDir,
@@ -890,6 +917,7 @@ export async function runPreparedReply(
       // machinery. Undefined on a pinned turn because THALAMUS does not route one at all.
       thalamusChain: modelState.thalamusRoute?.chain,
       thalamusStrictFallback: modelState.thalamusStrictFallback,
+      localStandInNotice: modelState.localStandInNotice,
       thalamusAutoChat: modelState.thalamusAutoChat,
       authProfileId,
       authProfileIdSource,

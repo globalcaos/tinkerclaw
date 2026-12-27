@@ -15,7 +15,7 @@ import { closeDb, getDb } from "../store/db.js";
 import { setMetricRetired } from "../store/health.js";
 import { addMetric, recordObservation } from "../store/observations.js";
 import { configurePollerCredentials } from "./credentials.js";
-import { fetchGa4DailySessions } from "./ga4.js";
+import { fetchGa4DailySessions, ga4Sessions } from "./ga4.js";
 import { backfillGa4Timelines } from "./index.js";
 
 const HOUR = 3_600_000;
@@ -196,6 +196,58 @@ describe("backfillGa4Timelines", () => {
 
     expect(log.warn).toHaveBeenCalledWith(expect.stringContaining("HTTP 429"));
     expect(points(cfg, "e")).toEqual([]);
+  });
+});
+
+describe("ga4Sessions", () => {
+  // GA4 names the days by the time zone of the property. Sessions per day there:
+  const SESSIONS: Record<string, number> = { "2026-12-23": 30, "2026-12-24": 41, "2026-12-25": 2 };
+
+  /** GA4 for a property in `timeZone`: it resolves "today" and "yesterday" there, by the test's clock. */
+  function stubProperty(timeZone: string) {
+    const dayThere = (ms: number) => new Date(ms).toLocaleDateString("sv-SE", { timeZone });
+    const named: Record<string, () => string> = {
+      today: () => dayThere(Date.now()),
+      yesterday: () => dayThere(Date.now() - 24 * HOUR),
+    };
+    vi.stubGlobal("fetch", async (url: string, init?: { body?: string }) => {
+      if (url.startsWith("https://oauth2.googleapis.com/")) {
+        return Response.json({ access_token: "fake-token", expires_in: 0 });
+      }
+      const ask = JSON.parse(init?.body ?? "{}") as {
+        dateRanges: Array<{ startDate: string; endDate: string }>;
+        dimensions?: unknown[];
+      };
+      const [from, to] = [ask.dateRanges[0].startDate, ask.dateRanges[0].endDate].map(
+        (d) => named[d]?.() ?? d,
+      );
+      const days = Object.entries(SESSIONS).filter(([day]) => day >= from && day <= to);
+      const total = days.reduce((n, [, sessions]) => n + sessions, 0);
+      const rows = ask.dimensions
+        ? days.map(([day, n]) => ({
+            dimensionValues: [{ value: day.replaceAll("-", "") }],
+            metricValues: [{ value: String(n) }],
+          }))
+        : [{ metricValues: [{ value: String(total) }] }];
+      return Response.json({ rows: days.length ? rows : undefined });
+    });
+  }
+
+  // The page files a reading under its UTC day and shows the last one of each day.
+  it.each([
+    ["ahead of UTC", "Europe/Madrid", Date.UTC(2026, 11, 24, 23, 30), 41],
+    ["behind UTC", "America/Los_Angeles", Date.UTC(2026, 11, 24, 23, 30), 41],
+    [
+      "behind UTC, where that day has not begun",
+      "America/Los_Angeles",
+      Date.UTC(2026, 11, 26, 3),
+      0,
+    ],
+  ])("counts the day it is in UTC for a property %s", async (_where, timeZone, now, sessions) => {
+    vi.useFakeTimers({ toFake: ["Date"], now });
+    configurePollerCredentials({ ga4ServiceAccountFile: fakeServiceAccount() });
+    stubProperty(timeZone);
+    expect(await ga4Sessions("1")).toBe(sessions);
   });
 });
 

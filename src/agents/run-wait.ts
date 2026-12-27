@@ -4,6 +4,9 @@ import { extractAssistantText, stripToolMessages } from "./tools/chat-history-te
 
 type GatewayCaller = typeof callGateway;
 
+/** Between two rounds of questions about a run that has ended and still stands as pending. */
+const DRAIN_REPEAT_PAUSE_MS = 250;
+
 const defaultRunWaitDeps = {
   callGateway,
 };
@@ -239,7 +242,14 @@ export async function waitForAgentRunsToDrain(params: {
         }),
       ),
     );
+    const asked = pendingRunIds;
     pendingRunIds = new Set<string>(normalizePendingRunIds(params.getPendingRunIds()));
+    // FORK 2026-12-23: a gateway on its way out records no end (subagent-registry.ts), and the wait on an ended run answers at once.
+    if ([...pendingRunIds].some((runId) => asked.has(runId))) {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, Math.min(DRAIN_REPEAT_PAUSE_MS, deadlineAtMs - Date.now()));
+      });
+    }
   }
 
   return {

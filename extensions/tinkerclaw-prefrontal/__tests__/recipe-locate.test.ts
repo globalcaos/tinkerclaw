@@ -6,8 +6,15 @@
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { collectRecipeTargets, declaredSlug, findRecipeFile } from "../recipe-locate.js";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  collectRecipeTargets,
+  collectRecipeTargetsSync,
+  declaredSlug,
+  findRecipeFile,
+} from "../recipe-locate.js";
+import { invalidateRecipeIndexCache, loadRecipeIndex } from "../recipe-matcher.js";
+import { loadRecipeText } from "../recipe-runner.js";
 
 let dir: string;
 
@@ -74,10 +81,119 @@ describe("findRecipeFile", () => {
   });
 });
 
+describe("two files with a claim to one slug", () => {
+  /** The files that the index, the locator and the runner's loader take for `slug`. */
+  async function resolve(files: Record<string, string>, slug: string) {
+    const root = await mkdtemp(join(tmpdir(), "recipe-twice-"));
+    try {
+      for (const [file, text] of Object.entries(files)) {
+        await mkdir(join(root, file, ".."), { recursive: true });
+        await writeFile(join(root, file), text);
+      }
+      invalidateRecipeIndexCache();
+      const index = await loadRecipeIndex(root);
+      const loaded = await loadRecipeText(`globalcaos/${slug}`, root, join(root, "installed"));
+      return {
+        index: index.filter((e) => e.slug === slug).map((e) => e.path.slice(root.length + 1)),
+        found: (await findRecipeFile(root, slug))?.slice(root.length + 1),
+        loaded: Object.keys(files).filter((f) => files[f] === loaded),
+      };
+    } finally {
+      invalidateRecipeIndexCache();
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+  const all = (file: string) => ({ index: [file], found: file, loaded: [file] });
+
+  it("the declared slug beats a file that only has the name", async () => {
+    const files = { "coding/debug.md": kit("debug-code"), "ops/night.md": kit("debug") };
+    expect(await resolve(files, "debug")).toEqual(all("ops/night.md"));
+    const folder = { "debug/recipe.md": kit("debug-code"), "ops/night.md": kit("debug") };
+    expect(await resolve(folder, "debug")).toEqual(all("ops/night.md"));
+    const byId = {
+      "coding/debug.md": "---\nid: debug-code\n---\n### 1. One\n",
+      "ops/night.md": "---\nid: debug\ntitle: n\n---\n### 1. One\n",
+    };
+    expect(await resolve(byId, "debug")).toEqual(all("ops/night.md"));
+  });
+
+  it("a file without frontmatter is not the recipe when there is one", async () => {
+    const files = { "coding/debug.md": "# notes\n", "ops/debug.md": kit("debug") };
+    expect(await resolve(files, "debug")).toEqual(all("ops/debug.md"));
+  });
+
+  it("the file closest to the library root wins over one in a category", async () => {
+    const files = {
+      "coding/web/debug.md": `${kit("debug")}deepest\n`,
+      "coding/debug.md": `${kit("debug")}deeper\n`,
+      "debug/recipe.md": `${kit("debug")}top\n`,
+    };
+    expect(await resolve(files, "debug")).toEqual(all("debug/recipe.md"));
+  });
+
+  it("a file is still found by its name when nothing carries that slug", async () => {
+    const files = { "coding/debug.md": kit("debug-code") };
+    expect((await resolve(files, "debug")).loaded).toEqual(["coding/debug.md"]);
+    const folder = { "debug/recipe.md": kit("debug-code") };
+    expect((await resolve(folder, "debug")).loaded).toEqual(["debug/recipe.md"]);
+  });
+});
+
 describe("declaredSlug", () => {
+  it("prefers slug: over id:, and reads a value with a comment or an underscore", () => {
+    expect(declaredSlug("---\nid: other\nslug: feature\n---\n")).toBe("feature");
+    expect(declaredSlug("---\nslug: 'my_recipe' # renamed\n---\n")).toBe("my_recipe");
+    expect(declaredSlug('---\nslug: "a b"\n---\n')).toBeUndefined();
+  });
   it("reads slug: or id:, quoted or bare", () => {
     expect(declaredSlug('---\nslug: "a-b"\n---\n')).toBe("a-b");
     expect(declaredSlug("---\nid: feature\ntitle: x\n---\n")).toBe("feature");
     expect(declaredSlug("no frontmatter")).toBeUndefined();
+  });
+
+  it("takes slug: before id:, whichever line comes first", () => {
+    expect(declaredSlug("---\nid: by-id\nslug: by-slug\n---\n")).toBe("by-slug");
+    expect(declaredSlug("---\nslug: by-slug\nid: by-id\n---\n")).toBe("by-slug");
+    expect(declaredSlug('---\nslug: ""\nid: by-id\n---\n')).toBe("by-id");
+  });
+});
+
+describe("one slug, two files", () => {
+  let lib: string;
+  const put = async (rel: string, text: string) => {
+    await mkdir(join(lib, rel, ".."), { recursive: true });
+    await writeFile(join(lib, rel), text);
+  };
+  beforeEach(async () => {
+    lib = await mkdtemp(join(tmpdir(), "recipe-locate-two-"));
+  });
+  afterEach(async () => {
+    await rm(lib, { recursive: true, force: true });
+  });
+
+  it("the recipe folder at the top wins over a file inside a category, whatever their names", async () => {
+    await put("coding/debug.md", kit("debug"));
+    await put("debug/recipe.md", kit("debug"));
+    expect(await findRecipeFile(lib, "debug")).toBe(join(lib, "debug", "recipe.md"));
+    const listed = (await collectRecipeTargets(lib)).find((t) => t.slug === "debug");
+    expect(listed?.candidates[0]).toBe(join(lib, "debug", "recipe.md"));
+    expect(collectRecipeTargetsSync(lib)).toEqual(await collectRecipeTargets(lib));
+  });
+
+  it("a file nearer the top wins over a deeper one", async () => {
+    await put("coding/web/tidy.md", kit("tidy"));
+    await put("writing/tidy.md", kit("tidy"));
+    expect(await findRecipeFile(lib, "tidy")).toBe(join(lib, "writing", "tidy.md"));
+  });
+
+  it("finds the file the catalog lists: the first one that carries the slug, declared or by its name", async () => {
+    await put("aaa.md", kit("tidy"));
+    await put("tidy.md", "---\ntitle: Tidy\n---\n### 1. One\nbody\n");
+    expect(await findRecipeFile(lib, "tidy")).toBe(join(lib, "aaa.md"));
+  });
+
+  it("still finds a file by its name when it declares another slug and nobody else has the name", async () => {
+    await put("coding/tidy.md", kit("cleanup"));
+    expect(await findRecipeFile(lib, "tidy")).toBe(join(lib, "coding", "tidy.md"));
   });
 });

@@ -67,8 +67,8 @@ export function buildCodexNativeHookRelayDisabledConfig(): JsonObject {
 /**
  * FORK 2026-12-08 (offload v2): codex kills a hook at this timeout. The relay client waits for the
  * gateway until `CODEX_NATIVE_HOOK_RELAY_DEADLINE_MS`, counted from its own process start, and then
- * answers itself (src/agents/harness/native-hook-relay-socket.ts: a late gateway = allowed and
- * logged; a gone gateway = the relay's refusal). The 5 s margin lets the client's answer, not the
+ * answers itself (src/agents/harness/native-hook-relay-socket.ts: a late or missing gateway
+ * produces the relay's refusal). The 5 s margin lets the client's answer, not the
  * kill, decide the tool call. 25 s rides out the event-loop stalls of a loaded reference Pi
  * (several seconds, several times a minute on 2026-12-08) without failing the call.
  */

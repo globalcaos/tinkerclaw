@@ -302,6 +302,11 @@ dist-runtime.bak-*/
 dist.prev-*/
 dist.broken-*/
 
+# This install's own named looks for the settings card ("Whose look: Mine · <label>"). They live in
+# tinker-ui/public/ because every page build empties tinker-ui/dist/ and copies public/ back into it:
+# a copy kept only in dist/ was lost at the next build (2026-12-24). A label can be a person's name.
+tinker-ui/public/look-presets.json
+
 # Personal communication profile: family names, work email/phone, contacts.
 # Lives on disk, never in the repo — it feeds the public fork.
 .agents/email-communication-profile.yaml

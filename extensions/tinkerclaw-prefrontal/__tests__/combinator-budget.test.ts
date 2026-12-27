@@ -40,8 +40,11 @@ describe("deriveUsesDepthBudget (depth)", () => {
     expect(deriveUsesDepthBudget({})).toBe(3);
   });
   it("derives UP (above the floor) when a budget affords it — never below 3", () => {
-    const deep = deriveUsesDepthBudget({ remainingDispatchBudget: 1000, estIterationCost: 1 });
-    expect(deep).toBeGreaterThanOrEqual(3);
+    expect(deriveUsesDepthBudget({ remainingDispatchBudget: 1000, estIterationCost: 1 })).toBe(
+      1000,
+    );
+    expect(deriveUsesDepthBudget({ remainingDispatchBudget: 43, estIterationCost: 4 })).toBe(10);
+    expect(deriveUsesDepthBudget({ remainingDispatchBudget: 7 })).toBe(7); // no cost known: 1 each
     // a tiny budget can never drop it below the floor
     expect(deriveUsesDepthBudget({ remainingDispatchBudget: 1, estIterationCost: 1000 })).toBe(3);
   });

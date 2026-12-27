@@ -1,4 +1,6 @@
 import {
+  drainForRestart,
+  outlivesRestart,
   registerRestartDrainParticipant,
   type RestartDrainReport,
 } from "../../infra/restart-drain.js";
@@ -327,11 +329,11 @@ export function queueEmbeddedPiMessage(
 export function abortEmbeddedPiRun(sessionId: string): boolean;
 export function abortEmbeddedPiRun(
   sessionId: undefined,
-  opts: { mode: "all" | "compacting" },
+  opts: { mode: "all" | "compacting"; except?: (sessionId: string) => boolean },
 ): boolean;
 export function abortEmbeddedPiRun(
   sessionId?: string,
-  opts?: { mode?: "all" | "compacting" },
+  opts?: { mode?: "all" | "compacting"; except?: (sessionId: string) => boolean },
 ): boolean {
   if (typeof sessionId === "string" && sessionId.length > 0) {
     const handle = ACTIVE_EMBEDDED_RUNS.get(sessionId);
@@ -370,6 +372,9 @@ export function abortEmbeddedPiRun(
   if (mode === "all") {
     let aborted = false;
     for (const [id, handle] of ACTIVE_EMBEDDED_RUNS) {
+      if (opts?.except?.(id)) {
+        continue;
+      }
       diag.debug(`aborting run: sessionId=${id}`);
       try {
         handle.abort();
@@ -551,6 +556,32 @@ export function abortHeldEmbeddedRuns(): number {
     }
   }
   return n;
+}
+
+/** What a restart that has run out of time still gives a turn to reach the end of its model call, and all of them to be held. */
+const LATE_HOLD_BUDGET_MS = 500;
+const LATE_HOLD_LIMIT_MS = 2_000;
+
+/**
+ * FORK 2026-12-22 (lifecycles.md L4b, bug-log `restart-kills-held-turns`): a restart has waited for the runs, and some still
+ * work. A turn that outlives this process is held as at a plain stop, and its run is left alone: the next gateway goes on with
+ * it. An abort would read as the user's Stop and end it for good. Every other run is ended here. So are all of them when this
+ * process stays: the next server in it does not know them.
+ */
+export async function endRunsBeforeRestart(opts: { processStays: boolean }): Promise<void> {
+  if (opts.processStays) {
+    abortEmbeddedPiRun(undefined, { mode: "all" });
+    return;
+  }
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    drainForRestart(LATE_HOLD_BUDGET_MS),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, LATE_HOLD_LIMIT_MS);
+    }),
+  ]);
+  clearTimeout(timer);
+  abortEmbeddedPiRun(undefined, { mode: "all", except: outlivesRestart });
 }
 
 export function releaseEmbeddedRunsFromBoundary(): void {

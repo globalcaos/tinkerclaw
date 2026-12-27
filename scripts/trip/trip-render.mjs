@@ -14,7 +14,7 @@
  * Run: node trip-render.mjs [--out <file>] [--now <ISO>]   (env TRIP_DIR, default ~/.openclaw/data/trip)
  * Library: renderTripHtml(trip, state, { now }) -> string; renderToDir(dir) -> path written.
  */
-// FORK 2026-10-19 (the architect: phone app) — offline trip view served by the phone door at /trip/.
+// FORK 2026-10-19 (the owner: phone app) — offline trip view served by the phone door at /trip/.
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { dayLabel, daysBetween, localToUtcMs, spanLabel, tzAbbr, utcToLocal } from "./lib/time.mjs";

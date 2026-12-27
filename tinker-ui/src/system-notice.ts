@@ -46,7 +46,7 @@ export type SystemNotice = {
 /**
  * FORK 2026-10-03 — what can stand in front of the `[System]` prefix in the STORED text. On 2026-10-02 18:20 a restart
  * resume reached the agent as `<Thalamus advice>\n\n[Fri … GMT+2] [System] The gateway restarted…`, the prefix test
- * failed, and the architect saw a prompt he never wrote in his own bubble. The gateway stamps each inbound turn with its
+ * failed, and the owner saw a prompt he never wrote in his own bubble. The gateway stamps each inbound turn with its
  * delivery time; Thalamus (src/shared/thalamus-shortlist-text.ts) writes a fixed head and a fixed last line.
  */
 const DELIVERY_STAMP = /^\s*\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{4}-\d{2}-\d{2} [^\]]*\]\s*/;
@@ -54,7 +54,7 @@ const THALAMUS_ADVICE =
   /^\s*(These enhancements may fit this task[\s\S]*?None of these may fit; use your own judgment\.)\s*/;
 /**
  * FORK 2026-10-13 — total-recall's retrieval pack (`## Retrieved Memory Context`, then the memory bank and the humour
- * block) is stored in front of a turn that arrives through the `agent` RPC. The 15:36 restart report reached the architect's
+ * block) is stored in front of a turn that arrives through the `agent` RPC. The 15:36 restart report reached the owner's
  * chat as ~9k characters of pack plus `[System] …`, drawn green as if he had typed it.
  */
 // FORK 2026-12-13 (recall line): the cut is recall-line.ts splitRecallPack (the seam rule shared with the gateway): the

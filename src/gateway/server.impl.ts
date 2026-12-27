@@ -22,6 +22,7 @@ import { applyConfigOverrides } from "../config/runtime-overrides.js";
 import { resolveMainSessionKey } from "../config/sessions.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { clearAgentRunContext } from "../infra/agent-events.js";
+import { onSessionStop } from "../infra/bridge-reattach.js";
 import {
   isDiagnosticsEnabled,
   setDiagnosticsEnabledForProcess,
@@ -59,7 +60,7 @@ import {
 import { runGlobalGatewayStopSafely } from "../plugins/hook-runner-global.js";
 import type { PluginHookGatewayCronService } from "../plugins/hook-types.js";
 import type { PluginRuntime } from "../plugins/runtime/types.js";
-import { getTotalQueueSize } from "../process/command-queue.js";
+import { describeQueuedSession, getTotalQueueSize } from "../process/command-queue.js";
 import type { RuntimeEnv } from "../runtime.js";
 import {
   clearSecretsRuntimeSnapshot,
@@ -71,7 +72,8 @@ import {
 } from "../tasks/task-registry.maintenance.js";
 import { createAuthRateLimiter, type AuthRateLimiter } from "./auth-rate-limit.js";
 import { resolveGatewayAuth } from "./auth.js";
-import { clearGatewayShutdownState } from "./gateway-shutdown-state.js";
+import { noteGatewayStart } from "./gateway-shutdown-state.js";
+import { carryPromptsOver, getPromptLedger } from "./prompt-ledger.js";
 import { findReplyOperation } from "./reply-registry-key.js";
 import { createGatewayAuxHandlers } from "./server-aux-handlers.js";
 import { createChannelManager } from "./server-channels.js";
@@ -121,6 +123,7 @@ import { resolveHookClientIpConfig } from "./server/hook-client-ip-config.js";
 import { createReadinessChecker } from "./server/readiness.js";
 import { loadGatewayTlsRuntime } from "./server/tls.js";
 import { resolveSharedGatewaySessionGeneration } from "./server/ws-shared-generation.js";
+import { forgetRunsAtWork } from "./session-lifecycle-state.js";
 import { maybeSeedControlUiAllowedOriginsAtStartup } from "./startup-control-ui-origins.js";
 
 export { __resetModelCatalogCacheForTest } from "./server-model-catalog.js";
@@ -166,8 +169,11 @@ export function createGatewayReplyPhaseProbe(
 ): DiagnosticReplyPhaseProbe {
   // FORK 2026-10-15 (bug-log `pre-reply-stall-invisible`): before its reply operation exists a prompt reports the
   // step it is in (`pre:<step>:<s>s`), where this used to read `phase=none`.
+  // FORK 2026-12-22: a prompt waiting in a run lane reports `queued:<lane>:<pos>/<len>:<s>s`, not `running`.
   return ({ sessionKey }) =>
-    findReplyOperation(sessionKey, getConfig)?.phase ?? preReplyStageFor(sessionKey);
+    describeQueuedSession(sessionKey) ??
+    findReplyOperation(sessionKey, getConfig)?.phase ??
+    preReplyStageFor(sessionKey);
 }
 
 /**
@@ -386,7 +392,10 @@ export async function startGatewayServer(
 ): Promise<GatewayServer> {
   // FORK 2026-09-29 (lifecycles.md L4b): an in-process (SIGUSR1) restart keeps module state, so the
   // previous close handler's "shutting down" mark must not outlive it into the new server.
-  clearGatewayShutdownState();
+  noteGatewayStart();
+  forgetRunsAtWork();
+  carryPromptsOver();
+  onSessionStop({ settlePrompts: (sessionKey) => getPromptLedger().ownerAbort({ sessionKey }) });
   // The same holds for the restart drain: left active, it would hold every new run at its first
   // model call. Releasing also lets go of whatever this process still holds (a cc-bridge worker
   // frozen for the stop that turned out to be in-process); aborted turns ignore a release.

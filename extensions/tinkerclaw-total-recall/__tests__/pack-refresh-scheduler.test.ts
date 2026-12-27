@@ -352,6 +352,7 @@ describe("createPackRefreshScheduler", () => {
         captured?: { store: EventStore; ccStore: EventStore };
       };
       const ran: Record<string, EventStore> = {};
+      let b1Inputs: unknown;
       const s = createPackRefreshScheduler<RArgs>({
         run: (args) => {
           if (args.tag === "a1") {
@@ -363,7 +364,7 @@ describe("createPackRefreshScheduler", () => {
             : { ccStore: args.captured!.ccStore };
           ran[args.tag] = inputs.ccStore;
           if (args.resolveStores) {
-            expect(inputs).toMatchObject({ store: session, eventCount: 3, ccCount: 12 });
+            b1Inputs = inputs;
           }
           return Promise.resolve();
         },
@@ -383,6 +384,8 @@ describe("createPackRefreshScheduler", () => {
       await flush();
       await flush();
       expect(ran.b1?.filePath).toBe("cc-new");
+      // Checked out here: the scheduler catches what a run throws, a failed expectation too.
+      expect(b1Inputs).toMatchObject({ store: session, eventCount: 3, ccCount: 12 });
       expect(ran.c1?.filePath).toBe("cc-old"); // the superseded store the old shape indexed
     });
   });
@@ -521,6 +524,16 @@ describe("createPackWriter: an abandoned refresh cannot overwrite newer state (R
     expect(h.persisted).toEqual(["a2"]);
     expect(h.log).toHaveLength(1);
     expect(h.log[0]).toContain(`superseded pack refresh NOT written session=${S}`);
+  });
+
+  it("the same when the newer pack has left memory by then: the disk keeps it", async () => {
+    const h = writerHarness(old());
+    await abandonA1ThenStartA2(h);
+    await h.finish("a2");
+    h.cache.delete(S); // dropped from memory: idle, or over the budget
+    await h.finish("a1");
+    expect(h.persisted).toEqual(["a2"]);
+    expect(h.cache.has(S)).toBe(false);
   });
 
   it("CONTROL: the pre-fix unconditional write puts the older pack back, in cache and on disk", async () => {

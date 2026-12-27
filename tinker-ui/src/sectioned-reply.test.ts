@@ -316,7 +316,7 @@ describe("splitReasoningFromAnswer", () => {
   // hidden head under 10% narration. These pin the discrimination in both directions.
   it("does NOT fold substantive prose just because a heading appears late", () => {
     const prose =
-      "the architect — you're right, and the sharpest evidence is from tonight's own wind-down: I filed B037 " +
+      "Alex — you're right, and the sharpest evidence is from tonight's own wind-down: I filed B037 " +
       "before checking whether the report had already landed, and it had. The same shape shows up in " +
       "the two cron failures earlier this week, which is why the count looks worse than it is. " +
       "None of this is narration; it is the answer to the question you asked.";

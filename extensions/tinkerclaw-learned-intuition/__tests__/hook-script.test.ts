@@ -291,7 +291,7 @@ describe("deletion needs the owner's own words (2026-10-13)", () => {
     expect(spool().some((x) => x.decision === "owner-intent")).toBe(true);
   });
 
-  it("a negated delete word is a refusal, not permission (the architect's own words, 2026-10-13)", () => {
+  it("a negated delete word is a refusal, not permission (owner rule, 2026-10-13)", () => {
     writePolicy(true);
     const refusal =
       "Ok, here is where Amygdala should have intervened. I asked you to help me liberate some disk space, right? But I never instructed you directly to delete anything yourself. Update amygdala so that this case is covered.";
@@ -404,15 +404,15 @@ describe("stored passwords need the owner's own words (2026-10-13)", () => {
     const talk = "I think you raised a good point about passwords. [jev:low]";
     expect(verdict("Bash", { command: SUDO }, turn(talk))).toBe("deny:SECRET_UNREQUESTED");
     expect(verdict("Bash", { command: SUDO })).toBe("deny:SECRET_UNREQUESTED");
-    expect(
-      verdict("Read", { file_path: "/home/u/.config/orbisvision/mic-710aix.secret" }, turn(talk)),
-    ).toBe("deny:SECRET_UNREQUESTED");
+    expect(verdict("Read", { file_path: "/home/u/.config/jarvis/device.secret" }, turn(talk))).toBe(
+      "deny:SECRET_UNREQUESTED",
+    );
     expect(verdict("Bash", { command: "cat ~/.openclaw/.env" }, turn(talk))).toBe(
       "deny:SECRET_UNREQUESTED",
     );
     // Census 2026-10-13: the FTP password and the worker .env sat outside the first pattern.
     expect(
-      verdict("Bash", { command: "cat ~/.openclaw/credentials/orbisvision-ftp.env" }, turn(talk)),
+      verdict("Bash", { command: "cat ~/.openclaw/credentials/example-ftp.env" }, turn(talk)),
     ).toBe("deny:SECRET_UNREQUESTED");
     expect(
       verdict("Read", { file_path: "/home/u/.openclaw/jarvis-workspace/.env" }, turn(talk)),
@@ -448,7 +448,7 @@ describe("stored passwords need the owner's own words (2026-10-13)", () => {
   });
 
   it("a KEY=value append counts the value, not KEY=value (2026-10-26)", () => {
-    // the architect pasted a Slack token; `echo 'SLACK_USER_TOKEN=xoxp-…' >> .env` was refused twice because
+    // The owner pasted a Slack token; `echo 'SLACK_USER_TOKEN=xoxp-…' >> .env` was refused twice because
     // the KEY= prefix glued onto the value and that longer string was never in his message.
     writePolicy(true);
     const tok = ["xoxp", "1207419328", "1228025929", "1228036973", "df4c3a4f1d72e31f1ffb"].join(
@@ -465,7 +465,7 @@ describe("stored passwords need the owner's own words (2026-10-13)", () => {
 
   it("does not block ssh keys or edits to docs that name the path", () => {
     writePolicy(true);
-    expect(verdict("Bash", { command: "ssh -i ~/.ssh/id_ed25519_lab mic true" })).toBe("allow");
+    expect(verdict("Bash", { command: "ssh -i ~/.ssh/id_ed25519_lab host true" })).toBe("allow");
     expect(
       verdict("Edit", {
         file_path: "/home/u/notes.md",
@@ -573,17 +573,17 @@ describe("spool rows name the tool call and session; secret targets are redacted
     // Anchored paths survive, in exec text and in the JSON of a scope:"all" tool.
     run({
       tool_name: "Bash",
-      tool_input: { command: "cat ~/.openclaw/credentials/orbisvision-ftp.env" },
+      tool_input: { command: "cat ~/.openclaw/credentials/example-ftp.env" },
     });
     run({
       tool_name: "Read",
-      tool_input: { file_path: "/home/u/.config/orbisvision/mic-710aix.secret" },
+      tool_input: { file_path: "/home/u/.config/jarvis/device.secret" },
     });
     const [ftp, mic] = spool()
       .filter((x) => x.rule === "SECRET_UNREQUESTED")
       .slice(-2);
-    expect(String(ftp.target)).toContain("~/.openclaw/credentials/orbisvision-ftp.env");
-    expect(String(mic.target)).toContain("/home/u/.config/orbisvision/mic-710aix.secret");
+    expect(String(ftp.target)).toContain("~/.openclaw/credentials/example-ftp.env");
+    expect(String(mic.target)).toContain("/home/u/.config/jarvis/device.secret");
 
     // The observe-only credential rules (CREDENTIAL_*) redact too.
     const before = spool().length;

@@ -1,5 +1,5 @@
 import { emitEvent } from "../infra/events/emit.js";
-import { isShownHistoryUserRow } from "./chat-display-projection.js";
+import { countShownImportedUserRows, isShownHistoryUserRow } from "./chat-display-projection.js";
 import {
   mergeImportedChatHistoryMessages,
   resolveEarliestLocalTimestamp,
@@ -210,6 +210,12 @@ function readLocalSeq(message: unknown): number | undefined {
   }
   const seq = meta.seq;
   return typeof seq === "number" && Number.isInteger(seq) && seq > 0 ? seq : undefined;
+}
+
+/** A local row with a seq of at least `firstSeq`. */
+function isFromSeqOn(message: unknown, firstSeq: number): boolean {
+  const seq = readLocalSeq(message);
+  return seq !== undefined && seq >= firstSeq;
 }
 
 function readMeta(message: unknown): Record<string, unknown> | undefined {
@@ -433,10 +439,20 @@ export function filterImportsToWindow(messages: unknown[], plan: ChatHistoryWind
 export function buildChatHistoryCursor(params: {
   plan: ChatHistoryWindowPlan;
   epoch: string | null;
-  /** Every local row of the transcript (tail plans; and userRowsBefore, for any plan). */
+  /** Shown users omitted from the front of a proven local-only tail. */
+  prefixUsers?: number;
+  /** Local rows of the transcript, or a suffix with its prefix count for a cut tail. */
   local: readonly unknown[];
-  /** Every row the window held after projection, before `limit` and the byte caps, in order. */
+  /**
+   * Every row the window held after projection, before `limit` and the byte caps, in order; for a
+   * tail, at least its newest rows down to one that `limit` cut (projectChatHistoryTail).
+   */
   window: readonly unknown[];
+  /**
+   * The merged rows above `window` that were not projected, the first `end` of `rows` (a tail's
+   * projectChatHistoryTail `from`): `userRowsBefore` counts the imported user rows among them.
+   */
+  above?: { rows: readonly unknown[]; end: number; maxChars: number };
   /** The rows of `window` the reply carries: the same references, in the same order. */
   served: readonly unknown[];
   /**
@@ -496,9 +512,19 @@ export function buildChatHistoryCursor(params: {
   // delta is the hot path (every poll), so only windows that (re)start a page carry the count, and
   // only they pay for it: a plain delta never reads `merged`.
   if (plan.kind !== "after" || reset) {
+    const above =
+      params.above &&
+      countShownImportedUserRows(
+        params.above.rows,
+        params.above.end,
+        params.above.maxChars,
+        (row) => isFromSeqOn(row, firstSeq),
+      );
     cursor.userRowsBefore =
+      (params.prefixUsers ?? 0) +
       countShownUserRowsBefore(params.local, firstSeq) +
-      countCutImportedUserRowsBefore(params.window, params.served, firstSeq) +
+      (above?.count ?? 0) +
+      (above?.ended ? 0 : countCutImportedUserRowsBefore(params.window, params.served, firstSeq)) +
       (params.merged ? countImportedUserRowsBelowWindow(plan, params.merged, params.local) : 0);
   }
   // logging.md §4.4: close this request's `history.minute` pair. `plan.kind === "after" && reset`
@@ -518,7 +544,8 @@ export function buildChatHistoryCursor(params: {
  *   1. local shown user rows with a seq below `firstSeq`: countShownUserRowsBefore;
  *   2. imported shown user rows the window held ahead of row `firstSeq` but did not serve (the
  *      tail's `limit` or the byte caps cut them; the older pages serve them):
- *      countCutImportedUserRowsBefore;
+ *      countCutImportedUserRowsBefore, and for the rows above a tail that were not even projected
+ *      (FORK 2026-12-23) countShownImportedUserRows, which stops at row `firstSeq` as it does;
  *   3. imported shown user rows OLDER than the window, which filterImportsToWindow dropped before
  *      the projection: countImportedUserRowsBelowWindow.
  * An import the reply serves is on the page and counted there, never here.
@@ -557,8 +584,7 @@ function countCutImportedUserRowsBefore(
   let count = 0;
   let next = 0;
   for (const message of window) {
-    const seq = readLocalSeq(message);
-    if (seq !== undefined && seq >= firstSeq) {
+    if (isFromSeqOn(message, firstSeq)) {
       break;
     }
     if (next < served.length && served[next] === message) {

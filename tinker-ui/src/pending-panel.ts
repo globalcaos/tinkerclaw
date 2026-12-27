@@ -270,7 +270,7 @@ export function undoRequest(u: UndoAction): { url: string; body: Record<string, 
 export function undoLabel(u: UndoAction): string {
   if (u.kind === "answer") {
     return u.sent
-      ? `Answered "${u.title}". Undo reopens the card; the message already sent stays in the ticket.`
+      ? `Answered "${u.title}". Undo reopens the card; the message already sent stays in the worker.`
       : `Answered "${u.title}" in the chat. Undo reopens the card.`;
   }
   return `Dismissed "${u.title}".`;
@@ -506,7 +506,7 @@ export function pendingDiscussDraft(
   const head = kept ? `${kept}\n\n` : "";
   const title = entryTitle(e);
   const named = isCommandLikeChoice(title) ? "this task" : `"${title}"`;
-  const marker = `Regarding ${named} from the ticket ${ticketName}:`;
+  const marker = `Regarding ${named} from the worker ${ticketName}:`;
   const lines = [marker];
   if (e.kind === "store") {
     if (e.item.why) {
@@ -622,12 +622,12 @@ export type PanelView = {
 };
 
 /** The last button of a card, after Discuss, so a slip from an option cannot land on it. */
-const DISMISS_HTML = `<button type="button" class="pd-dismiss" data-pending-dismiss title="Close this card. Nothing is sent to the ticket. Undo puts it back.">Dismiss</button>`;
+const DISMISS_HTML = `<button type="button" class="pd-dismiss" data-pending-dismiss title="Close this card. Nothing is sent to the worker. Undo puts it back.">Dismiss</button>`;
 
 function ticketButton(key: string, look: TicketLook, words: string | null, esc: Escape): string {
   const name = words ?? look.name;
   return (
-    `<button type="button" class="pd-ticket" data-pending-open="${esc(key)}" title="Open the ticket ${esc(look.name)}">` +
+    `<button type="button" class="pd-ticket" data-pending-open="${esc(key)}" title="Open the worker ${esc(look.name)}">` +
     (look.iconHtml
       ? `<span class="pd-ticket-icon" aria-hidden="true">${look.iconHtml}</span>`
       : "") +
@@ -677,7 +677,7 @@ function guardItemHtml(g: GuardItem, v: PanelView, esc: Escape): string {
     `<div class="pd-item-head">` +
     `<span class="pd-mark" aria-hidden="true">${g.kind === "ask" ? "❓" : "✋"}</span>` +
     `<span class="pd-item-title">${esc(g.title)}</span>` +
-    ticketButton(g.ticket, v.look(g.ticket), "Open the ticket", esc) +
+    ticketButton(g.ticket, v.look(g.ticket), "Open the worker", esc) +
     `</div>` +
     (g.why ? `<p class="pd-why">${esc(g.why)}</p>` : "") +
     (err ? `<p class="pd-err" role="alert">${esc(err)}</p>` : "") +

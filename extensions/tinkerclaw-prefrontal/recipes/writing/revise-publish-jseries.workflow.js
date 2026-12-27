@@ -3,7 +3,7 @@ export const meta = {
   description:
     "Triage J-series papers by improvement notes, then revise + compile each actionable one to a styled PDF",
   whenToUse:
-    'Bulk revise→compile over ~/Documents/AI_reports/Papers/J*. args.mode="triage" (read-only work-list) or "full" (rewrite + build).',
+    'Bulk revise→compile over ~/Documents/AI_reports/Papers/J*. args.mode="triage" (read-only work-list) or "full" (rewrite + build); any other mode stops before the first agent. args.folders=["J4_name", ...] limits either mode to those papers.',
   phases: [
     {
       title: "Triage",
@@ -18,24 +18,11 @@ export const meta = {
 };
 
 const BASE = "~/Documents/AI_reports/Papers";
-const FOLDERS = [
-  "J1_total_recall",
-  "J2_instant_recall",
-  "J3_fractal_reasoning",
-  "J4_identity_persistence",
-  "J5_sleep_consolidation",
-  "J6_round_table",
-  "J7_humor_embeddings",
-  "J8_curiosity_motivation",
-  "J9_agent_security",
-  "J10_corporate_swarm",
-  "J11_learned_intuition",
-  "J12_budget_prompting",
-  "J13_prefrontal",
-  "J14_memory_enhancements",
-  "J15_intermediate_abstractions",
-  "J16_salience_pyramid",
-];
+const LIST_SCHEMA = {
+  type: "object",
+  required: ["folders"],
+  properties: { folders: { type: "array", items: { type: "string" } } },
+};
 
 const TRIAGE_SCHEMA = {
   type: "object",
@@ -124,13 +111,20 @@ Write the result to a NEW file in the same folder: bump the version (e.g. v4.0 �
 Return the new md path, a concise changes summary, and the word-count delta (before → after).`;
 }
 
+/** File name of a manuscript without its folder and extension: it carries the date and the version. */
+const stemOf = (mdPath) => String(mdPath).split("/").pop().replace(/\.md$/i, "");
+
 function compilePrompt(r, t) {
+  // FORK 2026-12-22: what a build writes is named after the new version, so it cannot damage an earlier one.
+  const stem = stemOf(r.newMdPath);
+  const figures = `images/${stem}`;
+  const archive = `improvement_notes.incorporated-${stem}.md`;
   return `Follow the compile-paper recipe to build ONE paper into a house-styled PDF. Revised markdown: ${r.newMdPath}. Folder: ${BASE}/${t.folder}.
 
 Steps:
-1. Grep the md for ![](...) refs. REGENERATE every referenced figure with Napkin — do NOT reuse a pre-existing image just because it is on disk. Stale TikZ/PNGs from earlier passes routinely embed exactly what the self-containment rule forbids (sibling-paper names, "this paper", author-year self-citation labels like "<Surname> 202X" baked INTO the figure — invisible to a markdown text grep). Delete the old images/<name>.{png,pdf,tex} for each referenced figure before regenerating.
+1. Grep the md for ![](...) refs. REGENERATE every referenced figure with Napkin — do NOT reuse a pre-existing image just because it is on disk. Stale TikZ/PNGs from earlier passes routinely embed exactly what the self-containment rule forbids (sibling-paper names, "this paper", author-year self-citation labels like "<Surname> 202X" baked INTO the figure — invisible to a markdown text grep). Put every figure of this version in a folder of its own, ${BASE}/${t.folder}/${figures}/ (create it), and change each reference in the revised markdown to ${figures}/<name>.png. Never delete, move or overwrite a figure outside that folder: the earlier versions of the paper still show those, and they must stay readable when this build fails.
 2. Generate each figure with NAPKIN (the architect's chosen diagram tool — beautiful conceptual PNGs):
-   bash ~/.openclaw/jarvis-workspace/.claude/skills/napkin-diagrams/scripts/napkin-generate.sh --file <section.md> ${BASE}/${t.folder}/images/<name>.png --variations 4 --style formal-balanced
+   bash ~/.openclaw/jarvis-workspace/.claude/skills/napkin-diagrams/scripts/napkin-generate.sh --file <section.md> ${BASE}/${t.folder}/${figures}/<name>.png --variations 4 --style formal-balanced
    Feed it the FULL relevant paper section (200+ words), not a summary — Napkin's layout engine needs rich context. It emits up to 4 variations; pick the best. The figure's OWN CONTENT must be self-contained: NO sibling-paper names/codenames, NO "this paper", NO author-year self-citation labels ("<Surname> 202X") inside the diagram — describe adjacent mechanisms generically ("an external indexing layer", "a nightly consolidation process"). Requires NAPKIN_API_TOKEN in ~/.openclaw/credentials/napkin.env — if ABSENT, report figure as "napkin-token-missing" and fall back to a clean self-contained TikZ figure. Convert any ASCII box-art to a real figure either way. One figure failing does not abort.
 2b. COHESION PASS (the architect's standing preference, 2026-08-02 — so all figures share one look): route each CONCEPTUAL figure Napkin produced through Nano Banana Pro edit mode, verbatim house-style prompt:
    uv run ~/.openclaw/jarvis-workspace/.claude/skills/nano-banana-pro/scripts/generate_image.py --prompt "Restyle this diagram in a calm academic print aesthetic: parchment #faf7f1 background, umber #5A3E28 primary strokes and text, olive #4A5D1A and muted purple #6B5090 accents, thin even line weights, generous whitespace, one clean sans-serif label font. Preserve EVERY label, box, and arrow exactly as-is — restyle only, never re-author, never add or remove elements." --filename <out>.png -i <in>.png --resolution 2K
@@ -140,7 +134,7 @@ Steps:
 4. Enrich refs.bib: every entry needs url= (doi.org from doi=, arxiv.org from eprint/arxivId, else arXiv/crossref title lookup with single-confident-match rule). List lookup-failures.
 5. Run ${BASE}/build-paper.sh on the .tex.
 6. Verify the .pdf exists; if build-paper.sh exits non-zero, dump the last 50 lines of the .log.
-7. ARCHIVE THE NOTES (only if the build succeeded AND every required figure is present): the improvement items are now incorporated, so they must not re-flag next triage. Move ${BASE}/${t.folder}/improvement_notes.md → ${BASE}/${t.folder}/improvement_notes.incorporated-$(date +%F).md, and write a fresh improvement_notes.md stub: a one-line header + "Incorporated into <new version> on <date>. Prior notes archived in improvement_notes.incorporated-<date>.md." This is reversible (a file move), never a delete. If the build FAILED or figures are missing, do NOT archive — the work isn't done.
+7. ARCHIVE THE NOTES (only if the build succeeded AND every required figure is present): the improvement items are now incorporated, so they must not re-flag next triage. Move ${BASE}/${t.folder}/improvement_notes.md → ${BASE}/${t.folder}/${archive} with \`mv -n\`, which never replaces a file; if that name is taken, use the next free one (-2, -3, …). Look that the archive holds the notes, and only then write a fresh improvement_notes.md stub: a one-line header + "Incorporated into <new version> on <date>. Prior notes archived in <the archive's file name>." This is reversible (a file move), never a delete. If the build FAILED or figures are missing, do NOT archive — the work isn't done.
 
 In any generated TikZ, use the jseries-paper.sty colors (jsTitle/jsSection/jsAccent/jsSurface/jsBorder) or standard xcolor names — NEVER the retired style file's non-\`js\` color names (deprecated, undefined now → build fails).
 
@@ -149,21 +143,64 @@ Toolchain (do NOT modify): build-paper.sh, jseries-paper.sty, md-to-tex.sh, all 
 Return pdf path, page count, ok=true/false, warnings (grep the .log for "! ", "Warning:", "Undefined"), and any figures you could not generate.`;
 }
 
-// Defensive: `args` can arrive as a real object OR a JSON string (harness footgun).
+// FORK 2026-12-22: "full" rewrites papers and pays for builds, so a wrong argument stops here, before the first agent.
+function stop(why) {
+  throw new Error(
+    `revise-publish-jseries: ${why}. Use {"mode":"triage"} (read-only) or {"mode":"full","folders":["J4_name"]}.`,
+  );
+}
+
+// `args` can arrive as a real object OR a JSON string (harness footgun).
 let A = args;
-if (typeof A === "string") {
+if (typeof A === "string" && A.trim()) {
   try {
     A = JSON.parse(A);
   } catch (_) {
-    A = {};
+    stop("args is not readable JSON");
   }
 }
-A = A && typeof A === "object" ? A : {};
-const mode = A.mode || "triage";
-const argFolders = Array.isArray(A.folders) ? A.folders : [];
+A = A || {};
+if (typeof A !== "object" || Array.isArray(A)) {
+  stop("args must be an object");
+}
+// "folder" for "folders" would otherwise mean: no folders given, so all papers.
+const unknown = Object.keys(A).filter((key) => key !== "mode" && key !== "folders");
+if (unknown.length > 0) {
+  stop(`unknown argument ${unknown.join(", ")}`);
+}
+const mode = A.mode ?? "triage";
+if (mode !== "triage" && mode !== "full") {
+  stop(`unknown mode ${JSON.stringify(mode)}`);
+}
+const given = A.folders;
+const isFolderName = (f) => typeof f === "string" && /^\w[\w.-]*$/.test(f);
+if (
+  given !== undefined &&
+  !(Array.isArray(given) && given.length > 0 && given.every(isFolderName))
+) {
+  stop(`folders must be a list of folder names, got ${JSON.stringify(given)}`);
+}
+const argFolders = [...new Set(given ?? [])];
 log(`args received: mode=${mode}, folders=${argFolders.length ? argFolders.join(",") : "(none)"}`);
 
+/** The paper folders that are on disk now. A script cannot read the disk itself, so one small agent lists them. */
+async function listFolders() {
+  const listed = await agent(
+    `Run \`ls -d ${BASE}/J[0-9]*_*/\` and return the name of every folder it prints, without the path (e.g. J4_name). Leave none out and add none. Do nothing else: this is read-only.`,
+    { label: "list-papers", phase: "Triage", schema: LIST_SCHEMA, model: "claude-sonnet-4-6" },
+  );
+  const names = (listed?.folders ?? [])
+    .map((f) => String(f).replace(/\/+$/, "").split("/").pop())
+    .filter((f) => isFolderName(f) && /^J\d+_/.test(f));
+  const number = (f) => Number(/\d+/.exec(f)[0]);
+  if (names.length === 0) {
+    stop(`no paper folder J<number>_<name> was found in ${BASE}`);
+  }
+  return [...new Set(names)].toSorted((x, y) => number(x) - number(y));
+}
+
 phase("Triage");
+const folders = argFolders.length ? argFolders : await listFolders();
 let triaged;
 if (mode === "full" && argFolders.length) {
   triaged = argFolders.map((f) => ({
@@ -175,23 +212,25 @@ if (mode === "full" && argFolders.length) {
   }));
   log(`Full mode: ${triaged.length} folders provided — skipping triage`);
 } else {
+  log(`Triage of ${folders.length} papers: ${folders.join(", ")}`);
   triaged = (
     await parallel(
-      FOLDERS.map(
+      folders.map(
+        // The name that was asked for: an agent may answer with the path, and "full" takes these names as its folders.
         (f) => () =>
           agent(triagePrompt(f), {
             label: `triage:${f}`,
             phase: "Triage",
             schema: TRIAGE_SCHEMA,
             model: "claude-sonnet-4-6",
-          }),
+          }).then((t) => t && { ...t, folder: f }),
       ),
     )
   ).filter(Boolean);
 }
 
 const actionable = triaged.filter((t) => t.status === "actionable");
-log(`${actionable.length}/${FOLDERS.length} papers actionable`);
+log(`${actionable.length}/${folders.length} papers actionable`);
 
 if (mode === "triage") {
   return { mode: "triage", triaged, actionableFolders: actionable.map((t) => t.folder) };

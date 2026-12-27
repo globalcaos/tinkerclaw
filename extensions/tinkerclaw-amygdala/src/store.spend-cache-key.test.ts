@@ -1,12 +1,12 @@
 /**
  * FORK 2026-10-29: the 30-day spend's cache of whole days (store.ts `closedDaysSpend`, read for the feed's eur30)
- * belongs to the database file, and holds only while nothing but this process's stores has committed to it.
+ * belongs to the database file, and holds until a verdict lands in a day it summed.
  * - A store opened through a symlink and one opened through the real path share one cache: a backdated verdict written
  *   through either drops the days the other summed, and the days one summed the other reads. Keyed by resolve(), each
  *   had a cache of its own, and the one that had summed the days went on serving the old total.
- * - A commit by another connection (a script, another process) makes the next 30-day spend sum every day again, with
- *   one store open on the file or two. A live verdict through a sibling store keeps the days, and a closed store
- *   drops out of the check.
+ * - A backdated verdict committed by another connection (a script, another process) makes the next 30-day spend sum
+ *   the day it fell in again, with one store open on the file or several (every day until FORK 2026-12-25). Live writes through any of this process's stores, or
+ *   from outside, keep the days (FORK 2026-12-24; until then two committing stores looked like an outside commit).
  * Every database here is a temp file under the OS temp folder.
  */
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
@@ -30,6 +30,8 @@ const NOW = Date.UTC(2026, 10, 11, 9, 30);
 const ALL = 31;
 /** The same with every whole day cached: the two edges only. */
 const CACHED = 2;
+/** FORK 2026-12-25: the two edges and the one whole day a backdated verdict fell in; the other days stay cached. */
+const ONE_DAY = 3;
 
 const dirs: string[] = [];
 const stores: AmygdalaStore[] = [];
@@ -148,25 +150,25 @@ describe("the 30-day spend cache belongs to the database file", () => {
     check(a, ALL);
     // A replay stamps its verdicts with the exchange's own time: ten days back, inside a day a has cached.
     b.saveVerdicts([verdict("back-b", NOW - 10 * DAY, 2)]);
-    check(a, ALL);
+    check(a, ONE_DAY);
     // The days a summed are b's too, and a backdated verdict through a drops them for b.
     check(b, CACHED);
     a.saveVerdicts([verdict("back-a", NOW - 20 * DAY, 4)]);
-    check(b, ALL);
+    check(b, ONE_DAY);
     // A live verdict through b lands after every cached day: the days stay for a.
     check(a, CACHED);
     b.saveVerdicts([verdict("live-b", NOW - 1000, 3)]);
     check(a, CACHED);
   });
 
-  it("is summed again after a commit by another connection", () => {
+  it("sums the day again after a commit by another connection", () => {
     const path = join(tempDir(), "amygdala.sqlite");
     const store = openStore(path);
     seed(store);
     check(store, ALL);
     check(store, CACHED);
     outsideVerdict(path, "outside-1", NOW - 5 * DAY, 3);
-    check(store, ALL);
+    check(store, ONE_DAY);
     check(store, CACHED);
   });
 
@@ -176,16 +178,60 @@ describe("the 30-day spend cache belongs to the database file", () => {
     seed(a);
     const b = openStore(path);
     check(a, ALL);
-    // b's commit moves a's data_version and not b's own, and b's write path kept the days: they stay.
+    // b's live verdict lands after every cached day: they stay.
     b.saveVerdicts([verdict("live-b", NOW - 1000, 3)]);
     check(a, CACHED);
     // A commit from outside moves both.
     outsideVerdict(path, "outside-2", NOW - 6 * DAY, 5);
-    check(a, ALL);
+    check(a, ONE_DAY);
     // Closed, b is no longer read; a alone still sees an outside commit.
     b.close();
     check(a, CACHED);
     outsideVerdict(path, "outside-3", NOW - 7 * DAY, 6);
+    check(a, ONE_DAY);
+  });
+
+  // FORK 2026-12-24 (round 2): the gateway holds three stores on the live file (three registrations), and each of them
+  // commits between two feeds. With the data_version rule every version had moved, so each feed after the 60 s memo
+  // summed the 29 whole days again: 8.1 s of the 66 s CPU profile on the Pi (7255ef9, 2026-12-24).
+  it("keeps the days while only this process's stores commit, three of them", () => {
+    const path = join(tempDir(), "amygdala.sqlite");
+    const a = openStore(path);
+    seed(a);
+    const b = openStore(path);
+    const c = openStore(path);
     check(a, ALL);
+    a.saveSituation(situation("live-a", NOW - 900));
+    b.saveVerdicts([verdict("live-b", NOW - 1000, 3)]);
+    c.saveVerdicts([verdict("live-c", NOW - 800, 5)]);
+    check(a, CACHED);
+    check(b, CACHED);
+    check(c, CACHED);
+  });
+
+  it("keeps the days after an outside commit that writes into no cached day", () => {
+    const path = join(tempDir(), "amygdala.sqlite");
+    const a = openStore(path);
+    seed(a);
+    const b = openStore(path);
+    check(a, ALL);
+    // Today's verdict from a script, and a sibling's live write: no whole day's sum moves.
+    outsideVerdict(path, "outside-today", NOW - 600, 7);
+    b.saveVerdicts([verdict("live-b", NOW - 500, 3)]);
+    check(a, CACHED);
+  });
+
+  it("sums again after an outside verdict in a cached day while three stores commit", () => {
+    const path = join(tempDir(), "amygdala.sqlite");
+    const a = openStore(path);
+    seed(a);
+    const b = openStore(path);
+    const c = openStore(path);
+    check(a, ALL);
+    b.saveVerdicts([verdict("live-b", NOW - 1000, 3)]);
+    outsideVerdict(path, "outside-back", NOW - 12 * DAY, 4);
+    c.saveVerdicts([verdict("live-c", NOW - 800, 5)]);
+    check(c, ONE_DAY);
+    check(a, CACHED);
   });
 });

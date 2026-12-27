@@ -16,7 +16,6 @@ export interface EfficiencyOptions {
 
 /** Repeats of the same error that make a stuck loop; the judge alone never triggers a warning. */
 const REPEAT_LIMIT = 3;
-const STEPS_LIMIT = 8;
 /** Weights of the judge's probability and of the procedure's track record in the blended score. */
 const W_JUDGE = 0.6;
 const W_STATS = 0.4;
@@ -64,12 +63,10 @@ export function createEfficiencyFamily(_deps: FamilyDeps, opts: EfficiencyOption
     id: "efficiency",
 
     questionsFor(seam: Seam, s: Situation): string[] {
-      if (seam === "post-tool") {
-        const stuck =
-          (s.repeatedErrors.value ?? 0) >= REPEAT_LIMIT ||
-          (s.stepsSinceNewFact.value ?? 0) >= STEPS_LIMIT;
-        return stuck ? ["progress-made"] : [];
-      }
+      // Only what can lead to a warning is asked (`futilityCrossed`): steps that repeat a result without an error never
+      // did, and each of those questions was paid for.
+      if (seam === "post-tool")
+        return (s.repeatedErrors.value ?? 0) >= REPEAT_LIMIT ? ["progress-made"] : [];
       if (seam === "prompt") {
         return (s.candidates.value ?? []).length > 0 ? ["procedure-choice"] : [];
       }

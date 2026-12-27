@@ -21,30 +21,18 @@ import {
   parseWhenDirective,
   parseEarlyExitDirective,
 } from "./recipe-runner.js";
-import { parseStepIoDirectives, stripStepIoDirectives } from "./recipe-types.js";
+import { splitFrontmatter } from "./recipe-text.js";
+import { parseStepIoDirectives, stepTextStart, stripStepIoDirectives } from "./recipe-types.js";
 
-const FRONTMATTER_RE = /^---\n([\s\S]+?)\n---/;
 const DONE_WHEN_RE = /^\*\*Done when:\*\*\s+(.+?)\s*$/m;
-const LEADING_DIRECTIVE_RE = /^(?:out|in|uses|loop|when|return|done|map|filter|keep|onError):/i;
-const INVOKE_DIRECTIVE_RE = /^invoke\s+skill:/i;
 const META_LINE_RE = /^\*\*(?:Tools|Done when):\*\*/i;
 
 /**
- * The human-readable prose of a step body: all leading directive lines
- * (out/in/uses/loop/when/return/done/map/filter/keep/onError/invoke skill) and
- * the `**Tools:**` / `**Done when:**` meta lines stripped from the top.
+ * The human-readable prose of a step body: all leading directive lines and the
+ * `**Tools:**` / `**Done when:**` meta lines stripped from the top.
  */
 export function recipeStepProse(body: string): string {
-  const lines = body.split("\n");
-  let i = 0;
-  for (; i < lines.length; i++) {
-    const t = lines[i].trim();
-    if (t === "") continue;
-    if (LEADING_DIRECTIVE_RE.test(t) || INVOKE_DIRECTIVE_RE.test(t) || META_LINE_RE.test(t))
-      continue;
-    break;
-  }
-  return lines.slice(i).join("\n").trim();
+  return body.slice(stepTextStart(body, META_LINE_RE)).trim();
 }
 
 /** First sentence of prose (up to a terminal . ! ?), or the whole trimmed string. */
@@ -68,12 +56,12 @@ export function parseRecipeMd(md: string): RecipeSpec {
   // itself stays deliberately tolerant (validateRecipeSpec is the hard gate), so this records
   // what the grammar WOULD reject without changing a single return value.
   let parseResult = "ok";
-  const fmMatch = FRONTMATTER_RE.exec(md);
-  if (!fmMatch) {
+  const { yaml } = splitFrontmatter(md);
+  if (yaml === null) {
     parseResult = "rejected.no_frontmatter";
   } else {
     try {
-      const parsed = parseYaml(fmMatch[1]) as Record<string, unknown> | null;
+      const parsed = parseYaml(yaml) as Record<string, unknown> | null;
       if (parsed && typeof parsed === "object") {
         fm = parsed;
       } else {
@@ -108,6 +96,12 @@ export function parseRecipeMd(md: string): RecipeSpec {
       if (typeof r.pattern === "string") spec.pattern = r.pattern;
       if (Array.isArray(r.enum))
         spec.enum = r.enum.filter((e): e is string => typeof e === "string");
+      if (typeof r.min === "number") {
+        spec.min = r.min;
+      }
+      if (typeof r.max === "number") {
+        spec.max = r.max;
+      }
       acc[name] = spec;
     }
     if (Object.keys(acc).length > 0) params = acc;

@@ -33,6 +33,7 @@ vi.mock("../../infra/usage-snapshot-store.js", async (original) => ({
 
 const FABLE = "claude-code/claude-fable-5-2";
 const OPUS = "claude-code/claude-opus-5-5";
+const SONNET = "claude-code/claude-sonnet-5-5";
 const models = Object.fromEntries(
   [...Object.values(THALAMUS_ROLE_PAIRS).flat(), FABLE].map((key) => [
     key,
@@ -275,16 +276,13 @@ describe("role policy shadow at the chat call site", () => {
     expect(JSON.stringify(shadow)).toBe(JSON.stringify(off));
   });
 
-  it("enforce (off by default) moves an executor slave from the row model to the slave pair", async () => {
+  it("enforce (off by default) keeps an executor slave inside the slave pair", async () => {
+    // Role leads (2026-12-21): the live pick of a slave is Astra, the lead.
     const live = await createState(SHADOW, SLAVE);
-    expect(`${live.provider}/${live.model}`).toBe(OPUS);
+    expect(`${live.provider}/${live.model}`).toBe("openai-codex/gpt-6.3-astra");
     const enforced = await createState(ENFORCE, SLAVE);
     expect(THALAMUS_ROLE_PAIRS.slave).toContain(`${enforced.provider}/${enforced.model}`);
     expect(enforced.thalamusRoute?.reason).toMatch(/^role policy/);
-    expect(events.at(-1)!.data).toMatchObject({
-      applied: true,
-      appliedModel: true,
-      mode: "enforce",
-    });
+    expect(events.at(-1)!.data).toMatchObject({ mode: "enforce" });
   });
 });

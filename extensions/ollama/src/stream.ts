@@ -30,6 +30,7 @@ import { createSubsystemLogger } from "openclaw/plugin-sdk/runtime-env";
 import { fetchWithSsrFGuard } from "openclaw/plugin-sdk/ssrf-runtime";
 import { normalizeLowercaseStringOrEmpty, readStringValue } from "openclaw/plugin-sdk/text-runtime";
 import { OLLAMA_DEFAULT_BASE_URL } from "./defaults.js";
+import { sendWithHostWait } from "./host-wait.js";
 import { normalizeOllamaWireModelId } from "./model-id.js";
 import {
   parseJsonObjectPreservingUnsafeIntegers,
@@ -993,20 +994,26 @@ export function createOllamaStreamFn(
           headers.Authorization = `Bearer ${options.apiKey}`;
         }
 
-        const { response, release } = await fetchWithSsrFGuard({
-          url: chatUrl,
-          init: {
-            method: "POST",
-            headers,
-            body: JSON.stringify(body),
-            signal: options?.signal,
-          },
-          policy: ssrfPolicy,
-          timeoutMs: resolveOllamaRequestTimeoutMs(
-            model,
-            options as { requestTimeoutMs?: unknown } | undefined,
-          ),
-          auditContext: "ollama-stream.chat",
+        const { response, release } = await sendWithHostWait({
+          baseUrl: chatUrl,
+          signal: options?.signal,
+          note: (line) => log.warn(`[host-wait] model=${model.id} ${line}`),
+          send: () =>
+            fetchWithSsrFGuard({
+              url: chatUrl,
+              init: {
+                method: "POST",
+                headers,
+                body: JSON.stringify(body),
+                signal: options?.signal,
+              },
+              policy: ssrfPolicy,
+              timeoutMs: resolveOllamaRequestTimeoutMs(
+                model,
+                options as { requestTimeoutMs?: unknown } | undefined,
+              ),
+              auditContext: "ollama-stream.chat",
+            }),
         });
 
         try {

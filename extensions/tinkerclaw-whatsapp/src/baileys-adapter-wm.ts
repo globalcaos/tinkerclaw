@@ -41,6 +41,7 @@ export async function sendWmMedia(
   wmClient: Pick<WhatsmeowClient, "uploadMedia" | "sendRawMessage">,
   jid: string,
   content: AnyMessageContent,
+  quote?: Record<string, unknown>,
 ): Promise<{ id: string; timestamp?: number; message: Record<string, unknown> }> {
   const kind = findWmMediaKind(content);
   if (!kind) {
@@ -71,6 +72,7 @@ export async function sendWmMedia(
       fileSHA256: media.fileSHA256,
       fileLength: String(media.fileLength),
       mimetype,
+      ...(quote ? { contextInfo: quote } : {}),
     };
     const withCaption = caption ? { caption } : {};
     const message =
@@ -302,6 +304,7 @@ export function createBaileysAdapter(opts: BaileysAdapterOptions) {
       // FORK 2026-10-03: the message that went on the wire, for the history DB (outbound-archive.ts).
       // Reactions and polls stay out: the thinking-reaction cycle alone would flood it.
       let sent: Record<string, unknown> | undefined;
+      const quote = options?.quoted ? toWmQuoteContext(options.quoted, selfJid) : undefined;
       if (typeof content === "object" && content.edit && "text" in content) {
         // FORK 2026-10-03: edit. Baileys sends `{text, edit: key}`, which the text branch below
         // would post as a NEW message; whatsmeow-node's editMessage does BuildEdit + send.
@@ -318,7 +321,6 @@ export function createBaileysAdapter(opts: BaileysAdapterOptions) {
         });
       } else if (typeof content === "object" && "text" in content) {
         // A quoted reply goes raw: same bridge command, but the typed form spells `stanzaId`.
-        const quote = options?.quoted ? toWmQuoteContext(options.quoted, selfJid) : undefined;
         sent = quote
           ? { extendedTextMessage: { text: content.text as string, contextInfo: quote } }
           : { conversation: content.text as string };
@@ -363,7 +365,11 @@ export function createBaileysAdapter(opts: BaileysAdapterOptions) {
           }
         ).react;
         const reactChat = reactPayload.key.remoteJid ?? jid;
-        const reactSender = reactPayload.key.participant ?? reactPayload.key.remoteJid ?? jid;
+        // The sender is who wrote the message: for our own one that is us, not the chat's peer.
+        const reactSender =
+          (reactPayload.key.fromMe ? selfJid : reactPayload.key.participant) ??
+          reactPayload.key.remoteJid ??
+          jid;
         try {
           resp = await (
             wmClient as unknown as {
@@ -404,7 +410,7 @@ export function createBaileysAdapter(opts: BaileysAdapterOptions) {
           archiveOutboundSend({ kind: "revoke", id: key.id, atSec: sentAtSec(resp) });
         }
       } else if (typeof content === "object" && findWmMediaKind(content)) {
-        const media = await sendWmMedia(wmClient, jid, content);
+        const media = await sendWmMedia(wmClient, jid, content, quote);
         resp = media;
         sent = media.message;
       } else if (typeof content === "object" && carriesBytes(content)) {

@@ -9,6 +9,10 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import type { WebSocket } from "ws";
+import { emitAgentEvent } from "../../infra/agent-events.js";
+import { stopBridgeHeldTurn } from "../../infra/bridge-reattach.js";
+import { clearGatewayShutdownState, markGatewayShuttingDown } from "../gateway-shutdown-state.js";
+import { watchSilentEnds } from "../prompt-ledger-replay.js";
 import {
   allowLedgerRedispatch,
   PromptLedger,
@@ -36,10 +40,21 @@ const STORE_KEY = "agent:main:main";
 
 type ReplyOptions = {
   onAgentRunStart?: (runId: string) => void;
-  onPromptDisposition?: (disposition: "steered" | "backlogged" | "dropped") => void;
+  onPromptDisposition?: (
+    disposition: "steered" | "backlogged" | "dropped",
+    steeredAs?: string,
+  ) => void;
   onPromptRefused?: (refusal: { reason: "no-capacity"; pair: string }) => boolean | "again";
+  onPromptEnqueueRejected?: (reason: "already-queued" | "recent-duplicate" | "full") => void;
 };
-type DispatchParams = { replyOptions?: ReplyOptions };
+type DispatchParams = {
+  replyOptions?: ReplyOptions;
+  dispatcher: {
+    sendFinalReply: (reply: { text: string }) => boolean;
+    markComplete: () => void;
+    waitForIdle: () => Promise<void>;
+  };
+};
 
 let ledgerDir: string;
 let ledger: PromptLedger;
@@ -125,6 +140,26 @@ describe("chat.send writes the debt down and settles it only when answered", () 
     expect(onDisk()).toEqual([]);
   });
 
+  test("a turn that ended silent after its tools is settled as silent, not answered", async () => {
+    const stop = watchSilentEnds(() => ledger);
+    try {
+      await sendThrough("idem-ledger-silent", (params) => {
+        params.replyOptions?.onAgentRunStart?.("idem-ledger-silent");
+        // The bridge's event at the end of the turn's text, before the run ends.
+        emitAgentEvent({
+          runId: "idem-ledger-silent",
+          sessionKey: STORE_KEY,
+          stream: "lifecycle",
+          data: { phase: "final-text", textLen: 32, tail: "x", silentAfterTools: true, tools: 5 },
+        });
+      });
+    } finally {
+      stop();
+    }
+    expect(onDisk()).toEqual([]);
+    expect(ledger.status().counters.settled).toMatchObject({ silent: 1, answered: 0 });
+  });
+
   test("a dispatch that throws (FailoverError) leaves it waiting", async () => {
     await sendThrough("idem-ledger-fail", (params) => {
       params.replyOptions?.onAgentRunStart?.("idem-ledger-fail");
@@ -137,6 +172,31 @@ describe("chat.send writes the debt down and settles it only when answered", () 
         lastError: expect.stringContaining("LLM request timed out"),
       }),
     ]);
+  });
+
+  // bug-log `typed-in-prompt-lost-at-restart`: the bridge says in the answer's own text that its worker was cut.
+  test.each([
+    [
+      "one that the stop of the gateway has cut leaves it waiting",
+      "provider_error",
+      true,
+      ["aborted"],
+    ],
+    ["one that a limit has ended during the stop does not", "rate_limit", true, []],
+    ["one that fails without a stop does not", "provider_error", false, []],
+  ])("an answer that is a failure: %s", async (_what, category, stopping, left) => {
+    const key = `idem-ledger-${category}-${stopping}`;
+    const card = JSON.stringify({ kind: "error", category, headline: "It stopped here" });
+    await sendThrough(key, async ({ dispatcher, replyOptions }) => {
+      replyOptions?.onAgentRunStart?.(key);
+      if (stopping) {
+        markGatewayShuttingDown();
+      }
+      dispatcher.sendFinalReply({ text: `One, two __ERR_ENV__:${card}` });
+      dispatcher.markComplete();
+      await dispatcher.waitForIdle();
+    }).finally(clearGatewayShutdownState);
+    expect(onDisk().map((e) => (e.state === "waiting" ? e.lastError : e.state))).toEqual(left);
   });
 
   test("refused for capacity: kept (the callback says so) and waiting, not settled by the refusal text", async () => {
@@ -155,12 +215,49 @@ describe("chat.send writes the debt down and settles it only when answered", () 
   });
 
   test("steered: kept until the turn it went into ends", async () => {
+    const steeredAs = "[Wed 2026-12-23 12:26 GMT+1] hello ledger";
     await sendThrough("idem-ledger-steered", (params) => {
-      params.replyOptions?.onPromptDisposition?.("steered");
+      params.replyOptions?.onPromptDisposition?.("steered", steeredAs);
     });
     expect(onDisk()).toEqual([
-      expect.objectContaining({ key: "idem-ledger-steered", state: "steered" }),
+      expect.objectContaining({ key: "idem-ledger-steered", state: "steered", steeredAs }),
     ]);
+  });
+
+  // 2026-12-24 (s17 review round 3, item 1c): a refused enqueue is not an answer. Before round 2, a prompt whose
+  // follow-up enqueue was refused ran no turn, and the pre-run branch settled it `answered`.
+  test("an enqueue refused `full`: kept waiting for a retry, not settled", async () => {
+    await sendThrough("idem-ledger-enqueue-full", (params) => {
+      params.replyOptions?.onPromptEnqueueRejected?.("full");
+    });
+    expect(onDisk()).toEqual([
+      expect.objectContaining({
+        key: "idem-ledger-enqueue-full",
+        state: "waiting",
+        lastError: "enqueue-rejected:full",
+      }),
+    ]);
+    expect(ledger.status().counters.settled.answered).toBe(0);
+  });
+
+  test("an enqueue refused `already-queued`: backlogged, the queued item answers it", async () => {
+    await sendThrough("idem-ledger-enqueue-dup", (params) => {
+      params.replyOptions?.onPromptEnqueueRejected?.("already-queued");
+    });
+    expect(onDisk()).toEqual([
+      expect.objectContaining({ key: "idem-ledger-enqueue-dup", state: "backlogged" }),
+    ]);
+  });
+
+  test("a throw after the prompt was backlogged ends nothing: the queued item still runs it", async () => {
+    await sendThrough("idem-ledger-backlogged-throw", (params) => {
+      params.replyOptions?.onPromptDisposition?.("backlogged");
+      throw new Error("touchActiveSessionEntry failed");
+    });
+    expect(onDisk()).toEqual([
+      expect.objectContaining({ key: "idem-ledger-backlogged-throw", state: "backlogged" }),
+    ]);
+    expect(onDisk()[0]?.lastError).toBeUndefined();
   });
 
   test("dispatchAgent:false probes are never stored", async () => {
@@ -206,6 +303,16 @@ describe("chat.send writes the debt down and settles it only when answered", () 
     await new Promise((r) => setTimeout(r, 50));
     expect(onDisk()).toEqual([]);
     expect(ledger.status().counters.settled["owner-abort"]).toBe(1);
+  });
+
+  // bug-log `stopped-prompt-sent-again`: a /stop on a channel (auto-reply/reply/abort.ts) tells the gateway in this way.
+  test("a Stop typed on a channel settles what its chat is still owed", async () => {
+    await sendThrough("idem-ledger-channel-stop", (params) => {
+      params.replyOptions?.onPromptDisposition?.("steered");
+    });
+    expect(onDisk()).toHaveLength(1);
+    stopBridgeHeldTurn(STORE_KEY);
+    expect(onDisk()).toEqual([]);
   });
 
   test("a ledger re-dispatch of an already-answered key passes the cached guard; a client resend does not", async () => {

@@ -70,11 +70,13 @@ export function embeddedTutorRun(
     if (!lease) {
       throw signal.reason instanceof Error ? signal.reason : new Error("side run withdrawn");
     }
-    started?.();
-    mkdirSync(tmpRoot, { recursive: true });
-    const dir = mkdtempSync(join(tmpRoot, "thalamus-tutor-"));
     const runId = `thalamus-tutor-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    let dir: string | undefined;
+    // FORK 2026-12-22: the folder is made inside the try. A full disk must not keep the one slot all side runs share.
     try {
+      started?.();
+      mkdirSync(tmpRoot, { recursive: true });
+      dir = mkdtempSync(join(tmpRoot, "thalamus-tutor-"));
       const result = await api.runEmbeddedPiAgent({
         sessionId: runId,
         sessionKey: `${TUTOR_SESSION_KEY}:${runId}`,
@@ -102,7 +104,9 @@ export function embeddedTutorRun(
     } finally {
       lease.release();
       try {
-        rmSync(dir, { recursive: true, force: true });
+        if (dir) {
+          rmSync(dir, { recursive: true, force: true });
+        }
       } catch {
         /* a leftover temp dir is harmless */
       }

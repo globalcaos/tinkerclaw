@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AcpRuntimeError } from "../../acp/runtime/errors.js";
 import type { AcpSessionStoreEntry } from "../../acp/runtime/session-meta.js";
 import type { OpenClawConfig } from "../../config/config.js";
+import { onAgentEvent } from "../../infra/agent-events.js";
 import type { SessionBindingRecord } from "../../infra/outbound/session-binding-service.js";
 import type { MediaUnderstandingSkipError } from "../../media-understanding/errors.js";
 import { withFetchPreconnect } from "../../test-utils/fetch-mock.js";
@@ -230,9 +231,11 @@ async function runDispatch(params: {
   suppressUserDelivery?: boolean;
   suppressReplyLifecycle?: boolean;
   sourceReplyDeliveryMode?: "automatic" | "message_tool_only";
+  runId?: string;
 }) {
   const targetSessionKey = params.sessionKeyOverride ?? sessionKey;
   return tryDispatchAcpReply({
+    runId: params.runId,
     ctx: buildTestCtx({
       Provider: "discord",
       Surface: "discord",
@@ -543,6 +546,30 @@ describe("tryDispatchAcpReply", () => {
     await dispatchVisibleTurn(onReplyStart);
 
     expect(onReplyStart).toHaveBeenCalledTimes(1);
+  });
+
+  // FORK 2026-12-23: a gateway that is on its way out stores every end without `answered` as cut.
+  it.each([
+    ["has answered", "visible", { answered: true }],
+    ["had nothing to say", "", {}],
+  ])("says in its end that a turn %s", async (_name, text, says) => {
+    setReadyAcpResolution();
+    mockVisibleTextTurn(text);
+    const ends: unknown[] = [];
+    const stop = onAgentEvent(({ runId, data }) => {
+      if (runId === "acp-run") {
+        ends.push(data);
+      }
+    });
+    try {
+      await runDispatch({ bodyForAgent: "ping", runId: "acp-run" });
+    } finally {
+      stop();
+    }
+
+    expect(ends).toEqual([
+      { phase: "end", startedAt: expect.any(Number), endedAt: expect.any(Number), ...says },
+    ]);
   });
 
   it("does not start reply lifecycle for empty ACP prompt", async () => {

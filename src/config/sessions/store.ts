@@ -29,7 +29,11 @@ import {
   writeSessionStoreCache,
 } from "./store-cache.js";
 import { normalizeStoreSessionKey, resolveSessionStoreEntry } from "./store-entry.js";
-import { planSessionStorePersist } from "./store-layout.js";
+import {
+  getSessionStoreUnread,
+  planSessionStorePersist,
+  type SessionStorePersistPlan,
+} from "./store-layout.js";
 import { cloneSessionEntry, measurableSessionEntry } from "./store-lazy-fields.js";
 import {
   type LoadSessionStoreOptions,
@@ -264,11 +268,13 @@ function updateSessionStoreWriteCaches(params: {
   storePath: string;
   store: Record<string, SessionEntry>;
   serialized: string;
+  /** The files hold chats `store` lacks (SessionStorePersistPlan): the next load reads them. */
+  partial: boolean;
   handoff?: SessionStoreCacheHandoff;
 }): void {
   const fileStat = getFileStatSnapshot(params.storePath);
   setSerializedSessionStore(params.storePath, params.serialized);
-  if (!isSessionStoreCacheEnabled()) {
+  if (params.partial || !isSessionStoreCacheEnabled()) {
     dropSessionStoreObjectCache(params.storePath);
     return;
   }
@@ -447,6 +453,11 @@ async function saveSessionStoreUnlockedInner(
     metrics.phaseMs[phase] += nowMs - phaseStartedAtMs;
     phaseStartedAtMs = nowMs;
   };
+  // FORK 2026-12-23: loaded while sessions.json could not be read, `store` would replace its chats.
+  const unread = getSessionStoreUnread(store);
+  if (unread?.hotError) {
+    throw unread.hotError;
+  }
   normalizeSessionStore(store);
 
   if (!opts?.skipMaintenance) {
@@ -587,7 +598,8 @@ async function saveSessionStoreUnlockedInner(
         storePath,
         activeSessionKey: opts?.activeSessionKey,
         maintenance,
-        warnOnly: false,
+        // Without its closed chats a store takes their transcripts for unreferenced files.
+        warnOnly: unread !== undefined,
         log,
       });
       // Reused as `store.save`'s n2=entries: maintenance already paid for this count.
@@ -620,12 +632,13 @@ async function saveSessionStoreUnlockedInner(
   // exactly the old single file (skills snapshots as field refs, see skills-snapshot-store.ts).
   // `store` itself is never rewritten: the object cache and live readers keep their values.
   let writtenHotJson: string | null = null;
-  const plan = await planSessionStorePersist({
+  const plan: SessionStorePersistPlan = await planSessionStorePersist({
     storePath,
     store,
     previousHotRaw: getSerializedSessionStore(storePath),
     writeHot: async (json) => {
-      await writeSessionStoreAtomic({ storePath, store, serialized: json, handoff });
+      const { partial } = plan;
+      await writeSessionStoreAtomic({ storePath, store, serialized: json, partial, handoff });
       writtenHotJson = json;
     },
   });
@@ -659,7 +672,13 @@ async function saveSessionStoreUnlockedInner(
       setSerializedSessionStore(storePath, json);
       return;
     }
-    updateSessionStoreWriteCaches({ storePath, store, serialized: json, handoff });
+    updateSessionStoreWriteCaches({
+      storePath,
+      store,
+      serialized: json,
+      partial: plan.partial,
+      handoff,
+    });
     return;
   }
 
@@ -854,6 +873,7 @@ async function writeSessionStoreAtomic(params: {
   storePath: string;
   store: Record<string, SessionEntry>;
   serialized: string;
+  partial: boolean;
   handoff?: SessionStoreCacheHandoff;
 }): Promise<void> {
   await writeTextAtomic(params.storePath, params.serialized, { mode: 0o600 });
@@ -861,6 +881,7 @@ async function writeSessionStoreAtomic(params: {
     storePath: params.storePath,
     store: params.store,
     serialized: params.serialized,
+    partial: params.partial,
     handoff: params.handoff,
   });
 }

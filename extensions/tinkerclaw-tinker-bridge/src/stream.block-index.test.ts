@@ -308,6 +308,40 @@ describe("DEFECT 2 — tail-recover verdicts (the net that never fired)", () => 
     expect(r.append).toBe("");
   });
 
+  // FORK 2026-12-22: the answer is looked for behind the last tool (stream.tail-recover.test.ts has the whole turns).
+  describe("behind the last tool", () => {
+    const answer = `${"The dist bundle is older than the source, so the page shows the old value. ".repeat(2)}Build it.`;
+    const lastToolAt = TOOL_LOOP_NARRATION.length;
+
+    it("adds the rest of an answer that broke off", () => {
+      const streamed = `${TOOL_LOOP_NARRATION}\n\n${answer.slice(0, 80)}`;
+      expect(classifyTailRecover({ streamed, result: answer, lastToolAt })).toEqual({
+        verdict: "prefix",
+        append: answer.slice(80),
+      });
+    });
+
+    it("adds the rest also when a paragraph of its own stands before the answer", () => {
+      const streamed = `${TOOL_LOOP_NARRATION}\n\nThat was the last file.\n\n${answer.slice(0, 80)}`;
+      const r = classifyTailRecover({ streamed, result: answer, lastToolAt });
+      expect(streamed + r.append).toBe(
+        `${TOOL_LOOP_NARRATION}\n\nThat was the last file.\n\n${answer}`,
+      );
+    });
+
+    it("does not take a word of the narration for the whole reply", () => {
+      const streamed = "The right reply to a joke is NO_REPLY.";
+      const cut = { streamed, result: "NO_REPLY", lastToolAt: streamed.length };
+      expect(classifyTailRecover(cut)).toEqual({ verdict: "missing", append: "\n\nNO_REPLY" });
+    });
+
+    it("never says a whole answer twice, also when a tool came after it", () => {
+      const streamed = `${TOOL_LOOP_NARRATION}\n\n${answer}`;
+      const r = classifyTailRecover({ streamed, result: answer, lastToolAt: streamed.length });
+      expect(r).toEqual({ verdict: "already-present", append: "" });
+    });
+  });
+
   it("no-result: claude-cli sent no result text at all", () => {
     const r = classifyTailRecover({ streamed: TOOL_LOOP_NARRATION, result: "" });
     expect(r.verdict).toBe("no-result");

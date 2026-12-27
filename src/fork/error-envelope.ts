@@ -114,6 +114,18 @@ const GENERIC: ErrorLookupEntry = {
   icon: "⚠️",
 };
 
+// FORK 2026-12-21 — what happens AFTER a failed turn, said in one place. Whatever the entry says, a
+// NON-fatal card (except category `interrupted`) arms the Tinker page's retry ladder: the live final
+// carries the typed outcome (gateway/server-chat.ts liveFinalMessage), and `recoverable` makes the
+// page send the prompt again after 3 s (tinker-ui retry-lifecycle.ts). That needs an open page that
+// holds the prompt; a WhatsApp, cron or woken turn, or a closed page, gets nothing. The gateway has
+// no resume of its own for these. So a non-fatal card may only promise the page's line, with its
+// condition, and a fatal card promises nothing. error-envelope.test.ts checks every entry.
+const PAGE_SENDS_AGAIN =
+  "An open Tinker chat may show an orange countdown below and send your message again. " +
+  'If you see no countdown, nothing is retrying: send "continue" and I go on from here.';
+const NOTHING_RETRIES = 'Nothing is retrying. Send "continue" and I go on from here.';
+
 /**
  * Error lookup table. Keyed by a canonical short code that sites pass in.
  * The table exists so that every emission site gets: the right fatal flag,
@@ -134,6 +146,21 @@ const ERROR_LOOKUP: Record<string, ErrorLookupEntry> = {
       "If Anthropic keeps rejecting, check https://www.anthropic.com/status",
     ],
     // 🔐 padlock — credentials / unlock-this-to-fix
+    icon: "🔐",
+  },
+  // FORK 2026-12-21: read "Provider error … I'm retrying" until then, and nothing retried. The bridge
+  // goes on by itself once the new key is on disk (tinker-bridge login-renewal.ts); this is the rest.
+  auth_token_revoked: {
+    category: "auth",
+    fatal: true,
+    headline: "Turn cut: the Claude login changed under it",
+    explanation:
+      "The access token this turn ran on was revoked, which happens each time the login is renewed. " +
+      "No new token reached this machine in time, so the turn was cut in the middle; it did not finish.",
+    suggestedActions: [
+      'Say "keep going": the session is whole and goes on from where it was cut',
+      "If it happens again at once, the login itself is gone: run `claude` in a terminal to log in",
+    ],
     icon: "🔐",
   },
   auth_expired: {
@@ -209,11 +236,9 @@ const ERROR_LOOKUP: Record<string, ErrorLookupEntry> = {
     fatal: false,
     headline: "Anthropic temporarily limiting requests (not your usage)",
     explanation:
-      "Anthropic returned HTTP 529 — its own servers are temporarily overloaded or rate-limiting on their side. This is NOT your 5-hour or weekly usage limit and does not count against your quota; it clears on its own, usually within a few minutes. Automatic retry is in progress.",
-    suggestedActions: [
-      "Wait — automatic retry is in progress",
-      "If it persists for many minutes, check https://status.anthropic.com",
-    ],
+      "Anthropic returned HTTP 529 — its own servers are temporarily overloaded or rate-limiting on their side. This is NOT your 5-hour or weekly usage limit and does not count against your quota; it clears on its own, usually within a few minutes. " +
+      PAGE_SENDS_AGAIN,
+    suggestedActions: ["If it persists for many minutes, check https://status.anthropic.com"],
     // 🌊 wave — too much traffic, will drain
     icon: "🌊",
   },
@@ -221,7 +246,7 @@ const ERROR_LOOKUP: Record<string, ErrorLookupEntry> = {
     category: "network",
     fatal: false,
     headline: "Network error",
-    explanation: "Lost connection to the provider. Will retry.",
+    explanation: `Lost connection to the provider. ${PAGE_SENDS_AGAIN}`,
     suggestedActions: ["Check your internet connection"],
     // 📡 satellite-antenna — connectivity
     icon: "📡",
@@ -231,7 +256,7 @@ const ERROR_LOOKUP: Record<string, ErrorLookupEntry> = {
     fatal: false,
     headline: "Request timed out",
     explanation:
-      "The provider did not reply within the configured timeout window. I'm retrying automatically.",
+      "The provider did not reply within the configured timeout window. " + PAGE_SENDS_AGAIN,
     suggestedActions: ["If timeouts are frequent, raise `agents.defaults.timeoutSeconds`"],
     // ⏱️ stopwatch — deadline exceeded
     icon: "⏱️",
@@ -241,7 +266,8 @@ const ERROR_LOOKUP: Record<string, ErrorLookupEntry> = {
     fatal: true,
     headline: "Provider error",
     explanation:
-      "The provider returned an error but did not specify a known failure mode. I'm retrying; expand for the raw message.",
+      "The provider returned an error but did not specify a known failure mode. " +
+      `${NOTHING_RETRIES} Expand for the raw message.`,
     suggestedActions: [],
     // ⚠️ warning — generic unclassified fault
     icon: "⚠️",
@@ -294,7 +320,8 @@ const ERROR_LOOKUP: Record<string, ErrorLookupEntry> = {
     fatal: true,
     headline: "Turn ended without a response",
     explanation:
-      "The provider closed the stream without producing any output — usually a silent provider failure. I'm retrying automatically.",
+      "The provider closed the stream without producing any output — usually a silent provider failure. " +
+      NOTHING_RETRIES,
     suggestedActions: [],
     // 🫥 dotted-line-face — the model went silent
     icon: "🫥",
@@ -334,8 +361,8 @@ const ERROR_LOOKUP: Record<string, ErrorLookupEntry> = {
   // INVARIANT: exactly ONE entry — `tinker_bridge_sigterm`, the real restart,
   // whose resume is the M17 recovery path in failures.md — may promise a resume.
   // An unknown or absent cause MUST land on `tinker_bridge_interrupted`, which
-  // promises nothing. Adding a "we'll retry" line to any other entry here
-  // reintroduces the exact defect this block exists to remove.
+  // promises nothing. Every other entry says PAGE_SENDS_AGAIN or NOTHING_RETRIES
+  // (above), whichever its `fatal` flag makes true; never a free "I'm retrying".
   tinker_bridge_sigterm: {
     category: "provider_error",
     fatal: false,
@@ -361,7 +388,8 @@ const ERROR_LOOKUP: Record<string, ErrorLookupEntry> = {
     fatal: false,
     headline: "No response from the model — the turn was cut",
     explanation:
-      "The model produced nothing for longer than the idle window allows, so the turn was cut. Nothing restarted and nothing is resuming on its own — send the message again, or ask me to keep going.",
+      "The model produced nothing for longer than the idle window allows, so the turn was cut. " +
+      PAGE_SENDS_AGAIN,
     suggestedActions: [],
     // ⏱️ stopwatch — the idle clock ran out
     icon: "⏱️",
@@ -371,7 +399,8 @@ const ERROR_LOOKUP: Record<string, ErrorLookupEntry> = {
     fatal: false,
     headline: "The turn hit its time limit",
     explanation:
-      "The turn ran past the wall-clock deadline configured for a run and was cut. Nothing restarted and nothing is resuming on its own — send the message again.",
+      "The turn ran past the wall-clock deadline configured for a run and was cut. " +
+      PAGE_SENDS_AGAIN,
     suggestedActions: ["Raise `agents.defaults.timeoutSeconds` if long turns are normal here"],
     // ⌛ hourglass-done — the whole budget of time is spent
     icon: "⌛",
@@ -401,7 +430,8 @@ const ERROR_LOOKUP: Record<string, ErrorLookupEntry> = {
     fatal: false,
     headline: "The model never started replying (gateway busy)",
     explanation:
-      "The turn was cut during start-up: no text, no thinking and almost no protocol traffic inside the init window — the signature of a wedged or contended start rather than a provider fault. Nothing is resuming on its own; sending the message again usually works.",
+      "The turn was cut during start-up: no text, no thinking and almost no protocol traffic inside the init window — the signature of a wedged or contended start rather than a provider fault. " +
+      PAGE_SENDS_AGAIN,
     suggestedActions: [],
     // 🐌 snail — it never got moving
     icon: "🐌",
@@ -421,7 +451,8 @@ const ERROR_LOOKUP: Record<string, ErrorLookupEntry> = {
     fatal: false,
     headline: "Turn interrupted to free memory",
     explanation:
-      "The turn was stopped to reclaim memory — not a provider or auth issue. I'm resuming it automatically. If it keeps happening, the gateway is running tight on memory.",
+      "The turn was stopped to reclaim memory — not a provider or auth issue. " +
+      `${PAGE_SENDS_AGAIN} If it keeps happening, this machine is short of memory or one command uses too much of it.`,
     suggestedActions: [],
     // 💀 skull — hard kill
     icon: "💀",
@@ -429,9 +460,10 @@ const ERROR_LOOKUP: Record<string, ErrorLookupEntry> = {
   tinker_bridge_silent: {
     category: "timeout",
     fatal: false,
-    headline: "Turn stalled — restarting it",
+    headline: "Turn stalled — it was cut",
     explanation:
-      "The assistant stopped producing output for longer than the watchdog allows, usually a hung tool call or a slow network wait. I restarted it on a fresh worker and am continuing.",
+      "The assistant stopped producing output for longer than the watchdog allows, usually a hung tool call or a slow network wait. " +
+      PAGE_SENDS_AGAIN,
     suggestedActions: [],
     // 🔇 muted — no output
     icon: "🔇",
@@ -441,7 +473,8 @@ const ERROR_LOOKUP: Record<string, ErrorLookupEntry> = {
     fatal: true,
     headline: "The assistant process crashed",
     explanation:
-      "The underlying `claude` process exited unexpectedly mid-turn. I have the error details and am retrying; if this started after a recent `claude` CLI update, rolling that update back usually fixes it.",
+      "The underlying `claude` process exited unexpectedly mid-turn. " +
+      `${NOTHING_RETRIES} If this started after a recent \`claude\` CLI update, rolling that update back usually fixes it.`,
     suggestedActions: ["If this began after a `claude` CLI update, roll the update back"],
     // 💥 collision — process crashed
     icon: "💥",
@@ -457,6 +490,9 @@ const ERROR_LOOKUP: Record<string, ErrorLookupEntry> = {
     icon: "📦",
   },
 };
+
+/** Every known code, so the test can check each entry's words against the retry rule. */
+export const ERROR_ENVELOPE_CODES: readonly string[] = Object.keys(ERROR_LOOKUP);
 
 /** Generate a short stable id. */
 function makeId(): string {
@@ -616,6 +652,10 @@ export function classifyRawErrorMessage(raw: string): string {
   // safeguards flagged this message (https://www.anthropic.com/legal/aup). …"
   if (/safeguards flagged|anthropic\.com\/legal\/aup/.test(s)) {
     return "provider_safeguard";
+  }
+  // The CLI's own words are "OAuth token revoked", the API's "OAuth access token has been revoked".
+  if (/oauth (?:access )?token (?:has been )?revoked/.test(s)) {
+    return "auth_token_revoked";
   }
   if (/401|authentication_error|invalid authentication credentials/.test(s)) {
     return "auth_401_invalid_credentials";
@@ -900,4 +940,20 @@ export function buildErrorEnvelope(input: BuildEnvelopeInput): ErrorEnvelope {
     details,
     timestamp: new Date().toISOString(),
   };
+}
+
+/**
+ * FORK 2026-12-22 (bug-log `error-card-on-a-channel`): the card in words, for a chat that draws none (WhatsApp, Telegram, …).
+ * No page stands behind such a chat that could send the message again.
+ */
+export function plainErrorText(card: Pick<ErrorEnvelope, "headline" | "explanation">): string {
+  const why = card.explanation?.replace(PAGE_SENDS_AGAIN, NOTHING_RETRIES);
+  return `⚠️ ${card.headline}${why ? `\n${why}` : ""}`;
+}
+
+/** Whether a reply with this text only says that its turn failed: with the card, or in the words of plainErrorText. */
+export function isFailureReply(reply: { outcome?: unknown }, text: string): boolean {
+  const card = (reply.outcome as { envelope?: ErrorEnvelope } | undefined)?.envelope;
+  const said = text.trimStart();
+  return said.startsWith("__ERR_ENV__:") || (!!card && said.startsWith(plainErrorText(card)));
 }

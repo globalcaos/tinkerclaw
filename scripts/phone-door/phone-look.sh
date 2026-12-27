@@ -6,7 +6,7 @@
 #   phone-look.sh --eval-file gest.js               same, JS from a file
 #   phone-look.sh --shot out.jpg [--eval '<js>']    eval first (if given), then screenshot
 # The phone = the first paired node that offers jarvis.tinker.eval (override: PHONE_NODE=<nodeId>).
-# Synthetic PointerEvents dispatched this way exercise touch handlers without moving the architect's screen;
+# Synthetic PointerEvents dispatched this way exercise touch handlers without moving the owner's screen;
 # never navigate or switch his view to set up a test while he is using the phone.
 set -uo pipefail
 OC=(node "$HOME/src/tinkerclaw/dist/index.js")

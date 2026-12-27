@@ -125,6 +125,38 @@ describe("Matrix inbound event dedupe", () => {
     expect(second.claimEvent({ roomId: "!room:example.org", eventId: "$backlog" })).toBe(false);
   });
 
+  it("keeps the stored events when they could not be read at start", async () => {
+    const storagePath = createStoragePath();
+    const first = await createMatrixInboundEventDeduper({ auth: auth as never, storagePath });
+    await first.commitEvent({ roomId: "!room:example.org", eventId: "$event-1" });
+    await first.stop();
+
+    const failing = vi
+      .spyOn(fs.promises, "readFile")
+      .mockRejectedValueOnce(Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" }));
+    const second = await createMatrixInboundEventDeduper({ auth: auth as never, storagePath });
+    failing.mockRestore();
+    await second.commitEvent({ roomId: "!room:example.org", eventId: "$event-2" });
+    await second.stop();
+
+    const third = await createMatrixInboundEventDeduper({ auth: auth as never, storagePath });
+    expect(third.claimEvent({ roomId: "!room:example.org", eventId: "$event-1" })).toBe(false);
+    expect(third.claimEvent({ roomId: "!room:example.org", eventId: "$event-2" })).toBe(false);
+  });
+
+  it("does not write over a half-written store", async () => {
+    const storagePath = createStoragePath();
+    const half = '{"version":1,"entries":[{"key":"!room:example.org|$event-1","ts":1';
+    fs.writeFileSync(storagePath, half, "utf8");
+    const deduper = await createMatrixInboundEventDeduper({ auth: auth as never, storagePath });
+
+    await deduper.commitEvent({ roomId: "!room:example.org", eventId: "$event-2" });
+    await deduper.stop();
+
+    expect(fs.readFileSync(storagePath, "utf8")).toBe(half);
+    expect(deduper.claimEvent({ roomId: "!room:example.org", eventId: "$event-2" })).toBe(false);
+  });
+
   it("treats stop persistence failures as best-effort cleanup", async () => {
     const blockingPath = createStoragePath();
     fs.writeFileSync(blockingPath, "blocking file", "utf8");

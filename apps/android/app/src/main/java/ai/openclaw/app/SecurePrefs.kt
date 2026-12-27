@@ -40,7 +40,7 @@ class SecurePrefs(
     private const val notificationsForwardingSessionKeyKey = "notifications.forwarding.sessionKey"
     private const val voiceMicEnabledKey = "voice.micEnabled"
 
-    // FORK 2026-10-19 (the architect: phone app) — Jarvis door pairing. The tokens stay in the encrypted
+    // FORK 2026-10-19 (the owner: phone app) — Jarvis door pairing. The tokens stay in the encrypted
     // store; the candidate list and the "paired" flag are not secret and live in the plain one.
     private const val jarvisDoorCandidatesKey = "jarvis.door.candidates"
     private const val jarvisPairedKey = "jarvis.paired"
@@ -199,9 +199,20 @@ class SecurePrefs(
 
   fun saveJarvisDeviceToken(token: String) {
     val trimmed = token.trim()
-    securePrefs.edit { putString(jarvisDeviceTokenKey, trimmed) }
+    val previous = loadJarvisDeviceToken()
+    securePrefs.edit {
+      // 2026-12-24 (review): also a first pairing after the token was gone, so no older copy survives.
+      if (previous != trimmed) putBoolean("jarvis.resetChatCache", true)
+      putString(jarvisDeviceTokenKey, trimmed)
+    }
     plainPrefs.edit { putBoolean(jarvisPairedKey, trimmed.isNotEmpty()) }
     _jarvisPaired.value = trimmed.isNotEmpty()
+  }
+
+  fun needsChatCacheReset(): Boolean = securePrefs.getBoolean("jarvis.resetChatCache", false)
+
+  fun chatCacheResetComplete() {
+    securePrefs.edit { remove("jarvis.resetChatCache") }
   }
 
   private fun loadJarvisDoorCandidates(): List<String> {

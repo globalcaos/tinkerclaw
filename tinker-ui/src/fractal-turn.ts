@@ -36,13 +36,22 @@
  * the chapters for the triggers the gate found, under a neutral seam, and the turn runs on the model
  * the reflected run used so its first call reads the chat's cache.
  *
+ * 2026-12-17 — a MEGA-CHAT ROOT is the exception (fractal-arc.ts): it fires only on an answer that ends with
+ * `⟦subject:<card> final⟧`, armed or not, and its reflection starts fresh on that subject's arc, never as a fork.
+ *
  * Pure: no DOM, no network. app.ts owns the wiring (armFractalTurn at send, fireFractalTurn on
  * the run's final).
  */
 
+import { FRACTAL_OVERLAY_NAME } from "../../src/shared/fractal-overlay.js";
 import { supplyKind, supplyOfKey } from "../../src/shared/thalamus-supply.js";
 import { FRACTAL_DOCTRINE_SEAM_MARKER } from "./fractal-prompt-strip.js";
-import { fractalRunIdFor, fractalParentOf, isFractalRunId } from "./fractal-run-id.js";
+import {
+  FRACTAL_ARC_MARKER,
+  fractalRunIdFor,
+  fractalParentOf,
+  isFractalRunId,
+} from "./fractal-run-id.js";
 import type { CallTimelineStore } from "./panels/call-timeline.js";
 import { fmtDuration, outputTotal } from "./panels/call-timeline.js";
 import { fmtTokens } from "./panels/context-cache.js";
@@ -462,6 +471,24 @@ export function parseFractalGateResult(res: unknown): FractalGateResult | null {
   };
 }
 
+/**
+ * FORK 2026-12-26 — `fractal.overlays`' answer: the install's own text per marked doctrine section
+ * (src/shared/fractal-overlay.ts). Anything else, or an older gateway, is `{}`: the neutral text stays.
+ */
+export function parseFractalOverlays(res: unknown): Record<string, string> {
+  const o = (res as { overlays?: unknown } | null)?.overlays;
+  const out: Record<string, string> = {};
+  if (!o || typeof o !== "object" || Array.isArray(o)) {
+    return out;
+  }
+  for (const [name, text] of Object.entries(o)) {
+    if (FRACTAL_OVERLAY_NAME.test(name) && typeof text === "string") {
+      out[name] = text;
+    }
+  }
+  return out;
+}
+
 /** The text of a chat final's message: a string, or its text blocks joined. */
 export function replyTextOf(message: unknown): string {
   const m = message as { content?: unknown; text?: unknown } | null;
@@ -557,11 +584,37 @@ export function buildFractalTurnMessage(opts: {
   /** What the gate found, in its order. Empty when the gate said nothing (absent or failed). */
   triggers?: readonly FractalTrigger[];
   reasons?: readonly string[];
+  /**
+   * FORK 2026-12-17 (mega-chat subjects, fractal-arc.ts) — a mega-chat root's reflection: the subject whose final
+   * answer ended the run, and its arc digest (arcDigestLines). The turn then starts fresh, not on a copy of the chat.
+   */
+  arc?: { subject: string; lines: readonly string[] };
 }): string {
   const which = opts.ordinal > 0 ? ` · prompt ${opts.ordinal}` : "";
   const triggers = opts.triggers ?? [];
   const triggersLine = fractalTriggersLine(triggers, opts.reasons ?? []);
   const chapters = triggers.map((t) => (opts.chapters?.[t] ?? "").trim()).filter((c) => c !== "");
+  const tail = FRACTAL_TURN_SEAM + opts.core.trim() + chapters.map((c) => `\n\n${c}`).join("");
+  if (opts.arc) {
+    return (
+      `⟦AGENT:🌿 Fractal${which}⟧ ${FRACTAL_ARC_MARKER} Subject ${opts.arc.subject} just got its final answer in ` +
+      `the mega-chat ${opts.parentSessionKey}. This is its Fractal reflection: a turn of its own, with every tool, ` +
+      "running in the BACKGROUND in a FRESH session. It is not a copy of that chat, because the chat carries every " +
+      "subject and you reflect on this one only. Its whole arc is below: from his prompt to this final answer, with " +
+      "the hand-overs, ticket results and checks between. That arc is your record of the work. Do not read " +
+      `sessions_history on ${opts.parentSessionKey}: it holds the other subjects. A ticket the arc names may be read ` +
+      "when you need its detail. The owner is not waiting for you and does not see this prompt: the page shows your " +
+      "last text block folded under the answer. No **Jarvis:** line and no voice call, this turn is not spoken. " +
+      "Your whole answer in this turn is the 🌿 FRACTAL section: act first with tools, then write it as your LAST " +
+      "text block, naming every path you changed and every commit you made (the page checks each one).\n\n" +
+      "What the page measured for the arc's turns:\n" +
+      opts.digest.join("\n") +
+      (triggersLine ? `\n\n${triggersLine}` : "") +
+      `\n\nThe arc of subject ${opts.arc.subject}:\n` +
+      opts.arc.lines.join("\n") +
+      tail
+    );
+  }
   return (
     `⟦AGENT:🌿 Fractal${which}⟧ The turn above is finished. This is its Fractal reflection: ` +
     "a turn of its own, with every tool, running in the BACKGROUND on a copy of that conversation. " +
@@ -575,8 +628,6 @@ export function buildFractalTurnMessage(opts: {
     "What the page measured for the turn above:\n" +
     opts.digest.join("\n") +
     (triggersLine ? `\n\n${triggersLine}` : "") +
-    FRACTAL_TURN_SEAM +
-    opts.core.trim() +
-    chapters.map((c) => `\n\n${c}`).join("")
+    tail
   );
 }

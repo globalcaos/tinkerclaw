@@ -218,7 +218,7 @@ export function mountCallTimeline(host: HTMLElement, deps: CallTimelineDeps): Ca
   canvas.setAttribute("aria-label", "Call timeline: no model calls yet.");
   // The class names keep the gateway's view (--out = sent out, --in = coming back in); the WORDS on
   // screen take the model's, like every other figure in the panel. Until 2026-09-30 the input stack
-  // was captioned "out", which read as "this lane is output" (the architect).
+  // was captioned "out", which read as "this lane is output".
   const scaleOut = document.createElement("span");
   scaleOut.className = "ctl-scale ctl-scale--out";
   scaleOut.title =

@@ -12,7 +12,7 @@
  *   2. evaluateHealth — the one staleness rule. Read by the Pulse list RPC (the
  *      graph header marker) and by syncStaleAlert.
  *   3. syncStaleAlert — ONE task on the shared task list (which the task panel
- *      and Zen Mail both read) while any metric is stale. It is raised when a
+ *      and the mail-triage view both read) while any metric is stale. It is raised when a
  *      metric turns stale, edited in place while the set changes, and resolved
  *      when the last one recovers. Per-metric turn-stale memory lives in the
  *      existing alert_state table (red = stale, green = fine).
@@ -157,17 +157,18 @@ export function evaluateHealth(
   return { ...base, state: stale ? "stale" : "ok", staleAfterMs: limit };
 }
 
-function healthRows(db: Database.Database): HealthInput[] {
+/** A point later than `now` (a wrong clock, a wrong `ts` in a record call) does not make its metric fresh. */
+function healthRows(db: Database.Database, now: number): HealthInput[] {
   return db
     .prepare(
       `SELECT d.id, d.class, d.cadence_seconds, d.retired_at,
-              (SELECT MAX(ts) FROM observation o WHERE o.metric_id = d.id) AS newest_ts,
+              (SELECT MAX(ts) FROM observation o WHERE o.metric_id = d.id AND o.ts <= ?) AS newest_ts,
               h.last_success_ts, h.last_error, h.last_error_ts, h.consecutive_failures
          FROM metric_definition d
          LEFT JOIN metric_health h ON h.metric_id = d.id
         ORDER BY d.id`,
     )
-    .all() as HealthInput[];
+    .all(now) as HealthInput[];
 }
 
 export function listMetricHealthFromDb(
@@ -175,7 +176,7 @@ export function listMetricHealthFromDb(
   now: number,
   defaultDays = DEFAULT_STALE_DAYS,
 ): MetricHealth[] {
-  return healthRows(db).map((r) => evaluateHealth(r, now, defaultDays));
+  return healthRows(db, now).map((r) => evaluateHealth(r, now, defaultDays));
 }
 
 export function listMetricHealth(
@@ -214,7 +215,7 @@ export type StaleAlertResult = {
 /**
  * Bring alert_state and the owner task in line with the current stale set.
  * Idempotent: a second pass with nothing changed writes nothing, so the task's
- * updated_at (which Zen Mail reads as "this changed") moves only on real news.
+ * updated_at (which the mail-triage view reads as "this changed") moves only on real news.
  *
  * Raise rule: the task is (re)opened only when a metric TURNS stale. If the
  * owner dismisses or drops it, it stays closed until another metric turns stale.

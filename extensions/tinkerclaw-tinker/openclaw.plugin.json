@@ -66,6 +66,107 @@
             "default": "none",
             "description": "The agent's mark, in the theme's accent color: beside its name, on the empty chat of the simple layout, in place of 🔮 or 🌑 in tabs and labels, and as a moon that crosses a circle while it thinks."
           },
+          "parts": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Parts of the look that start on for every reader of this install; each reader can switch any of them in the \u2699 card. Left out: every part off, the page as it ships. quietTabs, noAreaBar, newTabNoName, projectTabs, topRight, noTimeline (top of the page); barPages, projectEdit, assistantsPop, controlInSettings (left column); quietRight, modelTable, modelList, activityLine, pdfViewer, noTicketRail (right column); paperclip, hourGreeting (the box); lineIcons.",
+            "properties": {
+              "quietTabs": { "type": "boolean" },
+              "noAreaBar": { "type": "boolean" },
+              "newTabNoName": { "type": "boolean" },
+              "projectTabs": { "type": "boolean" },
+              "topRight": { "type": "boolean" },
+              "noTimeline": { "type": "boolean" },
+              "barPages": { "type": "boolean" },
+              "projectEdit": { "type": "boolean" },
+              "assistantsPop": { "type": "boolean" },
+              "controlInSettings": { "type": "boolean" },
+              "quietRight": { "type": "boolean" },
+              "modelTable": { "type": "boolean" },
+              "modelList": { "type": "boolean" },
+              "activityLine": { "type": "boolean" },
+              "pdfViewer": { "type": "boolean" },
+              "noTicketRail": { "type": "boolean" },
+              "paperclip": { "type": "boolean" },
+              "hourGreeting": { "type": "boolean" },
+              "lineIcons": { "type": "boolean" }
+            }
+          },
+          "presets": {
+            "type": "array",
+            "maxItems": 6,
+            "description": "Whole looks a reader can put on in one press from the ⚙ card (\"Whose look: Mine · <label>\"), and leave again: Mine gives back exactly what they had. Left out: the page takes the same array from tinker-ui/public/look-presets.json (kept out of git, copied by every page build); with neither there is no such row.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "label", "choices"],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,40}$",
+                  "description": "A short id, kept in each reader's browser while the look is on. Not \"mine\"."
+                },
+                "label": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 40,
+                  "description": "The name shown in the row."
+                },
+                "choices": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "What the look sets, laid over the reader's own choices; anything left out stays theirs. The names are the reader's choices: simple is the simple layout, detail is full or projects (Projects first).",
+                  "properties": {
+                    "theme": {
+                      "type": "string",
+                      "enum": ["original", "linen", "sage", "mist", "night", "ink", "violet"]
+                    },
+                    "bigText": { "type": "boolean" },
+                    "simple": { "type": "boolean" },
+                    "foldSteps": { "type": "boolean" },
+                    "yesNo": { "type": "boolean" },
+                    "detail": { "type": "string", "enum": ["full", "projects"] },
+                    "emblem": { "type": "string", "enum": ["none", "eclipse"] },
+                    "openAtLatest": { "type": "boolean" },
+                    "modelColors": { "type": "string", "enum": ["brand", "price"] },
+                    "lang": { "type": "string", "enum": ["en", "es"] },
+                    "parts": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "quietTabs": { "type": "boolean" },
+                        "noAreaBar": { "type": "boolean" },
+                        "newTabNoName": { "type": "boolean" },
+                        "projectTabs": { "type": "boolean" },
+                        "topRight": { "type": "boolean" },
+                        "noTimeline": { "type": "boolean" },
+                        "barPages": { "type": "boolean" },
+                        "projectEdit": { "type": "boolean" },
+                        "assistantsPop": { "type": "boolean" },
+                        "controlInSettings": { "type": "boolean" },
+                        "quietRight": { "type": "boolean" },
+                        "modelTable": { "type": "boolean" },
+                        "modelList": { "type": "boolean" },
+                        "activityLine": { "type": "boolean" },
+                        "pdfViewer": { "type": "boolean" },
+                        "noTicketRail": { "type": "boolean" },
+                        "paperclip": { "type": "boolean" },
+                        "hourGreeting": { "type": "boolean" },
+                        "lineIcons": { "type": "boolean" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "icons": {
+            "type": "object",
+            "maxProperties": 200,
+            "description": "Line icons (look part lineIcons): the name of a project, a tab or an assistant, as written, and the built-in drawing it shows (book, house, course, chart, globe, moon, star, lotus, megaphone, factory, card, screen, bolt, briefcase, bulb, people, chat, eclipse, mail, calendar, pen, heart, eye, wrench, video, film, palette, search, yinyang, mountain, tree, gift, pendulum, wheel, sparkle, person, voice, repeat, tabs, grid). Unknown drawings are ignored.",
+            "propertyNames": { "maxLength": 80 },
+            "additionalProperties": { "type": "string", "maxLength": 24 }
+          },
           "assistants": {
             "type": "array",
             "maxItems": 20,
@@ -133,6 +234,12 @@
         "enum": ["model", "messages"],
         "default": "model",
         "description": "Language of the automatic chat titles on the Tinker page. model: the model that writes them picks, often English. messages: the language the user writes in."
+      },
+      "csp": {
+        "type": "string",
+        "enum": ["report", "enforce"],
+        "default": "report",
+        "description": "Content-Security-Policy of the Tinker page: what the page may run and where it may connect. report: the part nothing on the page uses is enforced, and the browser reports to the log what the full policy would stop. enforce: the full policy is enforced; scripts in HTML cards and in opened HTML files no longer run, and pictures from other sites no longer load."
       },
       "voice": {
         "type": "object",
@@ -286,6 +393,10 @@
     },
     "titleLanguage": {
       "label": "Language of chat titles"
+    },
+    "csp": {
+      "label": "Content-Security-Policy",
+      "help": "Read the [csp] lines in the log before choosing enforce: each one names something that would stop. A card has no login, so behind one its own lines are missing."
     },
     "voice.engine": {
       "label": "Who speaks",

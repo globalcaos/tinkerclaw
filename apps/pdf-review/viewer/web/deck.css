@@ -1,0 +1,217 @@
+/* Each bar owns its grid track. Keep PDF.js menus anchored to their controls. */
+#mainContainer {
+  display: grid;
+  min-width: 0;
+  grid-template: "toolbar toolbar" auto "slides deck" minmax(0, 1fr) / auto minmax(0, 1fr);
+}
+#mainContainer > .toolbar { grid-area: toolbar; min-width: 0; min-height: 0; }
+#mainContainer #toolbarContainer { position: relative; inset: auto; height: auto; min-height: var(--toolbar-height); }
+#mainContainer #toolbarViewer { height: auto; flex-wrap: wrap; align-items: center; }
+#mainContainer #viewerContainer {
+  grid-area: deck;
+  position: relative;
+  inset: auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  transition: none;
+  background: #fff;
+}
+#deckFrame { display: block; width: 100%; height: 100%; border: none; }
+#deckNotice:not([hidden]) {
+  position: absolute;
+  inset: 12px auto auto 50%;
+  z-index: 1;
+  transform: translateX(-50%);
+  border: 1px solid #b9c3cf;
+  border-radius: 6px;
+  padding: 10px 14px;
+  background: #f7f9fb;
+  color: #233346;
+  font: 14px/1.45 system-ui, sans-serif;
+  max-width: min(440px, 85%);
+  box-shadow: 0 2px 6px #0001;
+}
+#mainContainer #viewsManager {
+  grid-area: slides;
+  position: relative;
+  inset: auto;
+  width: min(255px, 46vw);
+  min-width: 0;
+  max-width: none;
+  height: 100%;
+  min-height: 0;
+  transform: none;
+  transition: none;
+  background: var(--toolbar-bg-color);
+  color: var(--main-color);
+  border-inline-end: 1px solid var(--toolbar-border-color, #bbb);
+  display: flex;
+  flex-direction: column;
+  overflow: visible;
+}
+#viewsManager[hidden], #viewsManagerStatus, #viewsManagerResizer, #viewsManagerSelectorOptions[hidden],
+#documentPropertiesDialog .row:not(:has(#titleField, #pageCountField, #versionField)), #documentPropertiesDialog .separator,
+#loadingBar { display: none !important; }
+#viewsManager #viewsManagerSelectorOptions:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  position: absolute;
+  z-index: 10;
+  inset: 36px auto auto 6px;
+  background: var(--toolbar-bg-color);
+  min-width: 150px;
+  padding: 6px;
+  box-shadow: 0 3px 12px #0003;
+}
+#viewsManager #viewsManagerSelectorOptions button { display: flex; padding: 8px; }
+#viewsManagerContent { min-height: 0; padding: 6px; box-sizing: border-box; }
+.deckSlide {
+  display: block;
+  width: 100%;
+  padding: 11px 9px;
+  border: 0;
+  text-align: start;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: 14px/1.4 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.deckSlide:hover { background: #8290a122; }
+.deckSlide[aria-current] { background: #fbe3a6; color: #382805; font-weight: 600; }
+#toolbarViewer #editorSignature { order: 16; }
+#toolbarViewer button:disabled { cursor: not-allowed; pointer-events: auto; }
+#toolbarViewer #deckLatest:not([hidden]) {
+  display: inline-flex; width: auto !important; color: inherit; font: 12px system-ui, sans-serif;
+}
+#toolbarViewer #syncState { font: 12px system-ui, sans-serif; margin-inline-start: auto; }
+#secondaryToolbar { max-height: calc(100dvh - var(--tbh, 40px) - 12px); overflow: auto; }
+#documentPropertiesDialog { min-width: min(310px, 90vw); }
+#documentPropertiesDialog #titleField { overflow-wrap: anywhere; }
+#toolbarViewer .toolbarButtonWithContainer { min-height: 28px; }
+#mainContainer #findbar:not(.hidden) { min-width: min(330px, 90vw); flex-wrap: wrap; gap: 5px; }
+#toolbarViewer #findInput { min-width: 130px; }
+#mainContainer #findbar label { white-space: nowrap; }
+
+body.tbRows #mainContainer {
+  grid-template: "slides deck" minmax(0, 1fr) "toolbar toolbar" auto / auto minmax(0, 1fr);
+}
+body.tbRows #mainContainer #toolbarContainer { position: relative; inset: auto; }
+body.tbRows #mainContainer #toolbarViewer :is(#zoomInButton, #zoomOutButton, #numPages, #scaleSelectContainer) {
+  display: flex !important;
+  align-items: center;
+}
+body.tbRows #scaleSelectContainer { min-width: 0; width: 108px; }
+body.tbRows #scaleSelect { width: 100%; }
+body.tbRows #mainContainer #toolbarViewer #syncState { margin-inline: 5px; }
+body.tbRows #mainContainer #toolbarViewer .hiddenSmallView *:not(.hidden) { visibility: visible; }
+body.tbRows #mainContainer #toolbarViewer :is(#previous, #next) { display: flex !important; }
+body.tbRows.tbWide #mainContainer {
+  grid-template: "slides deck toolbar" minmax(0, 1fr) / auto minmax(0, 1fr) auto;
+}
+body.tbRows.tbWide #mainContainer #toolbarContainer,
+body.tbRows.tbWide #mainContainer #toolbarViewer { height: 100%; }
+body.tbRows.tbWide #mainContainer #secondaryToolbar { max-height: calc(100dvh - 12px); }
+@media print {
+  body:not([data-pdfjsprinting])::after { display: none; }
+  body > #outerContainer { display: block !important; }
+  body #mainContainer { display: block; }
+  #mainContainer > .toolbar, #mainContainer #viewsManager, #printContainer { display: none !important; }
+  #mainContainer #viewerContainer { height: 100vh; width: 100%; }
+}
+/* Give the rail a definite height during intrinsic grid sizing. Otherwise auto-fill
+   sees one row and reserves a full column for every button before the frame fits. */
+body.tbRows.tbWide #mainContainer > .toolbar {
+  height: 100dvh;
+  width: max-content;
+}
+body.tbRows.tbWide #mainContainer #toolbarContainer { width: max-content; }
+body.tbRows.tbWide #mainContainer #toolbarViewer {
+  width: max-content;
+  height: calc(100dvh - 5px);
+  justify-content: start;
+}
+body.tbRows.tbWide #mainContainer #toolbarViewer #scaleSelectContainer {
+  grid-column: 1 / 4;
+  grid-row: 1;
+  width: calc(3 * var(--tbw));
+}
+body.tbRows #mainContainer #toolbarViewer #scaleSelect {
+  min-width: 0;
+  max-width: 100%;
+  width: 100%;
+}
+.tbBreak[data-after="navigation"] { order: 27; }
+
+#readerStop { order: 33; }
+#toolbarViewer #readerStop::before {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  mask-image: none;
+  background: #bd4234;
+}
+
+#viewerContainer #editorCommentParamsToolbar {
+  position: absolute;
+  z-index: 4;
+  inset: 6px 6px 6px auto;
+  width: min(340px, 100% - 12px);
+  height: auto;
+  max-height: none;
+  padding: 0;
+  overflow: visible;
+}
+#viewerContainer #editorCommentsSidebar {
+  position: static;
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  color: var(--comment-fg-color);
+  font: 14px/1.4 system-ui, sans-serif;
+}
+#editorCommentsSidebarResizer { display: none; }
+#editorCommentsSidebarListContainer { min-height: 0; }
+.deckCommentJump {
+  display: grid;
+  width: 100%;
+  gap: 6px;
+  padding: 4px 0;
+  text-align: start;
+  border: none;
+  color: inherit;
+  background: none;
+  cursor: pointer;
+  font: inherit;
+  overflow-wrap: anywhere;
+}
+.deckCommentJump b { color: var(--comment-indicator-active-fg-color); }
+.deckCommentJump q { color: var(--comment-date-fg-color); }
+#editorCommentsSidebar .deckCommentJump .sidebarCommentText {
+  display: block;
+  max-height: none;
+  white-space: pre-wrap;
+}
+#editorCommentsSidebar .deckApplied .deckCommentJump,
+#editorCommentsSidebar .deckApplied .deckCommentJump b,
+#editorCommentsSidebar .deckApplied .sidebarCommentText {
+  color: var(--comment-date-fg-color);
+}
+.deckCommentActions { display: flex; gap: 6px; }
+.deckCommentActions button {
+  padding: 5px 9px;
+  border: 1px solid var(--comment-active-bg-color);
+  border-radius: 5px;
+  font: inherit;
+  background: var(--sidebar-bg-color);
+  color: inherit;
+  cursor: pointer;
+}
+.deckCommentActions button:hover { background: var(--comment-hover-bg-color); }
+#commentManagerDialog { position: fixed; margin: auto; max-height: calc(100dvh - 16px); }
+#commentManagerDialog #commentManagerToolbar { cursor: auto; }
+.deckCommentError { color: light-dark(#a23227, #ffae99); overflow-wrap: anywhere; }
+.deckCommentError:empty { display: none; }
+.deckCommentNote { pointer-events: none; }

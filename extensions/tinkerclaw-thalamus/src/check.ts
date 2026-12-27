@@ -66,8 +66,8 @@ export function createCheckService(d: CheckServiceDeps) {
     if (!run || !base) return { check: false, why: "no-context" };
     if (base.handPicked) return { check: false, why: "hand-picked", callIndex: base.callIndex };
     const need = needsCheck({ step: base.step });
-    const changed = run.work.some((w) => w.commits && !w.isError);
-    if (!need.check && !changed) return { check: false, why: need.why, callIndex: base.callIndex };
+    if (!need.check && !run.committed)
+      return { check: false, why: need.why, callIndex: base.callIndex };
     const work = workText(run);
     const briefTokens = Math.min(
       approxTokens(work) + approxTokens(claim) + 300,

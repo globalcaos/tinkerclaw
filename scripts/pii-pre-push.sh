@@ -98,7 +98,7 @@ fi
 # Blank lines are dropped: in a grep -F list an empty pattern matches every line.
 PII_ROSTER="${TINKERCLAW_PII_ROSTER:-$HOME/.config/tinkerclaw/pii-roster.txt}"
 if [[ ! -s "$PII_ROSTER" ]]; then
-  echo "[pii-pre-push] WARNING: no roster at $PII_ROSTER; raw phone numbers and WhatsApp ids are not checked." >&2
+  echo "[pii-pre-push] WARNING: no roster at $PII_ROSTER; literal roster checks are unavailable." >&2
   PII_ROSTER=""
 fi
 
@@ -112,14 +112,38 @@ hit_buffer=""
 # shell variable drops NUL bytes). The roster layer reads the range a second time: more CPU, flat memory.
 emit_range() {
   local mode="$1" range="$2"
-  if [[ "$mode" == "diff" ]]; then
-    # Cumulative net diff: what changes if we merge `range`-end into `range`-base?
-    # Add-then-remove cancels out. This is the correct semantics for "advancing
-    # main"-style checks — we only care about the new public state, not the
-    # transient history of PII inside develop.
-    git -C "$ROOT_DIR" diff "${range%%..*}" "${range##*..}" -- "${exclude_paths[@]}" 2>/dev/null || true
+  {
+    if [[ "$mode" == "diff" ]]; then
+      # Cumulative net diff: what changes if we merge `range`-end into `range`-base?
+      # Add-then-remove cancels out. This is the correct semantics for "advancing
+      # main"-style checks — we only care about the new public state, not the
+      # transient history of PII inside develop.
+      git -C "$ROOT_DIR" diff "${range%%..*}" "${range##*..}" -- "${exclude_paths[@]}" 2>/dev/null || true
+    else
+      git -C "$ROOT_DIR" log -p --no-merges "${range}" -- "${exclude_paths[@]}" 2>/dev/null || true
+    fi
+  } | drop_exempt_lines
+}
+
+# FORK 2026-12-27 — reviewed line exemptions. The private file names one path and the sha256 of one
+# exact line per entry, with the evidence beside it; such a line is dropped from the stream the
+# regex and roster layers read (the phone layer still reads every line). A changed line has another
+# sha256 and is scanned again. A filter that fails blocks the push: a cut-short stream would
+# otherwise read as "no hits".
+PII_EXEMPT="${TINKERCLAW_PII_EXEMPT:-$HOME/.config/tinkerclaw/publish/pii-exempt.json}"
+exempt_state=$(mktemp -d)
+trap 'rm -rf "$exempt_state"' EXIT
+if [[ -e "$PII_EXEMPT" ]]; then
+  node "$(dirname "${BASH_SOURCE[0]}")/pii-exempt-lines.mjs" --check "$PII_EXEMPT" || exit 1
+else
+  PII_EXEMPT=""
+fi
+drop_exempt_lines() {
+  if [[ -z "$PII_EXEMPT" ]]; then
+    cat
   else
-    git -C "$ROOT_DIR" log -p --no-merges "${range}" -- "${exclude_paths[@]}" 2>/dev/null || true
+    node "$(dirname "${BASH_SOURCE[0]}")/pii-exempt-lines.mjs" "$PII_EXEMPT" "$exempt_state/allowed" \
+      || echo failed >>"$exempt_state/failed"
   fi
 }
 
@@ -127,6 +151,20 @@ scan_range() {
   local range="$1"
   local label="$2"
   local mode="${3:-log}"  # "log" = per-commit additions; "diff" = cumulative net state
+  # Scan phones first, even in the regex documentation. Never let a matching line reach
+  # the literal roster or regex diagnostics. Unlike a grep miss, a failed scan blocks.
+  local msg_tag
+  msg_tag=$(od -An -N8 -tx1 /dev/urandom | tr -d " \n")
+  local -a patch=(--no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ -U0)
+  if [[ "$mode" == "diff" ]]; then
+    patch=(diff "${patch[@]}" "${range%%..*}" "${range##*..}")
+  else
+    patch=(log -p "--format=%x1ePII-MSG-${msg_tag} %h%n%B%n%x1ePII-END-${msg_tag}" --diff-merges=first-parent "${patch[@]}" "$range")
+  fi
+  if ! git -C "$ROOT_DIR" -c core.quotePath=false "${patch[@]}" -- | PII_MSG_TAG="$msg_tag" node "$(dirname "${BASH_SOURCE[0]}")/pii-phone-book.mjs"; then
+    exit 1
+  fi
+
   # Match only added lines (+) and skip the file headers (+++ b/… or +++ /dev/null).
   # FORK 2026-10-27: the old shape `^\+[^+].*` spent the line's first character on `[^+]`, so a
   # token at column 0 of an added line ("+<FirstName> said …") was never matched. Found during a publish.
@@ -171,6 +209,16 @@ if git -C "$ROOT_DIR" rev-parse --verify origin/main >/dev/null 2>&1; then
       continue
     fi
     scan_range "$drift_range" "accumulated-drift-vs-origin/main" "diff"
+  done
+fi
+
+if [[ -s "$exempt_state/failed" ]]; then
+  echo "[pii-pre-push] BLOCKED: the line-exemption filter failed; the scan is incomplete." >&2
+  exit 1
+fi
+if [[ -s "$exempt_state/allowed" ]]; then
+  sort "$exempt_state/allowed" | uniq -c | while read -r n f; do
+    echo "[pii-pre-push] allowed by the reviewed line exemptions in $PII_EXEMPT: $f ($n line reads)" >&2
   done
 fi
 

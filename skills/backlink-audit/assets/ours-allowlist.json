@@ -1,7 +1,7 @@
 {
   "_note": "A backlink is classified 'ours' if its SOURCE url/domain matches any rule below (we created or control that surface); everything else is 'organic'. Each rule: {domain, path_prefix?, label}. path_prefix narrows to a subpath (e.g. only our GitHub profile). ours_urls is an exact-URL list for links we authored on otherwise-ambiguous hosts (our comment/issue/PR on a third-party GitHub repo). Edit freely as we acquire new owned surfaces.",
   "rules": [
-    { "domain": "moltbook.com", "label": "Moltbook (jarvis_oscar comments/posts)" },
+    { "domain": "moltbook.com", "label": "Moltbook (jarvis_owner comments/posts)" },
     { "domain": "gitlab.com", "path_prefix": "/globalcaos", "label": "our GitLab" },
     { "domain": "github.com", "path_prefix": "/globalcaos", "label": "our GitHub repos/profile" },
     { "domain": "clawhub.ai", "path_prefix": "/globalcaos", "label": "our ClawHub skill listings" },

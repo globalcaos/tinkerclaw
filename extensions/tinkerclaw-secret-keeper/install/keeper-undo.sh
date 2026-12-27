@@ -1,6 +1,6 @@
 #!/bin/bash
 # Secret Keeper: undo ONE redaction (plan 4.7 "you can undo any redaction"). Root only by design: it needs the keeper's
-# private key. Run by the master or the architect, never by a model turn.
+# private key. Run by the master or the owner, never by a model turn.
 #
 # FOR: putting back a line, a cell or an archive the scrubber changed, e.g. a false alarm.
 # DERIVED: 2026-11-28, turn 05. Root decrypts the undo object; the store is written by its OWNER (runuser), so root

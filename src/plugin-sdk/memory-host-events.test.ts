@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   appendMemoryHostEvent,
   readMemoryHostEvents,
@@ -96,6 +96,42 @@ describe("createPersistentDedupe", () => {
 
     expect(await dedupe.checkAndRecord("memory-only", { namespace: "x" })).toBe(true);
     expect(await dedupe.checkAndRecord("memory-only", { namespace: "x" })).toBe(false);
+  });
+
+  it("keeps a half-written file and reports it as a disk error", async () => {
+    const root = await createTempDir("openclaw-dedupe-");
+    const filePath = path.join(root, "acct.json");
+    const first = createDedupe(root);
+    await first.checkAndRecord("m1", { namespace: "acct" });
+    await first.checkAndRecord("m2", { namespace: "acct" });
+    const whole = await fs.readFile(filePath, "utf8");
+    const half = whole.slice(0, Math.floor(whole.length / 2));
+    await fs.writeFile(filePath, half);
+
+    const onDiskError = vi.fn();
+    const second = createDedupe(root);
+    expect(await second.checkAndRecord("m3", { namespace: "acct", onDiskError })).toBe(true);
+    expect(await second.checkAndRecord("m3", { namespace: "acct", onDiskError })).toBe(false);
+
+    expect(onDiskError).toHaveBeenCalledTimes(1);
+    expect(await fs.readFile(filePath, "utf8")).toBe(half);
+  });
+
+  it("still knows the old messages after one failed read of the file", async () => {
+    const root = await createTempDir("openclaw-dedupe-");
+    await createDedupe(root).checkAndRecord("m1", { namespace: "acct" });
+
+    const failing = vi
+      .spyOn(fs, "readFile")
+      .mockRejectedValueOnce(Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" }));
+    const onDiskError = vi.fn();
+    expect(await createDedupe(root).checkAndRecord("m2", { namespace: "acct", onDiskError })).toBe(
+      true,
+    );
+    failing.mockRestore();
+
+    expect(onDiskError).toHaveBeenCalledTimes(1);
+    expect(await createDedupe(root).checkAndRecord("m1", { namespace: "acct" })).toBe(false);
   });
 
   it("warms empty namespaces and skips expired disk entries", async () => {

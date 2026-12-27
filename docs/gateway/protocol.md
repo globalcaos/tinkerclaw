@@ -557,7 +557,7 @@ stable across protocol v3 and are the expected baseline for third-party clients.
 | Preauth / connect-challenge timeout       | `10_000` ms                                           | `src/gateway/handshake-timeouts.ts` (clamp `250`–`10_000`) |
 | Initial reconnect backoff                 | `1_000` ms                                            | `src/gateway/client.ts` (`backoffMs`)                      |
 | Max reconnect backoff                     | `30_000` ms                                           | `src/gateway/client.ts` (`scheduleReconnect`)              |
-| Fast-retry clamp after device-token close | `250` ms                                              | `src/gateway/client.ts`                                    |
+| Fast-retry clamp for a device-token retry | `250` ms                                              | `src/gateway/client.ts`                                    |
 | Force-stop grace before `terminate()`     | `250` ms                                              | `FORCE_STOP_TERMINATE_GRACE_MS`                            |
 | `stopAndWait()` default timeout           | `1_000` ms                                            | `STOP_AND_WAIT_TIMEOUT_MS`                                 |
 | Default tick interval (pre `hello-ok`)    | `30_000` ms                                           | `src/gateway/client.ts`                                    |
@@ -589,7 +589,9 @@ rather than the pre-handshake defaults.
   narrower implicit admin-only scope.
 - Client-side connect auth assembly (`selectConnectAuth` in
   `src/gateway/client.ts`):
-  - `auth.password` is orthogonal and is always forwarded when set.
+  - `auth.password` is always forwarded when set. Like an explicit shared
+    token, it stops the client from picking the stored per-device token by
+    itself.
   - `auth.token` is populated in priority order: explicit shared token first,
     then an explicit `deviceToken`, then a stored per-device token (keyed by
     `deviceId` + `role`).
@@ -602,9 +604,10 @@ rather than the pre-handshake defaults.
 - Additional `hello-ok.auth.deviceTokens` entries are bootstrap handoff tokens.
   Persist them only when the connect used bootstrap auth on a trusted transport
   such as `wss://` or loopback/local pairing.
-- If a client supplies an **explicit** `deviceToken` or explicit `scopes`, that
-  caller-requested scope set remains authoritative; cached scopes are only
-  reused when the client is reusing the stored per-device token.
+- An **explicit** `deviceToken` keeps the scopes the caller asks for. When the
+  client reuses the stored per-device token instead, that token's cached scopes
+  are sent even if the caller passed `scopes`; the caller's list is used only
+  when the stored token has no cached scopes.
 - Device tokens can be rotated/revoked via `device.token.rotate` and
   `device.token.revoke` (requires `operator.pairing` scope).
 - `device.token.rotate` returns rotation metadata. It echoes the replacement

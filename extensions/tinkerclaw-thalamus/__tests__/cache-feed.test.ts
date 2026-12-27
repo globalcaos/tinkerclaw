@@ -1,7 +1,12 @@
 import { isWarm, ledgerKey } from "openclaw/plugin-sdk/fork-thalamus";
 import { describe, expect, it, vi } from "vitest";
 import { NOW, OPUS, GROK } from "../../../src/shared/thalamus-v4.test-support.js";
-import { createCacheFeed, newLedgerHolder, type AgentEventLike } from "../src/cache-feed.js";
+import {
+  answeredKey,
+  createCacheFeed,
+  newLedgerHolder,
+  type AgentEventLike,
+} from "../src/cache-feed.js";
 
 const ev = (data: Record<string, unknown>, over: Partial<AgentEventLike> = {}): AgentEventLike => ({
   runId: "r1",
@@ -74,6 +79,23 @@ describe("the cache feed", () => {
         closeOnly: false,
       },
     ]);
+  });
+
+  it("credits the model the producer named, under the run's provider, and the route for the same model", () => {
+    const key = (observedModel?: string) =>
+      answeredKey({ modelKey: OPUS, ...(observedModel ? { observedModel } : {}) });
+    const id = OPUS.slice(OPUS.indexOf("/") + 1);
+    expect(key("claude-haiku-4-5-20261001")).toBe("claude-code/claude-haiku-4-5");
+    expect(key("xai/grok-4.7")).toBe("xai/grok-4.7");
+    for (const same of [undefined, id, `${id}-20261001`, `${id}[1m]`, "<synthetic>"]) {
+      expect(key(same), String(same)).toBe(OPUS);
+    }
+    // A route whose own id holds a slash.
+    const routed = {
+      modelKey: "openrouter/some-lab/some-model",
+      observedModel: "some-lab/some-model",
+    };
+    expect(answeredKey(routed)).toBe(routed.modelKey);
   });
 
   it("ignores a run it was not told about: no guessing which model made a call", () => {

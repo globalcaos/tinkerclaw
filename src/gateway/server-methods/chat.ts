@@ -14,6 +14,7 @@ import type { PromptDisposition } from "../../auto-reply/get-reply-options.types
 import type { ReplyPayload } from "../../auto-reply/reply-payload.js";
 import { stopSubagentsForRequester } from "../../auto-reply/reply/abort.js";
 import type { TurnThinkLevelContext } from "../../auto-reply/reply/get-reply-directives.js";
+import { forgetInboundDedupe } from "../../auto-reply/reply/inbound-dedupe.js";
 import { notePreReplyAck } from "../../auto-reply/reply/pre-reply-stage.js";
 import { clearSessionQueues } from "../../auto-reply/reply/queue.js";
 import { createReplyDispatcher } from "../../auto-reply/reply/reply-dispatcher.js";
@@ -33,7 +34,7 @@ import {
   classifyErrorText,
   type TurnOutcome,
 } from "../../fork/turn-outcome.js";
-import { registerCache } from "../../infra/cache-accounting.js";
+import { bridgeReattachFor, stopBridgeHeldTurn } from "../../infra/bridge-reattach.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 import { jsonUtf8Bytes } from "../../infra/json-utf8-bytes.js";
 import { runSyncSection } from "../../infra/main-thread-scope.js";
@@ -101,6 +102,8 @@ import {
   projectChatDisplayMessage,
   limitChatDisplayMessages,
   projectChatDisplayMessages,
+  projectChatHistoryRows,
+  projectChatHistoryTail,
   resolveEffectiveChatHistoryMaxChars,
 } from "../chat-display-projection.js";
 import {
@@ -126,6 +129,7 @@ import {
   resolveClaudeCliProvenanceSessionIds,
   resolveClaudeCliSessionFilePath,
   resolveEarliestLocalTimestamp,
+  withoutChatRowContract,
 } from "../cli-session-history.js";
 import {
   dropImportedPromptsPairedOutsideSlice,
@@ -166,9 +170,13 @@ import {
   isRestartNoticeData,
 } from "../restart-notice.js";
 import { getMaxChatHistoryMessagesBytes } from "../server-constants.js";
+import { runAtWork } from "../session-lifecycle-state.js";
 import {
+  prewarmSessionMessageProjection,
   prewarmSessionTranscriptRead,
+  readSessionHistoryTail,
   readTranscriptFileMessages,
+  type PreparedSessionHistoryTail,
   resolveSessionTranscriptReadPath,
 } from "../session-utils.fs.js";
 import {
@@ -182,7 +190,6 @@ import {
   trackAcceptedChatSend,
 } from "../session-utils.js";
 import { listTinkerBridgeCliSessionIdsForOpenclawSession } from "../tinker-bridge-session-map.js";
-import { holdsReleasedRow, onTranscriptRowsReleased } from "../transcript-index-release.js";
 import { formatForLog } from "../ws-log.js";
 import { injectTimestamp, timestampOptsFromConfig } from "./agent-timestamp.js";
 import { setGatewayDedupeEntry } from "./agent-wait-dedupe.js";
@@ -220,6 +227,8 @@ type ChatAbortRequester = {
   connId?: string;
   deviceId?: string;
   isAdmin: boolean;
+  /** FORK 2026-12-17: the session asking for the stop (chat.abort requesterSessionKey). */
+  sessionKey?: string;
 };
 
 /** True when a reply payload carries at least one media reference (mediaUrl or mediaUrls). */
@@ -264,13 +273,20 @@ async function buildWebchatAssistantMediaMessage(
 }
 
 export {
+  __chatHistoryProjectedRowsForTest,
+  __resetChatHistoryProjectionMemoForTest,
+  __setTailProjectionMinRowsForTest,
   DEFAULT_CHAT_HISTORY_TEXT_MAX_CHARS,
   resolveEffectiveChatHistoryMaxChars,
   sanitizeChatHistoryMessages,
 } from "../chat-display-projection.js";
 import { driverForGatewayClient, noteSessionDriver } from "../../forensic/llm-ledger.js";
 import { noteFractalDecision } from "../../infra/fractal/prompt-state.js";
+import { renderDictationForAgent, type ChatSendDictation } from "../chat-dictation.js";
+import { renderUiLangForAgent, type ChatSendUiLang } from "../chat-ui-lang.js";
 import {
+  agentHostRunId,
+  cutByStop,
   getPromptLedger,
   loadPromptLedgerRuntime,
   takeLedgerRedispatch,
@@ -1466,6 +1482,25 @@ function shrinkOversizedBlocks(
   };
 }
 
+/**
+ * FORK 2026-12-23 (bug-log `chat-history-costs-whole-chat`): a row's size as JSON, remembered with the
+ * row. The projection hands out the same row at every read (projectChatHistoryRows), and each read
+ * wrote all it served as JSON three times over to measure it: 21 ms for a page of 1,000 rows.
+ */
+const rowJsonBytes = new WeakMap<object, number>();
+
+function chatRowJsonBytes(row: unknown): number {
+  if (!row || typeof row !== "object") {
+    return jsonUtf8Bytes(row);
+  }
+  let bytes = rowJsonBytes.get(row);
+  if (bytes === undefined) {
+    bytes = jsonUtf8Bytes(row);
+    rowJsonBytes.set(row, bytes);
+  }
+  return bytes;
+}
+
 export function replaceOversizedChatHistoryMessages(params: {
   messages: unknown[];
   maxSingleMessageBytes: number;
@@ -1477,7 +1512,7 @@ export function replaceOversizedChatHistoryMessages(params: {
   let replacedCount = 0;
   let changed = false;
   const next = messages.map((message) => {
-    if (jsonUtf8Bytes(message) <= maxSingleMessageBytes) {
+    if (chatRowJsonBytes(message) <= maxSingleMessageBytes) {
       return message;
     }
     const shrunk = shrinkOversizedBlocks(message, maxSingleMessageBytes);
@@ -1492,7 +1527,12 @@ export function replaceOversizedChatHistoryMessages(params: {
   return { messages: changed ? next : messages, replacedCount };
 }
 
-export function enforceChatHistoryFinalBudget(params: { messages: unknown[]; maxBytes: number }): {
+export function enforceChatHistoryFinalBudget(params: {
+  messages: unknown[];
+  maxBytes: number;
+  /** The size of `messages` as JSON, from a caller that has it (capArrayByJsonBytes). */
+  bytes?: number;
+}): {
   messages: unknown[];
   placeholderCount: number;
 } {
@@ -1500,7 +1540,7 @@ export function enforceChatHistoryFinalBudget(params: { messages: unknown[]; max
   if (messages.length === 0) {
     return { messages, placeholderCount: 0 };
   }
-  if (jsonUtf8Bytes(messages) <= maxBytes) {
+  if ((params.bytes ?? jsonUtf8Bytes(messages)) <= maxBytes) {
     return { messages, placeholderCount: 0 };
   }
   const last = messages.at(-1);
@@ -2102,13 +2142,51 @@ function normalizeExplicitChatSendOrigin(
 
 function resolveChatAbortRequester(
   client: GatewayRequestHandlerOptions["client"],
+  requesterSessionKey?: string,
 ): ChatAbortRequester {
   const scopes = Array.isArray(client?.connect?.scopes) ? client.connect.scopes : [];
   return {
     connId: normalizeOptionalText(client?.connId),
     deviceId: normalizeOptionalText(client?.connect?.device?.id),
     isAdmin: scopes.includes(ADMIN_SCOPE),
+    sessionKey: normalizeOptionalText(requesterSessionKey),
   };
+}
+
+/**
+ * FORK 2026-12-17 (owner decision: a session may stop only the sub-agents it spawned).
+ * True when the run's session was spawned by the requesting session: its entry's spawnedBy, or
+ * chatSessionKey (the chat that asked for the spawn; spawnedBy is the shared headless sink when the
+ * spawn CLI runs without --parent, as the vault ticket's workers did on 12-17). The links compare as
+ * stored; the requester also by its canonical name. A run of any other session is not touched by this rule.
+ */
+function isRunSpawnedByRequester(
+  entry: ChatAbortControllerEntry,
+  requester: ChatAbortRequester,
+): boolean {
+  const requesterKey = requester.sessionKey;
+  if (!requesterKey) {
+    return false;
+  }
+  try {
+    const child = loadSessionEntry(entry.sessionKey).entry;
+    const links = [child?.spawnedBy, child?.chatSessionKey]
+      .map((key) => normalizeOptionalText(key))
+      .filter((key): key is string => Boolean(key));
+    if (links.length === 0) {
+      return false;
+    }
+    // The requester's canonical name counts only for a session that exists; canonicalising an
+    // unknown key, or the child's stored links, can fold two unrelated keys into one name.
+    const requesterSession = loadSessionEntry(requesterKey);
+    const mine = new Set([requesterKey]);
+    if (requesterSession.entry && requesterSession.canonicalKey) {
+      mine.add(requesterSession.canonicalKey);
+    }
+    return links.some((key) => mine.has(key));
+  } catch {
+    return false;
+  }
 }
 
 function canRequesterAbortChatRun(
@@ -2129,7 +2207,7 @@ function canRequesterAbortChatRun(
   if (ownerConnId && requester.connId && ownerConnId === requester.connId) {
     return true;
   }
-  return false;
+  return isRunSpawnedByRequester(entry, requester);
 }
 
 function resolveAuthorizedRunIdsForSession(params: {
@@ -2155,7 +2233,7 @@ function resolveAuthorizedRunIdsForSession(params: {
 }
 
 /**
- * FORK 2026-08-20 (the architect: Stop Grok, it spins again). `chat.abort` used to
+ * FORK 2026-08-20 (the owner: Stop Grok, it spins again). `chat.abort` used to
  * abort only the in-flight AbortController. The `/stop` text path already
  * drained the followup queue, aborted the embedded runner, and killed
  * children — the UI Stop button never did, so a queued followup or a
@@ -2190,6 +2268,7 @@ function settleSessionAfterAbort(params: {
       replyKeys.some((replyKey) => replyRunRegistry.abort(replyKey)) ||
       (sessionId ? abortEmbeddedPiRun(sessionId) : false);
     const cleared = clearSessionQueues([...replyKeys, sessionId]);
+    stopBridgeHeldTurn(key, "runs"); // chat.abort and a typed /stop settle the prompts themselves
     let stoppedChildren = 0;
     try {
       stoppedChildren = stopSubagentsForRequester({
@@ -2210,30 +2289,55 @@ function settleSessionAfterAbort(params: {
       );
     }
     if (storePath && key && entry) {
-      void updateSessionStore(
-        storePath,
-        (store) => {
-          const current = store[key];
-          if (!current) {
-            return;
-          }
-          current.abortedLastRun = true;
-          if (current.status === "running") {
-            current.status = "done";
-            current.endedAt = Date.now();
-          }
-          current.updatedAt = Date.now();
-        },
-        { skipMaintenance: true },
-      ).catch((err) => {
-        params.context.logGateway.warn(
-          `chat.abort could not persist abortedLastRun: ${formatErrorMessage(err)}`,
-        );
-      });
+      storeChatStopped(params.context, storePath, key);
     }
   } catch (err) {
     params.context.logGateway.warn(`chat.abort session settle failed: ${formatErrorMessage(err)}`);
   }
+}
+
+/** The store says so at once, not when the run has ended: what it calls `running`, the next gateway goes on with. */
+function storeChatStopped(
+  context: Pick<GatewayRequestContext, "logGateway">,
+  storePath: string,
+  key: string,
+): void {
+  void updateSessionStore(
+    storePath,
+    (store) => {
+      const current = store[key];
+      if (!current) {
+        return;
+      }
+      current.abortedLastRun = true;
+      if (current.status === "running") {
+        current.status = "done";
+        current.endedAt = Date.now();
+      }
+      current.updatedAt = Date.now();
+    },
+    { skipMaintenance: true },
+  ).catch((err) => {
+    context.logGateway.warn(
+      `chat.abort could not persist abortedLastRun: ${formatErrorMessage(err)}`,
+    );
+  });
+}
+
+/** These end the run at work through chat.abort (sessions.ts, interruptSessionRunIfActive). Nobody has pressed Stop. */
+const INTERRUPTING_METHODS: ReadonlySet<string> = new Set([
+  "sessions.steer",
+  "sessions.compact",
+  "sessions.compaction.restore",
+]);
+
+/** A restart cut a turn of this session, and no run has gone on with it yet (agents/main-session-restart-recovery.ts). */
+function isTurnCutByRestart(sessionKey: string): boolean {
+  const { entry, canonicalKey } = loadSessionEntry(sessionKey);
+  return (
+    bridgeReattachFor(canonicalKey)?.state === "pending" ||
+    (entry?.status === "running" && entry.abortedLastRun === true)
+  );
 }
 
 function abortChatRunsForSessionKeyWithPartials(params: {
@@ -2405,7 +2509,7 @@ function broadcastChatError(params: {
 // duplicate text it was papering over is fixed at its SOURCE instead:
 //   - live streaming duplicates → the buffer-replace signal in src/gateway/server-chat.ts
 //     (`isLiveChatBufferReplaced` + the `replace: true` field on chat delta events)
-//   - abort echoes → `suppressSupersededAbortEchoes` (chat-display-projection.ts), which stays:
+//   - abort echoes → `isSupersededEcho` (chat-display-projection.ts), which stays:
 //     it is narrowly keyed on the openclawAbort marker, not on free-text similarity
 // Known consequence (accepted, tracked separately): answers re-persisted across a cc-bridge
 // respawn/compaction — same text, different id/parentId — are no longer hidden here. That is a
@@ -2661,8 +2765,12 @@ async function respondWithResetArchive(params: {
       messages: normalized,
       maxSingleMessageBytes: Math.min(CHAT_HISTORY_MAX_SINGLE_MESSAGE_BYTES, maxHistoryBytes),
     });
-    const capped = capArrayByJsonBytes(replaced.messages, maxHistoryBytes).items;
-    const bounded = enforceChatHistoryFinalBudget({ messages: capped, maxBytes: maxHistoryBytes });
+    const capped = capArrayByJsonBytes(replaced.messages, maxHistoryBytes, chatRowJsonBytes);
+    const bounded = enforceChatHistoryFinalBudget({
+      messages: capped.items,
+      maxBytes: maxHistoryBytes,
+      bytes: capped.bytes,
+    });
     respond(true, {
       sessionKey,
       sessionId,
@@ -2686,162 +2794,25 @@ async function respondWithResetArchive(params: {
 }
 
 /**
- * FORK 2026-11-28 — the display projection of the last answer per session, reused while the rows are
- * the same objects. An unchanged poll re-projected every merged row (envelope cut, heartbeat filter,
- * sanitize, outcome classification) before the 200-row limit: 81% of a repeat call. The projection
- * is a pure function of the rows and maxChars except for one thing, `retryAfter` on a recoverable
- * outcome, which is counted from the clock: a projection holding one is never kept. The rows handed
- * out are shared, as the transcript cache's are (every step after this is copy-on-write).
- */
-type ProjectionMemoEntry = {
-  raw: readonly unknown[];
-  maxChars: number | undefined;
-  projected: Array<Record<string, unknown>>;
-};
-// FORK 2026-12-08 (offload v2, lane H): 20 → 64. Entries are per session AND plan kind now (see
-// projectChatHistoryWindow), and a tail entry holds at most its slice (256-512 rows), not the file.
-const PROJECTION_MEMO_MAX = 64;
-const projectionMemo = new Map<string, ProjectionMemoEntry>();
-// FORK 2026-11-29: an entry holding rows a transcript cache let go of can never hit again and would
-// keep that transcript alive (transcript-index-release.ts).
-onTranscriptRowsReleased((released) => {
-  for (const [key, entry] of projectionMemo) {
-    if (holdsReleasedRow(entry.raw, released)) {
-      projectionMemo.delete(key);
-    }
-  }
-});
-registerCache("gateway.chat-history-projection-memo", () => {
-  let rows = 0;
-  for (const entry of projectionMemo.values()) {
-    rows += entry.raw.length;
-  }
-  return {
-    entries: projectionMemo.size,
-    bytes: rows * 8,
-    bytesBasis: "estimate",
-    limitBytes: null,
-    limitEntries: PROJECTION_MEMO_MAX,
-    note: `${rows} row references; the projected rows are cut to maxChars`,
-  };
-});
-
-function projectChatDisplayMessagesMemo(
-  sessionKey: string,
-  raw: unknown[],
-  maxChars: number | undefined,
-): Array<Record<string, unknown>> {
-  const hit = projectionMemo.get(sessionKey);
-  if (
-    hit &&
-    hit.maxChars === maxChars &&
-    hit.raw.length === raw.length &&
-    hit.raw.every((row, i) => row === raw[i])
-  ) {
-    projectionMemo.delete(sessionKey);
-    projectionMemo.set(sessionKey, hit);
-    return hit.projected.slice();
-  }
-  projectedRowCount += raw.length;
-  const projected = projectChatDisplayMessages(raw, { maxChars });
-  const clockDependent = projected.some(
-    (row) => (row.outcome as { recoverable?: unknown } | undefined)?.recoverable === true,
-  );
-  projectionMemo.delete(sessionKey);
-  if (!clockDependent) {
-    projectionMemo.set(sessionKey, { raw: raw.slice(), maxChars, projected: projected.slice() });
-    while (projectionMemo.size > PROJECTION_MEMO_MAX) {
-      const oldest = projectionMemo.keys().next().value;
-      if (oldest === undefined) {
-        break;
-      }
-      projectionMemo.delete(oldest);
-    }
-  }
-  return projected;
-}
-
-/** Test seam: drop the projection memo. */
-export function __resetChatHistoryProjectionMemoForTest(): void {
-  projectionMemo.clear();
-}
-
-/**
- * FORK 2026-12-08 (offload v2, lane H; bug-log `chat-history-tail-projects-whole-transcript`) — a
- * tail read projected EVERY row of the transcript to serve its last `limit`. On 2026-12-08 97 % of
- * chat.history calls were tails (hour 20: 7,876 tails, 49 deltas; 301 s of handler time), most of
- * them `limit: 1` from the wake-on-finish watchers and `limit: 40` from the tickets rail, on GPT
- * transcripts of 14-18 MB that a running turn appends to every few seconds, so the memo above
- * missed and each call re-projected ~1,300 rows (envelope cut, outcome, sanitize) for one.
+ * The projected rows of a chat.history window. A cursor window is projected whole: its plan already
+ * picked the rows. A tail is projected from its newest row back, only as far as its `limit` needs
+ * (chat-display-projection.ts projectChatHistoryTail); `from` is the index in `raw` of the oldest
+ * row it looked at.
  *
- * Every display pass decides a row from that row and the rows AFTER it: the envelope, outcome and
- * sanitize passes per row; the abort-echo and answered-empty passes look forward only; the
- * heartbeat pair looks one row back, but shouldHideProjectedHistoryMessage hides each half of a pair
- * on its own as well. So the projection of a suffix is exactly a tail of the whole projection
- * (chat.history-tail-slice.test.ts holds the parity, the lane-H bench holds it on real transcripts).
- * A tail with no imported
- * rows therefore projects only its last TAIL_PROJECTION_MIN_ROWS raw rows (a power of two at least
- * 2 x limit + 64, so `limit` 1, 12, 40 and 100 share one slice and one memo entry), and doubles the
- * slice while the projected rows do not EXCEED `limit`: one row beyond the served ones keeps the
- * cursor's cut detection (firstSeq, hasMoreBefore) what the whole projection gives. Imported
- * claude-cli rows keep the whole projection: their LOCAL_TAIL_FLOOR arbitration and the cursor's
- * cut-import count read the whole window.
- *
- * The memo is keyed by session AND plan kind (and the slice size): the page's afterSeq deltas and
- * the watchers' tails of the same session used to evict each other on every call (10x a warm read).
+ * FORK 2026-12-08 (offload v2, lane H; bug-log `chat-history-tail-projects-whole-transcript`) bounded
+ * the tails of chats without claude-cli rows this way. FORK 2026-12-23 (bug-log
+ * `chat-history-costs-whole-chat`): and those with them, whose every read still projected the chat.
  */
-export const TAIL_PROJECTION_MIN_ROWS = 256;
-let tailProjectionMinRows = TAIL_PROJECTION_MIN_ROWS;
-let projectedRowCount = 0;
-
-/** Test seam: the slice's floor (Infinity = always the whole projection, the parity reference). */
-export function __setTailProjectionMinRowsForTest(rows?: number): void {
-  tailProjectionMinRows = rows ?? TAIL_PROJECTION_MIN_ROWS;
-}
-
-/** Test seam and bench: raw rows the display projection has run over since the process started. */
-export function __chatHistoryProjectedRowsForTest(): number {
-  return projectedRowCount;
-}
-
-function isImportedHistoryRow(message: unknown): boolean {
-  const meta = (message as { __openclaw?: unknown } | null)?.__openclaw;
-  return (
-    meta !== null &&
-    typeof meta === "object" &&
-    (meta as { importedFrom?: unknown }).importedFrom != null
-  );
-}
-
 export function projectChatHistoryWindow(params: {
-  sessionKey: string;
   planKind: "tail" | "after" | "before";
   /** The merged rows of the window (for a tail: the whole transcript). */
-  raw: unknown[];
-  /** True when `raw` holds no imported claude-cli row. */
-  noImports: boolean;
-  maxChars: number | undefined;
+  raw: readonly unknown[];
+  maxChars: number;
   limit: number;
-}): Array<Record<string, unknown>> {
-  const { sessionKey, planKind, raw, maxChars, limit } = params;
-  if (planKind !== "tail" || !params.noImports) {
-    return projectChatDisplayMessagesMemo(`${sessionKey}\0${planKind}`, raw, maxChars);
-  }
-  let size = 2 ** Math.ceil(Math.log2(Math.max(tailProjectionMinRows, 2 * limit + 64)));
-  for (;;) {
-    if (size >= raw.length) {
-      return projectChatDisplayMessagesMemo(`${sessionKey}\0tail`, raw, maxChars);
-    }
-    const projected = projectChatDisplayMessagesMemo(
-      `${sessionKey}\0tail:${size}`,
-      raw.slice(raw.length - size),
-      maxChars,
-    );
-    if (projected.length > limit) {
-      return projected;
-    }
-    size *= 2;
-  }
+}): { rows: Array<Record<string, unknown>>; from: number } {
+  return params.planKind === "tail"
+    ? projectChatHistoryTail(params.raw, params)
+    : { rows: projectChatHistoryRows(params.raw, params.maxChars), from: 0 };
 }
 
 /**
@@ -2852,39 +2823,92 @@ export function projectChatHistoryWindow(params: {
  * 15 minutes). Each installs what the synchronous call then finds; a hit, a tail or a small file is
  * left to that call. Errors are left to it too, so the answers and their failures are unchanged.
  */
-async function prewarmChatHistoryReads(sessionKey: string): Promise<void> {
-  const runSlice = <T>(fn: () => T): T => runSyncSection("rpc", "chat.history (prewarm)", fn);
+async function prewarmChatHistoryReads(
+  sessionKey: string,
+  params: Record<string, unknown>,
+): Promise<PreparedSessionHistoryTail | undefined> {
+  // FORK 2026-12-21: each step has its own name, so a stall line says which one held the loop.
+  const step =
+    (name: string) =>
+    <T>(fn: () => T): T =>
+      runSyncSection("rpc", `chat.history (prewarm ${name})`, fn);
   try {
-    const { storePath, entry } = loadSessionEntry(sessionKey);
+    const { cfg, storePath, entry } = loadSessionEntry(sessionKey);
+    const cliSessionIds = resolveClaudeCliProvenanceSessionIds({ entry });
+    const { limit, afterSeq, beforeSeq, maxChars } = params;
+    const smallTail =
+      typeof limit === "number" &&
+      Number.isInteger(limit) &&
+      limit >= 1 &&
+      limit <= 200 &&
+      afterSeq === undefined &&
+      beforeSeq === undefined &&
+      cliSessionIds.length === 0;
+    if (smallTail && entry?.sessionId && storePath) {
+      const tail = step("tail")(() =>
+        readSessionHistoryTail(
+          entry.sessionId,
+          storePath,
+          entry.sessionFile,
+          limit,
+          (raw) =>
+            projectChatHistoryTail(raw, {
+              limit,
+              maxChars: resolveEffectiveChatHistoryMaxChars(
+                cfg,
+                typeof maxChars === "number" ? maxChars : undefined,
+              ),
+            }).rows.length > limit,
+        ),
+      );
+      if (tail) {
+        return tail;
+      }
+    }
+    for (const cliSessionId of cliSessionIds) {
+      await prewarmClaudeCliSessionTranscript({ cliSessionId }, { runSlice: step("cli file") });
+    }
+    // Keep the index prewarm next to the read. A long CLI prewarm can otherwise let a
+    // different request demote these rows before the local read gets to use them.
     if (entry?.sessionId && storePath) {
       await prewarmSessionTranscriptRead(entry.sessionId, storePath, entry.sessionFile, {
-        runSlice,
+        runSlice: step("index"),
       });
-    }
-    const cliSessionIds = resolveClaudeCliProvenanceSessionIds({ entry });
-    for (const cliSessionId of cliSessionIds) {
-      await prewarmClaudeCliSessionTranscript({ cliSessionId }, { runSlice });
+      // A file without cursor positions must be counted once. Yield during that walk too.
+      if (smallTail || cliSessionIds.length > 0) {
+        await prewarmSessionMessageProjection(
+          entry.sessionId,
+          storePath,
+          entry.sessionFile,
+          step("local read"),
+        );
+      }
     }
     // The merge's cold cost is the comparable text of every row: memoise it here, in slices. The
     // reads below are the ones the handler makes next (they now hit the caches just filled).
     const sessionId = entry?.sessionId;
     if (cliSessionIds.length > 0 && sessionId && storePath) {
       const sessionFile = entry?.sessionFile;
-      const local = runSlice(
+      const local = step("local read")(
         () => readSessionMessagesWithCursor(sessionId, storePath, sessionFile).messages,
       );
       const imported = cliSessionIds.flatMap((cliSessionId) =>
-        runSlice(() => readClaudeCliSessionMessages({ cliSessionId, shared: true })),
+        step("cli read")(() =>
+          withoutChatRowContract(readClaudeCliSessionMessages({ cliSessionId, shared: true })),
+        ),
       );
-      await prewarmMergeMemos([...local, ...imported], { runSlice });
+      await prewarmMergeMemos([...local, ...imported], { runSlice: step("merge") });
     }
   } catch {
     // The synchronous read below meets the same failure and reports it as before.
   }
 }
 
-export const chatHandlers: GatewayRequestHandlers = {
-  "chat.history": async ({ params, respond, context }) => {
+const handlers = {
+  "chat.history": async (
+    { params, respond, context }: GatewayRequestHandlerOptions,
+    prepared?: PreparedSessionHistoryTail,
+  ) => {
     if (!validateChatHistoryParams(params)) {
       respond(
         false,
@@ -2955,10 +2979,19 @@ export const chatHandlers: GatewayRequestHandlers = {
     const sessionId = entry?.sessionId;
     const sessionAgentId = resolveSessionAgentId({ sessionKey, config: cfg });
     const resolvedSessionModel = resolveSessionModelRef(cfg, entry, sessionAgentId);
+    // The prewarm awaited I/O. A changed binding or file must never inherit its suffix.
+    const tail =
+      prepared &&
+      sessionId &&
+      storePath &&
+      resolveClaudeCliProvenanceSessionIds({ entry }).length === 0
+        ? prepared(sessionId, storePath, entry?.sessionFile)
+        : undefined;
     const localRead =
-      sessionId && storePath
+      tail ??
+      (sessionId && storePath
         ? readSessionMessagesWithCursor(sessionId, storePath, entry?.sessionFile)
-        : { epoch: null, messages: [] };
+        : { epoch: null, messages: [] });
     const localMessages = localRead.messages;
     const hardMax = 1000;
     const defaultLimit = 200;
@@ -3047,7 +3080,12 @@ export const chatHandlers: GatewayRequestHandlers = {
     const rawUsers = countUser(rawMessages);
     // FORK 2026-09-08: OUTSIDE the info gate below on purpose — a detector that only samples the
     // serves where that gate happens to fire cannot see the collapse it exists to catch.
-    noteDuprepLocalTotal({ context, sessionKey, sessionId, localTotal: localMessages.length });
+    noteDuprepLocalTotal({
+      context,
+      sessionKey,
+      sessionId,
+      localTotal: (tail?.prefixRows ?? 0) + localMessages.length,
+    });
     if (rawUsers > localUsers || rawUsers >= 2) {
       // FORK 2026-08-26 (duprep source diagnostics): name the SOURCE of the import on this
       // SAME line. The counts alone say "the merge added user rows" without saying WHICH
@@ -3093,11 +3131,9 @@ export const chatHandlers: GatewayRequestHandlers = {
     // (LOCAL_TAIL_FLOOR) shape only the tail window. The tail is projectRecentChatDisplayMessages
     // taken apart (it is exactly limit(project(...))) so the cursor can see which rows the limit
     // cut (ruling R23).
-    const projectedAll = projectChatHistoryWindow({
-      sessionKey,
+    const { rows: projectedAll, from: projectedFrom } = projectChatHistoryWindow({
       planKind: windowPlan.kind,
       raw: rawMessages,
-      noImports: mergedMessages === windowLocal || !rawMessages.some(isImportedHistoryRow),
       maxChars: effectiveMaxChars,
       limit: max,
     });
@@ -3111,8 +3147,12 @@ export const chatHandlers: GatewayRequestHandlers = {
       maxSingleMessageBytes: perMessageHardCap,
     });
     scheduleChatHistoryManagedImageCleanup({ sessionKey, context });
-    const capped = capArrayByJsonBytes(replaced.messages, maxHistoryBytes).items;
-    const bounded = enforceChatHistoryFinalBudget({ messages: capped, maxBytes: maxHistoryBytes });
+    const capped = capArrayByJsonBytes(replaced.messages, maxHistoryBytes, chatRowJsonBytes);
+    const bounded = enforceChatHistoryFinalBudget({
+      messages: capped.items,
+      maxBytes: maxHistoryBytes,
+      bytes: capped.bytes,
+    });
     const placeholderCount = replaced.replacedCount + bounded.placeholderCount;
     if (placeholderCount > 0) {
       chatHistoryPlaceholderEmitCount += placeholderCount;
@@ -3144,8 +3184,10 @@ export const chatHandlers: GatewayRequestHandlers = {
     const cursor = buildChatHistoryCursor({
       plan: windowPlan,
       epoch: localRead.epoch,
+      prefixUsers: tail?.prefixUsers,
       local: localMessages,
       window: projectedAll,
+      above: { rows: rawMessages, end: projectedFrom, maxChars: effectiveMaxChars },
       // The served rows as they sat in `projected`: the canvas and oversize passes keep length and
       // order, and the byte caps only ever drop a prefix, so they are its last N rows.
       served: projected.slice(projected.length - bounded.messages.length),
@@ -3163,7 +3205,7 @@ export const chatHandlers: GatewayRequestHandlers = {
       cursor,
     });
   },
-  "chat.abort": ({ params, respond, context, client }) => {
+  "chat.abort": ({ req, params, respond, context, client }) => {
     if (!validateChatAbortParams(params)) {
       respond(
         false,
@@ -3175,15 +3217,20 @@ export const chatHandlers: GatewayRequestHandlers = {
       );
       return;
     }
-    const { sessionKey: rawSessionKey, runId } = params as {
-      sessionKey: string;
+    const { runId: namedRunId, requesterSessionKey } = params as {
       runId?: string;
+      requesterSessionKey?: string;
     };
+    let { sessionKey: rawSessionKey } = params as { sessionKey: string };
+    let runId = namedRunId;
 
     const ops = createChatAbortOps(context);
-    const requester = resolveChatAbortRequester(client);
+    const requester = resolveChatAbortRequester(client, requesterSessionKey);
+    let active = runId ? context.chatAbortControllers.get(runId) : undefined;
 
-    if (!runId) {
+    // FORK 2026-12-22 (bug-log `stop-lost-at-restart`): the terminal and the phone apps name the run they know. One from before
+    // a restart is gone, and recovery is about to go on with its turn: that is what this Stop is for.
+    if (!runId || (!active && isTurnCutByRestart(rawSessionKey))) {
       const res = abortChatRunsForSessionKeyWithPartials({
         context,
         ops,
@@ -3197,15 +3244,26 @@ export const chatHandlers: GatewayRequestHandlers = {
         return;
       }
       // FORK 2026-12-11 (prompt ledger, decision 4): the owner's Stop settles what it reached.
-      getPromptLedger().ownerAbort({ sessionKey: loadSessionEntry(rawSessionKey).canonicalKey });
+      getPromptLedger().ownerAbort({
+        sessionKey: loadSessionEntry(rawSessionKey).canonicalKey,
+        interruptOnly: INTERRUPTING_METHODS.has(req.method),
+      });
       respond(true, { ok: true, aborted: res.aborted, runIds: res.runIds });
       return;
     }
 
-    const active = context.chatAbortControllers.get(runId);
     if (!active) {
-      respond(true, { ok: true, aborted: false, runIds: [] });
-      return;
+      // Or recovery has gone on with it already, in a run that the terminal and the apps do not know.
+      const { canonicalKey } = loadSessionEntry(rawSessionKey);
+      const goesOn = [...context.chatAbortControllers].find(
+        ([, run]) => run.goesOn && run.sessionKey === canonicalKey,
+      );
+      if (!goesOn) {
+        respond(true, { ok: true, aborted: false, runIds: [] });
+        return;
+      }
+      [runId, active] = goesOn;
+      rawSessionKey = canonicalKey;
     }
     if (active.sessionKey !== rawSessionKey) {
       respond(
@@ -3227,10 +3285,23 @@ export const chatHandlers: GatewayRequestHandlers = {
       stopReason: "rpc",
     });
     if (res.aborted) {
-      // FORK 2026-12-11 (prompt ledger, decision 4): this run's prompt, and what was steered into it.
-      getPromptLedger().ownerAbort({
-        sessionKey: loadSessionEntry(rawSessionKey).canonicalKey,
-        runKeys: [runId],
+      const { storePath, canonicalKey } = loadSessionEntry(rawSessionKey);
+      // FORK 2026-12-23 (bug-log `stop-lost-at-restart`): its claude can need seconds to end, and the gateway may go before that.
+      // The chat's entry is about the run at work, which can be a new prompt while recovery's run still waits behind it.
+      const atWork = runAtWork(storePath, canonicalKey);
+      if (atWork === runId || (active.goesOn && atWork === undefined)) {
+        storeChatStopped(context, storePath, canonicalKey);
+      }
+      if (active.goesOn) {
+        stopBridgeHeldTurn(canonicalKey, "cut-turn");
+      }
+      // FORK 2026-12-11 (prompt ledger, decision 4): this run's prompt, and what was steered into it. Recovery's run goes on with
+      // what the restart has cut, so that is over with it (bug-log `stopped-prompt-sent-again`).
+      const ledger = getPromptLedger();
+      const cut = active.goesOn ? ledger.cutPrompts(canonicalKey) : [];
+      ledger.ownerAbort({
+        sessionKey: canonicalKey,
+        runKeys: [...new Set([runId, namedRunId ?? runId, ...cut])],
       });
     }
     if (res.aborted && partialText && partialText.trim()) {
@@ -3282,6 +3353,8 @@ export const chatHandlers: GatewayRequestHandlers = {
         fileName?: string;
         content?: unknown;
       }>;
+      dictation?: ChatSendDictation;
+      uiLang?: ChatSendUiLang;
       timeoutMs?: number;
       systemInputProvenance?: InputProvenance;
       systemProvenanceReceipt?: string;
@@ -3691,6 +3764,8 @@ export const chatHandlers: GatewayRequestHandlers = {
             ? { originatingThreadId: p.originatingThreadId }
             : {}),
           ...(p.attachments?.length ? { attachments: p.attachments } : {}),
+          ...(p.dictation !== undefined ? { dictation: p.dictation } : {}),
+          ...(p.uiLang !== undefined ? { uiLang: p.uiLang } : {}),
           ...(p.timeoutMs !== undefined ? { timeoutMs: p.timeoutMs } : {}),
           ...(p.systemInputProvenance !== undefined
             ? { systemInputProvenance: p.systemInputProvenance }
@@ -3702,6 +3777,8 @@ export const chatHandlers: GatewayRequestHandlers = {
       });
       // Set by onPromptRefused: the refusal text is not an answer.
       let ledgerRefused = false;
+      // FORK 2026-12-24 (s17 review round 2, §4): the follow-up queue did not take it. Its empty end is no answer.
+      let ledgerEnqueueRejected = false;
       const persistedImagesPromise = persistChatSendImages({
         images: parsedImages,
         imageOrder,
@@ -3750,7 +3827,16 @@ export const chatHandlers: GatewayRequestHandlers = {
       // Inject timestamp so agents know the current date/time.
       // Only BodyForAgent gets the timestamp — Body stays raw for UI display.
       // See: https://github.com/moltbot/moltbot/issues/3658
-      const stampedMessage = injectTimestamp(messageForAgent, timestampOptsFromConfig(cfg));
+      // FORK 2026-12-20: a dictated prompt's unsure words go to the model under the message; Body
+      // (the bubble, the history) stays as typed (chat-dictation.ts).
+      // FORK 2026-12-23: a prompt from a page in Spanish asks for Spanish (chat-ui-lang.ts). Its note comes before
+      // the dictation note, which chat-sanitize strips first.
+      const dictationNote = renderDictationForAgent(p.dictation);
+      const uiLangNote = renderUiLangForAgent(p.uiLang);
+      const stampedMessage = injectTimestamp(
+        [messageForAgent, uiLangNote, dictationNote].filter(Boolean).join("\n\n"),
+        timestampOptsFromConfig(cfg),
+      );
 
       const ctx: MsgContext & TurnThinkLevelContext = {
         Body: messageForAgent,
@@ -3778,6 +3864,11 @@ export const chatHandlers: GatewayRequestHandlers = {
         GatewayClientScopes: client?.connect?.scopes ?? [],
         ...pluginBoundMediaFields,
       };
+      // FORK 2026-12-17: the ledger's re-dispatch must not be dropped as an inbound duplicate of
+      // its own first attempt (a held "Code waits for Opus" prompt never ran again in-process).
+      if (ledgerRedispatch) {
+        forgetInboundDedupe(ctx);
+      }
       if (mediaPathOffloadPaths.length > 0) {
         // Inject offloads via the same MsgContext fields the channel
         // path uses so buildInboundMediaNote renders a real `[media attached:
@@ -4036,11 +4127,19 @@ export const chatHandlers: GatewayRequestHandlers = {
           // inside the steer buffer and races the transcript/media await chain below, so it may miss
           // the broadcast; that loss is by design, and the authoritative correction is the follow-up
           // run's promptKeys (plan step G3), not this field.
-          onPromptDisposition: (disposition) => {
+          onPromptDisposition: (disposition, steeredAs) => {
             promptDisposition = disposition;
             if (disposition === "steered") {
               const host = replyRunRegistry.get(sessionKey);
-              promptLedger.markSteered(clientRunId, host);
+              // FORK 2026-12-20: a turn started by the `agent` call has no reply operation; its run hosts it.
+              promptLedger.markSteered(
+                clientRunId,
+                host,
+                host
+                  ? undefined
+                  : agentHostRunId(context.chatAbortControllers, [sessionKey, rawSessionKey]),
+                steeredAs,
+              );
               const hostKey = host?.promptKey;
               // FORK 2026-12-13: the turn it joined owns its Fractal; the page shows that after a reload
               // (infra/fractal/prompt-state.ts). Only the gateway knows the host, so only it can write this.
@@ -4066,6 +4165,17 @@ export const chatHandlers: GatewayRequestHandlers = {
             const receipt = promptLedger.refused(clientRunId, refusal.pair);
             ledgerRefused = receipt !== false;
             return receipt === "kept-again" ? "again" : ledgerRefused;
+          },
+          // FORK 2026-12-24 (s17 review round 2, §4): before, a rejected enqueue reported nothing and the pre-run
+          // branch below settled the prompt `answered`. Already queued under the same key: that item answers it.
+          // A recent duplicate or a full queue: kept for a retry.
+          onPromptEnqueueRejected: (reason) => {
+            ledgerEnqueueRejected = true;
+            if (reason === "already-queued") {
+              promptLedger.markBacklogged(clientRunId);
+            } else {
+              promptLedger.markWaiting(clientRunId, `enqueue-rejected:${reason}`);
+            }
           },
         },
       })
@@ -4199,7 +4309,7 @@ export const chatHandlers: GatewayRequestHandlers = {
               // FORK 2026-12-11 (prompt ledger): a prompt that ran no turn of its own. Placed
               // (steered / backlogged) or refused, the ledger already knows; dropped is settled. A
               // pre-run failure leaves it waiting; any other pre-run reply (a command ack) answers it.
-              if (!ledgerRefused && promptDisposition === undefined) {
+              if (!ledgerRefused && !ledgerEnqueueRejected && promptDisposition === undefined) {
                 if (preRunSplit.errorText || preRunOutcome) {
                   promptLedger.runEnded(clientRunId, {
                     ok: false,
@@ -4355,7 +4465,7 @@ export const chatHandlers: GatewayRequestHandlers = {
                 ok: false,
                 error: backstop.persistText.slice(0, 500),
               });
-            } else if (activeRunAbort.controller.signal.aborted) {
+            } else if (activeRunAbort.controller.signal.aborted || cutByStop(backstop.final)) {
               promptLedger.runEnded(clientRunId, { ok: false, error: "aborted" });
             } else {
               promptLedger.runEnded(clientRunId, { ok: true });
@@ -4421,7 +4531,15 @@ export const chatHandlers: GatewayRequestHandlers = {
             );
           });
           // FORK 2026-12-11 (prompt ledger): a dispatch that threw answered nothing.
-          promptLedger.runEnded(clientRunId, { ok: false, error: String(err).slice(0, 500) });
+          // FORK 2026-12-24 (s17 review round 2, §1c): unless a queue already took it (steered or backlogged, no run
+          // of its own): a throw after the enqueue (agent-runner's touchActiveSessionEntry) must not arm a retry
+          // beside the item that will still run. That holder ends it.
+          const placedElsewhere =
+            !agentRunStarted &&
+            (promptDisposition === "steered" || promptDisposition === "backlogged");
+          if (!placedElsewhere) {
+            promptLedger.runEnded(clientRunId, { ok: false, error: String(err).slice(0, 500) });
+          }
           const error = errorShape(ErrorCodes.UNAVAILABLE, String(err));
           setGatewayDedupeEntry({
             dedupe: context.dedupe,
@@ -4605,18 +4723,19 @@ export const chatHandlers: GatewayRequestHandlers = {
     });
     respond(true, { ok: true, id: appended.id });
   },
-};
+} satisfies GatewayRequestHandlers;
 
-// FORK 2026-11-28: chat.history first awaits its expensive reads in slices (prewarmChatHistoryReads),
-// then runs the handler above unchanged; its synchronous part is timed as the RPC, as the
-// dispatcher times every handler's first synchronous part.
-const serveChatHistory = chatHandlers["chat.history"];
-/** Test seam: the handler without the prewarm (the one-piece synchronous reads it always did). */
-export const __chatHistoryWithoutPrewarmForTest = serveChatHistory;
-chatHandlers["chat.history"] = async (opts) => {
-  const p = opts.params as { sessionKey?: unknown; resetArchiveBefore?: unknown } | undefined;
-  if (typeof p?.sessionKey === "string" && p.resetArchiveBefore === undefined) {
-    await prewarmChatHistoryReads(p.sessionKey);
-  }
-  return await runSyncSection("rpc", "chat.history", () => serveChatHistory(opts));
+/** Test seam: the complete synchronous read without any prepared suffix. */
+export const __chatHistoryWithoutPrewarmForTest = handlers["chat.history"];
+
+export const chatHandlers: GatewayRequestHandlers = {
+  ...handlers,
+  "chat.history": async (opts) => {
+    const p = opts.params;
+    const tail =
+      typeof p?.sessionKey === "string" && p.resetArchiveBefore === undefined
+        ? await prewarmChatHistoryReads(p.sessionKey, p)
+        : undefined;
+    return await runSyncSection("rpc", "chat.history", () => handlers["chat.history"](opts, tail));
+  },
 };

@@ -43,12 +43,14 @@
 // the owner's 10 bug reports). The runner holds the SessionManager that WILL flush, so it writes
 // the marker itself, just before activeSession.prompt() (run/attempt.ts): on a cold session pi's
 // first flush lands it right before the user row, where the pre-run `model-snapshot` entry lands
-// too; on an established session chat.send's marker is already there and nothing is added. The
-// order on disk stays forward.
+// too; on an established session chat.send's marker is already there and nothing is added, unless
+// another prompt's marker came behind it. The order on disk stays forward.
 //
 // Pure module: no fs, no gateway context. chat.ts owns the transcript path and the file read;
 // session-utils.fs.ts owns the walk that positions markers among the served rows; run/attempt.ts
 // hands appendMissingPromptKeyMarkers the attempt's own SessionManager.
+
+import { isGatewayNotice } from "../fork/turn-outcome.js";
 
 export const PROMPT_KEY_CUSTOM_TYPE = "openclaw.prompt-key";
 
@@ -156,17 +158,47 @@ export function findPromptKeyMarker(
 }
 
 /**
- * The two SessionManager methods the runner's write needs. pi's SessionManager has both; this
+ * The SessionManager methods the runner's write needs. pi's SessionManager has them all; this
  * module names only their shape, so it stays free of pi and fs.
  */
 export type PromptKeyMarkerWriter = {
   getEntries(): readonly unknown[];
+  /** Absent on a test's double: its entries are the branch then. */
+  getBranch?(): readonly unknown[];
   appendCustomEntry(customType: string, data?: unknown): unknown;
 };
 
 export type AppendPromptKeyMarkersResult =
   | { ok: true; appended: string[] }
   | { ok: false; appended: string[]; error: unknown };
+
+/** By the readers' own rule: the keys that have their row on the branch, and those that a prompt row written now would get, its own first. */
+function readKeyPairs(branchEntries: readonly unknown[]): { paired: Set<unknown>; open: string[] } {
+  const rows: unknown[] = [];
+  const markers: PromptKeyMarkerRef[] = [];
+  for (const raw of branchEntries) {
+    const entry = (raw ?? {}) as TreeEntryLike;
+    if (isPromptKeyMarkerEntry(entry)) {
+      const ref = readPromptKeyMarkerRef(entry.data, rows.length);
+      if (ref) {
+        markers.push(ref);
+      }
+    } else if (entry.type === "message") {
+      rows.push(entry.message);
+    }
+  }
+  const keyed = attachPromptKeysToUserRows([...rows, { role: "user" }], markers) as Array<
+    { idempotencyKey?: string; supersededIdempotencyKeys?: string[] } | undefined
+  >;
+  const next = keyed.pop();
+  const paired = new Set<unknown>(keyed.map((row) => row?.idempotencyKey));
+  return {
+    paired,
+    open: next?.idempotencyKey
+      ? [next.idempotencyKey, ...(next.supersededIdempotencyKeys ?? [])]
+      : [],
+  };
+}
 
 /**
  * FORK 2026-10-01 (`[chat-divergence]` cause 1): the embedded runner's write. For each of
@@ -179,15 +211,21 @@ export type AppendPromptKeyMarkersResult =
  * and so drops anything appended before it; and never after the reply, because a marker written
  * after its row keys the NEXT prompt (ORDER ON DISK above).
  *
- * A key with a marker ANYWHERE in the session is skipped: chat.send wrote it before dispatch, or an
- * earlier attempt of this run flushed it. One marker per prompt, the same "anywhere in the file"
- * rule findPromptKeyMarker reads by. Empty and repeated keys are skipped; no keys means no read and
- * no write. Never throws: a failed append returns `ok: false` with the keys written before it.
+ * Nothing is written when the last marker on the branch is this run's (chat.send wrote it before
+ * dispatch), or when the run's row is there already (an earlier attempt). Empty and repeated keys are
+ * skipped. Never throws: a failed append returns `ok: false` with the keys written before it.
+ *
+ * FORK 2026-12-23 (bug-log `waiting-prompt-taken-for-answered`): the last marker can be the one of a
+ * prompt that WAITS behind this run: sent while this turn was being prepared, or before a restart cut
+ * the turn. It claimed this run's row, the answer to that row counted as its own, and after a restart
+ * nobody sent the waiting prompt any more. So the run writes its keys again, right before its row; a
+ * run that answers no prompt writes its run id.
  */
 export function appendMissingPromptKeyMarkers(
   sessionManager: PromptKeyMarkerWriter,
   params: {
     promptKeys: readonly string[] | undefined;
+    runId: string;
     sessionKey: string;
     /** Gateway clock at the write (ms since epoch). */
     ts: number;
@@ -200,29 +238,23 @@ export function appendMissingPromptKeyMarkers(
     }
   }
   const appended: string[] = [];
-  if (wanted.length === 0) {
-    return { ok: true, appended };
-  }
   try {
-    const held = new Set<string>();
-    for (const entry of sessionManager.getEntries()) {
-      if (!isPromptKeyMarkerEntry(entry)) {
-        continue;
-      }
-      const ref = readPromptKeyMarkerRef(entry.data, 0);
-      if (ref) {
-        held.add(ref.idempotencyKey);
-      }
+    const { paired, open } = readKeyPairs(
+      sessionManager.getBranch?.() ?? (wanted.length > 0 ? sessionManager.getEntries() : []),
+    );
+    const [next] = open;
+    const isOurs = next === undefined || wanted.includes(next);
+    let missing = wanted.some((key) => paired.has(key)) ? [] : wanted;
+    if (isOurs) {
+      missing = missing.filter((key) => !open.includes(key));
+    } else if (missing.length === 0) {
+      missing = [params.runId];
     }
-    for (const key of wanted) {
-      if (held.has(key)) {
-        continue;
-      }
+    for (const key of missing) {
       sessionManager.appendCustomEntry(
         PROMPT_KEY_CUSTOM_TYPE,
         buildPromptKeyMarker({ idempotencyKey: key, sessionKey: params.sessionKey, ts: params.ts }),
       );
-      held.add(key);
       appended.push(key);
     }
     return { ok: true, appended };
@@ -243,6 +275,10 @@ export function appendMissingPromptKeyMarkers(
  * `promptKeys` arms the claim, any other marker disarms it, and the first user message met while
  * armed is the claimed row. Undefined when nothing is claimed, or when a compaction follows the row
  * (a retry after a compaction keeps the prompt path).
+ *
+ * FORK 2026-12-23 (bug-log `stopped-prompt-answered-for-the-next`): a row that carries another
+ * prompt's key is passed over. chat.send writes the row of a prompt that was stopped before its turn
+ * began when that turn has ended, and by then the marker of the next prompt can stand there.
  */
 export function findPromptRowClaimedOnBranch(
   branchEntries: readonly unknown[],
@@ -267,8 +303,15 @@ export function findPromptRowClaimedOnBranch(
       armed = ref && keys.has(ref.idempotencyKey) ? ref.idempotencyKey : undefined;
       continue;
     }
-    const role = (entry.message as { role?: unknown } | undefined)?.role;
-    if (armed && entry.type === "message" && role === "user" && typeof entry.id === "string") {
+    const message = entry.message as { role?: unknown; idempotencyKey?: string } | undefined;
+    const ownKey = message?.idempotencyKey;
+    if (
+      armed &&
+      entry.type === "message" &&
+      message?.role === "user" &&
+      typeof entry.id === "string" &&
+      (!ownKey || keys.has(ownKey))
+    ) {
       claimed = { entryId: entry.id, idempotencyKey: armed };
     }
   }
@@ -298,10 +341,13 @@ function isPromptUserRow(row: unknown): row is Record<string, unknown> {
  * marker's. That bound is the safety argument: a turn that died before pi wrote its user row leaves
  * a marker with an empty region, and it attaches NOTHING rather than reaching forward into the next
  * turn's prompt (which would make the outbox retire the wrong entry). A row that already carries a
- * key is left alone and still consumes the marker: the key on disk outranks the marker.
+ * key is left alone and still consumes the marker: the key on disk outranks the marker. Not when
+ * that key has a marker of its own: such a row is that prompt's, written late (see
+ * findPromptRowClaimedOnBranch), and this marker's row can still follow.
  *
  * Copy-on-write: returns a new array in which only the rows that gained a key are new objects, so
- * the input is never mutated and a second application is a no-op.
+ * the input is never mutated and a second application is a no-op. FORK 2026-12-23: a row that gains
+ * the same keys again is the same new object (keyedRow).
  */
 export function attachPromptKeysToUserRows(
   messagesInOrder: readonly unknown[],
@@ -318,7 +364,9 @@ export function attachPromptKeysToUserRows(
   // so a client can retire an entry whose key is listed there AND whose text matches the row —
   // the text check stays on the client, which is the only side that has the entry's text. The
   // primary `idempotencyKey` is unchanged: the safety argument above still holds for it.
+  // FORK 2026-12-23: a key whose marker is written again further on is no orphan (appendMissingPromptKeyMarkers).
   let orphanedKeys: string[] = [];
+  const lastMarkerOf = new Map(markersInOrder.map((marker, m) => [marker.idempotencyKey, m]));
   for (let m = 0; m < markersInOrder.length; m += 1) {
     const marker = markersInOrder[m];
     const start = Math.max(0, marker.messageIndex);
@@ -329,23 +377,54 @@ export function attachPromptKeysToUserRows(
       if (!isPromptUserRow(row)) {
         continue;
       }
-      const keyed = typeof row.idempotencyKey === "string" && row.idempotencyKey.length > 0;
+      const ownKey = typeof row.idempotencyKey === "string" ? row.idempotencyKey : "";
+      if (ownKey !== marker.idempotencyKey && lastMarkerOf.has(ownKey)) {
+        orphanedKeys = orphanedKeys.filter((key) => key !== ownKey);
+        continue;
+      }
+      const keyed = ownKey.length > 0;
       if (!keyed || orphanedKeys.length > 0) {
-        out[i] = {
-          ...row,
-          ...(keyed ? {} : { idempotencyKey: marker.idempotencyKey }),
-          ...(orphanedKeys.length > 0 ? { supersededIdempotencyKeys: orphanedKeys } : {}),
-        };
+        out[i] = keyedRow(row, keyed ? undefined : marker.idempotencyKey, orphanedKeys);
       }
       orphanedKeys = [];
       claimed = true;
       break;
     }
-    if (!claimed) {
+    if (!claimed && lastMarkerOf.get(marker.idempotencyKey) === m) {
       orphanedKeys = [...orphanedKeys, marker.idempotencyKey];
     }
   }
   return out;
+}
+
+/**
+ * FORK 2026-12-23 (bug-log `chat-history-costs-whole-chat`): each prompt row with the keys it was last
+ * given. Every read of a transcript that grew made all of them anew, and with the object went what
+ * the import merge and the display projection remember about the row: the whole chat was worked out
+ * again for one appended line.
+ */
+const keyedRows = new WeakMap<
+  object,
+  { key: string | undefined; orphans: string; row: Record<string, unknown> }
+>();
+
+function keyedRow(
+  row: Record<string, unknown>,
+  key: string | undefined,
+  orphanedKeys: string[],
+): Record<string, unknown> {
+  const orphans = JSON.stringify(orphanedKeys);
+  const held = keyedRows.get(row);
+  if (held && held.key === key && held.orphans === orphans) {
+    return held.row;
+  }
+  const made = {
+    ...row,
+    ...(key === undefined ? {} : { idempotencyKey: key }),
+    ...(orphanedKeys.length > 0 ? { supersededIdempotencyKeys: orphanedKeys } : {}),
+  };
+  keyedRows.set(row, { key, orphans, row: made });
+  return made;
 }
 
 // FORK 2026-09-23 — STRANDED PROMPTS (messages lingered in the UI as pending although
@@ -395,6 +474,22 @@ function entryMs(entry: TreeEntryLike | undefined): number {
   return typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;
 }
 
+/** A transcript's entries as the search below asks for them. `E` is the holder's own entry type. */
+export type PromptGraph<E> = {
+  /** Every prompt-key marker in file order, with the first entry in the file whose parent it is. */
+  markers: Iterable<{ marker: E; row: E | undefined }>;
+  read: (entry: E) => TreeEntryLike;
+  onBranch: (entry: E) => boolean;
+  parentOf: (entry: E) => E | undefined;
+  /** The entry after `entry` on the served branch, for an entry that is on it. */
+  nextOnBranch: (entry: E) => E | undefined;
+  /**
+   * The first entry in the file whose parent is `entry`. Asked only of a gateway line that stands between a marker and its
+   * prompt's row (bug-log `typed-in-prompt-not-in-the-chat`). A holder without it does not serve such a prompt.
+   */
+  firstChildOf?: (entry: E) => E | undefined;
+};
+
 /**
  * Prompts that chat.send accepted and pi persisted, but that a concurrent append forked off the
  * served branch. Pure: takes every entry in the file and the served branch, returns the rows.
@@ -403,8 +498,8 @@ export function findStrandedPromptRows(
   allEntries: readonly TreeEntryLike[],
   branchEntries: readonly TreeEntryLike[],
 ): StrandedPromptRow[] {
-  const branchIds = new Set<string>();
-  const branchChildOf = new Map<string, TreeEntryLike>();
+  const branchIds = new Set<unknown>();
+  const branchChildOf = new Map<unknown, TreeEntryLike>();
   for (const e of branchEntries) {
     if (typeof e.id === "string") {
       branchIds.add(e.id);
@@ -413,8 +508,8 @@ export function findStrandedPromptRows(
       branchChildOf.set(e.parentId, e);
     }
   }
-  const byId = new Map<string, TreeEntryLike>();
-  const firstChildOf = new Map<string, TreeEntryLike>();
+  const byId = new Map<unknown, TreeEntryLike>();
+  const firstChildOf = new Map<unknown, TreeEntryLike>();
   for (const e of allEntries) {
     if (typeof e.id === "string") {
       byId.set(e.id, e);
@@ -423,47 +518,82 @@ export function findStrandedPromptRows(
       firstChildOf.set(e.parentId, e);
     }
   }
+  return findStrandedPromptRowsIn({
+    // The id is asked first: the guard narrows an entry to a type that does not declare one.
+    markers: allEntries
+      .filter((e) => typeof e.id === "string" && isPromptKeyMarkerEntry(e))
+      .map((marker) => ({ marker, row: firstChildOf.get(marker.id) })),
+    read: (entry) => entry,
+    onBranch: (entry) => branchIds.has(entry.id),
+    parentOf: (entry) =>
+      typeof entry.parentId === "string" ? byId.get(entry.parentId) : undefined,
+    nextOnBranch: (entry) => branchChildOf.get(entry.id),
+    firstChildOf: (entry) => firstChildOf.get(entry.id),
+  });
+}
+
+/** findStrandedPromptRows over any holder of the entries (session-utils.fs.ts: the index). */
+export function findStrandedPromptRowsIn<E>(graph: PromptGraph<E>): StrandedPromptRow[] {
+  // FORK 2026-12-21: where each off-branch entry already walked meets the served branch (undefined: nowhere). Without
+  // it every marker walked the whole of an abandoned branch again: 3.2 s of the event loop per history read.
+  const forkOf = new Map<string, E | undefined>();
   const out: StrandedPromptRow[] = [];
-  for (const marker of allEntries) {
-    // Read the id BEFORE the guard: isPromptKeyMarkerEntry narrows `marker` to the custom
-    // entry type, which does not declare `id`, so `marker.id` after it fails tsc/dts.
-    const markerId = marker.id;
-    if (!isPromptKeyMarkerEntry(marker) || typeof markerId !== "string") {
+  for (const { marker, row: child } of graph.markers) {
+    if (graph.onBranch(marker)) {
       continue;
     }
-    if (branchIds.has(markerId)) {
-      continue;
-    }
-    const ref = readPromptKeyMarkerRef(marker.data, 0);
+    const ref = readPromptKeyMarkerRef(graph.read(marker).data, 0);
     if (!ref) {
       continue;
     }
-    const row = firstChildOf.get(markerId);
-    const msg = row?.message as { role?: unknown } | undefined;
+    let next = child;
+    // FORK 2026-12-23 (bug-log `typed-in-prompt-not-in-the-chat`): its page names a model, or it has a command in it. Then the
+    // gateway's own line about that ("Model set to …") stands in front of it.
+    // Each line is passed once: a file with a loop of ids comes here too (session-utils.fs.ts).
+    const passed = new Set<E>();
+    while (next !== undefined && isGatewayNotice(graph.read(next).message) && !passed.has(next)) {
+      passed.add(next);
+      next = graph.firstChildOf?.(next);
+    }
+    const row = next && graph.read(next);
+    const msg = row?.message as { role?: unknown; idempotencyKey?: string } | undefined;
     if (!row || row.type !== "message" || msg?.role !== "user" || typeof row.id !== "string") {
       continue; // the run died before pi wrote the row — nothing was persisted, nothing to serve
     }
     // Nearest ancestor that IS on the served branch = the fork point.
-    let fork: TreeEntryLike | undefined = marker;
+    let fork: E | undefined = marker;
     const seen = new Set<string>();
-    while (fork && typeof fork.id === "string" && !branchIds.has(fork.id)) {
-      if (seen.has(fork.id)) {
+    while (fork !== undefined && !graph.onBranch(fork)) {
+      const id = graph.read(fork).id;
+      if (typeof id !== "string") {
         fork = undefined;
         break;
       }
-      seen.add(fork.id);
-      fork = typeof fork.parentId === "string" ? byId.get(fork.parentId) : undefined;
+      if (forkOf.has(id)) {
+        fork = forkOf.get(id);
+        break;
+      }
+      if (seen.has(id)) {
+        fork = undefined;
+        break;
+      }
+      seen.add(id);
+      fork = graph.parentOf(fork);
     }
-    if (!fork || typeof fork.id !== "string") {
+    for (const id of seen) {
+      forkOf.set(id, fork);
+    }
+    if (fork === undefined) {
       continue;
     }
     const rowTs = entryMs(row);
-    const continuation = branchChildOf.get(fork.id);
-    if (!continuation || !(entryMs(continuation) > rowTs)) {
+    const continuation = graph.nextOnBranch(fork);
+    if (!continuation || !(entryMs(graph.read(continuation)) > rowTs)) {
       continue; // the branch moved on BEFORE this row existed: a deliberate fork, keep it hidden
     }
     out.push({
-      idempotencyKey: ref.idempotencyKey,
+      // The key on the row outranks the marker: it can be the late row of a stopped prompt (see findPromptRowClaimedOnBranch).
+      idempotencyKey: msg.idempotencyKey || ref.idempotencyKey,
       message: row.message,
       entryId: row.id,
       ts: rowTs,
@@ -481,33 +611,59 @@ function rowMs(row: unknown): number {
 }
 
 /**
- * Insert stranded rows (already built into served shape) at their place in time. Runs AFTER
- * attachPromptKeysToUserRows, whose marker positions are indices into the un-spliced list. A key
- * already served on any row is skipped, so a replayed prompt is never shown twice. Copy-on-write.
+ * Insert stranded rows (already built into served shape) at their place in time: each in front of
+ * the first row that is later than it. Runs AFTER attachPromptKeysToUserRows, whose marker positions
+ * are indices into the un-spliced list. A key already served on any row is skipped, so a replayed
+ * prompt is never shown twice. Copy-on-write.
+ *
+ * FORK 2026-12-23 (bug-log `chat-history-costs-whole-chat`): one pass. Each stranded row used to look
+ * for its place from the first row on: 724 of them in a chat of 12,600 rows were half of what a
+ * read cost after an append. They go in by time, so each one's place is at or after the last one's.
  */
 export function spliceStrandedPromptRows(
   messagesInOrder: readonly unknown[],
   stranded: ReadonlyArray<{ row: Record<string, unknown>; ts: number }>,
 ): unknown[] {
-  const out = [...messagesInOrder];
+  if (stranded.length === 0) {
+    return [...messagesInOrder];
+  }
   const served = new Set<string>();
-  for (const r of out) {
+  for (const r of messagesInOrder) {
     const k = (r as { idempotencyKey?: unknown } | null)?.idempotencyKey;
     if (typeof k === "string") {
       served.add(k);
     }
   }
+  const out: unknown[] = [];
+  /** The rows before `next` are in `out`: none of them is later than the stranded row placed last. */
+  let next = 0;
+  let latestInserted = Number.NEGATIVE_INFINITY;
   for (const s of [...stranded].sort((a, b) => a.ts - b.ts)) {
     const key = s.row.idempotencyKey;
     if (typeof key !== "string" || served.has(key)) {
       continue;
     }
     served.add(key);
-    let at = out.findIndex((r) => rowMs(r) > s.ts);
-    if (at < 0) {
-      at = out.length;
+    // A row is placed by when it was WRITTEN, its message can say another time: only then can a
+    // row inserted before be later than this one.
+    const at = latestInserted > s.ts ? out.findIndex((r) => rowMs(r) > s.ts) : -1;
+    if (at >= 0) {
+      out.splice(at, 0, s.row);
+    } else {
+      while (next < messagesInOrder.length && !(rowMs(messagesInOrder[next]) > s.ts)) {
+        out.push(messagesInOrder[next]);
+        next += 1;
+      }
+      out.push(s.row);
     }
-    out.splice(at, 0, s.row);
+    const ms = rowMs(s.row);
+    if (ms > latestInserted) {
+      latestInserted = ms;
+    }
+  }
+  while (next < messagesInOrder.length) {
+    out.push(messagesInOrder[next]);
+    next += 1;
   }
   return out;
 }

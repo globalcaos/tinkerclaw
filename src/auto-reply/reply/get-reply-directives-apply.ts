@@ -279,7 +279,7 @@ export async function applyInlineDirectiveOverrides(params: {
           ...directivePersistenceContext,
           provider,
           model,
-          markLiveSwitchPending: true,
+          liveSwitchSource: "standalone model directive",
         });
         const label = `${modelSelection.provider}/${modelSelection.model}`;
         const labelWithAlias = modelSelection.alias ? `${modelSelection.alias} (${label})` : label;

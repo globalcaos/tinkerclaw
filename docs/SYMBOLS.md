@@ -25,7 +25,8 @@ Exported declarations plus top-level `function`/`def`/`class`; excludes `node_mo
 node ~/src/tinkerclaw/scripts/build-symbol-map.mjs
 ```
 
-**What it does NOT cover.** Local (non-exported) helpers, symbols built by string concatenation,
+**What it does NOT cover.** Nested helpers, non-exported top-level constants and types (a non-exported
+top-level `function` is listed, as `fn-local`), symbols built by string concatenation,
 runtime-registered names, and anything in `dist/`. A miss here means fall back to a tree grep —
 but check the map first.
 

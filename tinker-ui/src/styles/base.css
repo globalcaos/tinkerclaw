@@ -536,6 +536,29 @@ body {
 .history-loading[hidden] {
   display: none;
 }
+/* FORK 2026-12-19 — reveal-before-clear: the button that lifts a /clear floor on purpose (app.ts paintRevealClearPill). */
+.chat-area > .reveal-before-clear {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  height: 30px;
+  padding: 0 16px;
+  border-radius: 15px;
+  white-space: nowrap;
+  font-size: 12.5px;
+  color: #f0c878;
+  background: rgba(32, 24, 17, 0.94);
+  border: 1px solid rgba(240, 200, 120, 0.6);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+  cursor: pointer;
+}
+.chat-area > .reveal-before-clear:hover {
+  background: rgba(60, 44, 28, 0.96);
+}
+.reveal-before-clear[hidden] {
+  display: none;
+}
 .chat-area > .history-loading[data-place="center"] {
   height: 34px;
   padding: 0 18px;
@@ -655,7 +678,7 @@ body {
   border-bottom-left-radius: 2px;
   color: #f0c878;
 }
-/* FORK 2026-10-01 (the architect) — the answering model's rail (chat-rail.ts): a line at the left of every
+/* FORK 2026-10-01 — the answering model's rail (chat-rail.ts): a line at the left of every
    unit of a reply, in the model's EEG colour (--rail), opened and closed by its logo; the prompts
    carry none. Each unit is its own .turn-seg so the keyed renderer never re-parses a run whole.
    A segment lays its content out exactly as .messages does (flex column, gap 4px), so a bubble
@@ -1246,7 +1269,7 @@ body {
   font-weight: 600;
 }
 
-/* ── the turn's timing BLOCK (FORK 2026-08-24, the architect) ─────────────────────────────────────
+/* ── the turn's timing BLOCK (FORK 2026-08-24) ─────────────────────────────────────
    Was N loose sibling rows appended one per finished stage, so the list crawled down the
    transcript as the turn ran. One bordered block now holds the whole list and grows inside its
    own box, which is what "stay pinned to the chat" means in layout terms: the box keeps its
@@ -1330,7 +1353,7 @@ body {
     opacity: 0.85;
   }
 }
-/* ── collapsible rows + the ⓘ (FORK 2026-08-24, the architect) ───────────────────────────────────
+/* ── collapsible rows + the ⓘ (FORK 2026-08-24) ───────────────────────────────────
    "Make 'recalling memories', 'total recall' and 'preparing context' collapsable. At the end
    add an (i) icon to open the popup explanation."
    The row body toggles; the ⓘ opens the doc. One gesture per job. */
@@ -1654,7 +1677,7 @@ code.fs-link.fs-link-error {
   line-height: 1.45;
 }
 
-/* FORK 2026-10-01 (the architect): the curiosity sense's extra information, its own bubble with a yellow border. */
+/* FORK 2026-10-01: the curiosity sense's extra information, its own bubble with a yellow border. */
 .msg.msg-deeper {
   border: 1.5px solid #e2b93b;
   background: rgba(226, 185, 59, 0.07);
@@ -2453,7 +2476,7 @@ blockquote:has(> .bq-copy) {
   border-left: 2px solid var(--green);
   color: var(--muted);
 }
-/* FORK 2026-08-11 (the architect) — LEVEL 3: the reflection's own transcript, nested inside
+/* FORK 2026-08-11 — LEVEL 3: the reflection's own transcript, nested inside
    the dock so the run needs no separate tab. Indented + dimmer than the verdict body
    so the hierarchy reads verdict > explanation > raw run at a glance. The transcript
    is pre-formatted text (roles + turns), so it scrolls rather than stretching the
@@ -2513,6 +2536,38 @@ blockquote:has(> .bq-copy) {
   flex-direction: column;
   gap: 3px;
   padding: 4px 10px;
+}
+/* FORK 2026-12-22 (owner 12:14): the helpers' one closed line above the input. It opens the Workers rail, or (an
+   ordinary chat, no rail) folds the helper rows here; it never takes more than one line. */
+.helper-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 3px 10px;
+  border: 1px solid color-mix(in srgb, var(--text) 18%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text);
+  font:
+    500 12px/1.4 system-ui,
+    sans-serif;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.helper-strip:hover,
+.helper-strip:focus-visible {
+  background: color-mix(in srgb, var(--text) 12%, transparent);
+  outline: none;
+}
+.helper-strip-caret {
+  width: 10px;
+}
+.helper-strip-go {
+  opacity: 0.7;
 }
 /* FORK: Thinking indicator radial glow + shimmer sweep */
 @keyframes thinking-shimmer {
@@ -2642,7 +2697,7 @@ blockquote:has(> .bq-copy) {
   background: rgba(220, 38, 38, 0.1);
   border: 1px solid rgba(220, 38, 38, 0.3);
 }
-/* FORK 2026-10-25 (the architect) — a running long job: the thinking row's markup and type, stacked under it,
+/* FORK 2026-10-25 — a running long job: the thinking row's markup and type, stacked under it,
    with NO background of its own (no glow, no shimmer, no hover box: there is no Stop here), so the
    chat's brown shows through. Renderer: longjob-rows.ts. */
 .thinking-run.job-run,
@@ -2651,6 +2706,17 @@ blockquote:has(> .bq-copy) {
   border: none;
   animation: none;
   cursor: default;
+}
+/* FORK 2026-12-22 (one colour per topic) — a row of a worker that serves one topic wears that topic's colour as a
+   thin edge that takes no room; the dots keep the model's colour (longjob-rows.ts deps.topic). */
+.thinking-run.job-run[data-topic-edge] {
+  box-shadow: inset 3px 0 0 var(--job-topic);
+}
+/* FORK 2026-12-22 (owner request: compaction shown while it runs) — the compaction notice row (compaction-notice.ts):
+   a job row, but its words in the chat's main text colour and weight so it cannot be missed. */
+.thinking-run.compaction-run .thinking-model {
+  color: var(--text);
+  font-weight: 600;
 }
 /* A process job's percentage: a 3px line under the row, in the dots' colour. Absent when the total
    is unknown. */
@@ -2672,7 +2738,7 @@ blockquote:has(> .bq-copy) {
 .job-run-stalled .thinking-elapsed {
   color: var(--yellow);
 }
-/* FORK 2026-10-25 (the architect, 00:48) — the indicator stacks its rows by age, oldest at the bottom. Each
+/* FORK 2026-10-25 (00:48) — the indicator stacks its rows by age, oldest at the bottom. Each
    newer layer sits one step deeper: a small left offset and a thin guide line in the chat's muted
    brown, nothing else (no background, no box). The wrappers nest (stackIndicatorLayers in
    longjob-rows.ts), so a layer's guide runs up through every newer layer above it; past four steps
@@ -2752,6 +2818,36 @@ blockquote:has(> .bq-copy) {
 .chat-input textarea:focus {
   outline: none;
   border-color: #6b8e23;
+}
+/* FORK 2026-12-20: dictated words by confidence (dictation-confidence.ts, renderDictationOverlay).
+   While a take has unsure words the textarea's own glyphs go transparent and this overlay draws the
+   same text over it, unsure words in colour. It takes no clicks: caret, selection and typing stay
+   the textarea's. Red = very unsure, orange = reasonable doubt, the normal colour = sure. */
+.chat-input {
+  position: relative;
+}
+.chat-input textarea.dict-colored {
+  color: transparent;
+  caret-color: var(--dict-caret, #dce8cc);
+}
+.dict-overlay {
+  position: absolute;
+  z-index: 1;
+  margin: 0;
+  box-sizing: border-box;
+  border-style: solid;
+  border-color: transparent;
+  background: transparent;
+  pointer-events: none;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+.dict-overlay .dict-low {
+  color: #ff6b5e;
+}
+.dict-overlay .dict-doubt {
+  color: #f2a33a;
 }
 .chat-input button {
   background: var(--accent);
@@ -3044,6 +3140,27 @@ blockquote:has(> .bq-copy) {
 
    Palette: --surface2 / --border / --text / --muted / --accent / --green / --yellow / --red, all
    from :root. No new colours; the strip has to read as part of the existing chat chrome. */
+/* FORK 2026-12-22: the attached processes behind one closed line (owner 12:14). */
+.attach-fold {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--text-muted, inherit);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.attach-fold:hover {
+  color: var(--text, inherit);
+}
+.attach-fold-hint {
+  margin-left: auto;
+  opacity: 0.7;
+}
 .attach-strip {
   display: flex;
   flex-direction: column;
@@ -3359,7 +3476,7 @@ body:not(.phone) .bottom-right-panel {
   line-height: 1.5;
   color: #7cfc00;
 }
-/* FORK 2026-07-21 (the architect): collapsible sessions panel. Clicking the header
+/* FORK 2026-07-21: collapsible sessions panel. Clicking the header
    toggles .collapsed on the rpanel, which folds the body away and rotates the
    caret. State persists to localStorage (sessions-collapsed). */
 .rpanel-header--toggle {
@@ -3894,7 +4011,7 @@ body:not(.phone) .bottom-right-panel {
 .model-group:not(.open) > .model-group-body > .model-row.model-recent:not(.model-live) {
   opacity: 0.6;
 }
-/* FORK 2026-08-02 (the architect: collapsing THINKING or THALAMUS should hide the items below).
+/* FORK 2026-08-02 (the owner: collapsing THINKING or THALAMUS should hide the items below).
    The two rules above only ever match `.model-row`, which is exactly right for MODELS and
    MORE MODELS — every child of those two bodies IS a row. The other two groups have no rows
    at all: `data-section="eeg"` (its label now reads THINKING, it was EFFORT — grep either)
@@ -3911,7 +4028,7 @@ body:not(.phone) .bottom-right-panel {
 .model-group-label:first-child {
   margin-top: 0;
 }
-/* FORK 2026-07-30 (the architect): how many models the collapsed MORE MODELS tail is hiding —
+/* FORK 2026-07-30: how many models the collapsed MORE MODELS tail is hiding —
    the only cue that the group has contents while it is shut. */
 .model-group-count {
   font-weight: 600;
@@ -4652,7 +4769,7 @@ body:not(.phone) .bottom-right-panel {
 /* FORK 2026-09-02 — the rule between sessions WITH a tab open and the ones
    without (emitted once, by renderSessionsPanel). Fades at both ends so it
    reads as a divider on the wood rather than a border on a row. */
-/* FORK 2026-09-25 (the architect) — a chained master/slave pair in the sessions panel. The two rows
+/* FORK 2026-09-25 — a chained master/slave pair in the sessions panel. The two rows
    are always adjacent (master on top, slave below) and a short chain in the pair's metal colour
    joins them in a small left gutter: eyelet = master, collar = slave, as on the tab bar. */
 .session-chain-pair {
@@ -4794,7 +4911,7 @@ body:not(.phone) .bottom-right-panel {
   color: var(--muted);
   font-size: 10px;
 }
-/* FORK 2026-09-25 (the architect): ⏸ / ▶ next to SESSIONS — the freeze-thaw skill. Outline pills in
+/* FORK 2026-09-25: ⏸ / ▶ next to SESSIONS — the freeze-thaw skill. Outline pills in
    the header accent, like .sc-head-btn; while paused, ▶ glows green so a page whose gateway
    is down still says how to bring it back. */
 .ft-btns {
@@ -4840,7 +4957,7 @@ body:not(.phone) .bottom-right-panel {
   color: #ff6b6b;
   border-color: #ff6b6b;
 }
-/* FORK 2026-09-30 (the architect): ↻ rebuild + restart next to ▶ — the full rebuild that used to be the ⚙️
+/* FORK 2026-09-30: ↻ rebuild + restart next to ▶ — the full rebuild that used to be the ⚙️
    in the topbar. Its job states come from bindRebuildButton (tb-busy / tb-error / tb-active); the
    hover stays the live progress view. */
 .ft-restart svg .ft-restart-arc {
@@ -4869,7 +4986,7 @@ body:not(.phone) .bottom-right-panel {
     transform: rotate(360deg);
   }
 }
-/* FORK 2026-09-30 (the architect): the frontend rebuild, beside the gateway restart: the same pill in
+/* FORK 2026-09-30: the frontend rebuild, beside the gateway restart: the same pill in
    colour — a rainbow ring (gradient border-box under the pill's own fill) and a rainbow arrow (the
    svg's inline gradient). Its job states keep the shared tb-busy / tb-error rules above. */
 .ft-btn.ft-restart-fe {
@@ -5110,7 +5227,7 @@ body:not(.phone) .bottom-right-panel {
     width 0.3s ease,
     background-color 0.3s ease;
 }
-/* FORK 2026-12-02 (the architect): a Claude row draws one line per subscription, the account in use
+/* FORK 2026-12-02: a Claude row draws one line per subscription, the account in use
    first, the ones in reserve lighter. Each line holds two windows, 5 h over week; halves of 2 px
    stay sharp on a 1x screen, so a line is 4 px tall instead of 3. */
 .usage-bar.usage-bar-split {
@@ -5126,7 +5243,7 @@ body:not(.phone) .bottom-right-panel {
 .usage-bars-wrap:has(> .usage-bar-split) {
   gap: 2px;
 }
-/* FORK 2026-07-27 (the architect): the right-most column is now the EEG cost stroke
+/* FORK 2026-07-27: the right-most column is now the EEG cost stroke
    (thickness = real €/Mtok), not a text price. Fixed width so every row's bars
    end at the same x and the strokes line up as a comparable ladder. */
 .usage-cost-col {
@@ -5215,7 +5332,7 @@ body:not(.phone) .bottom-right-panel {
   background: rgba(0, 0, 0, 0.25);
   color: var(--text);
 }
-/* FORK 2026-11-28 (the architect): the selected tab is the top of the chat, not a separate box.
+/* FORK 2026-11-28: the selected tab is the top of the chat, not a separate box.
    "Its background should be exactly the same as the background of the chat ... with no
    division line, it needs to look like its continuation." The chat is --bg with
    earth-chat-bg.jpg at 15% (.chat-area::before); an 85% --bg veil over the texture is the
@@ -5551,7 +5668,7 @@ body:not(.phone) .bottom-right-panel {
   }
 }
 
-/* FORK 2026-10-27 — UNREAD: a turn finished here and the architect has not looked yet. Calm on purpose: a
+/* FORK 2026-10-27 — UNREAD: a turn finished here and the owner has not looked yet. Calm on purpose: a
    still dot, no motion (motion is reserved for "working"), in a blue no glow uses, and the title
    brought up to full text colour. Clears when the tab is opened in a visible window. */
 .tab.tab-unread .tab-title {
@@ -6217,6 +6334,32 @@ body:not(.phone) .bottom-right-panel {
   cursor: not-allowed;
 }
 
+/* FORK 2026-12-22: the box a login code is pasted into (app.ts showPasteModal) is a small kit dialog. It had no styles
+   and lay below the window's edge, where nobody saw it. */
+.auth-paste-modal {
+  width: min(460px, 94vw);
+}
+.auth-paste-modal a {
+  color: #c19a6b;
+}
+.auth-paste-modal p {
+  margin: 0 0 8px;
+}
+.auth-paste-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  background: #0e0c09;
+  border: 1px solid rgba(193, 154, 107, 0.2);
+  border-radius: 5px;
+  color: inherit;
+  font: inherit;
+}
+.auth-paste-status {
+  flex: 1;
+  font-size: 11px;
+}
+
 /* ─── Prefrontal Panel ─── */
 .pf-tree-panel {
   background: url("./wood-panel.jpg") repeat;
@@ -6710,6 +6853,10 @@ body:not(.phone) .bottom-right-panel {
   padding: 10px 12px;
   color: #6b6b75;
   font-size: 12px;
+}
+/* Grey on the brown of an open card could not be read. */
+.exec-crons-error {
+  color: #e08c8c;
 }
 
 /* FORK 2026-08-18 — Crons tab, per-job CARDS (expand · mark read · reorder ·
@@ -7412,7 +7559,24 @@ body:not(.phone) .bottom-right-panel {
 .exec-kpi-row.exec-kpi-single {
   grid-template-columns: 18px auto 1fr auto auto;
 }
+/* FORK 2026-12-22 (bug-log `pulse-tab-hides-failures`): one line. The name stays whole, a long reason is cut (its hover
+   has all of it). */
+.exec-kpi-row.exec-kpi-pending {
+  display: flex;
+}
+.exec-kpi-row.exec-kpi-pending .exec-kpi-icon {
+  flex: 0 0 18px;
+}
+.exec-kpi-row.exec-kpi-pending .exec-kpi-label {
+  flex: none;
+}
 .exec-kpi-row.exec-kpi-pending .exec-kpi-value {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: #6a6a73;
   font-style: italic;
   font-weight: 400;
@@ -8722,7 +8886,8 @@ body.tab-chain-picking #tab-bar-scroll .tab:not(.tab-chain-master-picking):hover
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.exec-rsch-current-due {
+.exec-rsch-current-due,
+.exec-rsch-calendar {
   font-size: 11px;
   color: #6a6a73;
 }
@@ -9319,7 +9484,7 @@ body.tab-chain-picking #tab-bar-scroll .tab:not(.tab-chain-master-picking):hover
 
 /* FORK 2026-05-22: checkbox-on-head replaces the drawer Resolve button.
    18px round, neutral border when unchecked, accent fill when checked. */
-/* FORK 2026-08-04 (the architect) — the box is a SQUARE, and the ✓ is a CSS ::after
+/* FORK 2026-08-04 — the box is a SQUARE, and the ✓ is a CSS ::after
    rather than markup, so one rule drives all three states across both the
    TASKS rows and the FOCUS strip: empty when open, a faded green tick under
    the cursor (a preview of what the click does), solid green once resolved.
@@ -9726,7 +9891,16 @@ body.tab-chain-picking #tab-bar-scroll .tab:not(.tab-chain-master-picking):hover
   background: #0a84ff;
   vertical-align: baseline;
 }
-/* FORK 2026-10-25 (the architect: a finished long job leaves "one quiet line" in the transcript) — the wake
+/* FORK 2026-12-25 (repeated wake rows, repeat-fold.ts): the quiet count on the first of N identical rows. */
+.msg-repeat-count {
+  display: inline-block;
+  margin-right: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  vertical-align: baseline;
+}
+/* FORK 2026-10-25 (the owner: a finished long job leaves "one quiet line" in the transcript) — the wake
    that ends a long job is that line: the blue name badge and the status sentence, no bubble. */
 .msg.user.msg-agent.msg-longjob-line {
   align-self: stretch;
@@ -10451,13 +10625,13 @@ body.phone .msg-recall-line .msg-agent-badge {
      first track of .model-group-body's grid. */
   grid-column: 1 / -1;
   width: 100%;
-  /* FORK 2026-06-13 (eeg): FIXED height (~ as tall as the amygdala panel, the architect
+  /* FORK 2026-06-13 (eeg): FIXED height (~ as tall as the amygdala panel, the owner
      2026-06-13) so the paper is a stable box that scrolls internally — not a
      region that grows/shrinks with content. */
   height: 260px;
   overflow-y: auto;
   overflow-x: hidden;
-  /* FORK 2026-06-20 (the architect): the old fixed 24px repeating-linear-gradient grid was
+  /* FORK 2026-06-20: the old fixed 24px repeating-linear-gradient grid was
      decorative and meaningless. The ruled paper is now drawn IN the svg at a €1 pitch
      (.eeg-eurogrid) so each line means one euro and scales with the trace + zoom. */
   background-color: var(--surface);
@@ -10490,7 +10664,7 @@ body.phone .msg-recall-line .msg-agent-badge {
     opacity 0.12s,
     stroke-width 0.12s;
 }
-/* FORK 2026-06-25 (the architect): hover does ONLY a colour change — the boundary rule turns
+/* FORK 2026-06-25: hover does ONLY a colour change — the boundary rule turns
    BRIGHT yellow. Scoped to the <line> element ONLY: the full-width hit-target <rect>
    shares class="eeg-marker", so an unscoped stroke outlined it = a yellow rectangle. */
 line.eeg-marker:hover {
@@ -10507,17 +10681,17 @@ line.eeg-marker:hover {
 .eeg-main {
   cursor: pointer;
 }
-/* FORK 2026-06-25 (the architect): the prompt-band fill and trunk-brighten accents are REMOVED
+/* FORK 2026-06-25: the prompt-band fill and trunk-brighten accents are REMOVED
    — on hover they rendered as two parallel accent lines bracketing the boundary. Hover
    now changes ONLY the boundary rule's colour (below). */
-/* FORK 2026-06-25 (the architect): hovering a turn-boundary does ONLY a colour change — the
+/* FORK 2026-06-25: hovering a turn-boundary does ONLY a colour change — the
    boundary rule turns BRIGHT yellow. No accent bands, no width/opacity/glow. */
 line.eeg-marker.eeg-hl {
   stroke: #ffe600;
   opacity: 1;
 }
 
-/* FORK 2026-06-22 (the architect): the prompt-text hover overlay (replaces the native, slow,
+/* FORK 2026-06-22: the prompt-text hover overlay (replaces the native, slow,
    unstyleable SVG <title>). A floating bubble pinned to the cursor over the EEG. */
 .eeg-prompt-overlay {
   position: fixed;
@@ -10539,7 +10713,7 @@ line.eeg-marker.eeg-hl {
   pointer-events: none;
 }
 
-/* FORK 2026-06-20 (the architect): €1 ruler lines + their gutter labels — pure background,
+/* FORK 2026-06-20: €1 ruler lines + their gutter labels — pure background,
    never intercept the prompt-zone / marker clicks painted above them. */
 .eeg-eurogrid,
 .eeg-eurolabel {
@@ -10860,7 +11034,7 @@ code.fs-link.routing-why-policy:hover {
   border-color: var(--accent);
 }
 
-/* Policy face — a DIFFERENT dark ground (the architect 2026-07-25) so it is obvious at a glance
+/* Policy face — a DIFFERENT dark ground (2026-07-25) so it is obvious at a glance
    that this is the standing rule, not what happened this turn. The md is rendered from
    orca-policy.md, so the type scale has to be forced down to panel size. */
 .routing-why.routing-policy {
@@ -10955,7 +11129,7 @@ code.fs-link.routing-why-policy:hover {
   word-break: break-all;
   opacity: 0.7;
 }
-/* FORK 2026-07-26 (the architect): the ORCA fast↔smart dial. Sits directly under the ORCA title,
+/* FORK 2026-07-26: the ORCA fast↔smart dial. Sits directly under the ORCA title,
    deliberately identical in appearance to the EFFORT slider (it reuses
    .model-think-slider-row / .model-slider-stops); only the input class differs so the
    delegated listeners can tell them apart. */
@@ -11020,7 +11194,7 @@ code.fs-link.routing-why-policy:hover {
   border-left: 1px solid var(--border);
 }
 
-/* FORK 2026-07-25 (the architect): context-cache panel
+/* FORK 2026-07-25: context-cache panel
    Styles for the right-rail #cache-panel — a stacked bar showing what fraction of
    the live context window is cache-READ / cache-WRITE / FRESH / still FREE, plus a
    monospace numeric readout and a legend.
@@ -11051,7 +11225,7 @@ code.fs-link.routing-why-policy:hover {
   border: 1px solid var(--border);
   background: var(--surface);
 }
-/* FORK 2026-08-28 (the architect) — the window bar now hosts two ABSOLUTE overlays (the
+/* FORK 2026-08-28 — the window bar now hosts two ABSOLUTE overlays (the
    model-window outline and the excess warning), so it has to be a positioning
    context. The flex row still lays out the coloured segments exactly as before;
    the overlays are out of flow and paint on top of them. */
@@ -11156,7 +11330,7 @@ code.fs-link.routing-why-policy:hover {
 .cache-meta--title > span:not(.cache-out) {
   opacity: 0.72;
 }
-/* FORK 2026-09-30 (the architect) — THIS CALL's output tokens, right after the label, in the output
+/* FORK 2026-09-30 — THIS CALL's output tokens, right after the label, in the output
    purple (its colour is set inline from RESPONSE_COLOR). margin-right:auto keeps it beside the
    label and pushes the billed value to the right edge. Reuses .cache-stat--glow when it changes,
    hence the same transition as .cache-stat. */
@@ -11484,7 +11658,7 @@ code.fs-link.routing-why-policy:hover {
 }
 /* end FORK 2026-07-25 (context-cache panel) */
 
-/* ── FORK 2026-08-04 (the architect): FOCUS strip at the top of the Today tab. ──────
+/* ── FORK 2026-08-04: FOCUS strip at the top of the Today tab. ──────
    Mirrors the 🟡-pinned tasks as copies above the calendar so the full life
    backlog below stays browsable without being the thing you stare at. Rows
    borrow .exec-task-check verbatim (same 18px circle as TASKS) and the drag
@@ -11546,7 +11720,7 @@ code.fs-link.routing-why-policy:hover {
   font-size: 10px;
   letter-spacing: -1px;
 }
-/* FORK 2026-08-04 (the architect) — category + sub-category glyphs at the head of a
+/* FORK 2026-08-04 — category + sub-category glyphs at the head of a
    FOCUS row. `cursor: help` advertises that the title tooltip names them; the
    letter-spacing keeps a two-glyph chain from reading as one blob. */
 .exec-focus-axis {
@@ -11591,7 +11765,7 @@ code.fs-link.routing-why-policy:hover {
 }
 /* end FORK 2026-08-04 (FOCUS strip) */
 
-/* ── FORK 2026-08-05 (the architect): MODEL slider → segmented model SELECTOR. ─────────
+/* ── FORK 2026-08-05: MODEL slider → segmented model SELECTOR. ─────────
    "a button for every model, these kind of buttons that are grouped together and,
    when you press one, it unpresses the others" — then, same day: "should only have
    two rows, and the position of the name and EEG trace should remain as it was
@@ -11632,6 +11806,26 @@ code.fs-link.routing-why-policy:hover {
     color 0.12s ease,
     border-color 0.12s ease;
 }
+/* Only the exact Spark route. A light theme may already use white for its chips; tint that surface instead. */
+.model-btn-spark-qwen4:not(
+  :hover,
+  .active,
+  .model-btn-exhausted,
+  [aria-disabled="true"],
+  :disabled
+) {
+  background: color-mix(in srgb, var(--surface) 88%, white);
+  background: light-dark(
+    color-mix(in srgb, var(--surface) 93%, var(--accent)),
+    color-mix(in srgb, var(--surface) 88%, white)
+  );
+  background-image: repeating-linear-gradient(
+    135deg,
+    transparent 0 5px,
+    color-mix(in srgb, var(--text) 7%, transparent) 5px 7px
+  );
+  color: var(--text);
+}
 .model-btn:hover {
   background: var(--surface2, #2e2e35);
   color: var(--fg, #e8e8ea);
@@ -11659,7 +11853,7 @@ code.fs-link.routing-why-policy:hover {
   overflow-wrap: anywhere;
   text-align: center;
 }
-/* 2026-12-12 (the architect): a spent model's chip says when it comes back ("13:57", "Mon 13:57"), in the
+/* 2026-12-12: a spent model's chip says when it comes back ("13:57", "Mon 13:57"), in the
    cross's red, so the phone (no hover) knows before the tap. The day and the time may wrap onto two
    lines on a narrow chip. Gone with the cross when the minute tick retires it at the reset. */
 .model-btn .model-btn-back {
@@ -11728,7 +11922,7 @@ code.fs-link.routing-why-policy:hover {
 }
 /* end FORK 2026-08-05 (model selector) */
 
-/* ─── FORK 2026-08-06 (the architect): SMARTNESS × COST chart ─── */
+/* ─── FORK 2026-08-06: SMARTNESS × COST chart ─── */
 /* The ✦ button hosted in the SMART MODELS group label. Deliberately tiny and
    quiet — it is a capability, not a call to action. Hover lights it. */
 .sc-open-btn {
@@ -11783,7 +11977,7 @@ code.fs-link.routing-why-policy:hover {
   width: calc(100vw - 16px);
   max-width: none;
   box-sizing: border-box;
-  /* FORK 2026-08-28 (the architect: cover most of the window's height AND width):
+  /* FORK 2026-08-28 (the owner: cover most of the window's height AND width):
      a RESOLVED height lets the flex body claim real space so the SVG fills it.
      The old `min(94vh, 780px)` kept this a postcard on any ordinary desktop
      after the width cap was already gone. overflow hidden — the chart scales. */
@@ -11856,7 +12050,7 @@ code.fs-link.routing-why-policy:hover {
   position: relative;
 }
 
-/* ── FORK 2026-08-24 (the architect): PROVIDER LEGEND + twin/vendor highlight ──
+/* ── FORK 2026-08-24: PROVIDER LEGEND + twin/vendor highlight ──
    "At the top of the graph, outside of it, a list of the different providers,
    on their color, with their logo, and surrounded by an oval line same as their
    models in the graph."
@@ -12007,7 +12201,7 @@ code.fs-link.routing-why-policy:hover {
 .sc-svg.sc-focus .sc-line-api-task.sc-hl {
   opacity: 1;
 }
-/* The API layer is SUBORDINATE — "slightly shaded" (the architect 2026-08-27). It reads as
+/* The API layer is SUBORDINATE — "slightly shaded" (2026-08-27). It reads as
    the price you are not paying, so it sits quieter than the circles at rest and only
    comes fully forward when its own model is the focus. */
 .sc-svg .sc-apipos,
@@ -12148,7 +12342,7 @@ code.fs-link.routing-why-policy:hover {
 .sc-apig:hover .sc-tri {
   fill-opacity: 0.2;
 }
-/* PLAN-TIER WAYPOINTS (the architect 2026-09-23; triangles + drag #2; "same size, same
+/* PLAN-TIER WAYPOINTS (2026-09-23; triangles + drag #2; "same size, same
    behavior" #3). A plan triangle carries the API triangle's OWN classes
    (.sc-apipos / .sc-apig / .sc-tri), so its size, resting shade, dimming, hover light
    and €/task glide all come from the API rules above and cannot drift from them. The
@@ -12391,7 +12585,7 @@ code.fs-link.routing-why-policy:hover {
 .sc-svg.sc-taskmode .sc-env-task .sc-env-pick {
   stroke-opacity: 0.85;
 }
-/* the dashed COST RAIL (the architect 2026-08-30) crossfades on the same clock as the
+/* the dashed COST RAIL (2026-08-30) crossfades on the same clock as the
    measured curve — if the two drifted apart, a model's rungs and its rail would
    separate mid-toggle and read as the price changing. */
 .sc-rail-cost,
@@ -12514,7 +12708,7 @@ code.fs-link.routing-why-policy:hover {
 }
 /* end FORK 2026-08-06 (smartness × cost chart) */
 
-/* ─── FORK 2026-08-06 #3 (the architect): chart button in the MODELS panel header ─── */
+/* ─── FORK 2026-08-06 #3: chart button in the MODELS panel header ─── */
 /* Prominent — this is now the primary entry point (the whole-catalog chart),
    so it reads as a labelled pill, not the old quiet ✦ glyph. */
 .sc-head-btn {
@@ -12663,7 +12857,13 @@ a.sc-head-btn:hover {
   border: 1px solid color-mix(in srgb, #ff9b7c 55%, transparent);
   background: color-mix(in srgb, #ff9b7c 12%, transparent);
 }
-/* FORK 2026-08-07 (the architect): OSS = a community fine-tune with no lab policy
+/* 2026-12-21: EU = a European lab (Mistral); its rules are neither US nor CN. */
+.sd-bloc-eu {
+  color: #c9a6ff;
+  border: 1px solid color-mix(in srgb, #c9a6ff 55%, transparent);
+  background: color-mix(in srgb, #c9a6ff 12%, transparent);
+}
+/* FORK 2026-08-07: OSS = a community fine-tune with no lab policy
    behind it — deliberately a third colour, because "whose rules apply" is a
    different answer here, not a variant of US or CN. */
 .sd-bloc-oss {
@@ -12731,7 +12931,7 @@ a.sc-head-btn:hover {
 .sd-model[data-tip] {
   cursor: help;
 }
-/* FORK 2026-08-07 (the architect): vendor mark instead of an anonymous colour dot.
+/* FORK 2026-08-07: vendor mark instead of an anonymous colour dot.
    The marks are 14px SVGs; nudged down 2px so they sit on the text baseline
    rather than floating above the 9.5px monospace name. */
 .sd-logo {
@@ -13218,7 +13418,7 @@ td.sd-sorted {
 }
 /* end FORK 2026-08-06 #3 (dossier + prominent chart button) */
 
-/* ─── FORK 2026-08-06 #4 (the architect): bottom-axis scale switch (log ↔ linear) ─── */
+/* ─── FORK 2026-08-06 #4: bottom-axis scale switch (log ↔ linear) ─── */
 .sc-axisbar {
   display: flex;
   justify-content: center;
@@ -13227,7 +13427,7 @@ td.sd-sorted {
 }
 /* end FORK 2026-08-06 #4 (bottom-axis scale switch) */
 
-/* ── FORK 2026-08-06 #8 (the architect): chart pan + zoom affordances. ────────────────
+/* ── FORK 2026-08-06 #8: chart pan + zoom affordances. ────────────────
    The SVG drives its own viewBox (app.ts), so all CSS does here is say what the
    pointer will do. touch-action:none is load-bearing, not cosmetic: without it a
    trackpad/touch drag scrolls the overlay instead of panning the chart. */
@@ -13297,7 +13497,7 @@ td.sd-sorted {
   opacity: 0.5;
 }
 
-/* FORK 2026-08-15 (the architect): CN provider × model price matrix, foot of the dossier.
+/* FORK 2026-08-15: CN provider × model price matrix, foot of the dossier.
    The BOLD cheapest cell is the whole point of the table, so it gets a colour and a
    tint rather than relying on font-weight alone — weight is nearly invisible in a
    dense grid of numbers. */
@@ -13529,7 +13729,7 @@ td.sd-sorted {
   pointer-events: none;
 }
 
-/* FORK 2026-10-02 (the architect, Thalamus full deploy): the line under the dial, and the dial-stop letter after an effort level. */
+/* FORK 2026-10-02 (Thalamus full deploy): the line under the dial, and the dial-stop letter after an effort level. */
 .thal-sug-line {
   grid-column: 1 / -1;
   margin: 1px 0 3px;
@@ -13962,7 +14162,7 @@ td.sd-sorted {
   z-index: 10000;
   max-width: 280px;
   padding: 7px 9px;
-  /* 2026-11-13 (the architect): every model hover is this one black card, no white background. */
+  /* 2026-11-13: every model hover is this one black card, no white background. */
   border: 1px solid #3a3a3a;
   border-radius: 6px;
   background: #111;
@@ -14021,4 +14221,18 @@ body:not(.phone) #app.exec-mode .chat-area > .gantt-view {
 }
 body.phone #desktop-area-gantt {
   display: none;
+}
+
+/* FORK 2026-12-23: a ```show block of an answer (choices-block.ts showChipHtml): the Jarvis figure points at it. */
+.butler-show-chip {
+  display: inline-block;
+  margin: 2px 0;
+  padding: 3px 10px;
+  font: inherit;
+  font-size: 0.92em;
+  border: 1px solid #d4a017;
+  border-radius: 999px;
+  background: rgba(212, 160, 23, 0.12);
+  color: var(--text);
+  cursor: pointer;
 }

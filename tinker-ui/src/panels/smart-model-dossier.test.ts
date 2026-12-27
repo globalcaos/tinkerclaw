@@ -110,9 +110,24 @@ describe("smart-model dossier — coverage", () => {
     for (const row of SC_FACTS) {
       for (const k of ["code", "speed", "cost", "context"] as const) {
         const line = scFactLine(k, row.facts);
-        if (line) expect(line, `${row.match} ${k}`).toMatch(/2026-08-07/);
+        if (line) {
+          const source = (k === "context" || k === "cost") && row.facts.catalogSource;
+          expect(line, `${row.match} ${k}`).toContain(source || "2026-08-07");
+          expect(line).toMatch(/\d{4}-\d{2}-\d{2}/);
+        }
       }
     }
+  });
+
+  it("shows catalog evidence without guessing grades or borrowing a benchmark date", () => {
+    const id = "deepinfra/thinkingmachines/Inkling-2-Small";
+    const html = renderDossierTable([{ id, name: "Inkling 2 Small", index: 27, color: "#123" }]);
+    expect(html).toContain("DeepInfra 2026-12-26");
+    expect(html).toContain("$0.3 in / $1 out");
+    expect(html).not.toContain("Inkling 2 Small — no dossier entry yet");
+    expect(scFactLine("cost", scFactsFor("openrouter/moonshotai/kimi-k3.2-flash"))).toContain(
+      "OpenRouter 2026-12-26",
+    );
   });
 
   it("a figure measured on another variant says so", () => {
@@ -143,7 +158,7 @@ describe("smart-model dossier — coverage", () => {
   it("every rule has a best-at and a verdict+tip for every topic column", () => {
     for (const rule of SC_DOSSIER_RULES) {
       expect(rule.entry.best.length).toBeGreaterThan(5);
-      expect(["US", "CN", "OSS"]).toContain(rule.entry.bloc);
+      expect(["US", "CN", "EU", "OSS"]).toContain(rule.entry.bloc);
       for (const t of SC_TOPICS) {
         const cell = rule.entry.topics[t.key];
         expect(cell, `${rule.match} missing topic ${t.key}`).toBeDefined();
@@ -166,7 +181,7 @@ describe("smart-model dossier — coverage", () => {
     }
   });
 
-  // The correction the architect caught 2026-08-06: the first version claimed both camps
+  // The correction the owner caught 2026-08-06: the first version claimed both camps
   // refused cyber work. The Hugging Face breach showed the opposite — US models
   // refuse DEFENDERS, Chinese models do not. Locked in so it cannot drift back.
   it("US models gate defensive security work; Chinese models do not", () => {
@@ -385,7 +400,7 @@ describe("smart-model dossier — rendering", () => {
   });
 });
 
-// FORK 2026-08-15 (the architect), widened 2026-09-23: the CN supplier × model price matrix at
+// FORK 2026-08-15, widened 2026-09-23: the CN supplier × model price matrix at
 // the foot of the dossier. Assert PROPERTIES against the generated data, never literal
 // prices — the figures AND the roster are regenerated daily, and any hardcoded number
 // or model id here would go red within days, which is exactly how assertions in this UI
@@ -482,7 +497,7 @@ describe("CN supplier × model matrix", () => {
     );
   });
 
-  // ── 2026-10-03: "the best chinese models are not in the table" (the architect) ────────
+  // ── 2026-10-03: "the best chinese models are not in the table" ────────
   // The roster used to follow price and a 75-day window on OpenRouter's `created`,
   // which is not a release date. That dropped MiniMax entirely and kept StepFun's
   // cheap tier while its best model, sold only by StepFun, never appeared. These ids
@@ -492,7 +507,8 @@ describe("CN supplier × model matrix", () => {
     for (const id of [
       "qwen/qwen3.8-max-0902",
       "z-ai/glm-5.3",
-      "moonshotai/kimi-k3.1-pro", // 2026-10-24: Kimi's newest and best AA score (Moonshot is its only standard seat)
+      "moonshotai/kimi-k3.2-flash",
+      "moonshotai/kimi-k3.1-pro",
       "moonshotai/kimi-k3",
       "xiaomi/mimo-v2.6-pro",
       "minimax/minimax-m3",
@@ -513,7 +529,7 @@ describe("CN supplier × model matrix", () => {
     }
   });
 
-  // ── 2026-09-23: "openrouter needs to be there" (the architect) ──────────────────────
+  // ── 2026-09-23: "openrouter needs to be there" ──────────────────────
   // The table listed the hosts BEHIND OpenRouter but never OpenRouter's own default
   // route — the price most people actually pay. These guard that it cannot go missing
   // again, and that its fee caveat travels with it.
@@ -637,7 +653,8 @@ describe("CN supplier × model matrix", () => {
     // Bound = MAX_ROWS in fetch_cn_provider_prices.mjs (20 -> 21 on 2026-11-16 when the pins outgrew 20;
     // this test kept 20 until the roster filled the cap on 2026-12-01; 21 -> 22 on 2026-12-03, GLM 5.4
     // arrived beside the pinned GLM 5.3; 22 -> 23 on 2026-12-04, MiniMax M4 beside the pinned M3.1 Flash). Change both together.
-    expect(Object.keys(CN_PROVIDER_PRICES.models).length).toBeLessThanOrEqual(23);
+    // 26 Dec adds Kimi K3.2 Flash and DeepSeek 1017 alongside the previous 23 rows.
+    expect(Object.keys(CN_PROVIDER_PRICES.models).length).toBeLessThanOrEqual(25);
     // Every row must say WHY it is in the table, so a retired model is a visible edit.
     for (const m of Object.values(CN_PROVIDER_PRICES.models)) {
       expect(m.why.length).toBeGreaterThan(0);

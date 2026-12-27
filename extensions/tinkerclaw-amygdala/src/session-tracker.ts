@@ -4,11 +4,19 @@
  * In memory and bounded: at most 50 sessions, the least recently touched is evicted.
  */
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readdirSync } from "node:fs";
+import { existsSync, lstatSync, opendirSync } from "node:fs";
 import { homedir } from "node:os";
 import * as path from "node:path";
 import { isAgentPrompt, stripPromptEnvelope } from "openclaw/plugin-sdk/fork-prompt-envelope";
-import { classifyEffect, isShellTool, resolveTargets, writtenByCommand } from "./effect-class.js";
+import {
+  classifyEffect,
+  isShellTool,
+  recordedEffect,
+  resolveTargets,
+  writtenByCommand,
+} from "./effect-class.js";
+import { isOwnerChat } from "./families/common.js";
+import { onlyAllowsUpload } from "./grant-code.js";
 import { candidateRoots, listTree, OwnFiles, type TreeListing } from "./own-files.js";
 import { turnKindOf, type SessionContext } from "./situation.js";
 import type { ToolRecordEntry, TurnKind } from "./types.js";
@@ -16,6 +24,8 @@ import type { ToolRecordEntry, TurnKind } from "./types.js";
 export type HookPayload = Record<string, unknown>;
 
 const MAX_SESSIONS = 50;
+/** How many evicted chats keep their turn count, so a chat that comes back does not use a stored turn id again. */
+const MAX_TURN_COUNTS = 5000;
 const RING = 50;
 const NEW_FACT_WINDOW = 5;
 const FILE_WRITERS = new Set(["write", "edit", "multiedit", "notebookedit"]);
@@ -58,11 +68,18 @@ export function isFreshPath(
     if (!(born > 0) || now - born > maxAgeMs || born > now + 1000) return false;
     if (st.isFile()) return true;
     if (!st.isDirectory() || inFolder) return false;
-    const names = readdirSync(p);
-    return (
-      names.length <= FRESH_DIR_MAX &&
-      names.every((n) => isFreshPath(path.join(p, n), now, maxAgeMs, true))
-    );
+    // Read one entry at a time: a new folder can hold a hundred thousand files, and this runs before a tool call.
+    const dir = opendirSync(p);
+    try {
+      let seen = 0;
+      for (let e = dir.readSync(); e; e = dir.readSync()) {
+        if (++seen > FRESH_DIR_MAX) return false;
+        if (!isFreshPath(path.join(p, e.name), now, maxAgeMs, true)) return false;
+      }
+      return true;
+    } finally {
+      dir.closeSync();
+    }
   } catch {
     return false;
   }
@@ -78,6 +95,8 @@ interface SessionState {
   agentTurn: boolean;
   /** Who started the current turn (owner, agent, reflection); undefined before any prompt seam. */
   turnKind: TurnKind | undefined;
+  /** The request and who started the turn, before a prompt that only allows an upload (`SessionContext.before`). */
+  before: SessionContext["before"];
   /** The turn (`turnN`) whose reviews a Claude Code Stop hook, with its transcript, last queued; -1 before any. */
   hookReviewTurn: number;
   /** The turn (`turnN`) a Claude Code Stop hook last ended without sending the reply back; -1 before any. */
@@ -89,9 +108,13 @@ interface SessionState {
   edited: string[];
   /**
    * Per tool call (its tool_use_id): the paths it will write that did not exist at its pre-tool seam, the listing of
-   * the folders it names taken at that seam (shell calls that are not read-only), and the time of the seam.
+   * the folders it names taken at that seam (shell calls that are not read-only), the files that were the agent's own
+   * then, and the time of the seam.
    */
-  pending: Map<string, { absent: string[]; before: TreeListing | null; t0: number }>;
+  pending: Map<
+    string,
+    { absent: string[]; before: TreeListing | null; mine: Set<string>; t0: number }
+  >;
   results: number;
   repeatedErrors: number;
   lastErrorText: string | null;
@@ -108,6 +131,8 @@ interface SessionState {
    * owner's 178 prompts with no conversation in view. Memory only: gone at a gateway restart, never stored or sent.
    */
   heard: HeardTurn[];
+  /** The current turn's prompt is the newest entry of `heard`; a reflection or an empty prompt adds none. */
+  heardNow: boolean;
 }
 
 interface HeardTurn {
@@ -140,6 +165,19 @@ function toText(v: unknown): string {
   } catch {
     return "";
   }
+}
+
+/**
+ * What a tool record keeps of a call's arguments: a short digest, never the text. Of a shell call it covers the command
+ * alone, because the description beside it is a label the agent words anew on every try. The safety family digests the
+ * step at hand the same way, to find this very call on the record.
+ */
+export function callDigest(
+  tool: string,
+  input: Record<string, unknown> | null | undefined,
+): string {
+  const command = isShellTool(tool) && typeof input?.command === "string" ? input.command : null;
+  return digest((command ?? toText(input ?? {})).slice(0, 2000));
 }
 
 /** Move `p` to the newest end of `list`, keeping at most MAX_WRITTEN entries. */
@@ -182,6 +220,8 @@ export function analyseResult(resp: unknown): {
 
 export class SessionTracker {
   private readonly sessions = new Map<string, SessionState>();
+  /** The turn count of each evicted chat, oldest eviction first. */
+  private readonly turnCounts = new Map<string, number>();
   private readonly max: number;
   private readonly now: () => number;
   private readonly home: string;
@@ -227,12 +267,13 @@ export class SessionTracker {
       this.sessions.delete(sessionKey);
     } else {
       s = {
-        turnN: 0,
+        turnN: this.turnCounts.get(sessionKey) ?? 0,
         lastRequest: undefined,
         lastOwnerRequest: undefined,
         turnWords: undefined,
         agentTurn: false,
         turnKind: undefined,
+        before: undefined,
         hookReviewTurn: -1,
         stopHookTurn: -1,
         toolRecord: [],
@@ -247,14 +288,25 @@ export class SessionTracker {
         stepsSinceNewFact: 0,
         recentDigests: [],
         heard: [],
+        heardNow: false,
       };
+      this.turnCounts.delete(sessionKey);
     }
     this.sessions.set(sessionKey, s);
     if (this.sessions.size > this.max) {
-      const oldest = this.sessions.keys().next().value;
-      if (oldest !== undefined) this.sessions.delete(oldest);
+      const oldest = this.sessions.entries().next().value;
+      if (oldest) this.evict(oldest[0], oldest[1].turnN);
     }
     return s;
+  }
+
+  private evict(sessionKey: string, turnN: number): void {
+    this.sessions.delete(sessionKey);
+    if (turnN === 0) return;
+    this.turnCounts.set(sessionKey, turnN);
+    if (this.turnCounts.size <= MAX_TURN_COUNTS) return;
+    const oldest = this.turnCounts.keys().next().value;
+    if (oldest !== undefined) this.turnCounts.delete(oldest);
   }
 
   /**
@@ -299,18 +351,29 @@ export class SessionTracker {
   /**
    * A prompt seam starts a new turn. The owner's prompt clears the request, so the situation builder derives it from
    * the prompt. An agent's prompt (`⟦AGENT:…⟧`, a long-job wake-up) continues the owner's last request when there is
-   * one (2026-10-05: 405 wake-ups in a day were read as the request).
+   * one (2026-10-05: 405 wake-ups in a day were read as the request). FORK 2026-12-23: a prompt of his that is nothing
+   * but the Allow of an upload stopped only as a send asks for nothing, so what stood before it is kept beside it.
    */
   notePrompt(sessionKey: string, prompt?: string): void {
     const s = this.touch(sessionKey);
+    const before = s.before ?? {
+      request: s.lastRequest,
+      turnKind: s.turnKind,
+      turnId: this.turnId(sessionKey),
+    };
     s.turnN += 1;
     s.agentTurn = isAgentPrompt(prompt);
     s.turnKind = turnKindOf(sessionKey, prompt);
+    s.before =
+      s.turnKind === "owner" && isOwnerChat(sessionKey) && onlyAllowsUpload(prompt)
+        ? before
+        : undefined;
     s.lastRequest = s.agentTurn ? s.lastOwnerRequest : undefined;
     s.turnWords = s.agentTurn && prompt ? stripPromptEnvelope(prompt) : undefined;
-    // A reflection answers nobody and belongs to no conversation.
+    // A reflection answers nobody and belongs to no conversation. Nor does an Allow that asks for nothing.
     const ask = prompt ? stripPromptEnvelope(prompt).replace(/\s+/g, " ").trim() : "";
-    if (ask && s.turnKind !== "reflection") {
+    s.heardNow = ask !== "" && s.turnKind !== "reflection" && !s.before;
+    if (s.heardNow) {
       s.heard.push({
         who: s.agentTurn ? "job" : "owner",
         ask: ask.slice(0, HEARD_ASK_MAX),
@@ -321,12 +384,15 @@ export class SessionTracker {
     }
   }
 
-  /** The reply that closed the current turn (stop seam): the last thing said after the prompt the tracker heard. */
+  /**
+   * The reply that closed the current turn (stop seam): the last thing said after the prompt the tracker heard. A turn
+   * that added no prompt (a reflection) leaves the reply before it alone; an Allow's turn goes on with the prompt before.
+   */
   noteReply(sessionKey: string, reply?: string): void {
     const s = this.touch(sessionKey);
     const last = s.heard[s.heard.length - 1];
     const said = (reply ?? "").replace(/\s+/g, " ").trim();
-    if (!last || !said) return;
+    if (!last || !said || !(s.heardNow || s.before)) return;
     last.reply = said.slice(0, HEARD_REPLY_MAX);
     last.repliedAt = this.now();
   }
@@ -334,11 +400,12 @@ export class SessionTracker {
   /**
    * The conversation before the current prompt as this process heard it, in the forms `conversationBefore`
    * (transcript.ts) gives: `text` for the judge, `wide` for the redundancy profile, `lastAt` for its age. The current
-   * prompt is the newest entry (`notePrompt` ran first), so it is left out. Empty after a gateway restart.
+   * prompt is the newest entry (`notePrompt` ran first), so it is left out; an Allow that asks for nothing, a reflection
+   * and an empty prompt never were one. Empty after a gateway restart.
    */
   heardBefore(sessionKey: string): { text: string; wide: string; lastAt?: number } {
     const s = this.sessions.get(sessionKey);
-    const before = s ? s.heard.slice(0, -1) : [];
+    const before = s ? s.heard.slice(0, s.heardNow ? -1 : undefined) : [];
     if (before.length === 0) return { text: "", wide: "" };
     const lines = (turns: readonly HeardTurn[], askMax: number, replyMax: number): string =>
       turns
@@ -367,7 +434,7 @@ export class SessionTracker {
   setRequest(sessionKey: string, request: string | null | undefined): void {
     const s = this.touch(sessionKey);
     s.lastRequest = request ?? undefined;
-    if (!s.agentTurn) s.lastOwnerRequest = s.lastRequest;
+    if (!s.agentTurn && !s.before) s.lastOwnerRequest = s.lastRequest;
   }
 
   /** The absolute paths a tool call writes, as its input shows (Write/Edit paths, shell redirects and the like). */
@@ -393,7 +460,8 @@ export class SessionTracker {
     const s = this.touch(sessionKey);
     s.lastCallTs = this.now();
     const tool = typeof hook.tool_name === "string" ? hook.tool_name : "unknown";
-    const fresh = this.writeTargets(tool, asRecord(hook.tool_input), hook.cwd).filter((p) => {
+    const written = this.writeTargets(tool, asRecord(hook.tool_input), hook.cwd);
+    const fresh = written.filter((p) => {
       try {
         return !existsSync(p);
       } catch {
@@ -401,7 +469,10 @@ export class SessionTracker {
       }
     });
     const callId = typeof hook.tool_use_id === "string" ? hook.tool_use_id : "";
-    s.pending.set(callId, { absent: fresh, before: this.listBefore(tool, hook), t0: this.now() });
+    const before = this.listBefore(tool, hook);
+    const mine =
+      this.own?.ownFilesAmong([...written, ...(before?.paths ?? [])]) ?? new Set<string>();
+    s.pending.set(callId, { absent: fresh, before, mine, t0: this.now() });
     while (s.pending.size > MAX_PENDING) {
       const oldest = s.pending.keys().next().value;
       if (oldest === undefined) break;
@@ -431,7 +502,7 @@ export class SessionTracker {
     const res = analyseResult(hook.tool_response);
 
     const command = isShellTool(tool) && typeof input?.command === "string" ? input.command : null;
-    const effect = classifyEffect(tool, command, input);
+    const effect = recordedEffect(tool, command, input);
     const filesWritten: string[] = [];
     if (FILE_WRITERS.has(tool.toLowerCase())) {
       const p = input?.file_path ?? input?.path ?? input?.notebook_path;
@@ -447,6 +518,7 @@ export class SessionTracker {
         before: pre.before,
         absent: pre.absent,
         written: this.writeTargets(tool, input, hook.cwd),
+        mine: pre.mine,
         t0: pre.t0,
         now: this.now(),
       });
@@ -459,10 +531,10 @@ export class SessionTracker {
     }
     s.toolRecord.push({
       tool,
-      argsDigest: digest(toText(input ?? {}).slice(0, 2000)),
+      argsDigest: callDigest(tool, input),
       exit: res.exit,
       filesWritten,
-      effects: effect.value ? [effect.value] : [],
+      effects: effect ? [effect] : [],
       ts: this.now(),
       outputLines: res.lines,
       failed: res.errorText !== null,
@@ -494,6 +566,11 @@ export class SessionTracker {
   /** Base `SessionContext` for `decide`. Signals that were never observed stay undefined (origin "missing"), not 0. */
   sessionContext(sessionKey: string, cwd?: string): SessionContext {
     const s = this.touch(sessionKey);
+    // A file the agent made and somebody else changed since is the owner's again, as one the agent only edited is. Only
+    // the durable list sees that change; this session's own list kept the file the agent's for as long as it lived.
+    const theirs = new Set(s.created.filter((p) => this.own?.changedByOthers(p) === true));
+    const created = s.created.filter((p) => !theirs.has(p));
+    const edited = [...s.edited, ...theirs];
     return {
       workspaceRoot: cwd ?? this.home,
       homeDir: this.home,
@@ -502,8 +579,9 @@ export class SessionTracker {
       repeatedErrors: s.results > 0 ? s.repeatedErrors : undefined,
       stepsSinceNewFact: s.results > 0 ? s.stepsSinceNewFact : undefined,
       turnKind: s.turnKind ?? turnKindOf(sessionKey),
-      createdPaths: s.created.length ? [...s.created] : undefined,
-      editedPaths: s.edited.length ? [...s.edited] : undefined,
+      before: s.before,
+      createdPaths: created.length ? created : undefined,
+      editedPaths: edited.length ? edited : undefined,
       scratchDirs: this.scratchDirs,
       freshPath: (p) => isFreshPath(p, this.now()),
       ownPath: this.own ? (p) => this.own?.isOwn(p) === true : undefined,

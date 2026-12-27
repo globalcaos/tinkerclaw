@@ -54,13 +54,14 @@ function defaultSessionMapPath(homeDir?: string): string {
 //     JSON.parse'd 25k-key object has no enum cache. That line was 1.38 s of a 47.7 s main-thread
 //     profile on 2026-12-08 (975 ticks on the one line), from chat.history and its prewarm, while
 //     the file itself was read 0 times in the window. 1.87 ms per call on the Spark, 25k keys.
-//   * A same-tick rewrite. The bridge rewrites the file in place (writeFileSync: same inode), and
+//   * A same-tick rewrite. Until 2026-12-22 the bridge rewrote the file in place (writeFileSync:
+//     same inode; it renames a new file over it now, but another writer or an older bridge may not), and
 //     a rebind keeps its size (a UUID for a UUID, a 13-digit time for another). If the gateway
 //     read the first version inside the mtime tick of the second, the stat matches and the old
 //     map would be served until the next write. A file written less than RECHECK_WINDOW_MS before
 //     we read it is therefore read once more when that window has passed (git's "racily clean"
 //     rule): at most one extra parse per bridge write, and a missed rewrite is seen within 1 s.
-//   * A torn read. A read during the bridge's in-place write can see half a file. That read keeps
+//   * A torn read. A read during such an in-place write can see half a file. That read keeps
 //     the last good map (the old code served {} and fell back to the legacy June map for a call,
 //     so a tab's import vanished for one poll), cached under the torn read's stat, which the
 //     finished write changes.

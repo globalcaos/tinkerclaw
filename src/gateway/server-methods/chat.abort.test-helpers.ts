@@ -7,6 +7,7 @@ export function createActiveRun(
   params: {
     sessionId?: string;
     owner?: { connId?: string; deviceId?: string };
+    goesOn?: boolean;
   } = {},
 ) {
   const now = Date.now();
@@ -18,6 +19,7 @@ export function createActiveRun(
     expiresAtMs: now + 30_000,
     ownerConnId: params.owner?.connId,
     ownerDeviceId: params.owner?.deviceId,
+    goesOn: params.goesOn,
   };
 }
 

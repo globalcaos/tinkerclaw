@@ -22,7 +22,7 @@ const DAY = 86_400_000;
 const T0 = Date.UTC(2026, 9, 1);
 const SPEC = LESSON_SPECS.reply_language;
 const SOUL_LINE =
-  "Reply in the language the architect is typing, even when the files on disk are in another. He said so on 2026-09-02: keep the chat in English.";
+  "Reply in the language Alex is typing, even when the files on disk are in another. He said so on 2026-09-02: keep the chat in English.";
 const USER_LINE =
   "- **Notes:** Reply in English even when the files on disk are Catalan or Spanish.";
 
@@ -81,6 +81,20 @@ describe("locate", () => {
   it("an opposing line in a saved note is not in view and does not count", () => {
     const l = locate(SPEC, [file("/ws/memory/old.md", 1, "Always answer in English.")]);
     expect(l).toMatchObject({ rung: 0, oppose: [] });
+  });
+
+  it("a line that drops the spoken line opposes it; one that forbids dropping it states it", () => {
+    const judge = (text: string) => {
+      const l = locate(LESSON_SPECS.purple_line, [file("/ws/AGENTS.md", 3, text)]);
+      return { affirm: l.affirm.length, oppose: l.oppose.length };
+    };
+    expect(judge("Always skip the spoken line.")).toEqual({ affirm: 0, oppose: 1 });
+    expect(judge("Always skip the purple spoken line.")).toEqual({ affirm: 0, oppose: 1 });
+    expect(judge("Never skip the spoken line.")).toEqual({ affirm: 1, oppose: 0 });
+    expect(judge("Open with the spoken line; skip the spoken line only in cron runs.")).toEqual({
+      affirm: 1,
+      oppose: 0,
+    });
   });
 
   it("a named card's lesson looks for the card's name", () => {
@@ -300,6 +314,25 @@ describe("the ledger and the report", () => {
     addSlip(ledger, s, SPEC);
     addSlip(ledger, { ...s, ts: T0 + 1 }, SPEC);
     expect(ledger.lessons.reply_language).toMatchObject({ slipCount: 1, slips: [{ ts: T0 }] });
+  });
+
+  it("a skill and a recipe of one name are two lessons, and the first keeps its id", () => {
+    const ledger = emptyLedger();
+    const slip = (runId: string, kind: string) => {
+      const card = { name: "weather", kind };
+      return addSlip(
+        ledger,
+        { ts: T0, runId, via: "rule", words: "there is one", cls: "use_existing", card },
+        specFor("use_existing", card),
+      );
+    };
+    const skill = slip("r1", "skill");
+    const recipe = slip("r2", "recipe");
+    expect(skill).toMatchObject({ id: "use_existing:weather", slipCount: 1 });
+    expect(recipe).toMatchObject({ card: { kind: "recipe" }, slipCount: 1 });
+    expect(slip("r3", "skill")).toBe(skill);
+    expect(slip("r4", "recipe")).toBe(recipe);
+    expect(ledger.lessons).toEqual({ [skill.id]: skill, [recipe.id]: recipe });
   });
 
   it("says why each lesson slipped and which repair is the owner's", () => {

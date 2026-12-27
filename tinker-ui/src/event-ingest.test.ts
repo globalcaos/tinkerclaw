@@ -8,6 +8,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { buildIngestRules, validateIngestRecord } from "../../src/infra/events/ingest.js";
 import {
   classifyIngestFailure,
   contextActionEvent,
@@ -22,6 +23,8 @@ import {
   UI_EVENT_SCHEMA,
   type UiEvent,
   type UiWireEvent,
+  UI_VIEW_SOURCES,
+  viewShiftEvent,
 } from "./event-ingest.js";
 import { promptBubbleMarks } from "./msg-order.js";
 import {
@@ -153,10 +156,10 @@ describe("event-ingest — batching and flush", () => {
     expect(h.sends[0][0]).toEqual({
       name: "ui.prompt.state",
       tsMs: 1_000,
-      label: "SENDING",
+      label: "sending",
       runId: KEY,
       n1: 1,
-      fields: { from: "SAVED" },
+      fields: { from: "saved" },
     });
     expect(ingest.stats()).toMatchObject({ buffered: 0, sent: 3, batches: 1, inFlight: false });
     expect(h.timers).toHaveLength(0);
@@ -480,9 +483,9 @@ describe("event-ingest — nothing outside the closed sets is ever sent (L4)", (
       { name: "ui.context.action", label: "evict", sessionKey: SESSION_KEY },
     ],
     ["a caller-supplied time", { name: "ui.context.action", label: "evict", tsMs: 5 }],
-    ["an undeclared slot", { name: "ui.prompt.state", label: "SENDING", n3: 1 }],
-    ["a non-finite slot", { name: "ui.prompt.state", label: "SENDING", n1: Number.NaN }],
-    ["a numeric string slot", { name: "ui.prompt.state", label: "SENDING", n1: "12" }],
+    ["an undeclared slot", { name: "ui.prompt.state", label: "sending", n3: 1 }],
+    ["a non-finite slot", { name: "ui.prompt.state", label: "sending", n1: Number.NaN }],
+    ["a numeric string slot", { name: "ui.prompt.state", label: "sending", n1: "12" }],
     ["fields as an array", { name: "ui.context.action", label: "evict", fields: ["ok"] }],
     ["a prototype key as a name", { name: "__proto__", label: "evict" }],
     ["not an object", PROMPT_TEXT],
@@ -830,18 +833,18 @@ describe("ui.prompt.state — one row per TRANSITION of the one derived state, n
       {
         name: "ui.prompt.state",
         tsMs: 1_040,
-        label: "SENDING",
+        label: "sending",
         runId: KEY,
         n1: 40,
-        fields: { from: "SAVED" },
+        fields: { from: "saved" },
       },
       {
         name: "ui.prompt.state",
         tsMs: 1_840,
-        label: "ACCEPTED",
+        label: "accepted",
         runId: KEY,
         n1: 800,
-        fields: { from: "SENDING" },
+        fields: { from: "sending" },
       },
     ]);
   });
@@ -927,9 +930,72 @@ describe("ui.context.action — one row per fired Evict or Compact press", () =>
   });
 });
 
+// ─── the seam: what this page sends, through the gateway's own gate ───────────────────────────────
+//
+// CONTROL (2026-12-24, prompt-queue.md §11 O12): the page's tests checked the page's own copy of the words and the
+// gateway's tests the gateway's. Both were green while, from 2026-09-25 on, the gate refused every `ui.prompt.state`
+// row (the page sent "RUNNING", the gate holds "running") and, of `ui.outbox.state`, every first row (from "none")
+// and every `proven` row (proof "transcript"; the gate held keyed, text, dismissed).
+
+describe("every event this page can build passes the gateway's own gate (ingest.ts)", () => {
+  const rules = buildIngestRules();
+  const gate = (event: UiEvent) =>
+    validateIngestRecord(sanitizeUiEvent(event, 1_000), rules, 1_000);
+
+  it("`ui.prompt.state`: every state, as to_state and as from, in lower case", () => {
+    for (const from of PROMPT_STATES) {
+      for (const to of PROMPT_STATES) {
+        expect(
+          gate(promptStateEvent({ key: KEY, from, to, msInFrom: 1 })),
+          `${from} -> ${to}`,
+        ).toMatchObject({
+          ok: true,
+          record: { label: to.toLowerCase(), fields: { from: from.toLowerCase() } },
+        });
+      }
+    }
+  });
+
+  it("every label and every field value of the page's closed shape, for every row", () => {
+    for (const [name, spec] of Object.entries(UI_EVENT_SCHEMA)) {
+      for (const label of spec.labels) {
+        expect(gate({ name, label } as UiEvent), `${name} ${label}`).toMatchObject({ ok: true });
+      }
+      for (const [key, values] of Object.entries(spec.fields)) {
+        for (const value of values) {
+          const event = { name, label: spec.labels[0], fields: { [key]: value } } as UiEvent;
+          expect(gate(event), `${name}.${key}=${value}`).toMatchObject({ ok: true });
+        }
+      }
+    }
+  });
+});
+
+// ─── ui.view.shift — the chat on screen moved or mixed ──────────────────────────────────────────
+
+describe("ui.view.shift — the page mixed two chats, or moved to another area", () => {
+  it("names the step, what went wrong and whether the owner had just touched the page; never a chat", async () => {
+    const { h, ingest, tick } = harness();
+    ingest.record(viewShiftEvent("file-in-area:orbis", "area", false));
+    ingest.record(viewShiftEvent("head", "list", true));
+    ingest.record(viewShiftEvent("history", "list", undefined));
+    await tick();
+    expect(h.sends.flat()).toEqual([
+      {
+        name: "ui.view.shift",
+        tsMs: 1_000,
+        label: "file_in_area",
+        fields: { part: "area", by: "page" },
+      },
+      { name: "ui.view.shift", tsMs: 1_000, label: "head", fields: { part: "list", by: "owner" } },
+      { name: "ui.view.shift", tsMs: 1_000, label: "history", fields: { part: "list" } },
+    ]);
+  });
+});
+
 // ─── app.ts wiring (source check) ────────────────────────────────────────────────────────────────
 
-describe("app.ts wires the client and its three producers (source check)", () => {
+describe("app.ts wires the client and its four producers (source check)", () => {
   const srcRoot = ["tinker-ui/src", "src"]
     .map((p) => join(process.cwd(), p))
     .find((p) => existsSync(join(p, "app.ts")));
@@ -951,12 +1017,17 @@ describe("app.ts wires the client and its three producers (source check)", () =>
     }
   });
 
-  it("every recorded event comes from one of the three builders, never a hand-built literal", () => {
-    const BUILDERS = ["outboxStateEvent(", "promptStateEvent(", "contextActionEvent("];
+  it("every recorded event comes from one of the four builders, never a hand-built literal", () => {
+    const BUILDERS = [
+      "outboxStateEvent(",
+      "promptStateEvent(",
+      "contextActionEvent(",
+      "viewShiftEvent(",
+    ];
     const calls = app.split("recordUiEvent(").slice(1);
     // The definition's own parameter list is the one occurrence that is not a use.
     const uses = calls.filter((c) => !c.startsWith("event: UiEvent"));
-    expect(uses).toHaveLength(4);
+    expect(uses).toHaveLength(7);
     for (const use of uses) {
       expect(
         BUILDERS.some((b) => use.startsWith(b)),
@@ -995,6 +1066,15 @@ describe("app.ts wires the client and its three producers (source check)", () =>
   it("the Evict / Compact handler records ok, noop or error for every press that fired", () => {
     expect(app).toContain("recordUiEvent(contextActionEvent(act, cacheActOutcome(res)))");
     expect(app).toContain('recordUiEvent(contextActionEvent(act, "error"))');
+  });
+
+  it("every step that traces the view is a source `ui.view.shift` declares, so none is dropped unseen", () => {
+    const traced = [...app.matchAll(/\btraceView\((?:"([^"]+)"|`([^`$]+)\$\{)/g)].map(
+      (m) => m[1] ?? m[2],
+    );
+    expect(traced.length).toBeGreaterThanOrEqual(9);
+    const labels = [...traced, "history"].map((s) => viewShiftEvent(s, "area", undefined).label);
+    expect([...new Set(labels)].toSorted()).toEqual([...UI_VIEW_SOURCES].toSorted());
   });
 
   it("the counters are readable and the buffer is flushed on the way out", () => {

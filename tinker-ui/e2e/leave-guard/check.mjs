@@ -38,6 +38,7 @@ const APP = `<!doctype html><title>app</title><body>
     win: window, doc: document, appBase: "/tinker/",
     sessionKey: () => "agent:main:tinker:test",
     askOnLeave: () => !document.body.classList.contains("phone"),
+    openHere: () => {},
     report: async (r) => { __log.reports.push(r); return "/tmp/report.json"; },
     notify: (text, url) => __log.notices.push({ text, url }),
     askFix: async (key, text) => { __log.fixes.push({ key, text }); },

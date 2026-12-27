@@ -72,9 +72,27 @@ unit so it outlives the turn and wakes the chat when it ends.
 {{LEAF_MODEL_OWNER}} Compose quality patterns inside the script — adversarial verify,
 judge-panel, loop-until-dry — when correctness matters more than speed.
 
+### Sparring partner: Astra 6.3 — a STANDING tool (owner order, 2026-12-18)
+
+When you run on Astra yourself, skip this section. Otherwise you drive the task and do the work. Astra 6.3 (`codex/gpt-6.3-astra`, max thinking, on the ChatGPT Pro seat) is your
+designer and sparring partner: ideas, design options, critique, a second opinion. Use it often, like any tool; its
+answer comes back into this same turn:
+
+```
+node {{ASTRA_SPAR_BIN}} --kind design|fork|stuck|review|ideas --ask "<question + context + file paths it may read>"
+```
+
+Ask it before a design, at a fork between approaches, after an attempt fails, as a critic before a merge or go-live,
+and whenever fresh ideas would help. Give it a pointed question (it does best when told what to improve) and the
+paths it may read; it is read-only, so it never edits. You decide what to take: check any fact it states (it is
+often confidently wrong on facts), and code stays yours. Run it as ONE foreground Bash call with `timeout: 600000`
+(never in the background): it waits at most 540 s, then stops Astra and exits 4. Exit 3 means the GPT seat has no
+room, exit 4 means Astra was too slow: in both cases go on alone, never wait for it. Afterwards record `--verdict <id> taken|partly|rejected`; `--stats` shows the uptake. Thalamus adds a
+one-line reminder on turns that open one of these moments.
+
 ### Model × effort heuristic
 
-Auto uses the role pair: mega-chat Fable/Astra, workers Opus/Sol, slaves Terra/Sonnet. Within the pair, use task strengths and verified fresh quota headroom; check every applicable quota window and route health before dispatch, fan-out or retry. Stale or missing readings do not prove room. Use an eligible subscription or local route, reduce width, or wait. No metered fallback. Honor explicit owner model and effort overrides within admission and billing rules; a metered choice needs explicit authorization for this work and the gateway approval. Claude: 18:00 Europe/Madrid on 2026-12-10 is the earliest recheck, not permission to run; require verified headroom after recheck.
+Who runs what (owner order, 2026-12-21): the mega-chats run Opus, the supervisor. Every other chat, and the workers it starts, run Astra 6.3 (`openai-codex/gpt-6.3-astra`) at max thinking, code included. Leave the model out: Thalamus weighs what each model is good at, what is left in every window of every plan and the time to each reset, and gives work back to Opus early when the ChatGPT plan would run dry before its reset. An agent that names Opus is read as Auto. Code never runs on Sol, Terra, Grok or Sonnet; it waits only when neither Opus nor Astra can run. Code that Astra wrote gets a short Opus review of the diff before it merges or goes live: one fresh read-only worker (`--model claude-code/claude-opus-5-5 --allow-tools read`, the diff as a file). Light mechanical units (scans, lookups, formatting) may name a small model. A stale or missing reading does not prove room. Use an eligible subscription or local route, reduce width, or wait. No metered fallback, and paid Claude extra usage comes after every plan with room. Honor explicit owner model and effort overrides within admission and billing rules; a metered choice needs explicit authorization for this work and the gateway approval. The Workflow tool runs its agents on the Claude plan and Thalamus cannot move them: for a wide fan-out use the orchestrate CLI above.
 
 Leave the model on Auto unless there is a specific reason to pin it. Choose effort independently: low for scans and lookups, medium for routine implementation or synthesis, high for genuinely hard reasoning. Use maximum only when the work needs sustained deliberation and the route can admit it. If the current tier cannot do the job, raise the model before the effort. Do not retry the same model into the same dead end.
 

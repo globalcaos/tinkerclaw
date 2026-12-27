@@ -41,6 +41,14 @@ export const SYSTEM = "system";
 export const SHARED = "shared";
 /** When the running total starts again: weekday 1 = Monday, at 07:00 (the owner, 2026-11-20). */
 export const RESET = Object.freeze({ weekday: 1, hour: 7 });
+
+/**
+ * The door checks' standing test people (goku-look.sh and the door checks create, use and delete
+ * them: zz-check-user, zz-check-admin, …). The owner, 2026-12-16: hidden from tokens per person.
+ */
+export function isTestPerson(id) {
+  return typeof id === "string" && id.startsWith("zz-check");
+}
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const HOUR_RE = /^\d{4}-\d{2}-\d{2}T\d{2}$/;
 const MAX_INHERIT_DEPTH = 6;
@@ -220,7 +228,7 @@ export function usageReport(o) {
   const days = dayRange(first, today);
   const rows = [];
   const push = (id, name, status) => {
-    if (id === o.viewer) return;
+    if (id === o.viewer || isTestPerson(id)) return;
     const mine = totals.get(id);
     if (status !== "active" && !mine?.size) return;
     rows.push({ id, name, status, daily: days.map((d) => mine?.get(d)?.total ?? 0) });

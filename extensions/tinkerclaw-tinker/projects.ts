@@ -131,6 +131,11 @@ function readableFile(root: string, rel: string): string | null {
   }
 }
 
+/** A file name the list reads as a sheet: a .md not hidden, not a template, not the README. */
+function isSheetName(entry: string): boolean {
+  return /^[^_.].*\.md$/i.test(entry) && !/^readme\.md$/i.test(entry);
+}
+
 /** Every project of the install: those of `items` in their order, then the other sheets by name. */
 export function listProjects(
   config: ProjectsConfig,
@@ -141,7 +146,7 @@ export function listProjects(
   const dir = insideRoot(root, config.dir ?? DEFAULT_DIR);
   const entries = dir && fs.statSync(dir).isDirectory() ? fs.readdirSync(dir).toSorted() : [];
   for (const entry of entries) {
-    if (!/^[^_.].*\.md$/i.test(entry) || /^readme\.md$/i.test(entry)) {
+    if (!isSheetName(entry)) {
       continue;
     }
     const file = readableFile(root, path.join(dir!, entry));
@@ -240,8 +245,131 @@ function save(config: ProjectsConfig, root: string, projects: Project[], body: u
   return [200, { ok: true, text: saved }];
 }
 
+// 2026-12-22, from Zen's page (Mia), INVENTORY rows 15-17 (look part projectEdit): a project made from the page, and a
+// new title for one. The page names the project; the server picks the file, inside the folder of the sheets.
+const NAME_MAX = 80;
+
+/** A project name as the page sent it, in one line; null when it is not one. */
+function cleanName(raw: unknown): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const name = raw.normalize("NFC").replace(/\s+/g, " ").trim();
+  return name && name.length <= NAME_MAX && !/\p{Cc}/u.test(name) ? name : null;
+}
+
+/** A plain file name for a sheet: letters and digits of the name, "project" when none are left. */
+function stemOf(name: string): string {
+  const stem = name
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60)
+    .replace(/-+$/, "");
+  return stem || "project";
+}
+
+/** A new sheet with the name as its title and an empty instructions section. Never writes over a file. */
+function create(config: ProjectsConfig, root: string, projects: Project[], body: unknown): Answer {
+  const name = cleanName((body as { name?: unknown }).name);
+  if (!name) {
+    return [400, { error: "name" }];
+  }
+  if (projects.some((p) => sameName(p.name) === sameName(name))) {
+    return [409, { error: "exists" }];
+  }
+  const heading = config.instructionsHeading?.trim() || DEFAULT_HEADING;
+  const content = `# ${name}\n\n## ${heading}\n\n`;
+  // A name the list would read back differently (a "#" at its end, say) is refused before anything is written.
+  if (titleOf(content) !== name) {
+    return [422, { error: "name" }];
+  }
+  const rel = config.dir ?? DEFAULT_DIR;
+  const wanted = path.resolve(root, rel);
+  if (wanted !== root && !wanted.startsWith(root + path.sep)) {
+    return [403, { error: "the folder of the projects is outside the workspace" }];
+  }
+  // The deepest part that exists already must be inside it too, or mkdir would follow a link out before the check below.
+  let have = wanted;
+  while (!fs.lstatSync(have, { throwIfNoEntry: false })) {
+    have = path.dirname(have);
+  }
+  if (!insideRoot(root, have)) {
+    return [403, { error: "the folder of the projects is outside the workspace" }];
+  }
+  fs.mkdirSync(wanted, { recursive: true });
+  const dir = insideRoot(root, rel);
+  if (!dir || !fs.statSync(dir).isDirectory()) {
+    return [403, { error: "the folder of the projects is outside the workspace" }];
+  }
+  const stem = stemOf(name);
+  for (let n = 1; n <= 50; n++) {
+    const file = path.join(dir, `${n === 1 ? stem : `${stem}-${n}`}.md`);
+    // A file the list would skip ("readme.md") would be a project made and never seen.
+    if (!isSheetName(path.basename(file))) {
+      continue;
+    }
+    try {
+      fs.writeFileSync(file, content, { flag: "wx" });
+      return [201, { ok: true, name }];
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
+        throw err;
+      }
+    }
+  }
+  return [409, { error: "no free file name" }];
+}
+
+/** The title of a project's sheet, and nothing else: its sections, its notes and the file stay as they are. */
+function rename(config: ProjectsConfig, projects: Project[], root: string, body: unknown): Answer {
+  const { name, to } = body as { name?: unknown; to?: unknown };
+  const next = cleanName(to);
+  if (typeof name !== "string" || !next) {
+    return [400, { error: "name and to required" }];
+  }
+  const project = projects.find((p) => sameName(p.name) === sameName(name));
+  if (!project) {
+    return [404, { error: "unknown project" }];
+  }
+  // The install config names it: a new title on the sheet alone would split it into two projects.
+  if ((config.items ?? []).some((item) => sameName(item.name) === sameName(project.name))) {
+    return [422, { error: "configured" }];
+  }
+  const sheet = project.parts.find((p) => p.part === "sheet");
+  if (!sheet) {
+    return [422, { error: "no sheet" }];
+  }
+  if (projects.some((p) => p !== project && sameName(p.name) === sameName(next))) {
+    return [409, { error: "exists" }];
+  }
+  const raw = fs.readFileSync(sheet.file, "utf8");
+  const lines = linesOf(raw);
+  const title = headingsOf(lines).find((h) => h.level === 1);
+  if (title) {
+    lines[title.at] = `# ${next}`;
+  } else {
+    lines.unshift(`# ${next}`, "");
+  }
+  const out = lines.join(raw.includes("\r\n") ? "\r\n" : "\n");
+  if (titleOf(out) !== next) {
+    return [422, { error: "name" }];
+  }
+  if (Buffer.byteLength(out) > MAX_FILE_BYTES) {
+    return [413, { error: "too large" }];
+  }
+  if (out !== raw) {
+    keepCopy(root, sheet.file);
+    replaceFile(sheet.file, out);
+  }
+  return [200, { ok: true, name: next }];
+}
+
 /**
- * GET lists the projects (`?name=` gives one with its texts), POST saves one text. The caller has checked who asks.
+ * GET lists the projects (`?name=` gives one with its texts), POST saves one text, or with `action` "create" makes a
+ * project and with "rename" gives one a new title. The caller has checked who asks.
  */
 export async function handleProjects(
   req: IncomingMessage,
@@ -276,7 +404,14 @@ export async function handleProjects(
     const root = fs.realpathSync(page.workspaceDir());
     const projects = listProjects(config, root, page.warn);
     if (req.method === "POST") {
-      return save(config, root, projects, body);
+      const action = (body as { action?: unknown } | null)?.action;
+      return action === undefined
+        ? save(config, root, projects, body)
+        : action === "create"
+          ? create(config, root, projects, body)
+          : action === "rename"
+            ? rename(config, projects, root, body)
+            : [400, { error: "unknown action" }];
     }
     if (name === null) {
       return [200, { projects: projects.map((p) => ({ name: p.name, icon: p.icon })) }];

@@ -47,9 +47,13 @@ const SECRET_PATTERNS: RegExp[] = [
   /(?<![A-Za-z0-9])cfut_[A-Za-z0-9]{20,}/g, // Cloudflare user API tokens
 ];
 
+// FORK 2026-12-22: a scheme has at most 31 characters here, and an address begins where a word begins, or right behind
+// another address. Tried from every letter to the end of the word, one word of 100,000 characters (a pasted dump) held the
+// gateway for three seconds.
 const URL_RE =
-  /\b([a-z][a-z0-9+.-]*):\/\/(?:[^\s/?#@"'<>]*@)?([^\s/?#"'<>]*)([^\s?#"'<>]*)(\?[^\s#"'<>]*)?/gi;
-const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
+  /([a-z][a-z0-9+.-]{0,30}):\/\/(?:[^\s/?#@"'<>]*@)?([^\s/?#"'<>]*)([^\s?#"'<>]*)(\?[^\s#"'<>]*)?/gi;
+const EMAIL_RE =
+  /(?:(?<![A-Za-z0-9._%+-])|(?=[._%+])(?<=@[A-Za-z0-9.-]{1,255}))[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
 const PHONE_INTL_RE = /(?<![\w])(?:\+|00)\d{1,3}(?:[ .-]?\(?\d{1,4}\)?){2,5}(?!\d)/g;
 const PHONE_ES_RE =
   /(?<![\d\w.])[6-9]\d{2}(?:[ .-]?\d{3}[ .-]?\d{3}|[ .-]?\d{2}[ .-]?\d{2}[ .-]?\d{2})(?!\d)/g;

@@ -1,6 +1,6 @@
 // Refusal detection and the retry pick (full deploy, 2026-10-02).
 //
-// WHAT THIS IS FOR. the architect's decision: refusals are DETECTED, never re-routed. When the end-of-turn outcome read
+// WHAT THIS IS FOR. The owner's decision: refusals are DETECTED, never re-routed. When the end-of-turn outcome read
 // (the same Jev call the amygdala was making anyway) says a turn was refused, the page needs to draw two buttons under
 // that reply: "Rewind" and "Rewind and retry with ‹model›". This file produces the one fact the second button needs, as a
 // gateway event (`thalamus.refusal`) and as a method (`thalamus.retryPick`), and nothing else:
@@ -67,6 +67,8 @@ export type RefusalDeps = {
   board: (nowMs: number) => ThalamusBoardLike | undefined;
   now: () => number;
   broadcast: (name: string, payload: unknown) => void;
+  /** Each announced refusal, for the ledger the learned veto is built from. */
+  onRefused?: (e: RefusalEvent) => void;
   onError?: (err: unknown) => void;
 };
 
@@ -77,7 +79,14 @@ type EventLike = {
   data?: Record<string, unknown>;
 };
 
-type Seen = { runId?: string; model?: string; effort?: string; domain?: string };
+type Seen = {
+  runId?: string;
+  model?: string;
+  effort?: string;
+  domain?: string;
+  /** The gateway announced a pick for the turn whose run has not started yet. */
+  decided?: boolean;
+};
 
 const KEEP = 256;
 
@@ -88,11 +97,13 @@ export function createRefusalWatcher(d: RefusalDeps) {
   let lastAt: number | undefined;
 
   const touch = (sessionKey: string): Seen => {
-    let s = bySession.get(sessionKey);
-    if (!s) {
-      s = {};
-      bySession.set(sessionKey, s);
-      while (bySession.size > KEEP) bySession.delete(bySession.keys().next().value as string);
+    const s = bySession.get(sessionKey) ?? {};
+    // FORK 2026-12-22: back to the end of the map with every turn, so the cap drops the session that has been quiet the
+    // longest. It dropped the one seen first, often the main chat, even in the middle of its turn.
+    bySession.delete(sessionKey);
+    bySession.set(sessionKey, s);
+    while (bySession.size > KEEP) {
+      bySession.delete(bySession.keys().next().value as string);
     }
     return s;
   };
@@ -103,9 +114,20 @@ export function createRefusalWatcher(d: RefusalDeps) {
       const sessionKey = evt.sessionKey;
       if (!sessionKey || !evt.data) return;
       if (evt.stream === "lifecycle" && evt.data.phase === "start" && evt.runId) {
-        touch(sessionKey).runId = evt.runId;
+        const s = touch(sessionKey);
+        if (s.runId === evt.runId) return;
+        // The gateway announces its pick just before the run starts, and only on Auto: a run without one was given its
+        // model by hand, so the last turn's pick is not the model that answers it.
+        if (!s.decided) {
+          delete s.model;
+          delete s.effort;
+          delete s.domain;
+        }
+        s.decided = false;
+        s.runId = evt.runId;
       } else if (evt.stream === "thalamus" && evt.data.phase === "decision") {
         const s = touch(sessionKey);
+        s.decided = true;
         if (typeof evt.data.model === "string") s.model = evt.data.model;
         if (typeof evt.data.effort === "string") s.effort = evt.data.effort;
         if (typeof evt.data.domain === "string") s.domain = evt.data.domain;
@@ -190,8 +212,6 @@ export function createRefusalWatcher(d: RefusalDeps) {
       if (a.source === "fallback" || a.conf < d.cfg().reads.confidenceFloor) return;
       const key = `${r.sessionKey}:${r.turnId}`;
       if (announced.has(key)) return;
-      announced.add(key);
-      while (announced.size > KEEP) announced.delete(announced.values().next().value as string);
       const seen = bySession.get(r.sessionKey);
       const ans = pickFor({ sessionKey: r.sessionKey });
       const pick = ans.ok ? ans.pick : null;
@@ -207,9 +227,13 @@ export function createRefusalWatcher(d: RefusalDeps) {
         ...(ans.ok && !pick && ans.reason ? { retryReason: ans.reason } : {}),
         ts: d.now(),
       };
+      d.broadcast("thalamus.refusal", event);
+      // Only now: a pick or a send that threw leaves the turn open for the next read of it.
+      announced.add(key);
+      while (announced.size > KEEP) announced.delete(announced.values().next().value as string);
       count += 1;
       lastAt = event.ts;
-      d.broadcast("thalamus.refusal", event);
+      d.onRefused?.(event);
     } catch (err) {
       d.onError?.(err);
     }
@@ -219,6 +243,8 @@ export function createRefusalWatcher(d: RefusalDeps) {
     noteEvent,
     observeOutcome,
     retryPick: retryPickFor,
+    /** The model the gateway's own decision named for this session's latest turn (the ⏪ rerun's fallback). */
+    modelOf: (sessionKey: string): string | undefined => bySession.get(sessionKey)?.model,
     stats: () => ({ refusals: count, ...(lastAt ? { lastAt } : {}) }),
   };
 }

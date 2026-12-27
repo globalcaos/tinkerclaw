@@ -4,10 +4,13 @@
 /* oxlint-disable typescript/no-floating-promises -- node:test's describe() and it() return promises the runner awaits itself. */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, beforeEach, describe, it } from "node:test";
+import { WebSocketServer } from "ws";
 import {
   addItem,
   answerItem,
@@ -42,6 +45,7 @@ import {
   armWake,
   askLineOf,
   disarmWake,
+  lazyGateway,
   readWakeRecords,
   rearmWakes,
   wakeRecordPathOf,
@@ -379,7 +383,7 @@ describe("list", () => {
     assert.equal(await main(["list"], s.deps), 0);
     assert.deepEqual(
       s.calls.map((c) => c.method),
-      ["sessions.list", "sessions.preview"],
+      ["sessions.list", "sessions.preview", "promptLedger.status"],
     );
     assert.equal(s.out[0], `tickets of the area Garden (root ${ROOT1}): 4`);
     const lines = s.out.slice(1, 5);
@@ -413,14 +417,57 @@ describe("list", () => {
     );
   });
 
+  // 2026-12-24 (bug-log `silent-tail-settled-answered`): "idle" alone does not say that a ticket stopped with no result.
+  it("marks an idle ticket whose last turn ended silent after its tools, not a busy one", async () => {
+    const ends = ["tka", "tkb"].map((id) => ({ sessionKey: `agent:main:tinker:${id}`, tools: 5 }));
+    const answers = {
+      "sessions.list": rows,
+      "sessions.preview": previews,
+      "promptLedger.status": { silentEnds: ends },
+    };
+    const s = stubs(world(), answers);
+    assert.equal(await main(["list"], s.deps), 0);
+    const marked = s.out.filter((l) => l.includes("ended silent"));
+    assert.equal(marked.length, 1, marked.join("\n"));
+    assert.match(
+      marked[0],
+      /^agent:main:tinker:tka \| Beds \| open \| idle \| .* ago\) \| ⚠ ended silent after 5 tools \| prompt: plant the beds$/,
+    );
+    const sj = stubs(world(), answers);
+    assert.equal(await main(["list", "--json"], sj.deps), 0);
+    assert.deepEqual(
+      JSON.parse(sj.out.join("\n")).tickets.map((t) => t.silentAfterTools),
+      [null, 5, null, null],
+    );
+  });
+
   it("still prints what the files say when the gateway does not answer", async () => {
     const s = stubs(world(), {
       "sessions.list": new GatewayError("no-answer", "no gateway handshake"),
     });
     assert.equal(await main(["list"], s.deps), 0);
+    assert.deepEqual(
+      s.calls.map((c) => c.method),
+      ["sessions.list"],
+    );
     assert.equal(s.out.length, 6);
     assert.ok(s.out.slice(1, 5).every((l) => l.includes("busy ?") && l.includes("last ?")));
     assert.match(s.out[5], /^gateway: no answer \(no gateway handshake\)/);
+  });
+
+  it("hides a ticket whose chat was deleted, and names it once", async () => {
+    const gone = { sessions: rows.sessions.filter((r) => r.key !== "agent:main:tinker:asleep") };
+    const s = stubs(world(), { "sessions.list": gone, "sessions.preview": previews });
+    assert.equal(await main(["list"], s.deps), 0);
+    assert.equal(s.out[0], `tickets of the area Garden (root ${ROOT1}): 3`);
+    assert.ok(!s.out.some((l) => l.includes("(untitled)")));
+    assert.equal(
+      s.out.at(-1),
+      "hidden: 1 ticket(s) whose chat was deleted (agent:main:tinker:asleep)",
+    );
+    const sj = stubs(world(), { "sessions.list": gone, "sessions.preview": previews });
+    assert.equal(await main(["list", "--json"], sj.deps), 0);
+    assert.deepEqual(JSON.parse(sj.out.join("\n")).deletedChats, ["agent:main:tinker:asleep"]);
   });
 
   it("leaves out a chat that is the slave end of a chain", async () => {
@@ -476,12 +523,17 @@ describe("open", () => {
     const deskBefore = fs.readFileSync(env.TINKER_UI_STATE);
     const s = stubs(env, { "sessions.create": (p) => ({ ok: true, key: p.key }) });
     assert.equal(await main(["open", "Prune the roses"], s.deps), 0);
-    assert.equal(s.calls.length, 1);
-    const [{ method, params }] = s.calls;
+    assert.equal(s.calls.length, 2);
+    const [{ method, params }, named] = s.calls;
     assert.equal(method, "sessions.create");
     assert.ok(!("model" in params));
     assert.match(params.key, /^agent:main:tinker:[0-9a-z]+$/);
     assert.match(params.label, /^Prune the roses [0-9a-z]{4}$/);
+    // 2026-12-18: named at birth, without the key suffix the label needs.
+    assert.deepEqual(named, {
+      method: "sessions.patch",
+      params: { key: params.key, cookiePhrase: "Prune the roses", cookiePhraseUserSet: true },
+    });
     const key = s.out.at(-1);
     assert.equal(key, params.key);
     const reqs = readRequests(env);
@@ -550,6 +602,66 @@ describe("open", () => {
     assert.equal(readRequests(env).length, REQUESTS.length);
   });
 
+  // 2026-12-22: 15 of 42 creations outlived the 60 s limit and every one succeeded. Nine hand-overs filed nothing,
+  // because each retry asked for a new chat.
+  describe("after a creation that timed out", () => {
+    const late = new GatewayError("no-answer", "no answer to sessions.create after 60 s");
+    const brief = () => {
+      const f = path.join(dir, "late-brief.md");
+      fs.writeFileSync(f, "Read the supplier's mail, then draft the reply.");
+      return f;
+    };
+    const timedOut = async (env, title = "Answer the supplier") => {
+      const s = stubs(env, { "sessions.create": late });
+      assert.equal(await main(["delegate", title, brief(), "--ask", "answer him"], s.deps), 4);
+      assert.match(s.err[0], /Run this same command again/);
+      return s.calls[0].params;
+    };
+    const retry = async (env, title, minutes = 2) => {
+      const s = stubs(env, {
+        "sessions.create": (p) => ({ ok: true, key: p.key }),
+        "sessions.send": { runId: "r1" },
+      });
+      s.deps.now = () => NOW + minutes * 60_000;
+      const code = await main(["delegate", title, brief(), "--ask", "answer him"], s.deps);
+      assert.equal(code, 0, s.err.join("\n"));
+      return { s, create: s.calls.find((c) => c.method === "sessions.create")?.params };
+    };
+    const sentTo = (s) => s.calls.find((c) => c.method === "sessions.send").params.key;
+
+    it("the retry asks for the same chat again and hands over the brief", async () => {
+      const env = world();
+      const first = await timedOut(env);
+      const { s, create } = await retry(env, "Answer the supplier");
+      assert.deepEqual([create.key, create.label], [first.key, first.label]);
+      assert.equal(sentTo(s), first.key);
+      assert.equal(readRequests(env).at(-1).slaveKey, first.key);
+    });
+
+    it("the retry takes the chat that appeared in between, with no second creation", async () => {
+      const env = world();
+      const first = await timedOut(env);
+      const store = path.join(env.OPENCLAW_STATE_DIR, "agents", "main", "sessions");
+      fs.mkdirSync(store, { recursive: true });
+      fs.writeFileSync(path.join(store, "sessions.json"), JSON.stringify({ [first.key]: {} }));
+      const { s, create } = await retry(env, "Answer the supplier");
+      assert.equal(create, undefined);
+      assert.match(s.err[0], /taking that chat/);
+      assert.equal(sentTo(s), first.key);
+    });
+
+    it("another title, a filed one and one over an hour old each get their own chat", async () => {
+      const env = world();
+      const first = await timedOut(env);
+      assert.notEqual((await retry(env, "Order the discs")).create.key, first.key);
+      assert.equal((await retry(env, "Answer the supplier", 3)).create.key, first.key);
+      fs.writeFileSync(path.join(dir, "late-brief.md"), "Another brief.");
+      assert.notEqual((await retry(env, "Answer the supplier", 4)).create.key, first.key);
+      const old = await timedOut(env, "An old one");
+      assert.notEqual((await retry(env, "An old one", 61)).create.key, old.key);
+    });
+  });
+
   it("is refused for a caller that is no root", async () => {
     const s = stubs(world({ caller: "agent:main:tinker:oth" }));
     assert.equal(await main(["open", "X"], s.deps), 2);
@@ -580,10 +692,43 @@ describe("send", () => {
       assert.equal(s.err.length, 1);
       assert.match(
         s.err[0],
-        /is not a ticket of the area Garden: open a ticket with `open`, or move that chat into this area on the page$/,
+        /is not a ticket of the area Garden[:,] .*open a ticket with `open`.* or move that chat into this area on the page$/,
       );
     });
   }
+
+  // 2026-12-20: an ask came back whose ticket sat in another area. The root was refused its `read` and told to open a
+  // ticket; the brief of the new one never named the old one, and what that one had found was lost.
+  it("a chat of another area: the refusal gives its key and area, and asks for the key in the new brief", async () => {
+    for (const [given, key, area] of [
+      ["oth", "agent:main:tinker:oth", "Garage"],
+      ["agent:main:tinker:gasleep", "agent:main:tinker:gasleep", "Garage"],
+      ["loose", "agent:main:tinker:loose", "Main"],
+    ]) {
+      for (const args of [
+        ["read", given],
+        ["send", given, msg()],
+      ]) {
+        const s = stubs(world());
+        assert.equal(await main(args, s.deps), 2, args.join(" "));
+        assert.equal(s.calls.length, 0);
+        assert.equal(s.arms.length, 0);
+        assert.equal(
+          s.err[0],
+          `${key} is not a ticket of the area Garden, it belongs to the area ${area}: to go on with its subject, open a ticket with \`open\` and name ${key} in the brief, so the new worker reads first what that one found; or move that chat into this area on the page`,
+        );
+      }
+    }
+    // A key the page does not know, and the root of an area, are no earlier ticket to read.
+    for (const key of ["nosuch", "agent:main:tinker:nosuch", "tinker:groot", ROOT1]) {
+      const s = stubs(world());
+      assert.equal(await main(["read", key], s.deps), 2, key);
+      assert.match(
+        s.err[0],
+        /is not a ticket of the area Garden: open a ticket with `open`, or move that chat into this area on the page$/,
+      );
+    }
+  });
 
   it("refuses the slave end of a chain before any call and before any wake", async () => {
     const desk = deskOf({ chains: [{ master: "t-oth", slave: "t-b" }] });
@@ -696,9 +841,29 @@ describe("send", () => {
       ["sessions.patch", "sessions.send", "sessions.list"],
     );
     assert.deepEqual(s.calls[0].params, { key: "agent:main:tinker:tka", model: opus });
+    // 2026-12-17: the default model stores no pin, so the tool says Auto and the butler's line cannot say Opus.
+    assert.ok(
+      s.out.includes(
+        `model: Auto, not ${opus}: it is the default model, so no pin is stored and Thalamus may run a turn on another model`,
+      ),
+      s.out.join("\n"),
+    );
     assert.equal(await main(["send", "tinker:tka", msg(), "--model", "auto"], s.deps), 0);
     assert.equal(s.calls[3].method, "sessions.patch");
     assert.equal(s.calls[3].params.model, null);
+    assert.ok(s.out.includes("model: Auto (Thalamus picks it each turn)"), s.out.join("\n"));
+    const pin = stubs(world(), {
+      "sessions.patch": { entry: { modelOverride: "claude-sonnet-5-5" } },
+      "sessions.send": {},
+    });
+    assert.equal(
+      await main(
+        ["send", "tinker:tka", msg(), "--model", "claude-code/claude-sonnet-5-5"],
+        pin.deps,
+      ),
+      0,
+    );
+    assert.ok(pin.out.includes("model: claude-sonnet-5-5 pinned"), pin.out.join("\n"));
   });
 
   it("sends nothing and arms no wake when the gateway refuses the model", async () => {
@@ -815,6 +980,41 @@ describe("send", () => {
       assert.equal(await main(["send", "agent:main:tinker:fresh", msg()], s.deps), 2);
       assert.equal(s.sleeps, 0);
     });
+  });
+});
+
+// 2026-12-23: 104 calls in three days ended on a 10 s wait while the gateway was only busy.
+describe("lazyGateway", () => {
+  it("waits 45 s for the greeting of a busy gateway", async (t) => {
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 }); // accepts, never greets
+    await once(server, "listening");
+    t.after(() => {
+      for (const c of server.clients) {
+        c.terminate();
+      }
+      server.close();
+    });
+    const connected = once(server, "connection");
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let end = null;
+    const call = lazyGateway({
+      OPENCLAW_GATEWAY_TOKEN: "test",
+      OPENCLAW_GATEWAY_URL: `http://127.0.0.1:${server.address().port}`,
+    })
+      .call("sessions.list", {})
+      .catch((e) => {
+        end = e;
+      });
+    await connected;
+    t.mock.timers.tick(44_000);
+    await new Promise((resolve) => {
+      setImmediate(resolve);
+    });
+    assert.equal(end, null);
+    t.mock.timers.tick(1_000);
+    await call;
+    assert.equal(end.kind, "no-answer");
+    assert.match(end.message, /^no gateway handshake at ws:.* after 45 s$/);
   });
 });
 
@@ -951,6 +1151,75 @@ describe("sweep", () => {
       : [{ role: "assistant", content: "a".repeat(700) + "b".repeat(3000) }],
   });
 
+  // A ticket's chart was checked on the board, then another prompt arrived before the root replied.
+  const wake = {
+    role: "user",
+    timestamp: NOW - 90_000,
+    content:
+      "⟦AGENT:Beds⟧ turn finished, continue\n⟦FROM⟧ agent:main:tinker:tka\n⟦TASK⟧ Show the plot",
+  };
+  const check = { role: "toolResult", timestamp: NOW - 50_000, content: "Chart checked" };
+  const next = { role: "user", timestamp: NOW - 40_000, content: "Another question" };
+  function afterWake(messages) {
+    const env = world();
+    takeSweepMark(pendingDirFor(env.TINKER_UI_STATE), ROOT1, NOW - 60_000);
+    return stubs(env, {
+      "sessions.list": sessions(NOW - 600_000),
+      "chat.history": (p) => (p.sessionKey === ROOT1 ? { messages } : history(p)),
+    });
+  }
+
+  it("flags an interrupted ticket wake once, even on an unchanged ticket, without resending", async () => {
+    const s = afterWake([
+      wake,
+      { role: "assistant", content: "Checking the plot." },
+      check,
+      { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", name: "exec" }] },
+      next,
+      check, // A result can arrive on the far side of the interrupt.
+      { role: "assistant", content: "Answer to the other question." },
+    ]);
+    assert.equal(await main(["sweep"], s.deps), 0);
+    assert.match(s.out.join("\n"), /interrupted ticket wake.*read agent:main:tinker:tka 5/);
+    assert.equal(await main(["sweep"], s.deps), 0);
+    assert.equal(s.out.filter((l) => l.includes("interrupted ticket wake")).length, 1);
+    const reads = new Set(["sessions.list", "promptLedger.status", "chat.history"]);
+    assert.ok(s.calls.every((c) => reads.has(c.method)));
+    assert.equal(s.arms.length, 0);
+  });
+
+  it("also catches a wake cut off during its first read, before it could sweep", async () => {
+    const s = afterWake([{ ...wake, timestamp: NOW - 55_000 }, check, next]);
+    assert.equal(await main(["sweep"], s.deps), 0);
+    assert.match(s.out.join("\n"), /interrupted ticket wake.*read agent:main:tinker:tka 5/);
+  });
+
+  it("keeps ticket and panel results if the root history check fails", async () => {
+    const env = world();
+    takeSweepMark(pendingDirFor(env.TINKER_UI_STATE), ROOT1, NOW - 60_000);
+    const s = stubs(env, {
+      "sessions.list": sessions(NOW - 600_000),
+      "chat.history": (p) => (p.sessionKey === ROOT1 ? new Error("offline") : history(p)),
+    });
+    assert.equal(await main(["sweep"], s.deps), 0);
+    assert.match(s.err.join("\n"), /could not check the previous wake: offline/);
+    assert.match(s.out.join("\n"), /agent:main:tinker:tkb[\s\S]*Panel: nothing waits/);
+  });
+
+  it("does not flag a delivered, intentionally silent, active, unrelated or out-of-area wake", async () => {
+    for (const messages of [
+      [wake, check, { role: "assistant", content: "Here is the plot." }, next],
+      [wake, check, { role: "assistant", content: "NO_REPLY" }, next],
+      [wake, check],
+      [{ ...wake, content: `Quoted example:\n${wake.content}` }, check, next],
+      [{ ...wake, content: wake.content.replace(":tka", ":oth") }, check, next],
+    ]) {
+      const s = afterWake(messages);
+      assert.equal(await main(["sweep"], s.deps), 0);
+      assert.doesNotMatch(s.out.join("\n"), /interrupted ticket wake/);
+    }
+  });
+
   it("prints the last answer of each ticket active in the last 7 days, newest first, a long one cut", async () => {
     const s = stubs(world(), {
       "sessions.list": sessions(NOW - 600_000),
@@ -973,8 +1242,60 @@ describe("sweep", () => {
     assert.equal(s.out.length, 8);
     assert.deepEqual(
       s.calls.map((c) => c.method),
-      ["sessions.list", "chat.history", "chat.history", "chat.history"],
+      ["sessions.list", "promptLedger.status", "chat.history", "chat.history", "chat.history"],
     );
+  });
+
+  // 2026-12-24 (bug-log `silent-tail-settled-answered`): a ticket's turn wrote a sentence, ran five tools and ended on
+  // the silent token. chat.history hides that token, so the sweep gave the sentence as its answer, on a bare line.
+  describe("a ticket whose last turn ended silent after its tools", () => {
+    const TKA = "agent:main:tinker:tka";
+    const quiet = { messages: [{ role: "assistant", content: "Measuring the beds first." }] };
+    /** One sweep with what the gateway's ledger answers. -> its lines after the board */
+    async function sweepWith(env, ledger) {
+      const s = stubs(env, {
+        "sessions.list": sessions(NOW - 600_000),
+        "chat.history": (p) => (p.sessionKey === TKA ? quiet : history(p)),
+        "promptLedger.status": ledger,
+      });
+      assert.equal(await main(["sweep"], s.deps), 0);
+      dropBoard(s);
+      return s.out;
+    }
+    const end = (sessionKey, tools) => ({ sessionKey, runId: "run-1", tools, at: NOW - 600_000 });
+
+    it("is marked on its line, and its text is not called an answer; unchanged, it keeps the mark", async () => {
+      const env = world();
+      const ledger = { silentEnds: [end(TKA, 5)] };
+      const first = await sweepWith(env, ledger);
+      const line = `--- ${TKA} | Beds | idle | last 10 min ago`;
+      const at = first.indexOf(`${line} | ⚠ ended silent after 5 tools`);
+      assert.ok(at > 0, first.join("\n"));
+      assert.equal(
+        first[at + 1],
+        "(no text after its last tool: the text below came before it and may be only narration)",
+      );
+      assert.equal(first[at + 2], "Measuring the beds first.");
+      assert.equal(first.filter((l) => l.includes("ended silent")).length, 1);
+      const second = await sweepWith(env, ledger);
+      assert.ok(
+        second.includes(`${line} | unchanged | ⚠ ended silent after 5 tools`),
+        second.join("\n"),
+      );
+    });
+
+    it("is not marked while a new turn runs, nor when the gateway cannot say", async () => {
+      const running = await sweepWith(world(), { silentEnds: [end("agent:main:tinker:tkb", 2)] });
+      assert.ok(running.includes("--- agent:main:tinker:tkb | Tools | busy | last 1 min ago"));
+      for (const ledger of [
+        {},
+        new GatewayError("refused", "unknown method: promptLedger.status"),
+      ]) {
+        const out = (await sweepWith(world(), ledger)).join("\n");
+        assert.match(out, /^--- agent:main:tinker:tka \| Beds \| idle \| last 10 min ago/m);
+        assert.doesNotMatch(out, /silent/);
+      }
+    });
   });
 
   // 2026-12-06: a ticket whose tab was asleep had answered six hours earlier with three questions for the
@@ -1074,8 +1395,8 @@ describe("sweep", () => {
     assert.equal(s.out[7], "Panel: nothing waits");
     assert.equal(s.out.length, 8);
     assert.deepEqual(
-      s.calls.map((c) => c.method),
-      ["sessions.list", "chat.history", "chat.history"],
+      s.calls.filter((c) => c.method === "chat.history").map((c) => c.params.sessionKey),
+      [ROOT1, "agent:main:tinker:asleep", "agent:main:tinker:tkb"],
     );
   });
 
@@ -1090,7 +1411,10 @@ describe("sweep", () => {
     assert.match(s.out[3], /^a{600}\n/);
     assert.match(s.out[4], / \| unchanged$/);
     assert.match(s.out[5], /^2 unchanged since your last sweep \(/);
-    assert.equal(s.calls.filter((c) => c.method === "chat.history").length, 1);
+    assert.deepEqual(
+      s.calls.filter((c) => c.method === "chat.history").map((c) => c.params.sessionKey),
+      [ROOT1, "agent:main:tinker:tkb"],
+    );
   });
 
   it("prints every answer again with --all", async () => {
@@ -1102,7 +1426,10 @@ describe("sweep", () => {
     assert.equal(s.out[6], "Which compost do you want?");
     assert.equal(s.out.length, 8);
     assert.ok(!s.out.some((l) => l.includes("unchanged")));
-    assert.equal(s.calls.filter((c) => c.method === "chat.history").length, 3);
+    assert.deepEqual(
+      s.calls.filter((c) => c.method === "chat.history").map((c) => c.params.sessionKey),
+      [ROOT1, "agent:main:tinker:asleep", "agent:main:tinker:tkb", "agent:main:tinker:tka"],
+    );
   });
 
   // The card repeats the text. With the cut it took the place of the answer's closing lines, where a ticket
@@ -1153,6 +1480,71 @@ describe("sweep", () => {
     assert.equal(s.out.length, 0);
     assert.match(s.err[0], /^no session list from the gateway \(no gateway handshake\)/);
   });
+
+  // 2026-12-23: a gateway that is starting lists the sessions and refuses chat.history. The sweep moved its mark all
+  // the same, and the next one called the answers nobody had printed unchanged.
+  const refused = new GatewayError("refused", "chat.history unavailable during gateway startup");
+  const ASLEEP = "agent:main:tinker:asleep";
+  /** One sweep `min` minutes after NOW; the tickets in `unreadable` get no history. -> its output after the board. */
+  async function sweepAt(env, min, unreadable = []) {
+    const s = stubs(env, {
+      "sessions.list": sessions(NOW - 600_000),
+      "chat.history": (p) => (unreadable.includes(p.sessionKey) ? refused : history(p)),
+    });
+    s.deps.now = () => NOW + min * 60_000;
+    assert.equal(await main(["sweep"], s.deps), 0);
+    dropBoard(s);
+    return s.out;
+  }
+
+  it("reads a ticket again, still as new, when the sweeps before it could not read its history", async () => {
+    const env = world();
+    const pdir = pendingDirFor(env.TINKER_UI_STATE);
+    takeSweepMark(pdir, ROOT1, NOW - 300_000);
+    for (const min of [0, 1]) {
+      const out = await sweepAt(env, min, [ASLEEP]);
+      assert.match(out[1], /^--- agent:main:tinker:asleep \| .* \| asleep \| new$/);
+      assert.equal(out[2], `(no history: ${refused.message})`);
+      takeSweepMark(pdir, "agent:main:tinker:root2", NOW); // another area's sweep changes nothing here
+    }
+    const out = await sweepAt(env, 2);
+    assert.match(out[1], /^--- agent:main:tinker:asleep \| .* \| asleep \| new$/);
+    assert.match(out[2], /^a{700}b{3000}$/);
+    // Only that ticket kept its older mark: the one read meanwhile is not new again.
+    assert.equal(out[3], "--- agent:main:tinker:tkb | Tools | busy | last 3 min ago");
+    // Read now, so the next sweep has nothing left to print for it.
+    assert.match((await sweepAt(env, 3))[1], / \| asleep \| unchanged$/);
+  });
+
+  it("reads a ticket again when the caller's first sweep could not read its history", async () => {
+    const env = world();
+    await sweepAt(env, 0, [ASLEEP]);
+    const out = await sweepAt(env, 1);
+    assert.match(out[1], /^--- agent:main:tinker:asleep \| .* \| asleep$/);
+    assert.match(out[2], /^a{600}\n\[… 1700 characters cut; /);
+  });
+
+  it("marks no ticket when the sweep is stopped before it has printed them all", async () => {
+    const env = world();
+    takeSweepMark(pendingDirFor(env.TINKER_UI_STATE), ROOT1, NOW - 300_000);
+    // A slow gateway: the caller's time runs out while the second ticket's history is on its way.
+    await new Promise((stopped) => {
+      const s = stubs(env, {
+        "sessions.list": sessions(NOW - 600_000),
+        "chat.history": (p) => {
+          if (!p.sessionKey.endsWith(":tkb")) {
+            return history(p);
+          }
+          stopped();
+          return new Promise(() => {});
+        },
+      });
+      void main(["sweep"], s.deps);
+    });
+    const out = await sweepAt(env, 1);
+    assert.match(out[1], /^--- agent:main:tinker:asleep \| .* \| asleep \| new$/);
+    assert.equal(out[3], "--- agent:main:tinker:tkb | Tools | busy | last 2 min ago | new");
+  });
 });
 
 describe("read", () => {
@@ -1186,7 +1578,12 @@ describe("read", () => {
     ]);
     const one = stubs(world(), { "chat.history": history });
     assert.equal(await main(["read", "tinker:tka"], one.deps), 0);
-    assert.equal(one.out.at(-1), "second answer");
+    assert.equal(one.out.at(-2), "second answer");
+    // 2026-12-24: a final reply split by a late tool call; the reader is told the turn holds more.
+    assert.equal(
+      one.out.at(-1),
+      "(its last turn wrote 1 more text block above this; `read tinker:tka 2` shows them)",
+    );
   });
 
   // 2026-12-06: the butler named a ticket by its tab id alone (the form the notes and the page use) and was
@@ -1200,7 +1597,10 @@ describe("read", () => {
       const no = stubs(world(), { "chat.history": history });
       assert.equal(await main(["read", id], no.deps), 2, id);
       assert.equal(no.calls.length, 0, id);
-      assert.match(no.err[0], new RegExp(`^agent:main:${id} is not a ticket of the area Garden`));
+      assert.match(
+        no.err[0],
+        new RegExp(`^agent:main:(tinker:)?${id} is not a ticket of the area Garden`),
+      );
     }
   });
 
@@ -1221,6 +1621,72 @@ describe("read", () => {
       assert.equal(await main(["read", key], s.deps), 2);
       assert.equal(s.calls.length, 0);
     }
+  });
+
+  // FORK 2026-12-23: a completion wake names the ticket alone. To close its step the butler spent `card list` (no
+  // step ids), a refused `card step <card> done` and `card show`: five calls for one move. `read` names it now.
+  it("names the ticket's open steps on the board, with their close command, before its answers", async () => {
+    const env = world();
+    const board = taskCardsDirFor(env.TINKER_UI_STATE);
+    const c = addCard(board, "garden", { title: "Shed parts", by: ROOT1 }, NOW - 60_000);
+    const mine = { key: "agent:main:tinker:tka", title: "Parts" };
+    addStep(
+      board,
+      "garden",
+      c.card.id,
+      { label: "Order the parts", ask: "order the parts", ticket: mine },
+      NOW,
+    );
+    addStep(
+      board,
+      "garden",
+      c.card.id,
+      {
+        label: "Paint the shed",
+        ask: "paint the shed",
+        ticket: { key: "agent:main:tinker:tkb", title: "Paint" },
+      },
+      NOW,
+    );
+    const s = stubs(env, { "chat.history": history });
+    assert.equal(await main(["read", "tinker:tka"], s.deps), 0, s.err.join("\n"));
+    assert.deepEqual(s.out, [
+      `on the board: card ${c.card.id} step s1 going "Order the parts"; close it with: card step ${c.card.id} s1 --done --proof "<check>"`,
+      "--- answer 1 of 1 · 2026-12-05 17:59Z",
+      "second answer",
+      "(its last turn wrote 1 more text block above this; `read tinker:tka 2` shows them)",
+    ]);
+    // A standing ticket's several steps: one line each, then one shared form, not a command per line.
+    const d = addCard(board, "garden", { title: "Shed roof", by: ROOT1 }, NOW);
+    addStep(
+      board,
+      "garden",
+      d.card.id,
+      { label: "Fix the roof", ask: "fix the roof", ticket: mine },
+      NOW,
+    );
+    const two = stubs(env, { "chat.history": history });
+    assert.equal(await main(["read", "tinker:tka"], two.deps), 0, two.err.join("\n"));
+    assert.deepEqual(two.out.slice(0, 3), [
+      `on the board: card ${c.card.id} step s1 going "Order the parts"`,
+      `on the board: card ${d.card.id} step s1 going "Fix the roof"`,
+      'close one with: card step <card> <step> --done --proof "<check>"',
+    ]);
+    // FORK 2026-12-24: a parked step says here too what it waits for.
+    const wait = { state: "parked", waitsFor: "a dry day on the roof" };
+    setStep(board, "garden", d.card.id, "s1", wait, NOW);
+    const parked = stubs(env, { "chat.history": history });
+    assert.equal(await main(["read", "tinker:tka"], parked.deps), 0, parked.err.join("\n"));
+    assert.deepEqual(parked.out.slice(0, 2), [
+      `on the board: card ${c.card.id} step s1 going "Order the parts"`,
+      `on the board: card ${d.card.id} step s1 parked "Fix the roof", waits for: a dry day on the roof`,
+    ]);
+    // Once done, a step leaves the lines: only steps still to move are named.
+    setStep(board, "garden", c.card.id, "s1", { state: "done", proof: "parts ordered" }, NOW);
+    setStep(board, "garden", d.card.id, "s1", { state: "done", proof: "roof fixed" }, NOW);
+    const after = stubs(env, { "chat.history": history });
+    assert.equal(await main(["read", "tinker:tka"], after.deps), 0, after.err.join("\n"));
+    assert.equal(after.out[0], "--- answer 1 of 1 · 2026-12-05 17:59Z");
   });
 });
 
@@ -1259,6 +1725,8 @@ describe("the wake unit", () => {
     assert.equal(sr[sr.indexOf("--label") + 1], "Beds");
     assert.equal(sr[sr.indexOf(WAKE_SCRIPT) - 1], process.execPath);
     assert.ok(sr.includes(`StandardOutput=append:${log}`));
+    // The watcher's exit codes 3, 4 and 5 are ends, not crashes: only a record that is left arms it again (`rearm`).
+    assert.ok(!sr.some((a) => a.startsWith("Restart")), sr.join(" "));
   });
 
   it("reports a unit that systemd would not start", async () => {
@@ -1615,7 +2083,7 @@ describe("need list and need drop", () => {
     );
   });
 
-  it("drops an item with who and why; twice is exit 1; an unknown id is exit 1", async () => {
+  it("drops an item with who and why; twice is a no-op, exit 0; an unknown id is exit 1", async () => {
     const { env, b } = filed();
     let s = stubs(env);
     assert.equal(await main(["need", "drop", b.id, "--why", "settled in the chat"], s.deps), 0);
@@ -1625,11 +2093,27 @@ describe("need list and need drop", () => {
     assert.equal(item.dropped.by, ROOT1);
     assert.equal(item.dropped.why, "settled in the chat");
     s = stubs(env);
-    assert.equal(await main(["need", "drop", b.id], s.deps), 1);
-    assert.match(s.err[0], /answered or dropped already/);
+    assert.equal(await main(["need", "drop", b.id], s.deps), 0);
+    assert.deepEqual(s.err, []);
+    assert.match(s.out[0], /was off the panel already: dropped /);
+    assert.equal(panelOf(env).find((i) => i.id === b.id).dropped.why, "settled in the chat");
     s = stubs(env);
     assert.equal(await main(["need", "drop", "n-nothere"], s.deps), 1);
     assert.match(s.err[0], /^no item n-nothere on the panel of the area Garden/);
+  });
+
+  it("a drop after his tap changes nothing, exits 0 and shows his answer", async () => {
+    const { env, c } = filed();
+    const before = panelOf(env).find((i) => i.id === c.id);
+    assert.equal(before.state, "answered");
+    const s = stubs(env);
+    assert.equal(await main(["need", "drop", c.id, "--why", "he wrote it"], s.deps), 0);
+    assert.deepEqual(s.err, []);
+    assert.match(s.out[0], /was off the panel already: answered with option \d, /);
+    assert.deepEqual(
+      panelOf(env).find((i) => i.id === c.id),
+      before,
+    );
   });
 
   it("refuses another area's item and, for a ticket, another ticket's item (exit 2)", async () => {
@@ -1710,6 +2194,25 @@ describe("the sweep's panel section", () => {
       "Answered since your last sweep:",
       "- Beds first → Yes (3 min ago)",
     ]);
+  });
+
+  it("reports a Discuss reply in both views without inventing a selected option", async () => {
+    const env = world();
+    const dir = pendingDirFor(env.TINKER_UI_STATE);
+    const item = addItem(dir, { ...base, ticket: TKA, title: "Plant bulbs" }, NOW - 120_000).item;
+    assert.equal(answerItem(dir, "garden", item.id, "discuss", NOW - 60_000).ok, true);
+
+    const sweep = stubs(env, { "sessions.list": sessions, "chat.history": history });
+    assert.equal(await main(["sweep"], sweep.deps), 0);
+    const list = stubs(env);
+    assert.equal(await main(["need", "list", "--all"], list.deps), 0);
+    assert.deepEqual(
+      [sweep.out.at(-1), list.out.at(-1)],
+      [
+        "- Plant bulbs → Discuss in the mega-chat, no option selected (1 min ago)",
+        `${item.id} | Beds | Plant bulbs | answered via Discuss in the mega-chat, no option selected 1 min ago`,
+      ],
+    );
   });
 
   it("keeps each root's own mark", async () => {
@@ -2277,6 +2780,28 @@ describe("need add after he dismissed the card (C8)", () => {
     }
   });
 
+  // 2026-12-16: a butler wrote `send … --step s7 --again "the six areas named"` (the card form takes words) and got the
+  // whole usage dump, about 2 KB, with nothing pointing at the one word too many.
+  it("send --again with words says in one line where the words go", async () => {
+    const { env } = await dismissedOne();
+    const s = stubs(env);
+    const argv = [
+      "send",
+      "tinker:tka",
+      "/tmp/x",
+      "--card",
+      "t-x",
+      "--step",
+      "s1",
+      "--again",
+      "new words",
+    ];
+    assert.equal(await main(argv, s.deps), 1);
+    assert.deepEqual(s.err, [
+      'usage: on send, --again takes no words: put his words in --ask; the extra "new words" was not sent',
+    ]);
+  });
+
   it("takes again from the JSON file form", async () => {
     const { env, id } = await dismissedOne();
     const file = path.join(dir, "again.json");
@@ -2480,6 +3005,120 @@ describe("wake (from a ticket)", () => {
     }
   });
 
+  // FORK 2026-12-24 (bug-log `wake-armed-with-no-turn`): a timer's script ran `wake` for an idle ticket and took it for
+  // sending its message. Every answer below reads idle; each case changes one.
+  const idleRow = (over) => ({
+    sessions: [
+      { key: `${TKA}-other`, status: "running", run: { live: true, count: 1, heartbeatCount: 0 } },
+      { key: TKA, status: "done", run: { live: false, count: 0, heartbeatCount: 0 }, ...over },
+    ],
+  });
+  const lastRow = (over) => ({
+    messages: [{ role: "assistant", stopReason: "stop", content: "Done.", ...over }],
+  });
+  const IDLE = {
+    "sessions.list": idleRow(),
+    "promptLedger.status": { open: [{ key: "k", sessionKey: `${TKA}-other` }], silentEnds: [] },
+    "chat.history": lastRow(),
+  };
+
+  /** The ledger with nothing open and a silent end of the ticket, `at` as the gateway stamps it. */
+  const silentAt = (at) => ({
+    open: [],
+    silentEnds: [{ sessionKey: TKA, runId: "run-1", tools: 3, at }],
+  });
+
+  it("a ticket with no turn running is refused with exit 4: nothing is armed, and the line says what sends", async () => {
+    const cases = {
+      "its last turn answered": {},
+      "its last turn ended silent, on a tool step": {
+        "promptLedger.status": silentAt(NOW - 60_000),
+        "chat.history": lastRow({ role: "toolResult", timestamp: NOW - 61_000 }),
+      },
+      "that tool step and the end in the same millisecond": {
+        "promptLedger.status": silentAt(NOW - 60_000),
+        "chat.history": lastRow({ role: "toolResult", timestamp: NOW - 60_000 }),
+      },
+      "an earlier turn ended silent, and the last one answered": {
+        "promptLedger.status": silentAt(NOW - 600_000),
+        "chat.history": lastRow({ timestamp: NOW - 60_000 }),
+      },
+      "it never had a turn": { "chat.history": { messages: [] } },
+    };
+    for (const [why, over] of Object.entries(cases)) {
+      const s = stubs(world({ caller: TKA }), { ...IDLE, ...over });
+      assert.equal(await main(["wake", "--task", "Check the beds"], s.deps), 4, why);
+      assert.equal(s.arms.length, 0, why);
+      assert.deepEqual(s.out, [], why);
+      assert.match(s.err[0], /`wake` arms a watcher for a running turn and does not send anything/);
+      assert.match(s.err[0], /use chat\.send with an idempotency key/);
+    }
+  });
+
+  it("inside its own turn, or when the gateway cannot tell, it arms as before", async () => {
+    const down = new Error("no answer");
+    const cases = {
+      "a live run": { "sessions.list": idleRow({ run: { live: true, count: 1 } }) },
+      "a turn a restart cut, not resumed yet": { "sessions.list": idleRow({ status: "running" }) },
+      "a run that is being prepared": {
+        "sessions.list": idleRow({ pendingPrompts: [{ key: "k", state: "preparing", since: 1 }] }),
+      },
+      "a run asked for and not started": {
+        "promptLedger.status": { open: [{ key: "bg-turn-1", sessionKey: TKA }], silentEnds: [] },
+      },
+      "a tool step under a row that reads done": {
+        "chat.history": lastRow({ stopReason: "toolUse" }),
+      },
+      "the same step, imported from the claude CLI": {
+        "chat.history": lastRow({ stopReason: "tool_use", content: [{ type: "toolcall" }] }),
+      },
+      "its result, imported from the claude CLI": {
+        "chat.history": lastRow({
+          role: "user",
+          stopReason: undefined,
+          content: [{ type: "tool_result" }],
+        }),
+      },
+      // The end of an earlier turn says nothing about a step written after it.
+      "a tool step newer than the silent end of an earlier turn": {
+        "promptLedger.status": silentAt(NOW - 600_000),
+        "chat.history": lastRow({ role: "toolResult", timestamp: NOW - 1_000 }),
+      },
+      "a tool step with no time beside a silent end": {
+        "promptLedger.status": silentAt(NOW - 600_000),
+        "chat.history": lastRow({ role: "toolResult" }),
+      },
+      "a tool step with an empty time beside a silent end": {
+        "promptLedger.status": silentAt(NOW - 600_000),
+        "chat.history": lastRow({ role: "toolResult", timestamp: null }),
+      },
+      "a run that shows at the second look": {
+        "sessions.list": (_p, n) => idleRow(n > 1 ? { run: { live: true, count: 1 } } : {}),
+      },
+      "no answer to the row": { "sessions.list": down },
+      "no row for it": { "sessions.list": { sessions: [] } },
+      "no answer from the ledger": { "promptLedger.status": down },
+      "a gateway that lists no open prompts": { "promptLedger.status": {} },
+      "no answer to the history": { "chat.history": down },
+    };
+    for (const [why, over] of Object.entries(cases)) {
+      const s = stubs(world({ caller: TKA }), { ...IDLE, ...over });
+      assert.equal(await main(["wake"], s.deps), 0, `${why}: ${s.err.join("\n")}`);
+      assert.equal(s.arms.length, 1, why);
+      assert.deepEqual(s.out, ["the butler is woken when this turn ends"], why);
+    }
+  });
+
+  it("inside its own turn it costs one read, of its own row only", async () => {
+    const s = stubs(world({ caller: TKA }), {
+      ...IDLE,
+      "sessions.list": idleRow({ run: { live: true, count: 1 } }),
+    });
+    assert.equal(await main(["wake"], s.deps), 0, s.err.join("\n"));
+    assert.deepEqual(s.calls, [{ method: "sessions.list", params: { search: TKA } }]);
+    assert.equal(s.sleeps, 0);
+  });
+
   it("exit 3 when arming fails, and says so", async () => {
     const s = stubs(world({ caller: TKA }));
     s.wake = { ok: false, why: "no ready file", log: "/tmp/w.log" };
@@ -2534,6 +3173,50 @@ describe("ticket controls", () => {
     const other = stubs(world());
     assert.equal(await main(["stop", "tinker:oth"], other.deps), 2);
     assert.equal(other.calls.length, 0);
+  });
+
+  it("stop also ends the ticket's long jobs without a wake, and leaves another chat's jobs alone", async () => {
+    // 2026-12-16: a stopped ticket kept two long jobs running and the board still showed it as working.
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ticket-stop-lj-"));
+    const script = path.join(root, "longjob.mjs");
+    fs.writeFileSync(script, "");
+    const job = (dir, id, session) => {
+      fs.mkdirSync(path.join(dir, `lj-${id}`), { recursive: true });
+      const f = path.join(dir, `lj-${id}`, "state.json");
+      fs.writeFileSync(f, JSON.stringify({ id, status: "running", session, label: id }));
+      fs.utimesSync(f, NOW / 1000, NOW / 1000);
+    };
+    const ran = [];
+    const run = (cmd, args) => {
+      ran.push([cmd, ...args]);
+      return { status: 0, stdout: "wait1: stopped, no wake (wait1)\n", stderr: "" };
+    };
+    try {
+      job(root, "wait1", "agent:main:tinker:tka");
+      const s = stubs(world(), {
+        "chat.abort": { ok: true, aborted: false },
+        "fork.subagents.stopChat": { killed: 0 },
+      });
+      Object.assign(s.deps, { longjobRoot: root, longjobScript: script, run });
+      assert.equal(await main(["stop", "tka"], s.deps), 0);
+      assert.deepEqual(
+        ran.map((r) => r.slice(1, 6)),
+        [[script, "stop", "--session", "agent:main:tinker:tka", "--no-wake"]],
+      );
+      assert.equal(
+        s.out[0],
+        "stopped agent:main:tinker:tka: no turn was running, 0 helpers, 0 background jobs, 1 long job ended without a wake",
+      );
+      const otherRoot = path.join(root, "other");
+      job(otherRoot, "elsewhere1", "agent:main:tinker:tkb");
+      const none = stubs(world(), { "chat.abort": { ok: true, aborted: false } });
+      Object.assign(none.deps, { longjobRoot: otherRoot, longjobScript: script, run });
+      assert.equal(await main(["stop", "tka"], none.deps), 0);
+      assert.equal(ran.length, 1, "the long-job tool ran for a ticket with no running job");
+      assert.match(none.out[0], /was not thinking/);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("model pins, auto clears, and the default model is reported as Auto", async () => {
@@ -2725,7 +3408,7 @@ describe("pay-per-token models need --paid (2026-12-08)", () => {
   });
 });
 
-// 2026-12-08 (butler flow study, a private note).
+// 2026-12-08 (butler flow study, private notes).
 describe("open work and the seat (butler flow study)", () => {
   it("openWorkOf names open work, skips his decisions, the panel, the spoken line and 'nothing owed'", () => {
     assert.equal(
@@ -2825,6 +3508,16 @@ describe("open work and the seat (butler flow study)", () => {
       full.out.at(-1),
       /^Claude seat: NO ROOM \(a@x: 5-hour full until 14:00\)\. A Claude lane started now dies at start/,
     );
+    // 2026-12-16: weeks full but extra usage on for one seat. Worker lanes started on Opus and billed it
+    // (journal `[thalamus-auto] billing=claude-extra-usage`, three sends that evening), so "dies at start" was false.
+    const extra = stubs(world(), { "sessions.send": { runId: "r1" } });
+    extra.deps.seatRoom = () => ({ room: false, full: ["a@x: week full"], extra: ["b@x"] });
+    assert.equal(await main(["send", "tka", f], extra.deps), 0);
+    assert.match(
+      extra.out.at(-1),
+      /^Claude seat: weeks full \(a@x: week full\)\. Extra usage is on for b@x/,
+    );
+    assert.doesNotMatch(extra.out.at(-1), /dies at start/);
     const room = stubs(world(), { "sessions.send": { runId: "r1" } });
     room.deps.seatRoom = () => ({ room: true, full: [] });
     assert.equal(await main(["send", "tka", f], room.deps), 0);
@@ -3086,6 +3779,38 @@ describe("the Tasks panel board", () => {
     }
   });
 
+  it("card icon (2026-12-17, mega-chat subjects): add --icon, card icon, list shows it; tickets and bad icons refused", async () => {
+    const env = world();
+    const a = await run(env, ["card", "add", "--title", "North beds", "--icon", "🌱"]);
+    assert.equal(a.code, 0);
+    const id = cardsOf(env)[0].id;
+    assert.equal(cardsOf(env)[0].icon, "🌱");
+    const i = await run(env, ["card", "icon", id, "🪴"]);
+    assert.equal(i.code, 0);
+    assert.equal(i.s.out[0], `card ${id}: icon 🪴`);
+    assert.equal(cardsOf(env)[0].icon, "🪴");
+    const l = await run(env, ["card", "list"]);
+    assert.match(l.s.out[0], new RegExp(`^${id} \\| \\w+ \\| 🪴 North beds \\|`));
+    const bad = await run(env, ["card", "icon", id, "plant"]);
+    assert.equal(bad.code, 1);
+    assert.match(bad.s.err[0], /the icon must be one emoji/);
+    const badAdd = await run(env, ["card", "add", "--title", "Y", "--icon", "yes"]);
+    assert.equal(badAdd.code, 1);
+    assert.equal(cardsOf(env).length, 1);
+    const t = await run(world({ caller: "tinker:tka" }), ["card", "icon", id, "🌱"]);
+    assert.equal(t.code, 2);
+    assert.match(t.s.err[0], /^only the butler chooses a card's icon/);
+    for (const argv of [
+      ["card", "icon", id],
+      ["card", "icon"],
+      ["card", "say", id, "x", "--icon", "🌱"],
+      ["send", "tka", "/tmp/f", "--icon", "🌱"],
+      ["send", "tka", "/tmp/f", "--card", id, "--ask", "x", "--icon", "🌱"],
+    ]) {
+      assert.equal((await run(env, argv)).code, 1, argv.join(" "));
+    }
+  });
+
   it("card step add: the root names any ticket of its area; a ticket adds only for itself, on its own card", async () => {
     const env = world();
     const { id } = seeded(env);
@@ -3210,6 +3935,24 @@ describe("the Tasks panel board", () => {
     assert.equal(cardsOf(env)[0].steps[1].asked, 1);
   });
 
+  // FORK 2026-12-23: `card step <card> done --proof …` (the move typed as a word, no step id) printed the whole 2 KB
+  // usage, and the butler spent a `card show` on the step id. The refusal names the form and the open steps.
+  it("card step <card> <move word>: names the step id and the flag form; nothing moves", async () => {
+    const env = world();
+    const { id } = seeded(env);
+    let r = await run(env, ["card", "step", id, "done", "--proof", "dug"]);
+    assert.equal(r.code, 1);
+    assert.deepEqual(r.s.err, [
+      `usage: the step id comes first, then the move as a flag: card step ${id} s1 --done --proof "<check>" (open steps: s1 going); nothing was written`,
+    ]);
+    assert.equal(cardsOf(env)[0].steps[0].state, "going");
+    r = await run(env, ["card", "step", "t-nosuch", "parked"]);
+    assert.equal(r.code, 1);
+    assert.deepEqual(r.s.err, [
+      'usage: the step id comes first, then the move as a flag: card step t-nosuch <step> --parked --waits-for "<what>" (`card show t-nosuch` lists its steps); nothing was written',
+    ]);
+  });
+
   it("card step moves: a ticket moves only its own steps on a shared card", async () => {
     const env = world();
     const { id } = seeded(env);
@@ -3243,6 +3986,20 @@ describe("the Tasks panel board", () => {
     let r = await run(tka, ["card", "step", id, step, "--claimed"]);
     assert.equal(r.code, 0);
     assert.equal(r.s.out[0], `step s1 of the card ${id}: claimed`);
+    assert.equal(stepNow().proof, null);
+    // FORK 2026-12-25: a claim may carry its own short proof note.
+    r = await run(tka, [
+      "card",
+      "step",
+      id,
+      step,
+      "--claimed",
+      "--proof",
+      "dug, photo in the card link",
+    ]);
+    assert.equal(r.code, 0);
+    assert.equal(stepNow().state, "claimed");
+    assert.equal(stepNow().proof, "dug, photo in the card link");
     r = await run(tka, ["card", "step", id, step, "--done", "--proof", "dug"]);
     assert.equal(r.code, 2);
     assert.deepEqual(r.s.err, [
@@ -3408,6 +4165,32 @@ describe("the Tasks panel board", () => {
     assert.equal(r.code, 0);
   });
 
+  // FORK 2026-12-16: one card's steps in one call (a root read them through `card list --json` and a parser).
+  it("card show: the card line, then one line per step; an unknown id fails", async () => {
+    const env = world();
+    const a = seeded(env);
+    let r = await run(env, ["card", "show", a.id]);
+    assert.equal(r.code, 0, r.s.err.join("\n"));
+    assert.equal(r.s.out[0], `${a.id} | going | North beds | 1 open step | no line`);
+    assert.equal(r.s.out.length, 2);
+    assert.match(r.s.out[1], new RegExp(`^  ${a.step} \\| going \\| `));
+    assert.doesNotMatch(r.s.out[1], /waits for/);
+    // FORK 2026-12-24: a parked step says what it waits for, so a proof brief can ask for that very case.
+    const waitsFor = "a real frost on the open beds";
+    const until = new Date(2026, 11, 8, 9, 0).getTime();
+    setStep(boardOf(env), "garden", a.id, a.step, { state: "parked", waitsFor, until }, NOW);
+    r = await run(env, ["card", "show", a.id]);
+    assert.match(
+      r.s.out[1],
+      / \| ticket: .+ \| waits for: a real frost on the open beds until 2026-12-08 09:00$/,
+    );
+    setStep(boardOf(env), "garden", a.id, a.step, { state: "parked", waitsFor }, NOW);
+    r = await run(env, ["card", "show", a.id]);
+    assert.match(r.s.out[1], / \| waits for: a real frost on the open beds$/);
+    r = await run(env, ["card", "show", "t-nope"]);
+    assert.equal(r.code, 1);
+  });
+
   // FORK 2026-12-14 (stuck guard): every stuck step of an area, and the blue sweep into any area's root.
   it("card stuck: lists the claimed step; a ticket reads only its own area; --send goes from the root", async () => {
     const env = world();
@@ -3483,6 +4266,75 @@ describe("the Tasks panel board", () => {
     }
   });
 
+  // 2026-12-18: a worker's name follows the last task handed to it (the card its send carries), never a notice.
+  it("send names the ticket after the card it carries; no card or the same name leaves it", async () => {
+    const env = world();
+    const named = (name) => {
+      const f = path.join(env.OPENCLAW_STATE_DIR, "agents", "main", "sessions", "sessions.json");
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, JSON.stringify({ [TKA_KEY]: { cookiePhrase: name } }));
+    };
+    const patches = (s) =>
+      s.calls.filter((c) => c.method === "sessions.patch").map((c) => c.params);
+    named("🌱 Beds");
+    const b = seeded(env, { ticket: null, title: "Shed door" });
+    let r = await run(
+      env,
+      ["send", "tinker:tka", brief(), "--ask", "paint it green", "--card", b.id],
+      sent,
+    );
+    assert.equal(r.code, 0);
+    assert.deepEqual(patches(r.s), [
+      { key: TKA_KEY, cookiePhrase: "🌱 Shed door", cookiePhraseUserSet: true },
+    ]);
+    assert.ok(r.s.out.includes('name: "🌱 Shed door" (send)'));
+    r = await run(
+      env,
+      [
+        "send",
+        "tinker:tka",
+        brief(),
+        "--ask",
+        "order seeds",
+        "--card-new",
+        "Spring seeds",
+        "--icon",
+        "🌾",
+      ],
+      sent,
+    );
+    assert.deepEqual(patches(r.s), [
+      { key: TKA_KEY, cookiePhrase: "🌾 Spring seeds", cookiePhraseUserSet: true },
+    ]);
+    r = await run(env, ["send", "tinker:tka", brief(), "--ask", "water the lawn"], sent);
+    assert.deepEqual(patches(r.s), []);
+    named("🌱 Shed door");
+    r = await run(
+      env,
+      ["send", "tinker:tka", brief(), "--ask", "a second coat", "--card", b.id],
+      sent,
+    );
+    assert.deepEqual(patches(r.s), []);
+    assert.ok(r.s.out.includes('name: kept "🌱 Shed door" (send: same task subject)'));
+    // An older card copied the ticket's label: its key suffix never reaches the name.
+    const c = seeded(env, { ticket: null, title: "Pond pump tka" });
+    r = await run(
+      env,
+      ["send", "tinker:tka", brief(), "--ask", "fix the pump", "--card", c.id],
+      sent,
+    );
+    assert.equal(patches(r.s)[0].cookiePhrase, "🌱 Pond pump");
+    // A card another worker also works on names neither of them.
+    const d = seeded(env, { ticket: { key: TKB_KEY, title: "Tools" }, title: "Garden season" });
+    r = await run(
+      env,
+      ["send", "tinker:tka", brief(), "--ask", "rake leaves", "--card", d.id],
+      sent,
+    );
+    assert.deepEqual(patches(r.s), []);
+    assert.ok(r.s.out.includes("name: kept (send: the card is shared with other workers)"));
+  });
+
   it("a repeat counts on its step: --step --again, and an ask that shares most of its words", async () => {
     const env = world();
     const a = seeded(env);
@@ -3503,6 +4355,19 @@ describe("the Tasks panel board", () => {
     assert.ok(r.s.out.includes("repeat of step s1 (asked 3×)"));
     assert.ok(r.s.out.includes(`card ${a.id} step s1`));
     assert.equal(cardsOf(env)[0].steps.length, 1);
+  });
+
+  it("FORK 2026-12-20: a repeat sent to another ticket moves the step to it (the sweep reads that one)", async () => {
+    const env = world();
+    const a = seeded(env, { ticket: { key: TKB_KEY, title: "Tools" } });
+    const r = await run(
+      env,
+      ["send", "tinker:tka", brief(), "--card", a.id, "--step", a.step, "--again"],
+      sent,
+    );
+    assert.equal(r.code, 0);
+    assert.ok(r.s.out.includes("repeat of step s1 (asked 2×)"));
+    assert.equal(cardsOf(env)[0].steps[0].ticket.key, TKA_KEY);
   });
 
   it("an ask for a card he dismissed reopens that same card, then attaches", async () => {
@@ -3672,5 +4537,118 @@ describe("the Tasks panel board", () => {
         ],
       );
     });
+  });
+});
+
+// 2026-12-15: the mega-chat hands a new subject over in ONE call (open, then send), so that its first tool call on
+// an ask is the hand-over (one area root on Astra 6.3 spent 81-307 s and 10-29 calls per ask before handing anything over).
+describe("delegate", () => {
+  const brief = (text = "Check the soil, then report.") => {
+    const f = path.join(dir, "brief.md");
+    fs.writeFileSync(f, text);
+    return f;
+  };
+
+  it("opens a ticket and sends it the brief in one call", async () => {
+    const env = world();
+    const s = stubs(env, {
+      "sessions.create": (p) => ({ ok: true, key: p.key }),
+      "sessions.send": { runId: "r1" },
+    });
+    assert.equal(
+      await main(["delegate", "Prune the roses", brief(), "--ask", "prune the roses"], s.deps),
+      0,
+    );
+    const methods = s.calls.map((c) => c.method);
+    assert.equal(methods[0], "sessions.create");
+    assert.ok(methods.includes("sessions.send"));
+    const key = s.calls[0].params.key;
+    const sent = s.calls.find((c) => c.method === "sessions.send");
+    assert.equal(sent.params.key, key);
+    assert.equal(sent.params.fromSessionKey, ROOT1);
+    assert.match(sent.params.message, /Check the soil, then report\.$/);
+    assert.ok(s.out.some((l) => l.startsWith(`sent to ${key}`)));
+    assert.equal(isTicketOf(loadContext(pathsFrom(env)), key, ROOT1), true);
+  });
+
+  it("opens nothing when the brief is missing or empty", async () => {
+    for (const file of [path.join(dir, "nope.md"), brief("  \n")]) {
+      const s = stubs(world(), { "sessions.create": (p) => ({ ok: true, key: p.key }) });
+      assert.equal(await main(["delegate", "X", file, "--ask", "x"], s.deps), 1);
+      assert.equal(s.calls.length, 0);
+      assert.match(s.err[0], /no ticket was opened$/);
+    }
+  });
+
+  it("needs --ask, his words, so the report has its title", async () => {
+    const s = stubs(world());
+    assert.equal(await main(["delegate", "X", brief()], s.deps), 1);
+    assert.equal(s.calls.length, 0);
+  });
+});
+
+// 2026-12-19: the IE3 vendor-block worker was sent the PLC work order another ticket had received two minutes
+// before, and started on the plant PLC. A brief is written for one ticket.
+describe("one brief, one ticket", () => {
+  const PLC =
+    "WORK ORDER 1/1\n\nHis words: Have NX2 connect to the PLC and extract as much information as we can from it.\n\n" +
+    "Do:\n- From NX2, connect to the real PLC and upload the blocks to a folder we keep. Read only.\n" +
+    "Return: what was extracted, with the call that produced it.";
+  const file = (text = PLC, name = "brief.md") => {
+    const f = path.join(dir, name);
+    fs.writeFileSync(f, text);
+    return f;
+  };
+  const sendTo = async (key, f, env = world()) => {
+    const s = stubs(env, {
+      "sessions.create": (p) => ({ ok: true, key: p.key }),
+      "sessions.send": { runId: "r1" },
+    });
+    return { s, code: await main(["send", key, f], s.deps) };
+  };
+
+  it("refuses a brief that already went to another ticket, before any call and before any wake", async () => {
+    assert.equal((await sendTo("tinker:tka", file())).code, 0);
+    const { s, code } = await sendTo("tinker:tkb", file());
+    assert.equal(code, 1);
+    assert.equal(s.calls.length, 0);
+    assert.equal(s.arms.length, 0);
+    assert.match(
+      s.err[0],
+      /^this brief already went to agent:main:tinker:tka \(Beds\) at \d\d:\d\d: a brief is written for one ticket, and nothing was sent\. Write this ticket its own brief/,
+    );
+  });
+
+  it("sends the same brief to the same ticket again", async () => {
+    assert.equal((await sendTo("tinker:tka", file())).code, 0);
+    assert.equal((await sendTo("tinker:tka", file())).code, 0);
+  });
+
+  it("sends a brief written for the second ticket, and short lines to both", async () => {
+    assert.equal((await sendTo("tinker:tka", file())).code, 0);
+    assert.equal(
+      (await sendTo("tinker:tkb", file(`${PLC}\nThis part is yours: the IE3 hold.`))).code,
+      0,
+    );
+    assert.equal((await sendTo("tinker:tka", file("Stop: he cancelled this."))).code, 0);
+    assert.equal((await sendTo("tinker:tkb", file("Stop: he cancelled this."))).code, 0);
+  });
+
+  it("forgets a brief after a day", async () => {
+    const env = world();
+    const sent = pathsFrom(env).sent;
+    fs.mkdirSync(path.dirname(sent), { recursive: true });
+    const old = { root: ROOT1, key: "agent:main:tinker:tka", at: NOW - 25 * 60 * 60_000 };
+    const hash = crypto.createHash("sha256").update(PLC.trim()).digest("hex").slice(0, 16);
+    fs.writeFileSync(sent, JSON.stringify({ sent: [{ ...old, hash }] }));
+    assert.equal((await sendTo("tinker:tkb", file(), env)).code, 0);
+  });
+
+  it("delegate refuses a brief that already went to a ticket, and opens nothing", async () => {
+    assert.equal((await sendTo("tinker:tka", file())).code, 0);
+    const s = stubs(world(), { "sessions.create": (p) => ({ ok: true, key: p.key }) });
+    assert.equal(await main(["delegate", "PLC read", file(), "--ask", "read the PLC"], s.deps), 1);
+    assert.equal(s.calls.length, 0);
+    assert.match(s.err[0], /a brief is written for one ticket, and no ticket was opened\./);
   });
 });

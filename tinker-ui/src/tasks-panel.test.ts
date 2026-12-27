@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { subjectLooksOf } from "./subject-groups.js";
 import {
   boardParts,
   cardOutcome,
@@ -6,7 +7,9 @@ import {
   cardTime,
   DONE_FRESH_MS,
   linkTarget,
+  paneFacesHtml,
   parseTasksFeed,
+  SUBJECT_TASKS,
   tasksBadge,
   tasksCardSections,
   tasksPanelHtml,
@@ -14,6 +17,7 @@ import {
   type TaskStep,
   type TasksFeed,
   type TasksView,
+  workerName,
 } from "./tasks-panel.js";
 
 // FORK 2026-12-11 (tasks panel): the pure half of the Tasks board. Invented cards only.
@@ -163,18 +167,23 @@ describe("parseTasksFeed", () => {
 describe("tasksBadge", () => {
   it("is empty without a feed", () => {
     expect(tasksBadge(null)).toEqual({ count: 0, dot: null, total: 0 });
-    expect(tasksBadge(feed([card()]))).toEqual({ count: 0, dot: null, total: 1 });
+    expect(tasksBadge(feed([card()]))).toEqual({ count: 0, dot: null, total: 0 });
   });
 
-  it("counts new cards; red wins over gold", () => {
+  it("counts only what needs him (round 2, 12-22: 74 scared him, 1 was his); the rest stays inside the Docket", () => {
     const f = feed([
       card({ id: "a", new: true, state: "needs-you" }),
       card({ id: "b", new: true }),
       card({ id: "c" }),
     ]);
-    expect(tasksBadge(f)).toEqual({ count: 2, dot: "gold", total: 3 });
-    f.cards.push(card({ id: "d", state: "dropped" }));
-    expect(tasksBadge(f)).toEqual({ count: 2, dot: "red", total: 4 });
+    expect(tasksBadge(f)).toEqual({ count: 1, dot: "gold", total: 1 });
+    f.cards.push(card({ id: "d", state: "dropped" }), card({ id: "e", state: "needs-you" }));
+    expect(tasksBadge(f)).toEqual({ count: 1, dot: "gold", total: 2 });
+    expect(tasksBadge(feed([card({ id: "x", state: "dropped" })]))).toEqual({
+      count: 0,
+      dot: null,
+      total: 0,
+    });
   });
 
   it("leaves dismissed cards out", () => {
@@ -202,8 +211,26 @@ describe("sections", () => {
         card({ id: "n", state: "needs-you" }),
       ]),
     );
+    // FORK 2026-12-22 (docket clearing): the board keeps its order; the opening view draws his calls and folds the rest.
+    const f = feed([
+      card({
+        id: "d",
+        state: "done",
+        doneAt: NOW - MIN,
+        steps: [step({ state: "done", proof: "sent" })],
+      }),
+      card({ id: "p", state: "parked" }),
+      card({ id: "n", state: "needs-you" }),
+    ]);
+    expect(boardParts(f, { now: NOW }).sections.map((x) => x.state)).toEqual([
+      "needs-you",
+      "parked",
+      "done",
+    ]);
     const order = [...out.matchAll(/data-tasks-section="([a-z-]+)"/g)].map((m) => m[1]);
-    expect(order).toEqual(["needs-you", "parked", "done"]);
+    expect(order).toEqual(["needs-you"]);
+    expect(out).toContain("Other open topics (1)");
+    expect(out).toContain("Done earlier (1)");
     expect(out).toContain('data-tasks-filter="needs-you"');
     expect(out).not.toContain('data-tasks-filter="going"');
     expect(out).not.toContain("Nothing waits for you.");
@@ -218,10 +245,12 @@ describe("sections", () => {
     const cards = Array.from({ length: 9 }, (_, i) =>
       card({ id: `g${i}`, changedAt: NOW - i * MIN }),
     );
-    const out = html(feed(cards));
+    // FORK 2026-12-22 (docket clearing): the opening view draws seven; the chip draws six and Show N more, as before.
+    expect(count(html(feed(cards)), "data-tasks-card=")).toBe(7);
+    const out = html(feed(cards), { filter: "going" });
     expect(count(out, "data-tasks-card=")).toBe(6);
     expect(out).toContain('data-tasks-more="going">Show 3 more');
-    const all = html(feed(cards), { openMore: ["going"] });
+    const all = html(feed(cards), { openMore: ["going"], filter: "going" });
     expect(count(all, "data-tasks-card=")).toBe(9);
     expect(all).not.toContain("data-tasks-more");
   });
@@ -332,51 +361,49 @@ describe("dismissed", () => {
 });
 
 describe("steps", () => {
-  it("shows three open steps then +N more", () => {
-    const steps = Array.from({ length: 5 }, (_, i) =>
-      step({ id: `s${i + 1}`, label: `Step ${i + 1}` }),
+  // FORK 2026-12-18 (subjects weave): the Docket lists ALL a subject's tasks, open first, done dim, five then a fold.
+  it("lists every task, open first, and folds after five into N more tasks", () => {
+    const steps = [
+      step({ id: "d1", state: "done", label: "Done one", proof: "ok" }),
+      ...Array.from({ length: 5 }, (_, i) => step({ id: `s${i + 1}`, label: `Step ${i + 1}` })),
+      step({ id: "d2", state: "done", label: "Done two", proof: "ok" }),
+    ];
+    const out = html(feed([card({ steps })]));
+    expect(count(out, 'class="ts ts--')).toBe(SUBJECT_TASKS);
+    expect(count(out, 'class="ts ts--going')).toBe(5);
+    expect(out).toContain('data-tasks-steps-more="t-1" aria-expanded="false">2 more tasks');
+    expect(out).not.toContain("Done one");
+    const all = html(feed([card({ steps })]), { openSteps: ["t-1"] });
+    expect(count(all, 'class="ts ts--')).toBe(7);
+    expect(all).toContain('aria-expanded="true">Fewer tasks');
+    expect(all.indexOf("Step 5")).toBeLessThan(all.indexOf("Done one"));
+    expect(all).not.toContain("data-tasks-done-open");
+  });
+
+  it("says 1 more task in the singular and draws no fold at five or fewer", () => {
+    const six = Array.from({ length: 6 }, (_, i) => step({ id: `s${i}`, label: `Step ${i}` }));
+    expect(html(feed([card({ steps: six })]))).toContain(">1 more task</button>");
+    expect(html(feed([card({ steps: six.slice(0, 5) })]))).not.toContain("data-tasks-steps-more");
+  });
+
+  it("draws a stacked bar of the tasks by state, done first", () => {
+    const steps = [
+      step({ id: "s1", state: "done", proof: "ok" }),
+      step({ id: "s2", state: "done", proof: "ok" }),
+      step({ id: "s3", state: "going" }),
+      step({ id: "s4", state: "parked", waitsFor: "Ana" }),
+      step({ id: "s5", state: "needs-you" }),
+    ];
+    const out = html(feed([card({ steps })]));
+    expect(out).toContain(
+      '<div class="tc-stack" role="img" aria-label="2 done, 1 going, 1 parked, 1 needs you">',
     );
-    const out = html(feed([card({ steps })]));
-    expect(count(out, 'class="ts ts--going')).toBe(3);
-    expect(out).toContain('data-tasks-steps-more="t-1">+2 more');
-    expect(
-      count(html(feed([card({ steps })]), { openSteps: ["t-1"] }), 'class="ts ts--going'),
-    ).toBe(5);
+    expect(out).toContain('<span class="tc-stack-done" style="flex-grow: 2"></span>');
+    expect(out.indexOf("tc-stack-done")).toBeLessThan(out.indexOf("tc-stack-needs"));
+    expect(html(feed([card({ steps: [] })]))).not.toContain("tc-stack");
   });
 
-  it("shows a repeat ask as a completed / remaining checklist by default", () => {
-    const steps = [
-      step({ id: "s1", state: "done", label: "Old one" }),
-      step({ id: "s2", state: "done" }),
-      step({ id: "s3", label: "Still open" }),
-    ];
-    const out = html(feed([card({ steps })]));
-    expect(out).toContain("2/3");
-    expect(out).toContain("Remaining");
-    expect(out).toContain("Completed");
-    expect(out).toContain("Old one");
-    expect(out.indexOf("Still open")).toBeLessThan(out.indexOf("Old one"));
-    expect(out).not.toContain("data-tasks-done-open");
-  });
-
-  it("folds completed steps past three behind +N more done", () => {
-    const steps = [
-      ...Array.from({ length: 5 }, (_, i) =>
-        step({ id: `d${i}`, state: "done", label: `Done ${i}` }),
-      ),
-      step({ id: "o" }),
-    ];
-    const out = html(feed([card({ steps })]));
-    expect(out).toContain('data-tasks-done-open="t-1"');
-    expect(out).toContain("✓ 2 more done");
-    expect(out).not.toContain("Done 4");
-    expect(html(feed([card({ steps })]), { openDone: ["t-1"] })).toContain("Done 4");
-  });
-
-  it("keeps a single result minimal: no checklist, its row only while unfinished", () => {
-    const going = html(feed([card()]));
-    expect(going).not.toContain("tc-check");
-    expect(count(going, 'class="ts ts--going')).toBe(1);
+  it("keeps a finished single task on the list, with its proof and worker", () => {
     const proved = html(
       feed([
         card({
@@ -385,9 +412,13 @@ describe("steps", () => {
           steps: [step({ state: "done", proof: "Sent to the printer" })],
         }),
       ]),
+      { filter: "done" },
     );
-    expect(proved).not.toContain("tc-steps");
+    expect(count(proved, 'class="ts ts--done')).toBe(1);
+    expect(proved).toContain('<span class="ts-proof">✓ Sent to the printer</span>');
+    expect(proved).toContain('<span class="ts-worker" title="Worker">Garden plan</span>');
     expect(proved).toContain("✓ 1 of 1 verified");
+    expect(proved).not.toContain("tc-check");
   });
 
   it("puts an Auto-remind note button on each unfinished step only", () => {
@@ -443,6 +474,7 @@ describe("steps", () => {
           ],
         }),
       ]),
+      { filter: "dropped" },
     );
     expect(out).toContain("asked 2×");
     expect(out).toContain('ts-drop--amber">slow · quiet 40 min');
@@ -477,16 +509,15 @@ describe("steps", () => {
 });
 
 describe("card", () => {
-  it("draws a parked card as one line until tapped", () => {
+  it("draws a parked subject in full, with what its task waits for", () => {
     const c = card({
       state: "parked",
       steps: [step({ state: "parked", waitsFor: "the plumber's quote" })],
     });
-    const out = html(feed([c]));
-    expect(out).toContain("tc--line");
+    const out = html(feed([c]), { filter: "parked" });
+    expect(out).not.toContain("tc--line");
     expect(out).toContain("waits for the plumber's quote");
-    expect(out).not.toContain("data-tasks-dismiss");
-    expect(html(feed([c]), { openCard: "t-1" })).toContain("data-tasks-dismiss");
+    expect(out).toContain("data-tasks-dismiss");
   });
 
   it("opens details: words, ticket, proof, step Discuss, Full answer of the newest ticket", () => {
@@ -512,11 +543,12 @@ describe("card", () => {
     ).not.toContain("data-tasks-full");
   });
 
-  it("has the face, link, dismiss and discuss attributes and the family edge", () => {
+  it("has the face, link, dismiss, discuss, chat and gantt attributes and the subject band", () => {
     const out = html(
       feed([
         card({
           family: "garden",
+          color: "#2e8b57",
           new: true,
           link: { kind: "doc", label: "Open the plan", href: "/home/x/plan.pdf" },
         }),
@@ -527,10 +559,16 @@ describe("card", () => {
       'data-tasks-link="t-1"',
       'data-tasks-dismiss="t-1"',
       'data-tasks-discuss="t-1"',
+      'data-tasks-chat="t-1"',
+      'data-tasks-gantt="t-1"',
     ]) {
       expect(out).toContain(a);
     }
-    expect(out).toContain("--family: #2e8b57");
+    expect(out).toMatch(
+      /data-tasks-card="t-1"[^>]*data-texture="[a-z]+" style="--subject: #2e8b57"/,
+    );
+    expect(out).toContain('<span class="tc-band" aria-hidden="true"></span>');
+    expect(out).not.toContain("--family");
     expect(out).toContain('class="tc-new"');
     expect(out).toContain("data-tasks-back");
     expect(out).toContain('data-tasks-scope="all"');
@@ -650,12 +688,12 @@ describe("outcomes", () => {
     for (const [o, sec, label] of pairs) {
       const c = card({ id: o, outcome: o });
       expect(cardSection(c)).toBe(sec);
-      const out = html(feed([c]));
+      const out = html(feed([c]), { filter: sec });
       expect(out).toContain(`data-tasks-section="${sec}"`);
       expect(out).toContain(`data-tasks-outcome="${o}"`);
       expect(out).toContain(`</span>${label}</span>`);
     }
-    expect(tasksBadge(feed([card({ outcome: "blocked" })])).dot).toBe("red");
+    expect(tasksBadge(feed([card({ outcome: "blocked" })])).dot).toBeNull();
     expect(tasksBadge(feed([card({ outcome: "decision" })])).dot).toBe("gold");
     expect(tasksBadge(feed([card({ state: "needs-you", outcome: "running" })])).dot).toBeNull();
   });
@@ -666,14 +704,14 @@ describe("outcomes", () => {
     const half = card({ outcome: "verified", steps: [one, two] });
     expect(cardOutcome(half)).toBe("review");
     expect(cardSection(half)).toBe("parked");
-    const out = html(feed([half]));
+    const out = html(feed([half]), { filter: "parked" });
     expect(out).not.toContain(`data-tasks-outcome="verified"`);
     expect(out).toContain("✓ 1 of 2 verified");
     expect(cardOutcome(card({ outcome: "verified", steps: [] }))).toBe("review");
     expect(cardOutcome(card({ state: "done", steps: [two] }))).toBe("review");
     const full = card({ outcome: "verified", doneAt: NOW - MIN, steps: [one] });
     expect(cardOutcome(full)).toBe("verified");
-    expect(html(feed([full]))).toContain(`data-tasks-outcome="verified"`);
+    expect(html(feed([full]), { filter: "done" })).toContain(`data-tasks-outcome="verified"`);
     const s = html(feed([card({ steps: [step({ outcome: "verified" }), step({ id: "s2" })] })]));
     expect(s).toContain("ts-out--review");
     expect(s).not.toContain("ts-out--verified");
@@ -691,6 +729,7 @@ describe("outcomes", () => {
           ],
         }),
       ]),
+      { filter: "dropped" },
     );
     expect(out).toContain("<dt>Blocked by</dt><dd>The plotter is offline</dd>");
     expect(out).toContain("<dt>Next</dt><dd>Print the plan</dd>");
@@ -702,12 +741,33 @@ describe("outcomes", () => {
           steps: [step({ outcome: "blocked", reason: "Waiting on the key", label: "Log in" })],
         }),
       ]),
+      { filter: "dropped" },
     );
     expect(fromStep).toContain("<dd>Waiting on the key</dd>");
     // One ask: its step row says it, so no "Next" row and no step sentence repeat it.
     expect(fromStep).not.toContain("<dt>Next</dt>");
     expect(count(fromStep, ">Log in<")).toBe(1);
     expect(fromStep).not.toContain("tc-line--step");
+  });
+
+  it("Why and Next never say the same sentence (round 2, 12-22: the Windows card)", () => {
+    const label = "Build me a native windows app so we can gain more cloners";
+    const out = html(
+      feed([
+        card({
+          outcome: "decision",
+          reason: `${label}: Waits for your answer`,
+          steps: [
+            step({ id: "s1", state: "done", proof: "ok", label: "Prove the installer" }),
+            step({ id: "s2", state: "needs-you", outcome: "decision", label }),
+          ],
+        }),
+      ]),
+      { filter: "needs-you" },
+    );
+    expect(out).toContain("<dt>Why</dt><dd>Waits for your answer</dd>");
+    expect(out).toContain(`<dt>Next</dt><dd>${label}</dd>`);
+    expect(out).not.toMatch(/n-mx[0-9a-z]+/);
   });
 
   it("falls back to the specific step when the line is blank or stale", () => {
@@ -809,5 +869,184 @@ describe("layout correction 2026-12-13", () => {
     const out = html(feed([c]), {}, () => `<button>Yes</button>`);
     const text = out.replace(/<[^>]*>/g, " ");
     expect(text).not.toContain("p-4242");
+  });
+});
+
+describe("subject entry (Docket, 2026-12-18)", () => {
+  it("titles each entry with the subject badge and its task count", () => {
+    const steps = [
+      step({ id: "s1", state: "done", proof: "ok" }),
+      step({ id: "s2" }),
+      step({ id: "s3", state: "needs-you" }),
+    ];
+    const out = html(feed([card({ icon: "🌱", color: "#2e8b57", steps })]));
+    expect(out).toMatch(
+      /<h3 class="tc-title tc-subject"><button type="button" class="subject-badge"/,
+    );
+    expect(out).toContain('data-subject-focus="t-1"');
+    expect(out).toContain('<span class="subject-icon" aria-hidden="true">🌱</span>');
+    expect(out).toContain('<span class="subject-name">Garden plan</span>');
+    expect(out).toContain(
+      '<span class="subject-badge-count">3 tasks · 2 open · 1 needs you</span>',
+    );
+  });
+
+  it("takes the page's looks and unread counts as given", () => {
+    const c = card({ color: "#2e8b57" });
+    const looks = subjectLooksOf([
+      card({ id: "t-0", color: "#2e8b57", createdAt: NOW - 9 * H }),
+      c,
+    ]);
+    const out = html(feed([c]), { looks, unread: new Map([["t-1", 4]]) });
+    expect(out).toContain(`data-texture="${looks.get("t-1")?.texture}"`);
+    expect(looks.get("t-1")?.texture).toBe("dots");
+    expect(out).toContain('aria-label="4 unread">4</span>');
+  });
+
+  it("lights the subject in focus and dims the others, hiding none", () => {
+    const f = feed([card({ id: "a" }), card({ id: "b" }), card({ id: "c" })]);
+    const out = html(f, { focus: "b" });
+    expect(count(out, "data-tasks-card=")).toBe(3);
+    expect(out).toMatch(/class="tc [^"]*tc--focus[^"]*" data-tasks-card="b"/);
+    expect(count(out, "tc--dim")).toBe(2);
+    expect(out).toMatch(/subject-badge is-focus"[^>]*data-subject-focus="b"/);
+    const elsewhere = html(f, { focus: "t-not-here" });
+    expect(elsewhere).not.toContain("tc--dim");
+    expect(elsewhere).not.toContain("tc--focus");
+    expect(html(f)).not.toContain("tc--dim");
+  });
+
+  it("says Docket: the face switch on top, its empty state", () => {
+    const out = html(feed([card()]));
+    expect(out).toContain('<div class="pane-faces" role="group" aria-label="Docket or Gantt">');
+    expect(out).toContain('data-pane-face="docket" aria-pressed="true">Docket</button>');
+    expect(out).toContain('data-pane-face="gantt" aria-pressed="false">Gantt</button>');
+    expect(out.indexOf("pane-faces")).toBeLessThan(out.indexOf("data-tasks-back"));
+    expect(html(feed([]))).toContain("Nothing on the Docket.");
+    expect(html(feed([]))).not.toContain("Nothing waits for you.");
+    expect(paneFacesHtml("gantt")).toContain(
+      'class="pane-face pane-face--on" data-pane-face="gantt"',
+    );
+  });
+});
+
+describe("workerName (F7)", () => {
+  it("shows the title, or a short name instead of a session key", () => {
+    expect(workerName({ key: "agent:main:tinker:mxojvler", title: "Fix the rail" })).toBe(
+      "Fix the rail",
+    );
+    expect(workerName({ key: "agent:main:tinker:mxojvler", title: "" })).toBe("worker mxojvler");
+    expect(
+      workerName({ key: "agent:main:tinker:mxojvler", title: "agent:main:tinker:mxojvler" }),
+    ).toBe("worker mxojvler");
+  });
+});
+
+// FORK 2026-12-22 (docket clearing): the opening view, the quiet fold and "Cleared for you".
+describe("docket clearing", () => {
+  const D = 86_400_000;
+  const running = (id: string) =>
+    card({
+      id,
+      title: `Run ${id}`,
+      state: "going",
+      outcome: "running",
+      steps: [step({ outcome: "running" })],
+    });
+  const call = (id: string) =>
+    card({
+      id,
+      title: `Call ${id}`,
+      state: "needs-you",
+      outcome: "decision",
+      steps: [step({ state: "needs-you", need: "n-1", outcome: "decision" })],
+    });
+  const blocked = (id: string, ago: number) =>
+    card({
+      id,
+      title: `Blocked ${id}`,
+      state: "dropped",
+      outcome: "blocked",
+      changedAt: NOW - ago,
+      steps: [
+        step({ state: "parked", waitsFor: "the build", changedAt: NOW - ago, outcome: "blocked" }),
+      ],
+    });
+
+  it("opens on his calls then what moves, seven at most; the rest waits under Show N more", () => {
+    const f = feed([
+      ...[1, 2, 3].map((i) => call(`t-c${i}`)),
+      ...[1, 2, 3, 4, 5, 6].map((i) => running(`t-r${i}`)),
+    ]);
+    const out = html(f);
+    expect(count(out, "data-tasks-card=")).toBe(7);
+    expect(out).toContain('data-tasks-card="t-c3"');
+    expect(out).toContain('data-tasks-more="going"');
+    expect(out).toContain("Show 2 more");
+    expect(count(html(f, { openMore: ["going"] }), "data-tasks-card=")).toBe(9);
+  });
+
+  it("folds the other open cards, and the untouched ones into N quiet topics; a chip still shows its section", () => {
+    const f = feed([
+      call("t-c1"),
+      blocked("t-b1", 2 * H),
+      blocked("t-b2", 4 * D),
+      blocked("t-b3", 9 * D),
+    ]);
+    const out = html(f);
+    expect(count(out, "data-tasks-card=")).toBe(1);
+    expect(out).toContain("Other open topics (1)");
+    expect(out).toContain("2 quiet topics");
+    expect(html(f, { openFolds: ["quiet"] })).toContain('data-tasks-card="t-b3"');
+    expect(html(f, { openFolds: ["other"] })).toContain('data-tasks-card="t-b1"');
+    const chip = html(f, { filter: "dropped" });
+    expect(count(chip, "data-tasks-card=")).toBe(3);
+    expect(chip).not.toContain("quiet topic");
+  });
+
+  it("parses cleared cards out of the board: no other view counts them; joined ids map to their card", () => {
+    const raw = {
+      v: 1,
+      now: NOW,
+      seenAt: 0,
+      areas: [],
+      families: [],
+      cards: [
+        { ...card({ id: "t-keep" }) },
+        {
+          ...card({ id: "t-gone", title: "Copy of it", state: "needs-you" }),
+          cleared: {
+            outcome: "joined",
+            at: NOW - H,
+            why: "Same topic",
+            into: "t-keep",
+            source: { kind: "board", ref: "t-keep Garden plan", at: NOW - H },
+          },
+        },
+        {
+          ...card({ id: "t-shut", title: "Old one" }),
+          cleared: {
+            outcome: "closed",
+            at: NOW,
+            why: "Done: x merged into develop",
+            source: { kind: "merge", ref: "abc Merge x", at: NOW - 2 * H },
+          },
+        },
+      ],
+    };
+    const f = parseTasksFeed(raw)!;
+    expect(f.cards.map((c) => c.id)).toEqual(["t-keep"]);
+    expect(f.cleared?.map((c) => c.id)).toEqual(["t-shut", "t-gone"]);
+    expect(f.joined).toEqual({ "t-gone": "t-keep" });
+    expect(tasksBadge(f).dot).not.toBe("gold");
+    const out = html(f);
+    expect(out).toContain("Cleared for you (2)");
+    expect(out).not.toContain("data-tasks-undo-clear");
+    const open = html(f, { openFolds: ["cleared"] });
+    expect(open).toContain('data-tasks-undo-clear="t-gone"');
+    expect(open).toContain("Joined into “Garden plan”");
+    expect(open).toContain("Done: x merged into develop");
+    expect(open).toContain("develop, ");
+    expect(html(f, { filter: "going" })).not.toContain("Cleared for you");
   });
 });

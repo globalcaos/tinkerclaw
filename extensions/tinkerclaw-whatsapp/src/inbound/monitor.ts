@@ -25,6 +25,7 @@ import { readWebSelfIdentityForDecision, WhatsAppAuthUnstableError } from "../au
 import { setGroupMetadataFetcher } from "../group-name-cache.js";
 import { getDbIfExists } from "../history/db.js";
 import { getPrimaryIdentityId, resolveComparableIdentity } from "../identity.js";
+import { cacheInboundMessageMeta } from "../quoted-message.js";
 import { DEFAULT_RECONNECT_POLICY, computeBackoff, sleepWithAbort } from "../reconnect.js";
 import type { OpenClawConfig } from "../runtime-api.js";
 import { createWaSocket, formatError, getStatusCode, waitForWaConnection } from "../session.js";
@@ -517,6 +518,23 @@ export async function attachWebInboxToSocket(
       console.log(`[wa-debug] DROP: resolveInboundJid returned null jid=${remoteJid} id=${id}`);
       return null;
     }
+    // FORK 2026-12-23: the echo check above only knows the chat JID as delivered. A send to a
+    // phone number is remembered under <phone>@s.whatsapp.net, and its echo can come back on the
+    // same person's LID, so look once more now that the chat's phone number is known.
+    if (
+      !group &&
+      Boolean(msg.key?.fromMe) &&
+      id &&
+      from.startsWith("+") &&
+      isRecentOutboundMessage({
+        accountId: options.accountId,
+        remoteJid: `${from.slice(1)}@s.whatsapp.net`,
+        messageId: id,
+      })
+    ) {
+      console.log(`[wa-debug] DROP: recent outbound echo on a LID id=${id} from=${from}`);
+      return null;
+    }
     // FORK 2026-05-04: for fromMe DMs, the sender is the OWNER, not
     // the peer in `from`. Without this, downstream people-prefetch tries to
     // resolve the peer's profile when the body really came from the owner —
@@ -560,6 +578,7 @@ export async function attachWebInboxToSocket(
       messageBody,
       sock: { sendMessage: (jid, content) => sendTrackedMessage(jid, content) },
       remoteJid,
+      participantJid,
     });
     console.log(
       `[wa-debug] access: allowed=${access.allowed} isSelfChat=${access.isSelfChat} from=${from} selfE164=${self.e164} fromMe=${msg.key?.fromMe} id=${id}`,
@@ -758,6 +777,15 @@ export async function attachWebInboxToSocket(
       mediaFileName: enriched.mediaFileName,
       dedupeKey: inbound.id ? `${options.accountId}:${inbound.remoteJid}:${inbound.id}` : undefined,
     };
+    // A quoted send only carries the message id; outbound-base looks its sender and text up here.
+    if (inboundMessage.id) {
+      cacheInboundMessageMeta(inboundMessage.accountId, inboundMessage.chatId, inboundMessage.id, {
+        participant: inboundMessage.senderJid,
+        participantE164: inbound.group ? undefined : inboundMessage.senderE164,
+        body: inboundMessage.body,
+        fromMe: inboundMessage.fromMe,
+      });
+    }
     try {
       const task = Promise.resolve(debouncer.enqueue(inboundMessage));
       void task.catch((err) => {
@@ -794,11 +822,17 @@ export async function attachWebInboxToSocket(
         continue;
       }
 
-      await maybeMarkInboundAsRead(inbound);
-
       const msgTsRaw = msg.messageTimestamp;
       const msgTsNum = msgTsRaw != null ? Number(msgTsRaw) : Number.NaN;
       const msgTsMs = Number.isFinite(msgTsNum) ? msgTsNum * 1000 : 0;
+      const MAX_INBOUND_AGE_MS = 12 * 60 * 60_000;
+      const isStaleReplay = msgTsMs > 0 && Date.now() - msgTsMs > MAX_INBOUND_AGE_MS;
+
+      // A message the staleness cap below drops gets no answer, so it must stay unread on the
+      // phone. Only "append" history keeps being marked read.
+      if (!isStaleReplay || upsert.type === "append") {
+        await maybeMarkInboundAsRead(inbound);
+      }
 
       // If this is history/offline catch-up, mark read above but skip auto-reply.
       if (upsert.type === "append") {
@@ -825,8 +859,7 @@ export async function attachWebInboxToSocket(
       //
       // Fails OPEN on an unparseable timestamp (msgTsMs === 0): losing the age
       // of one message must never be able to silence the channel entirely.
-      const MAX_INBOUND_AGE_MS = 12 * 60 * 60_000;
-      if (msgTsMs > 0 && Date.now() - msgTsMs > MAX_INBOUND_AGE_MS) {
+      if (isStaleReplay) {
         console.log(
           `[wa-pipeline] SKIP stale replay: jid=${msgJid} id=${msgId} ageHours=${Math.round(
             (Date.now() - msgTsMs) / 3_600_000,

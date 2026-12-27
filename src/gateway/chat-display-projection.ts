@@ -1,3 +1,4 @@
+import { isLocalRetryInstruction } from "../agents/embedded-agent-runner/local-model-retry-text.js";
 import { isHeartbeatOkResponse, isHeartbeatUserMessage } from "../auto-reply/heartbeat-filter.js";
 import { HEARTBEAT_PROMPT } from "../auto-reply/heartbeat.js";
 import {
@@ -7,12 +8,13 @@ import {
   splitErrorEnvelope,
   type TurnOutcome,
 } from "../fork/turn-outcome.js";
+import { registerCache } from "../infra/cache-accounting.js";
 import {
   parseAssistantTextSignature,
   resolveAssistantMessagePhase,
 } from "../shared/chat-message-content.js";
 import { stripInlineDirectiveTagsForDisplay } from "../utils/directive-tags.js";
-import { stripEnvelopeFromMessages } from "./chat-sanitize.js";
+import { stripEnvelopeFromMessage } from "./chat-sanitize.js";
 import { isSuppressedControlReplyText } from "./control-reply-text.js";
 
 export const DEFAULT_CHAT_HISTORY_TEXT_MAX_CHARS = 8_000;
@@ -426,48 +428,23 @@ function collapseWhitespaceForEchoMatch(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
-function suppressSupersededAbortEchoes(
-  messages: Array<Record<string, unknown>>,
-): Array<Record<string, unknown>> {
-  if (messages.length === 0) {
-    return messages;
-  }
-  let changed = false;
-  const result: Array<Record<string, unknown>> = [];
-  for (let i = 0; i < messages.length; i++) {
-    const current = messages[i];
-    if (current.role === "assistant" && isAbortEchoMessage(current)) {
-      const rawEcho = extractAssistantVisibleText(current);
-      const echo = rawEcho ? collapseWhitespaceForEchoMatch(rawEcho) : undefined;
-      if (echo) {
-        // Only the FIRST following real (non-echo) assistant message decides — the
-        // resumed reply. Earlier-restart echoes from the same turn are skipped so a
-        // run of consecutive echoes all collapse into the one completed message.
-        let superseded = false;
-        for (let j = i + 1; j < messages.length; j++) {
-          const other = messages[j];
-          if (other.role !== "assistant" || isAbortEchoMessage(other)) {
-            continue;
-          }
-          const rawReal = extractAssistantVisibleText(other);
-          const real = rawReal ? collapseWhitespaceForEchoMatch(rawReal) : undefined;
-          // Bidirectional: the echo is normally a prefix of the resumed reply (the
-          // partial streamed buffer), but a respawn can coalesce the resume into a
-          // SHORTER form than the captured partial — so a real message that is itself
-          // a prefix of the echo is also a supersede. Either way the resume is
-          // authoritative and the echo is a stale partial of the same turn.
-          superseded = Boolean(real && (real.startsWith(echo) || echo.startsWith(real)));
-          break;
-        }
-        if (superseded) {
-          changed = true;
-          continue;
-        }
-      }
-    }
-    result.push(current);
-  }
-  return changed ? result : messages;
+/**
+ * `answer` is the first real (non-echo) assistant row after the echo: the resumed reply. Earlier
+ * echoes of the same turn skip each other, so a run of them collapses into the completed message.
+ */
+function isSupersededEcho(
+  echoRow: Record<string, unknown>,
+  answer: Record<string, unknown> | undefined,
+): boolean {
+  const echo = collapseWhitespaceForEchoMatch(extractAssistantVisibleText(echoRow) ?? "");
+  const real = collapseWhitespaceForEchoMatch(
+    (answer && extractAssistantVisibleText(answer)) ?? "",
+  );
+  // Bidirectional: the echo is normally a prefix of the resumed reply (the partial streamed
+  // buffer), but a respawn can coalesce the resume into a SHORTER form than the captured partial,
+  // so a real message that is itself a prefix of the echo is also a supersede. Either way the
+  // resume is authoritative and the echo is a stale partial of the same turn.
+  return Boolean(echo && real && (real.startsWith(echo) || echo.startsWith(real)));
 }
 
 function shouldDropAssistantHistoryMessage(message: unknown): boolean {
@@ -555,6 +532,17 @@ function isEmptyTextOnlyContent(content: unknown): boolean {
   return sawText;
 }
 
+function plainUserText(message: Record<string, unknown>): string {
+  const content = message.content ?? message.text;
+  if (typeof content === "string") {
+    return content;
+  }
+  // A picture or any other block means a person sent it.
+  return Array.isArray(content) && content.length === 1 && content[0]?.type === "text"
+    ? String(content[0].text ?? "")
+    : "";
+}
+
 function shouldHideProjectedHistoryMessage(message: Record<string, unknown>): boolean {
   const roleContent = asRoleContentMessage(message);
   if (!roleContent) {
@@ -569,64 +557,35 @@ function shouldHideProjectedHistoryMessage(message: Record<string, unknown>): bo
   if (isHeartbeatUserMessage(roleContent, HEARTBEAT_PROMPT)) {
     return true;
   }
+  // FORK 2026-12-21: the answer check's retry instruction is ours, not the user's.
+  if (roleContent.role === "user" && isLocalRetryInstruction(plainUserText(message))) {
+    return true;
+  }
   return isHeartbeatOkResponse(roleContent);
 }
 
 /**
  * FORK 2026-09-24 (ruling R36) — a transcript row the display projection shows as a USER row: role
  * user, and not hidden (empty text-only, a heartbeat prompt). chat-history-cursor.ts counts these
- * below a window (`cursor.userRowsBefore`) without projecting rows it does not serve.
+ * below a window (`cursor.userRowsBefore`) without projecting rows it does not serve. FORK
+ * 2026-12-23: remembered per row, since that count asks it of every user row of the chat.
  */
+const shownUserRows = new WeakMap<object, boolean>();
+
 export function isShownHistoryUserRow(message: unknown): boolean {
   if (!message || typeof message !== "object" || Array.isArray(message)) {
     return false;
   }
   const record = message as Record<string, unknown>;
-  return (
-    asRoleContentMessage(record)?.role === "user" && !shouldHideProjectedHistoryMessage(record)
-  );
-}
-
-function toProjectedMessages(messages: unknown[]): Array<Record<string, unknown>> {
-  return messages.filter(
-    (message): message is Record<string, unknown> =>
-      Boolean(message) && typeof message === "object" && !Array.isArray(message),
-  );
-}
-
-function filterVisibleProjectedHistoryMessages(
-  messages: Array<Record<string, unknown>>,
-): Array<Record<string, unknown>> {
-  if (messages.length === 0) {
-    return messages;
+  if (typeof record.role !== "string" || record.role.toLowerCase() !== "user") {
+    return false;
   }
-  let changed = false;
-  const visible: Array<Record<string, unknown>> = [];
-  for (let i = 0; i < messages.length; i++) {
-    const current = messages[i];
-    if (!current) {
-      continue;
-    }
-    const currentRoleContent = asRoleContentMessage(current);
-    const next = messages[i + 1];
-    const nextRoleContent = next ? asRoleContentMessage(next) : null;
-    if (
-      currentRoleContent &&
-      nextRoleContent &&
-      isHeartbeatUserMessage(currentRoleContent, HEARTBEAT_PROMPT) &&
-      isHeartbeatOkResponse(nextRoleContent)
-    ) {
-      changed = true;
-      i++;
-      continue;
-    }
-    if (shouldHideProjectedHistoryMessage(current)) {
-      changed = true;
-      continue;
-    }
-    visible.push(current);
+  let shown = shownUserRows.get(message);
+  if (shown === undefined) {
+    shown = !shouldHideProjectedHistoryMessage(record);
+    shownUserRows.set(message, shown);
   }
-  return changed ? visible : messages;
+  return shown;
 }
 
 // ── FORK 2026-09-29 — typed turn outcome on every projected assistant row ────────────────────────
@@ -665,8 +624,6 @@ function filterVisibleProjectedHistoryMessages(
 //     60 s by the failure row that explains them, two bubbles for one failed turn. A writer that
 //     knows better sets `outcome` itself, and the first rule keeps it.
 // Never drops, never reorders, never mutates (the transcript cache hands out shared objects).
-// Cost: every row reaching the projection is classified once — callers apply the window limit
-// AFTER projecting, so this is the whole transcript, not the served window.
 
 /**
  * Lines that are not answer text when they come before an envelope: turn-outcome's rule-6 skip set
@@ -790,7 +747,13 @@ function isEmptyOutcomeEligible(message: Record<string, unknown>): boolean {
   });
 }
 
-function projectAssistantOutcome(message: unknown, computedEmpty: Set<TurnOutcome>): unknown {
+function withoutOutcome(row: Record<string, unknown>): Record<string, unknown> {
+  const next = { ...row };
+  delete next.outcome;
+  return next;
+}
+
+function projectAssistantOutcome(message: unknown): unknown {
   if (!message || typeof message !== "object" || Array.isArray(message)) {
     return message;
   }
@@ -812,14 +775,9 @@ function projectAssistantOutcome(message: unknown, computedEmpty: Set<TurnOutcom
     if (!("outcome" in row)) {
       return message;
     }
-    const withoutMalformed = { ...row };
-    delete withoutMalformed.outcome;
-    return withoutMalformed;
+    return withoutOutcome(row); // it was malformed
   }
   const next: Record<string, unknown> = { ...row, outcome };
-  if (outcome.kind === "empty") {
-    computedEmpty.add(outcome);
-  }
   if (outcome.envelope) {
     const cutContent = contentWithoutTrailingEnvelope(content);
     if (cutContent !== undefined) {
@@ -835,67 +793,311 @@ function projectAssistantOutcome(message: unknown, computedEmpty: Set<TurnOutcom
   return next;
 }
 
-function attachAssistantOutcomes(messages: unknown[]): {
-  messages: unknown[];
-  computedEmpty: Set<TurnOutcome>;
-} {
-  const computedEmpty = new Set<TurnOutcome>();
-  let changed = false;
-  const next = messages.map((message) => {
-    const projected = projectAssistantOutcome(message, computedEmpty);
-    changed ||= projected !== message;
-    return projected;
-  });
-  return { messages: changed ? next : messages, computedEmpty };
+// ── FORK 2026-12-23 (bug-log `chat-history-costs-whole-chat`) — one walk, from the newest row back ──
+//
+// These passes ran one after another over every row of the chat, on every read. In a chat of 12,600
+// local and 11,000 imported rows that was 255 ms of a 520 ms call that served one row. Two facts
+// make a read cost about the rows it serves:
+//   - What the envelope, outcome and sanitize passes make of a row depends on that row alone, so
+//     chat.history remembers it per row object; the transcript caches hand out the same object
+//     until the row changes. One exception: a recoverable outcome counts its `retryAfter` from the
+//     clock, so a row that gets one here is projected again every time. (The memo there was before
+//     kept a whole list or nothing, so one such row anywhere in a chat meant nothing, for good.)
+//   - The rest looks at a row's neighbours, and almost always at those AFTER it: an abort echo asks
+//     for the next real answer, an empty answer for the next row shown. Only an empty reply asks
+//     for the row before it (after a heartbeat prompt it is the OK). So from the newest row back
+//     each row is decided when it is reached, and a tail stops once it has the rows it serves: what
+//     it holds is exactly the end of what the whole walk gives.
+
+/** What the one-row passes make of a row, and what its neighbours need to know about it. */
+type DisplayRow = {
+  maxChars: number;
+  /** The row as the chat shows it; null when no chat shows it (commentary, a control reply). */
+  row: Record<string, unknown> | null;
+  traits: number;
+  /** `row` without its `empty` outcome, for when a later row answers it. */
+  answered?: Record<string, unknown>;
+};
+
+/** Never shown: an empty prompt, a heartbeat prompt or its OK, our own retry instruction. */
+const HIDDEN = 1;
+const SHOWN_USER = 1 << 1;
+const HEARTBEAT_ASK = 1 << 2;
+/** A reply with no text: shown, unless the row before it is a heartbeat prompt. */
+const EMPTY_REPLY = 1 << 3;
+const ABORT_ECHO = 1 << 4;
+/** The `empty` outcome on the row was computed here, not stored by a writer that knew better. */
+const COMPUTED_EMPTY = 1 << 5;
+const CLOCK_DEPENDENT = 1 << 6;
+
+function projectRow(message: unknown, maxChars: number, stripEnvelope: boolean): DisplayRow {
+  // Outcomes attach BEFORE sanitize, so classification and the envelope cut see the untruncated
+  // text.
+  const typed = projectAssistantOutcome(
+    stripEnvelope ? stripEnvelopeFromMessage(message) : message,
+  );
+  const [shown] = sanitizeChatHistoryMessages([typed], maxChars);
+  if (!shown || typeof shown !== "object" || Array.isArray(shown)) {
+    return { maxChars, row: null, traits: 0 };
+  }
+  const row = shown as Record<string, unknown>;
+  const roleContent = asRoleContentMessage(row);
+  let traits = 0;
+  if (shouldHideProjectedHistoryMessage(row)) {
+    traits |= HIDDEN;
+  } else if (roleContent?.role === "user") {
+    traits |= SHOWN_USER;
+  } else if (roleContent && isHeartbeatOkResponse(roleContent)) {
+    traits |= EMPTY_REPLY;
+  }
+  if (roleContent && isHeartbeatUserMessage(roleContent, HEARTBEAT_PROMPT)) {
+    traits |= HEARTBEAT_ASK;
+  }
+  if (row.role === "assistant") {
+    if (isAbortEchoMessage(row)) {
+      traits |= ABORT_ECHO;
+    }
+    const outcome = row.outcome as TurnOutcome | undefined;
+    if (outcome && !isTurnOutcome((message as { outcome?: unknown }).outcome)) {
+      traits |= outcome.kind === "empty" ? COMPUTED_EMPTY : 0;
+      traits |= outcome.recoverable ? CLOCK_DEPENDENT : 0;
+    }
+  }
+  return { maxChars, row, traits };
 }
 
 /**
- * Rule (c) above, on the rows actually shown: an `empty` this projection computed is dropped when
- * the next shown row is another assistant row. Identity on the outcome object is safe — the
- * sanitize/filter passes copy rows shallowly and never the outcome.
+ * The rows of `messages` that the chat shows, in order. The walk goes from the newest row back until
+ * `enough`, asked once per row shown, says so and that row is decided; `from` is the index of the
+ * oldest row it looked at (0: all of them).
  */
-function withholdAnsweredEmptyOutcomes(
-  rows: Array<Record<string, unknown>>,
-  computedEmpty: ReadonlySet<TurnOutcome>,
-): Array<Record<string, unknown>> {
-  if (computedEmpty.size === 0) {
-    return rows;
-  }
-  let changed = false;
-  const next = rows.map((row, index) => {
-    const outcome = row.outcome as TurnOutcome | undefined;
-    if (!outcome || !computedEmpty.has(outcome) || rows[index + 1]?.role !== "assistant") {
-      return row;
+function showFromNewest(
+  messages: readonly unknown[],
+  rowOf: (message: unknown) => DisplayRow,
+  enough: (shown: Record<string, unknown>) => boolean,
+): { rows: Array<Record<string, unknown>>; from: number } {
+  const newestFirst: Array<Record<string, unknown>> = [];
+  let nextAnswer: Record<string, unknown> | undefined;
+  let nextShownRole: unknown;
+  /** An empty reply that waits for the row before it. */
+  let emptyReply: DisplayRow | undefined;
+  const show = (display: DisplayRow): boolean => {
+    let row = display.row as Record<string, unknown>;
+    if ((display.traits & COMPUTED_EMPTY) !== 0 && nextShownRole === "assistant") {
+      // Rule (c) above: the next row shown answers or explains it.
+      row = display.answered ??= withoutOutcome(row);
     }
-    changed = true;
-    const withoutEmpty = { ...row };
-    delete withoutEmpty.outcome;
-    return withoutEmpty;
-  });
-  return changed ? next : rows;
+    newestFirst.push(row);
+    nextShownRole = row.role;
+    return enough(row);
+  };
+  let from = messages.length;
+  let done = false;
+  while (from > 0 && !(done && !emptyReply)) {
+    from -= 1;
+    const display = rowOf(messages[from]);
+    const { row, traits } = display;
+    if (!row) {
+      continue;
+    }
+    if ((traits & ABORT_ECHO) !== 0) {
+      if (isSupersededEcho(row, nextAnswer)) {
+        continue;
+      }
+    } else if (row.role === "assistant") {
+      nextAnswer = row;
+    }
+    if (emptyReply) {
+      if ((traits & HEARTBEAT_ASK) === 0) {
+        done = show(emptyReply) || done;
+      }
+      emptyReply = undefined;
+    }
+    if ((traits & EMPTY_REPLY) !== 0) {
+      emptyReply = display;
+    } else if ((traits & HIDDEN) === 0) {
+      done = show(display) || done;
+    }
+  }
+  if (emptyReply) {
+    show(emptyReply);
+  }
+  return { rows: newestFirst.toReversed(), from };
 }
 
 export function projectChatDisplayMessages(
   messages: unknown[],
   options?: { maxChars?: number; stripEnvelope?: boolean },
 ): Array<Record<string, unknown>> {
-  const source = options?.stripEnvelope === false ? messages : stripEnvelopeFromMessages(messages);
-  // Outcomes attach BEFORE sanitize, so classification and the envelope cut see the untruncated
-  // text; the answered-empty pass runs last, on the rows actually shown.
-  const typed = attachAssistantOutcomes(source);
-  return withholdAnsweredEmptyOutcomes(
-    filterVisibleProjectedHistoryMessages(
-      suppressSupersededAbortEchoes(
-        toProjectedMessages(
-          sanitizeChatHistoryMessages(
-            typed.messages,
-            options?.maxChars ?? DEFAULT_CHAT_HISTORY_TEXT_MAX_CHARS,
-          ),
-        ),
-      ),
-    ),
-    typed.computedEmpty,
+  const maxChars = options?.maxChars ?? DEFAULT_CHAT_HISTORY_TEXT_MAX_CHARS;
+  const stripEnvelope = options?.stripEnvelope !== false;
+  return showFromNewest(
+    messages,
+    (message) => projectRow(message, maxChars, stripEnvelope),
+    () => false,
+  ).rows;
+}
+
+/** chat.history's memo of the one-row passes. It lives as long as the transcript row it is of. */
+let rememberedRows = new WeakMap<object, DisplayRow>();
+let projectedRowCount = 0;
+
+// The projected value can refer to its key. Register only a number for collection, never
+// either object. Counts are an upper estimate until V8 runs the finalizers.
+function newProjectionStats() {
+  const stats = { entries: 0, bytes: 0 };
+  const collected = new FinalizationRegistry<number>((bytes) => {
+    stats.entries--;
+    stats.bytes -= bytes;
+  });
+  return { stats, collected };
+}
+
+let projectionStats = newProjectionStats();
+registerCache("gateway.chat-history-projection-memo", () => ({
+  ...projectionStats.stats,
+  bytesBasis: "estimate",
+  limitBytes: null,
+  note: "Weak rows and projected copies, excluding shared payloads. Released on GC.",
+}));
+
+// Count wrappers, slots and changed strings without serializing an entire row on this hot path.
+function projectionBytes(message: object, display: DisplayRow): number {
+  const { row } = display;
+  let bytes = 224;
+  if (!row || row === message) {
+    return bytes;
+  }
+  const raw = message as Record<string, unknown>;
+  const copied = (before: unknown, after: unknown) =>
+    typeof after === "string" && after !== before ? after.length * 2 : 0;
+  bytes += 384 + copied(raw.text, row.text) + copied(raw.content, row.content);
+  if (Array.isArray(row.content) && row.content !== raw.content) {
+    const original = Array.isArray(raw.content) ? raw.content : [];
+    bytes += 32 + 8 * row.content.length;
+    for (const [i, block] of row.content.entries()) {
+      if (block && typeof block === "object" && block !== original[i]) {
+        bytes += 128;
+        for (const key of ["text", "content", "thinking", "arguments", "partialJson"]) {
+          bytes += copied(original[i]?.[key], block[key]);
+        }
+      }
+    }
+  }
+  return bytes;
+}
+
+function rememberedRow(message: unknown, maxChars: number): DisplayRow {
+  if (message === null || typeof message !== "object") {
+    return projectRow(message, maxChars, true);
+  }
+  const held = rememberedRows.get(message);
+  if (held?.maxChars === maxChars) {
+    return held;
+  }
+  projectedRowCount += 1;
+  const made = projectRow(message, maxChars, true);
+  if ((made.traits & CLOCK_DEPENDENT) === 0) {
+    const { stats, collected } = projectionStats;
+    if (held) {
+      collected.unregister(held);
+      stats.entries--;
+      stats.bytes -= projectionBytes(message, held);
+    }
+    const bytes = projectionBytes(message, made);
+    stats.entries++;
+    stats.bytes += bytes;
+    collected.register(made, bytes, made);
+    rememberedRows.set(message, made);
+  }
+  return made;
+}
+
+/** Test seam: forget every row's projection. */
+export function __resetChatHistoryProjectionMemoForTest(): void {
+  rememberedRows = new WeakMap();
+  projectionStats = newProjectionStats();
+}
+
+/** Test seam and bench: rows chat.history has projected since the process started. */
+export function __chatHistoryProjectedRowsForTest(): number {
+  return projectedRowCount;
+}
+
+let tailMinRows = 0;
+/** Test seam: show at least this many rows of a tail (Infinity: all of them, the reference). */
+export function __setTailProjectionMinRowsForTest(rows?: number): void {
+  tailMinRows = rows ?? 0;
+}
+
+/**
+ * projectChatDisplayMessages for chat.history, each row projected once. The rows handed out are
+ * shared between replies, as the transcript caches' are: every step after this copies on write.
+ */
+export function projectChatHistoryRows(
+  messages: readonly unknown[],
+  maxChars: number,
+): Array<Record<string, unknown>> {
+  return showFromNewest(
+    messages,
+    (message) => rememberedRow(message, maxChars),
+    () => false,
+  ).rows;
+}
+
+/**
+ * The end of projectChatHistoryRows(messages): as many rows as limitChatDisplayMessages(…, limit)
+ * needs to pick what it picks from the whole (one more than `limit`, so that the cursor sees a cut
+ * where there is one, and the newest rows its floor protects), or all of them. `from` is the index
+ * in `messages` of the oldest row looked at.
+ */
+export function projectChatHistoryTail(
+  messages: readonly unknown[],
+  params: { maxChars: number; limit: number },
+): { rows: Array<Record<string, unknown>>; from: number } {
+  const { maxChars, limit } = params;
+  const floor = Math.min(LOCAL_TAIL_FLOOR, limit);
+  let shown = 0;
+  let floorRows = 0;
+  return showFromNewest(
+    messages,
+    (message) => rememberedRow(message, maxChars),
+    (row) => {
+      shown += 1;
+      floorRows += isFloorRow(row) ? 1 : 0;
+      return limit > 0 && shown > limit && floorRows >= floor && shown >= tailMinRows;
+    },
   );
+}
+
+/**
+ * How many of the first `end` rows of `messages` are imported and shown as user rows. The count ends
+ * at the first row that is shown and for which `isLast` is true; `ended`: there was one.
+ */
+export function countShownImportedUserRows(
+  messages: readonly unknown[],
+  end: number,
+  maxChars: number,
+  isLast: (message: unknown) => boolean = () => false,
+): { count: number; ended: boolean } {
+  let count = 0;
+  for (let i = 0; i < end; i++) {
+    const message = messages[i];
+    if (isLast(message)) {
+      const { row, traits } = rememberedRow(message, maxChars);
+      if (row && (traits & HIDDEN) === 0) {
+        return { count, ended: true };
+      }
+    }
+    if (
+      (message as { role?: unknown } | null)?.role === "user" &&
+      isImportedChatDisplayMessage(message) &&
+      (rememberedRow(message, maxChars).traits & SHOWN_USER) !== 0
+    ) {
+      count += 1;
+    }
+  }
+  return { count, ended: false };
 }
 
 // FORK 2026-08-26: a served chat.history window must NEVER be able to contain
@@ -951,6 +1153,11 @@ function isImportedTurnAnswer(message: unknown): boolean {
   );
 }
 
+/** A row LOCAL_TAIL_FLOOR protects: a local one, or an imported answer. */
+function isFloorRow(message: unknown): boolean {
+  return !isImportedChatDisplayMessage(message) || isImportedTurnAnswer(message);
+}
+
 export function limitChatDisplayMessages<T>(messages: T[], maxMessages?: number): T[] {
   if (
     typeof maxMessages !== "number" ||
@@ -963,7 +1170,7 @@ export function limitChatDisplayMessages<T>(messages: T[], maxMessages?: number)
   const limit = Math.floor(maxMessages);
   const localIndices: number[] = [];
   for (let i = 0; i < messages.length; i++) {
-    if (!isImportedChatDisplayMessage(messages[i]) || isImportedTurnAnswer(messages[i])) {
+    if (isFloorRow(messages[i])) {
       localIndices.push(i);
     }
   }

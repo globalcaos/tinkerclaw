@@ -31,6 +31,12 @@ Tinker's `/pdf` proxy as that device sees it in `~/.config/pdf-review/door`, e.g
 1. The agent writes `<name>.md` and builds it: `apps/pdf-review/md2pdf.py <name>.md <name>.pdf`.
    It prints the review link and registers the chat that built it (from `TC_SESSION_KEY`), which is
    what makes **↻ Apply comments** appear. `open-pdf --link <file.pdf>` does the same for any PDF.
+   **Review owner for a set of documents (2026-12-23).** When one chat reviews a pack that other chats edit,
+   put a line `<folder or file> <session key>` in `~/.config/pdf-review/owners` (`#` comments, spaces in the
+   path allowed, the deepest scope wins, read at each request). Every PDF inside that scope then wakes that
+   session on Apply and names it as its chat, even after an editor's rebuild re-registers the editor, and a
+   new version in the folder needs no registration. Remove the line to give ownership back to the builders.
+   Test: `python3 test/owner-pins.py`.
 2. Mark it up: select text, click **Highlight**, then the speech bubble to add a comment; the **T**
    tool drops a free-text note anywhere. Marks save themselves as you type.
 3. Press **↻ Apply comments**. The agent reads them with `pdf-comments.py <file.pdf>` (page, quoted
@@ -48,7 +54,7 @@ Tinker's `/pdf` proxy as that device sees it in `~/.config/pdf-review/door`, e.g
    or the phone. A comment you make meanwhile is not in this round and stays free. The lock ends when
    the rebuilt PDF opens, or at once if the chat could not be woken. The comment box also has
    **Apply**, between Cancel and Done: it saves that comment and starts the same Apply. Code:
-   `tools.js` (`applyLock`), `autoreload.js` (`redo`, `applyDone`). Test: `node test/apply-lock.mjs`
+   `tools.js` (`applyLock`), `reader-apply.js` (`redo`, `applyDone`). Test: `node test/apply-lock.mjs`
    (and `MODE=phone`).
 4. Wording you can fix yourself: **✏️ Write**, tap a paragraph and type in it, on the page. The PDF catches up
    by itself.
@@ -57,6 +63,41 @@ Tinker's `/pdf` proxy as that device sees it in `~/.config/pdf-review/door`, e.g
 
 Runtime data stays beside the code and out of git: `papers/` (links to the PDFs being served) and
 `state/` (bookmarks, which chat owns which PDF, history).
+
+## HTML presentations
+
+Open a served HTML presentation with `open-pdf --link slides.html`. The reader keeps the slides
+in a sandbox. Its toolbar navigates both keyed slide shows and scrolling sections, including
+fixed-size slides declared with a pixel size in `@page`.
+
+Print opens a static copy in a sandboxed tab. The browser uses the presentation's print styles.
+The deck's scripts run only in the interactive reader. Content created only by JavaScript, such
+as a chart drawn on a canvas, may be absent from the printout.
+
+Read starts at the selected sentence or the top of the current slide. The highlight follows the
+voice through the last slide. Pause keeps your place. After Stop, Read starts at the top of the
+visible slide. Resume returns to the saved sentence in a served deck. The paragraph buttons work
+even while paused. Speed and voice use the same settings as PDF reading.
+
+Document properties shows when the open file was last changed. When Apply finishes, the reader
+checks for a newer version. It checks again when you return to the tab or open document properties.
+Choose **New version** to open the updated file at the same slide after saving your comment.
+
+Use Select to tap a word or drag over text. You can highlight it, copy it, comment on it or read
+from that sentence. With Comment active, tap a word to open the box or double-click to select it.
+Undo and Redo cover recent changes in this tab. Applying notes or loading another reader's changes
+clears that history. A highlight without a note stays on the slide when you apply comments.
+
+Done saves the note separately on the server. Open Comments to jump to the slide, edit a note or
+delete it. The list shows slide numbers starting at one. The channel and the saved anchors count
+from zero.
+
+For a presentation with a registered chat, Apply in the dialog saves the draft before sending
+the comments. Apply comments in the toolbar sends saved notes to the same chat. The badge counts
+pending rounds. The sidebar links sent comments to their destination. Once the HTML is updated,
+those notes stay in the sidebar in gray, labeled Applied and read-only. Open marks count toward
+Marked. Only open notes go to the chat on the next press. Local file-picker previews have no
+server file for saving or applying comments.
 
 ## Read aloud
 
@@ -197,7 +238,7 @@ What happens on a save:
    exact scroll is put back when the pages are loaded, and the still copy goes once the page is drawn there.
    Read-aloud goes on through it (§ Read aloud). Test: `node test/instant-swap.mjs` (and `PHONE=1`).
 
-A paragraph is found in the `.md` by its letters, exactly, never by a fuzzy match: in the book, the character
+A paragraph is found in the `.md` by its letters, exactly, never by a fuzzy match: in one book the character
 cards, picture prompts and "From here on" lists are printed in the chapter but live elsewhere, and a fuzzy match
 sent them to unrelated story paragraphs. Such text gets a note instead of an editor. Words found in more than one
 block are told apart by the paragraph printed next to them, or refused. A block mdmap.js declines (a table, a
@@ -254,14 +295,14 @@ change, and nothing had happened.)
 The two ways a paragraph prints blue, and what Approve does to each:
 - **The `.md` marks it** (`<span class="nw">`, `<div class="nw" markdown="1">`): the marker comes off that
   paragraph only; a wrapping div is closed before it and opened again after it, and one left empty goes.
-- **Its build paints what you have not approved**: the book chapters print blue every paragraph or list item
+- **Its build paints what you have not approved**: the book's chapters print blue every paragraph or list item
   not in `<folder>/.approved/<name>.md` (`book1/bible/assemble.py` `approved_text`). Approve adds the paragraph
   there and the `.md` stays as it is. Your own edits (✏️ Write, the Markdown box) are added as you save them, so
   your own words never print blue.
 
 `GET /api/approve` finds the blue paragraphs in the PDF itself: span colours by PyMuPDF, each printed line's letters
 matched in order to the `.md` blocks, each blue block's printed lines and where the last one ends (about 0.3 s for a chapter, then
-kept until the PDF, the `.md` or the approved text changes; on all 22 book chapters every paragraph was found).
+kept until the PDF, the `.md` or the approved text changes; on all 22 chapters of a book every paragraph was found).
 Text the `.md` does not hold (character cards, picture prompts) is passed over. `POST /api/approve` answers at once,
 journals the approval (`state/approve-journal.jsonl`), and the Builder rebuilds in the background. A paragraph
 that changed meanwhile is refused (409) and stays blue. Approve all posts `{items: [...]}`: the paragraphs are
@@ -277,7 +318,7 @@ count is the length of the list the page's own buttons come from (`server.py` `a
 /api/approve`), cached per PDF on its mtime and size, the `.md`'s mtime and the approved text's mtime, so the list
 and the open page agree. `GET /api/history` adds `blue: n` only where that cache already knows it and never scans;
 the list draws first, then asks `GET /api/blue?path=…&path=…` for the rest (about 0.1 s per chapter not scanned yet)
-and paints them (`autoreload.js` `blueNames`). An approval or a rebuild changes what the cache is keyed on, so the
+and paints them (`recent.js` `blueNames`). An approval or a rebuild changes what the cache is keyed on, so the
 last approval turns the name back and a rebuild that adds blue turns it blue at the next list open. With no answer
 (offline, a failed scan) the names keep the last counts this device saw (`localStorage` `pdfreview.blue`), or stay as
 they are; the list never waits for the scan. `/api/folder` shows no names (it feeds the offline keep), so it carries
@@ -326,24 +367,31 @@ the top of the history. **🕘 Recent** lists every PDF opened with the viewer t
 first (`state/history.json`; only links under `papers/` to a PDF inside the folders the viewer may open
 count, so the tests' fixtures and a test's file in `/tmp` stay out; `test/history-roots.py`).
 
-**Book tabs (2026-11-19).** Beside Recent the dialog has a tab per kind of book file, **Chapters**, **Notes**,
-**Marked**, **Earlier** and **Backups**, each sorted by name with numbers by value (ch2 before ch10, a file before
-its own copies), and it opens on the tab used last. `GET /api/books` lists every PDF under the book folders, opened
-or not: one folder per line in `~/.config/pdf-review/books` (`~` allowed, a line starting with `#` is a comment; read
-at each request, so a new folder needs no restart). A file under a `backup*` folder is a backup, `-marques-oscar-N`
-a marked copy, `-before-edit` the build kept before an edit, a file in a `chapters` folder a chapter, the rest
-notes. Listing links nothing, so Recent does not change; a file never opened is linked through `POST /api/open` when
-tapped. Chapters and notes paint blue like Recent. No book folder: no tabs, the dialog is Recent alone. The phone
-keeps the last list offline (`sw.js`). A test server (its own `PDF_REVIEW_OPEN_ROOTS`) sees no books unless it sets
-`PDF_REVIEW_BOOKS`. Tested with `test/book-tabs.mjs` (MODE=desktop and MODE=phone).
+**Book tabs (2026-11-19; reworked 2026-12-22).** Beside Recent the dialog has **Chapters**, **Notes** and **Marked**,
+and it opens on the tab used last (a remembered tab that is gone opens Recent). `GET /api/books` lists the current PDFs
+under the book folders, opened or not: one folder per line in `~/.config/pdf-review/books` (`~` allowed, a line
+starting with `#` is a comment; read at each request, so a new folder needs no restart). A file in a `chapters` folder
+is a chapter, except `ch00` (Chapter 0), which goes in Notes with the book's other documents: how to write the book and
+the plans for the next books. Old copies are not listed anywhere (`server.py` `book_kind`): anything under a `backup*`
+or `rounds` folder, a marked copy kept before an Apply round (`-marques-<tag>-N`), a copy taken before a change
+(`-before-edit`, `.before-…`). Git keeps those as versions of their document: a private books repo
+(`tools/pdf-history.py`, same rule, run by `tools/sync.sh`). **Marked** lists a document only while its latest version
+has marks not applied yet (`marks`, counted from the PDF and cached by size and time) or an Apply is still running on it
+(`applying`); once applied it leaves the tab, and an empty Marked says so. **Recent** leaves the book's files out
+(`/api/history` marks them `book`). Each tab is one row of `TABS` in `viewer/web/recent.js` (which list it reads,
+which files it shows, its default order, its empty text): a new tab is one more row. Earlier and Backups were removed
+on 2026-12-22. Listing links nothing; a file never opened is linked through `POST /api/open` when tapped. Book files
+paint blue like Recent. No book folder: no tabs, the dialog is Recent alone. The phone keeps the last list offline
+(`sw.js`). A test server (its own `PDF_REVIEW_OPEN_ROOTS`) sees no books unless it sets `PDF_REVIEW_BOOKS`. Tested
+with `test/book-tabs.mjs` (MODE=desktop and MODE=phone).
 
-**Sort by name or by last opened (2026-11-20).** One switch, **By name**, sits in the dialog's head and shows in
-every tab, on the phone too. On, every tab lists by name with numbers by value (ch2 before ch10, as `server.py`
-`by_name`; `autoreload.js` `byName` is the same rule). Off, every tab lists by the date each file was last opened in
-the viewer, newest first; files never opened go after them, by name. Never touched, each tab keeps its old order:
-Recent by date, the book tabs by name. The choice is kept on the device (`localStorage` `pdfreview.recentSort`,
-`name` or `date`). A book file's last open comes from the Pi (`GET /api/books` `opened`, from the same history as
-Recent; none for a file never opened). Tested with `test/recent-sort.mjs` (MODE=desktop and MODE=phone).
+**Sort by name or by last opened, per tab (2026-11-20; per tab since 2026-12-22).** One switch, **By name**, sits in
+the dialog's head, on the phone too. On, the tab lists by name with numbers by value (ch2 before ch10, as `server.py`
+`by_name`; `recent.js` `byName` is the same rule). Off, by the date each file was last opened in the viewer, newest
+first; files never opened go after them, by name. Each tab keeps its own choice on the device (`localStorage`
+`pdfreview.sort.<tab>`, `name` or `date`); never touched, the tab's own order: Recent by date, the book tabs by name.
+A book file's last open comes from the Pi (`GET /api/books` `opened`). Tested with `test/recent-sort.mjs`
+(MODE=desktop and MODE=phone).
 On a narrow screen (`viewer/web/phone.js`) the viewer's own controls move to a bar along the bottom, the
 outline starts closed, and − / + and the zoom menu go (pinch zooms). The ↕ / ⇆ button picks how to read,
 and the choice is kept: **↕ Scroll**, one column of pages at the screen's width with 10 px between them,
@@ -466,7 +514,10 @@ the Pi or kept on the device and shown there. Laptop and phone alike.
   open edit on the next open (`state/edit-drafts.json`). One call lists them with their notes:
   `python3 pdf-refused.py [name]` (`--out DIR` writes each back as a PDF).
 - **An Apply rebuild removes only what it applied.** A clean `md2pdf.py` build carries onto the rebuild every mark
-  the live file has that this round's marked copy `<name>-marques-oscar-N.pdf` (made after the Apply flag) has not.
+  the live file has that this round's marked copy `<name>-marques-<tag>-N.pdf` (made after the Apply flag) has not.
+  `<tag>` names the reviewer: env `PDF_REVIEW_REVIEWER_TAG`, else `~/.config/pdf-review/reviewer-tag`, else
+  `reviewer` (`marked_copy.py`; `python3 marked_copy.py next <pdf>` prints the next free name). Readers accept any
+  tag, so copies made under an earlier one are still found.
   With no copy of this round the marked file is kept under `state/refused/` first. md2pdf and the server hold one
   lock per PDF (`pdflock.py`) over "read the marks, write the file", so no save lands in between. The book's
   chapters (`book1/bible/chapter_pdf.py`, run by hand) do the same through `pdf-carry-marks.py --rebuild`.
@@ -514,10 +565,11 @@ and the waiting request in a browser.
 ## Where each feature lives (2026-10-28)
 
 Read this before grepping; a viewer change took 12 probe calls to map on 2026-10-28.
-- Comment tools: `viewer/web/tools.js` (💬 Comment toggle, tap-to-comment via pdf.js `commentSelection`, ↶/↷ undo/redo, comment box fit).
-- Comment box: pdf.js `#commentManagerDialog` in `viewer/web/viewer.html` (textarea `#commentManagerTextInput`, Cancel, Done); its Apply button (`#commentManagerApplyButton`) is added by `viewer/web/autoreload.js`. It has no mic button.
+- `viewer/web/tools.js` handles PDF selections, tap-to-comment, undo and redo.
+- `viewer/web/comment-box.js` fits the shared `#commentManagerDialog` from `viewer.html` and handles dictation and the microphone. `reader-apply.js` adds Apply to the dialog and toolbar and tracks the chat and round status.
+- `viewer/web/deck-comments.js` handles selection anchors, pins, the sidebar and revisioned changes through `/api/deck-comments`.
 - Apply locks the comments it takes: `viewer/web/tools.js` § "An Apply round locks" (`applyLock`, `applyUnlock`), the robot and the hidden Edit/Delete in `reader.css`.
-- Read aloud: `viewer/web/reader.js` (Piper via `/api/tts`; the phone voice via the `JarvisNative` bridge).
+- `viewer/web/reader-speech.js` handles playback, voices and recovery through the `JarvisNative` bridge. `reader.js` supplies the PDF text and highlights. `deck-speak.js` connects the same player to the slide text index in `deck-shim.js` via `deck-channel.js`.
 - Phone layout, and the place kept when the phone turns: `viewer/web/phone.js`.
 - ✏️ Write: `viewer/web/writer.js` (reading a page into paragraphs, the editor, the moving page, the still copy
   for the swap), `viewer/web/mdmap.js` (words to Markdown and back, finding a paragraph in the source; pure, tested
@@ -525,8 +577,8 @@ Read this before grepping; a viewer change took 12 probe calls to map on 2026-10
   `viewer/web/autoreload.js`.
 - ✓ Approve: `viewer/web/approve.js` (the buttons, where they go, the press), `server.py` `blue_paragraphs`,
   `nw_approve`, `store_add`, `approve_scan`, `_approve_get` and `_approve_post`; the swap waits for `approver.ready()` in
-  `autoreload.js`. Blue names in 🕘 Recent: `server.py` `blue_count`, `_blue`; `autoreload.js` `blueNames`. The book chapters' approved text: `book1/bible/assemble.py` `approved_text`.
-- Book tabs in 🕘 Recent: `server.py` `book_roots`, `book_kind`, `by_name`, `book_list`; `autoreload.js` `TABS`, `drawBook`, `openBookFile`; `reader.css` `.recentTab`. The sort switch: `autoreload.js` `SORT_KEY`, `byName`, `sortFiles`; `reader.css` `.recentSort`.
+  `autoreload.js`. Blue names in 🕘 Recent: `server.py` `blue_count`, `_blue`; `recent.js` `blueNames`. The book's chapters' approved text: `book1/bible/assemble.py` `approved_text`.
+- Book tabs in 🕘 Recent: `server.py` `book_roots`, `book_kind`, `mark_count`, `by_name`, `book_list`; `recent.js` `TABS`, `drawBook`, `openBookFile`; `reader.css` `.recentTab`. The sort switch: `recent.js` `sortKey`, `byName`, `sortFiles`; `reader.css` `.recentSort`.
 - Read-aloud through an edit or a swap: `viewer/web/reader.js` `carryOver`, `spoken`, `findSaid`; `writer.js` sends `pdfreview:edited`; the swap's view: `autoreload.js` `reload` (`initialBookmark`, `__pdfSwapping`), `phone.js`.
 - Offline: `sw.js` (service worker), `viewer/web/offline.js` (copies, sync queue), `viewer/web/offline-ui.js` (the Online/Offline note and its list), `viewer/web/offline.html` (the app's offline page).
 - Marks on the device until the Pi has them: `viewer/web/journal.js` (storage), `autoreload.js` § "the journal" (snapshot, send, show); refused uploads: `server.py` `keep_refused`, `pdf-refused.py`.
@@ -547,12 +599,17 @@ under `.venv` when the system Python has no PyMuPDF.
 
 ## Test
 
+For HTML presentations, run `node test/deck-view.mjs`, `node test/deck-speak-notes.mjs` and
+`.venv/bin/python test/deck-server.py` from this folder. The suites use invented decks and disposable
+servers. Set `PW_CHROMIUM` to the Chrome executable for the browser checks. Set `DECK_ARTIFACTS`
+to an existing directory to capture screenshots.
+
 ✏️ Write: `node test/mdmap.test.mjs` (`SWEEP=<folder>` also edits every block of every `.md` under it at
-random: 2026-11-15, 15,108 edits on the book chapters, none refused, none wrong), `.venv/bin/python
+random: 2026-11-15, 15,108 edits on the book's chapters, none refused, none wrong), `.venv/bin/python
 test/writer-server.py`, `node test/writer.mjs` and `PHONE=1 node test/writer.mjs` (each starts its own server),
 `node test/writer-align.mjs <pdf>` on a real document.
 ✓ Approve: `.venv/bin/python test/approve-server.py`, `node test/approve.mjs` and `PHONE=1 node test/approve.mjs`,
-`node test/approve-align.mjs <pdf> [--phone]` on a real document (2026-11-15: the book's ch00, 192 buttons on 45
+`node test/approve-align.mjs <pdf> [--phone]` on a real document (2026-11-15: a book's ch00, 192 buttons on 45
 pages, ch01 and ch03, desktop and phone: all placed, none over a word; repainted, no blue left and the darkest
 pixel the body grey).
 Edits and approvals at once, and read-aloud through them (2026-11-20; each starts its own server, under
@@ -590,7 +647,7 @@ sample paper (`test/make-sample-paper.py`) and answers the voice with a short si
 
 ## Checking a viewer change reached his window (2026-10-12)
 
-The Playwright tests run in a fresh browser with an empty cache, so they pass while the architect's Chrome
+The Playwright tests run in a fresh browser with an empty cache, so they pass while the owner's Chrome
 app window keeps running the old `viewer.html` / `autoreload.js` from its cache. On 2026-10-12 two
 fixes "passed" this way and he still got the save-as dialog twice ("Potser no has fet el build?").
 Since then the server sends `Cache-Control: no-cache` and `open-pdf` puts `?v=<viewer mtime>` in the URL.

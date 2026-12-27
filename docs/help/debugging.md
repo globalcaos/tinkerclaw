@@ -65,11 +65,13 @@ import { createCliDebugTiming } from "../../cli/debug-timing.js";
 
 const timing = createCliDebugTiming({ command: "models list" });
 
-const authStore = timing.time("debug:models:list:auth_store", () => ensureAuthProfileStore());
+const authStore = timing.time("debug:models:list:auth_store", () =>
+  loadAuthProfileStoreWithoutExternalProfiles(),
+);
 
 const loaded = await timing.timeAsync(
   "debug:models:list:registry",
-  () => loadListModelRegistry(cfg, { sourceConfig }),
+  () => loadListModelRegistry(cfg, { providerFilter, normalizeModels: Boolean(providerFilter) }),
   (result) => ({
     models: result.models.length,
     discoveredKeys: result.discoveredKeys.size,
@@ -101,20 +103,20 @@ OPENCLAW_DEBUG_TIMING=1 pnpm openclaw models list --all --provider moonshot
 Example output from a temporary `models list` investigation:
 
 ```text
-OpenClaw CLI debug timing: models list
-     0ms     +0ms start all=true json=false local=false plain=false provider="moonshot"
-     2ms     +2ms debug:models:list:import_runtime duration=2ms
-    17ms    +14ms debug:models:list:load_config duration=14ms sourceConfig=true
-  20.3s  +20.3s debug:models:list:auth_store duration=20.3s
-  20.3s     +0ms debug:models:list:resolve_agent_dir duration=0ms agentDir=true
-  20.3s     +0ms debug:models:list:resolve_provider_filter duration=0ms
-  25.3s   +5.0s debug:models:list:ensure_models_json duration=5.0s
-  31.2s   +5.9s debug:models:list:load_model_registry duration=5.9s models=869 availableKeys=38 discoveredKeys=868 availabilityError=false
-  31.2s     +0ms debug:models:list:resolve_configured_entries duration=0ms entries=1
-  31.2s     +0ms debug:models:list:build_configured_lookup duration=0ms entries=1
-  33.6s   +2.4s debug:models:list:read_registry_models duration=2.4s models=871
-  35.2s   +1.5s debug:models:list:append_discovered_rows duration=1.5s seenKeys=0 rows=0
-  36.9s   +1.7s debug:models:list:append_catalog_supplement_rows duration=1.7s seenKeys=5 rows=5
+OpenClaw CLI debug timing: "models list"
+     0ms     +0ms "start" all=true json=false local=false plain=false provider="moonshot"
+     2ms     +2ms "debug:models:list:import_runtime" duration=2ms
+    17ms    +14ms "debug:models:list:load_config" duration=14ms sourceConfig=true
+  20.3s  +20.3s "debug:models:list:auth_store" duration=20.3s
+  20.3s     +0ms "debug:models:list:resolve_agent_dir" duration=0ms agentDir=true
+  20.3s     +0ms "debug:models:list:resolve_provider_filter" duration=0ms
+  25.3s   +5.0s "debug:models:list:ensure_models_json" duration=5.0s
+  31.2s   +5.9s "debug:models:list:load_model_registry" duration=5.9s models=869 availableKeys=38 discoveredKeys=868 availabilityError=false
+  31.2s     +0ms "debug:models:list:resolve_configured_entries" duration=0ms entries=1
+  31.2s     +0ms "debug:models:list:build_configured_lookup" duration=0ms entries=1
+  33.6s   +2.4s "debug:models:list:read_registry_models" duration=2.4s models=871
+  35.2s   +1.5s "debug:models:list:append_discovered_rows" duration=1.5s seenKeys=0 rows=0
+  36.9s   +1.7s "debug:models:list:append_catalog_supplement_rows" duration=1.7s seenKeys=5 rows=5
 
 Model                                      Input       Ctx   Local Auth  Tags
 moonshot/kimi-k2-thinking                  text        256k  no    no
@@ -123,8 +125,8 @@ moonshot/kimi-k2-turbo                     text        250k  no    no
 moonshot/kimi-k2.5                         text+image  256k  no    no
 moonshot/kimi-k2.6                         text+image  256k  no    no
 
-  36.9s     +0ms debug:models:list:print_model_table duration=0ms rows=5
-  36.9s     +0ms complete rows=5
+  36.9s     +0ms "debug:models:list:print_model_table" duration=0ms rows=5
+  36.9s     +0ms "complete" rows=5
 ```
 
 Findings from this output:

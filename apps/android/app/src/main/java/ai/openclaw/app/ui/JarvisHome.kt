@@ -52,7 +52,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import kotlinx.coroutines.launch
 
-// FORK 2026-10-19 (the architect: phone app) — what a paired Jarvis app shows after onboarding: Tinker as
+// FORK 2026-10-19 (the owner: phone app) — what a paired Jarvis app shows after onboarding: Tinker as
 // the home screen (no bottom tab bar), the trip corner, and the stock native screens one tap away
 // through JarvisNative.openNative or the ⋮ menu. Back from any of them returns to Tinker.
 
@@ -127,7 +127,7 @@ private fun NativeScreenFrame(
 ) {
   BackHandler(onBack = onBack)
   // Surface: an opaque layer that also keeps touches off the Tinker WebView underneath.
-  // 2026-10-20 (the architect): same look as Tinker on the phone: wood palette, Tinker-sized text (0.8x).
+  // 2026-10-20: same look as Tinker on the phone: wood palette, Tinker-sized text (0.8x).
   val density = androidx.compose.ui.platform.LocalDensity.current
   val wood = woodMobileColors()
   androidx.compose.runtime.CompositionLocalProvider(

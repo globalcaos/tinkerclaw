@@ -7,7 +7,7 @@ importScripts(LIB + "piper_phonemize.js"); // defines createPiperPhonemize
 
 let phon; // the phonemizer; the 18 MB espeak data is fetched once (the browser keeps the file)
 let onIds = null;
-// FORK 2026-12-14 (the architect: the read-aloud voice dies after a couple of minutes, and stop, play and refresh do not
+// FORK 2026-12-14 (the owner: the read-aloud voice dies after a couple of minutes, and stop, play and refresh do not
 // bring it back). espeak runs its main() once per sentence in a fixed 16 MB heap and leaks into it: on the Spark the
 // module aborted ("Aborted()", then "null function" / "memory access out of bounds" for every later sentence) after
 // ~70 sentences of 400 characters or ~160 short ones, and the sentence after the abort got no answer at all. A fresh

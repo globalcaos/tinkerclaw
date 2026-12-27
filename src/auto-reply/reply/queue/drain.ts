@@ -1,4 +1,5 @@
 import { channelRouteCompactKey } from "../../../plugin-sdk/channel-route.js";
+import { isAgentWakeKey } from "../../../process/lane-priority.js";
 import { defaultRuntime } from "../../../runtime.js";
 import { resolveGlobalMap } from "../../../shared/global-singleton.js";
 import {
@@ -9,6 +10,7 @@ import {
   drainNextQueueItem,
   hasCrossChannelItems,
   previewQueueSummaryPrompt,
+  type QueueState,
   waitForQueueDebounce,
 } from "../../../utils/queue-helpers.js";
 import { isRoutableChannel } from "../route-reply.js";
@@ -45,7 +47,11 @@ export function kickFollowupDrainIfIdle(key: string): void {
 
 type OriginRoutingMetadata = Pick<
   FollowupRun,
-  "originatingChannel" | "originatingTo" | "originatingAccountId" | "originatingThreadId"
+  | "originatingChannel"
+  | "originatingTo"
+  | "originatingAccountId"
+  | "originatingThreadId"
+  | "answerTo"
 >;
 
 function resolveOriginRoutingMetadata(items: FollowupRun[]): OriginRoutingMetadata {
@@ -57,6 +63,8 @@ function resolveOriginRoutingMetadata(items: FollowupRun[]): OriginRoutingMetada
     originatingThreadId: items.find(
       (item) => item.originatingThreadId != null && item.originatingThreadId !== "",
     )?.originatingThreadId,
+    // One batch has one route; its answer has an address only if each of its prompts had one.
+    answerTo: items.every((item) => item.answerTo) ? items[0]?.answerTo : undefined,
   };
 }
 
@@ -149,6 +157,105 @@ function resolveCrossChannelKey(item: FollowupRun): { cross?: true; key?: string
   }
   const key = channelRouteCompactKey({ channel, to, accountId, threadId });
   return key ? { key } : { cross: true };
+}
+
+// Only direct completions carry a source. Unlike collect mode, routed webchat is
+// eligible, but the entire route and authorization must match, even across a reset.
+function ticketWakeKey(item: FollowupRun): string | undefined {
+  if (!item.ticketWakeSource || item.promptKeys?.length) {
+    return undefined;
+  }
+  const { run } = item;
+  return JSON.stringify([
+    item.ticketWakeSource,
+    item.originatingChannel,
+    item.originatingTo,
+    item.originatingAccountId,
+    item.originatingThreadId,
+    item.originatingChatType,
+    run.messageProvider,
+    run.agentAccountId,
+    run.agentId,
+    run.sessionKey,
+    run.sessionId,
+    run.runtimePolicySessionKey,
+    run.groupId,
+    run.groupChannel,
+    run.groupSpace,
+    run.traceAuthorized,
+    run.elevatedLevel,
+    run.authProfileId,
+    resolveFollowupAuthorizationKey(run),
+  ]);
+}
+
+function ticketWakeBatch(items: FollowupRun[]): FollowupRun[] | undefined {
+  const key = items.length > 1 && ticketWakeKey(items[0]);
+  if (!key) {
+    return undefined;
+  }
+  let end = 1;
+  while (end < items.length && ticketWakeKey(items[end]) === key) {
+    end++;
+  }
+  return end > 1 ? items.slice(0, end) : undefined;
+}
+
+async function drainTicketWakes(
+  queue: QueueState<FollowupRun>,
+  wakes: FollowupRun[],
+  run: (item: FollowupRun) => Promise<void>,
+): Promise<void> {
+  const first = wakes[0];
+  const active = new Set(wakes);
+  // Protect the batch and prefer waiting wakes over typed prompts on overflow.
+  queue.reservation = { active, canDrop: (item) => Boolean(item.ticketWakeSource) };
+  try {
+    await run({
+      ...first,
+      run: { ...first.run },
+      prompt: wakes.map((item) => item.prompt).join("\n\n"),
+      transcriptPrompt: wakes.map((item) => item.transcriptPrompt ?? item.prompt).join("\n\n"),
+      ...collectQueuedImages(wakes),
+      ...collectQueuedPromptKeys(wakes),
+    });
+    queue.items = queue.items.filter((item) => !active.has(item));
+  } catch (err) {
+    // Retry through the normal drain, individually: a permanently failing batch
+    // must not loop forever or consume the prompts that arrived during the run.
+    for (const item of wakes) {
+      delete item.ticketWakeSource;
+    }
+    throw err;
+  } finally {
+    delete queue.reservation;
+  }
+}
+
+/** Every prompt this item answers is an agent's (a ticket or longjob wake, a reminder, a report). */
+function isAgentOnlyItem(item: FollowupRun): boolean {
+  const keys = resolveFollowupRunPromptKeys(item);
+  return keys.length > 0 && keys.every(isAgentWakeKey);
+}
+
+/**
+ * FORK 2026-12-24 (s17 review round 2, §3): an item that answers one of the owner's prompts starts before the
+ * agent-only items queued ahead of it. Before, the queue ran strictly from its head, so a prompt he typed while a
+ * turn ran waited behind every ticket wake and handed-over ledger wake that queued first. Only the head is passed
+ * over; the order among agent items and among owner items stays. An item with no key is never moved: its source is
+ * unknown. Runs at the top of each drain step, when no item of the queue is running.
+ */
+function promoteOwnerFollowup(items: FollowupRun[]): void {
+  if (items.length < 2 || !isAgentOnlyItem(items[0])) {
+    return;
+  }
+  const at = items.findIndex((item) =>
+    resolveFollowupRunPromptKeys(item).some((key) => !isAgentWakeKey(key)),
+  );
+  if (at > 0) {
+    const [owner] = items.splice(at, 1);
+    items.unshift(owner);
+  }
 }
 
 export function scheduleFollowupDrain(
@@ -267,33 +374,29 @@ export function scheduleFollowupDrain(
           if (!run) {
             break;
           }
-          // FORK 2026-09-24 (prompt-queue.md §7 G3): this run consumes `item` (drainNextQueueItem
-          // shifts it once the run returns), but the prompt it sends is the overflow summary alone;
-          // only `item`'s route and images ride along, never `item.prompt`. So it carries NO prompt
-          // key: naming `item`'s key would move a prompt the model never read to PREPARING and then
-          // to answered. Left unlinked, the key leaves BEHIND when this run returns and the client
-          // counts it toward LOST (PQ-5), which is the truth. The dropped prompts' keys are gone for
-          // the reason given in the collect branch above.
-          if (
-            !(await drainNextQueueItem(queue.items, async (item) => {
-              await effectiveRunFollowup({
-                prompt: summaryPrompt,
-                run,
-                enqueuedAt: Date.now(),
-                originatingChannel: item.originatingChannel,
-                originatingTo: item.originatingTo,
-                originatingAccountId: item.originatingAccountId,
-                originatingThreadId: item.originatingThreadId,
-                ...collectQueuedImages([item]),
-              });
-            }))
-          ) {
-            break;
-          }
+          // A summary answers only dropped messages. Borrow the route, not the
+          // head itself: it may be a typed prompt queued during a wake batch.
+          const item = queue.items[0];
+          await effectiveRunFollowup({
+            prompt: summaryPrompt,
+            run,
+            enqueuedAt: Date.now(),
+            originatingChannel: item?.originatingChannel,
+            originatingTo: item?.originatingTo,
+            originatingAccountId: item?.originatingAccountId,
+            originatingThreadId: item?.originatingThreadId,
+            answerTo: item?.answerTo,
+          });
           clearQueueSummaryState(queue);
           continue;
         }
 
+        promoteOwnerFollowup(queue.items);
+        const wakes = ticketWakeBatch(queue.items);
+        if (wakes) {
+          await drainTicketWakes(queue, wakes, effectiveRunFollowup);
+          continue;
+        }
         if (!(await drainNextQueueItem(queue.items, effectiveRunFollowup))) {
           break;
         }

@@ -121,7 +121,7 @@ with tempfile.TemporaryDirectory(prefix="carry-since-") as tmp:
     flag.parent.mkdir(parents=True, exist_ok=True)
     flag.write_text("test")
     try:
-        shutil.copy(pdf, folder / "ch01-marques-oscar-1.pdf")  # the agent's copy of this round
+        shutil.copy(pdf, folder / "ch01-marques-reviewer-1.pdf")  # the agent's copy of this round
         d = fitz.open(pdf)
         hl(d[0], "Charlie", "made while the agent worked")
         d.saveIncr()
@@ -144,7 +144,7 @@ with tempfile.TemporaryDirectory(prefix="carry-since-") as tmp:
     d.close()
     flag.write_text(time.strftime("%F %T"))
     try:
-        shutil.copy(pdf, folder / "ch01-marques-oscar-2.pdf")  # this round's copy
+        shutil.copy(pdf, folder / "ch01-marques-reviewer-2.pdf")  # this round's copy
         renewed = time.time() + 60
         os.utime(flag, (renewed, renewed))  # the renewal, a minute after the copy
         d = fitz.open(pdf)

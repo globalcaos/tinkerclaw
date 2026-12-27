@@ -220,7 +220,7 @@ def collect_tabs(conn):
             continue
         users, last = _tail_messages(SESSIONS_DIR / f"{s.get('sessionId')}.jsonl")
         if users:
-            tabs.append({"key": key, "name": s.get("cookiePhrase") or key.split(":")[-1], "oscar_said": users, "assistant_last": last})
+            tabs.append({"key": key, "name": s.get("cookiePhrase") or key.split(":")[-1], "owner_said": users, "assistant_last": last})
     if not tabs:
         return
     tasks = gateway("control-panel.tasks.list")

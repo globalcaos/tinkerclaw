@@ -1,5 +1,5 @@
 // extensions/tinkerclaw-prefrontal/subagent-run-prune.ts
-// FORK 2026-08-04 (the architect): bounded retention for terminal subagent runs.
+// FORK 2026-08-04: bounded retention for terminal subagent runs.
 //
 // The Prefrontal run map in index.ts (`sharedSubagentRuns`) had no `.delete` and no
 // `.clear` anywhere in the plugin — its only mutations were two `.set()` calls. Every
@@ -38,8 +38,9 @@ export interface PruneTerminalRunsOptions<T extends PrunableRun> {
   /**
    * Drops the monitor's per-node progress row for an evicted run. Without this the
    * leak would simply relocate from the run map into `nodeProgress` one module over.
+   * It gets the run too: index.ts keeps the last ones, for an agent that is given new work.
    */
-  forgetRun?: (runId: string) => void;
+  forgetRun?: (runId: string, run: T) => void;
 }
 
 /**
@@ -54,7 +55,7 @@ export function pruneTerminalRuns<T extends PrunableRun>(
   opts: PruneTerminalRunsOptions<T>,
 ): string[] {
   const retentionMs = opts.retentionMs ?? TERMINAL_RUN_RETENTION_MS;
-  const evicted: string[] = [];
+  const evicted: Array<[string, T]> = [];
 
   for (const [runId, run] of opts.runs) {
     if (run.endedAt === undefined) {
@@ -63,15 +64,15 @@ export function pruneTerminalRuns<T extends PrunableRun>(
     if (opts.now - run.endedAt < retentionMs) {
       continue;
     }
-    evicted.push(runId);
+    evicted.push([runId, run]);
   }
 
   // Collect first, delete second — never mutate the map while still deciding.
-  for (const runId of evicted) {
+  for (const [runId, run] of evicted) {
     opts.runs.delete(runId);
     opts.lastEventTimestamps?.delete(runId);
-    opts.forgetRun?.(runId);
+    opts.forgetRun?.(runId, run);
   }
 
-  return evicted;
+  return evicted.map(([runId]) => runId);
 }

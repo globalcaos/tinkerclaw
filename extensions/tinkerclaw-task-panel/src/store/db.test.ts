@@ -11,6 +11,27 @@ import {
   migrateRemoveAxisCheck,
   stripTodoistMetadata,
 } from "./db.js";
+import { CONTROL_PANEL_SCHEMA_SQL } from "./schema.js";
+import { addTask } from "./tasks.js";
+import { setupInMemoryConfig } from "./test-helpers.js";
+
+describe("a store that could not be opened the first time", () => {
+  // Another process held the new file, or the file was damaged. getDb had kept the connection before the tables were
+  // made, so every later call met a store without tables until the gateway restarted (2026-12-22).
+  it("is built by the next call, when the reason is gone", () => {
+    const { cleanup, ...cfg } = setupInMemoryConfig();
+    closeDb();
+    for (const file of fs.readdirSync(cfg.dataDir)) {
+      fs.rmSync(path.join(cfg.dataDir, file));
+    }
+    fs.writeFileSync(cfg.dbPath, "this is no database file".repeat(50));
+    expect(() => getDb(cfg)).toThrow(/not a database/);
+    fs.rmSync(cfg.dbPath);
+    const tables = getDb(cfg).prepare("SELECT name FROM sqlite_master WHERE name = 'task'").all();
+    expect(tables).toHaveLength(1);
+    cleanup();
+  });
+});
 
 describe("addAxisParentIdColumn migration", () => {
   let db: Database.Database;
@@ -358,6 +379,74 @@ describe("migrateRemoveAxisCheck on an old-schema DB", () => {
   });
 });
 
+/**
+ * v3.3: the status CHECK gained 'back_burner'. The table is rebuilt for it, and other rows point at
+ * it: its events (deleted with a task) and the tasks a recurring one gave birth to.
+ */
+describe("the status list widened on a pre-v3.3 DB", () => {
+  let dir: string;
+  const open = () =>
+    getDb({ dbPath: path.join(dir, "store.db"), dataDir: dir } as Parameters<typeof getDb>[0]);
+
+  /** A v3.2 store: no enumerated axis, the old status list, a recurring task, its child, its history. */
+  function seed(extraColumn = "") {
+    const db = new Database(path.join(dir, "store.db"));
+    db.exec(
+      CONTROL_PANEL_SCHEMA_SQL.replace(/^ *--.*$/gm, "")
+        .replace(",'back_burner'", "")
+        .replace("  operator_id TEXT,\n", ""),
+    );
+    db.exec("DROP INDEX task_back_burner");
+    if (extraColumn) {
+      db.exec(`ALTER TABLE task ADD COLUMN ${extraColumn}`);
+    }
+    db.exec(`
+      INSERT INTO task (id, text, status, source, recurrence_parent_id, created_at, updated_at)
+        VALUES ('weekly', 'water the beds', 'open', 'manual', NULL, 10, 20),
+               ('weekly-1', 'water the beds', 'resolved', 'manual', 'weekly', 11, 21);
+      INSERT INTO task_event (task_id, ts, kind) VALUES ('weekly', 10, 'created'), ('weekly-1', 21, 'status_changed');
+    `);
+    db.close();
+  }
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "cp-status-check-"));
+  });
+  afterEach(() => {
+    closeDb();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("keeps the tasks, their history and their recurrence links", () => {
+    seed();
+    const db = open();
+    expect(
+      db.prepare("SELECT id, recurrence_parent_id AS parent FROM task ORDER BY id").all(),
+    ).toEqual([
+      { id: "weekly", parent: null },
+      { id: "weekly-1", parent: "weekly" },
+    ]);
+    expect(db.prepare("SELECT task_id, kind FROM task_event ORDER BY ts").all()).toEqual([
+      { task_id: "weekly", kind: "created" },
+      { task_id: "weekly-1", kind: "status_changed" },
+    ]);
+    db.prepare("UPDATE task SET status = 'back_burner' WHERE id = 'weekly'").run();
+  });
+
+  it("keeps a column the old list did not know, and leaves the foreign keys on and whole", () => {
+    seed("operator_id TEXT DEFAULT 'anna'");
+    const db = open();
+    expect(db.prepare("SELECT operator_id FROM task WHERE id = 'weekly'").get()).toEqual({
+      operator_id: "anna",
+    });
+    expect(db.pragma("foreign_keys", { simple: true })).toBe(1);
+    expect(db.pragma("foreign_key_check")).toEqual([]);
+    expect(() =>
+      db.prepare("INSERT INTO task_event (task_id, ts, kind) VALUES ('nobody', 1, 'note')").run(),
+    ).toThrow(/FOREIGN KEY/);
+  });
+});
+
 describe("fresh DB axis seed", () => {
   let dir: string;
   afterEach(() => {
@@ -406,6 +495,125 @@ describe("calendarSync.sources config schema", () => {
   it("rejects unknown providers and malformed values", () => {
     for (const bad of ["outlook", "outlook.", "yahoo.primary", "outlook.a.b", "google primary"]) {
       expect(re.test(bad), bad).toBe(false);
+    }
+  });
+});
+
+/** A store from before `back_burner`: the status CHECK lists five values, and the axis CHECK is already gone. */
+describe("getDb() on a store from before the back_burner status", () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "cp-status-test-"));
+    const seed = new Database(path.join(dir, "store.db"));
+    seed.exec(`
+      CREATE TABLE briefing_pass (id TEXT PRIMARY KEY, date TEXT NOT NULL, pass_number INTEGER NOT NULL,
+        delivered_to_user_at INTEGER, initial_task_count INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+      CREATE TABLE task (
+        id TEXT PRIMARY KEY,
+        text TEXT NOT NULL,
+        context_md TEXT,
+        status TEXT NOT NULL CHECK (status IN ('open','in_progress','resolved','dropped','dismissed')),
+        source TEXT NOT NULL,
+        source_ref TEXT,
+        briefing_pass_id TEXT REFERENCES briefing_pass(id),
+        priority_axis TEXT,
+        priority_rank INTEGER NOT NULL DEFAULT 50,
+        carry_days INTEGER NOT NULL DEFAULT 0,
+        age_seconds INTEGER NOT NULL DEFAULT 0,
+        due_date TEXT,
+        dismissal_kind TEXT,
+        dismissal_note TEXT,
+        est_minutes INTEGER,
+        hands TEXT,
+        inferred_signal_json TEXT,
+        metadata_json TEXT,
+        recurrence_rule_text TEXT,
+        recurrence_parent_id TEXT REFERENCES task(id),
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        resolved_at INTEGER
+      );
+      CREATE TABLE task_event (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL REFERENCES task(id) ON DELETE CASCADE,
+        ts INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        payload_json TEXT
+      );
+      INSERT INTO task (id, text, status, source, recurrence_parent_id, created_at, updated_at)
+        VALUES ('weekly', 'water the plants', 'open', 'manual', NULL, 1, 1);
+      INSERT INTO task_event (task_id, ts, kind) VALUES ('weekly', 1, 'created'), ('weekly', 2, 'note');
+    `);
+    seed.close();
+  });
+
+  afterEach(() => {
+    closeDb();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const cfgOf = (): Parameters<typeof getDb>[0] =>
+    ({ dataDir: dir, dbPath: path.join(dir, "store.db") }) as Parameters<typeof getDb>[0];
+
+  it("keeps the history of every task", () => {
+    const db = getDb(cfgOf());
+    expect(db.prepare("SELECT kind FROM task_event ORDER BY id").all()).toEqual([
+      { kind: "created" },
+      { kind: "note" },
+    ]);
+    db.exec("UPDATE task SET status = 'back_burner' WHERE id = 'weekly'");
+    expect(db.pragma("foreign_keys", { simple: true })).toBe(1);
+  });
+
+  it("opens when a task repeats another one", () => {
+    const seed = new Database(path.join(dir, "store.db"));
+    seed.exec(`INSERT INTO task (id, text, status, source, recurrence_parent_id, created_at, updated_at)
+      VALUES ('weekly-2', 'water the plants', 'open', 'manual', 'weekly', 2, 2)`);
+    seed.close();
+    const db = getDb(cfgOf());
+    expect(
+      db.prepare("SELECT recurrence_parent_id AS p FROM task WHERE id = 'weekly-2'").get(),
+    ).toEqual({ p: "weekly" });
+  });
+});
+
+describe("a task added with metadata null", () => {
+  it("does not stop the store from opening the next time", () => {
+    const cfg = setupInMemoryConfig();
+    try {
+      addTask(cfg, { id: "t1", text: "a task", metadata: null });
+      closeDb();
+      expect(() => getDb(cfg)).not.toThrow();
+    } finally {
+      cfg.cleanup();
+    }
+  });
+});
+
+// ClawHub 0.1.1 finding: older versions stored `metadata: null` as the JSON text "null", and the start-up clean-up
+// then threw on Object.keys(null), so the store would not open again. Such rows are still on disk.
+describe("a stored task whose metadata is the JSON text null, an array or a number", () => {
+  it("does not stop the store from opening the next time", () => {
+    const cfg = setupInMemoryConfig();
+    try {
+      addTask(cfg, { id: "t1", text: "a task" });
+      addTask(cfg, { id: "t2", text: "a task" });
+      addTask(cfg, { id: "t3", text: "a task" });
+      const db = getDb(cfg);
+      db.prepare("UPDATE task SET metadata_json = 'null' WHERE id = 't1'").run();
+      db.prepare(`UPDATE task SET metadata_json = '["todoist_x"]' WHERE id = 't2'`).run();
+      db.prepare("UPDATE task SET metadata_json = '5' WHERE id = 't3'").run();
+      closeDb();
+      expect(() => getDb(cfg)).not.toThrow();
+      const rows = getDb(cfg).prepare("SELECT id, metadata_json AS m FROM task ORDER BY id").all();
+      expect(rows).toEqual([
+        { id: "t1", m: "null" },
+        { id: "t2", m: '["todoist_x"]' },
+        { id: "t3", m: "5" },
+      ]);
+    } finally {
+      cfg.cleanup();
     }
   });
 });

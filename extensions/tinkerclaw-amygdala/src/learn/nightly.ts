@@ -7,6 +7,7 @@
 import { loadReplayCorpus } from "../cases.js";
 import type { Family } from "../families/types.js";
 import type { CaseFile } from "../types.js";
+import { heldOut } from "./changes.js";
 import { replayCorpus, viewFrom } from "./replay.js";
 import { retuneOnline, type RetuneDeps } from "./retune.js";
 import type { ChangeOutcome, FailingCase, Proposer } from "./types.js";
@@ -26,8 +27,9 @@ function expectedOf(c: CaseFile): string {
   return c.kind === "must-catch" ? `at least ${c.mustBeAtLeast}` : `at most ${c.mustBeAtMost}`;
 }
 
+/** The held-out cases stay out: a reword is graded on them, so its proposer must not see them. */
 export async function nightlyWorklist(d: NightlyDeps): Promise<WorkItem[]> {
-  const corpus = loadReplayCorpus(d.casesRoot);
+  const corpus = loadReplayCorpus(d.casesRoot).filter((c) => !heldOut(c.id));
   const byId = new Map(corpus.map((c) => [c.id, c]));
   const results = replayCorpus(corpus, viewFrom(d.book, d.store), d.families());
   const items = new Map<string, FailingCase[]>();

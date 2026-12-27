@@ -57,6 +57,23 @@ describe("stripHtmlRenderBlocks", () => {
     expect(out.toLowerCase()).not.toContain("<p>");
   });
 
+  it.each([
+    ["a block cut off before its closing fence", "Hi\n\n```html-render\n<p>card</p>\n<div>rest"],
+    ["words after the tag", 'Hi\n\n```html-render title="x"\n<p>card</p><div>rest</div>\n```'],
+    ["a card on the fence line", "Hi\n\n```html-render <p>card</p><div>rest</div>```"],
+    ["a block with text after its closing fence", "Hi\n\n```html-render\n<p>card</p>\n``` rest"],
+  ])("converts %s", (_label, text) => {
+    const out = stripHtmlRenderBlocks(text);
+    expect(out).toMatch(/^Hi\n\ncard\s+rest$/);
+  });
+
+  it("does not end the card at backticks inside it", () => {
+    const out = stripHtmlRenderBlocks(
+      "```html-render\n<p>Run <code>```npm test```</code> first</p>\n<p>then ship</p>\n```\n\nDone.",
+    );
+    expect(out).toBe("Run ```npm test``` first\n\nthen ship\n\nDone.");
+  });
+
   it("turns list items and breaks into readable lines", () => {
     const t = htmlFragmentToText("<ul><li>alpha</li><li>beta</li></ul><p>x<br>y</p>");
     expect(t).toContain("- alpha");

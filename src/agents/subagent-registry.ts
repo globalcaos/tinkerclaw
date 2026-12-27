@@ -68,6 +68,7 @@ import {
 } from "./subagent-registry-state.js";
 import { configureSubagentRegistrySteerRuntime } from "./subagent-registry-steer-runtime.js";
 import type { SubagentRunRecord } from "./subagent-registry.types.js";
+import { sendRestartCutNotices } from "./subagent-restart-cut-notice.js";
 import { resolveAgentTimeoutMs } from "./timeout.js";
 
 export type { SubagentRunRecord } from "./subagent-registry.types.js";
@@ -204,8 +205,20 @@ const RESTORED_ANNOUNCE_SCAN_WAIT_MS = 20_000;
 /** What the parent reads when the restart ended its sub-agent before it finished. */
 export { SUBAGENT_RESTART_CUT_ERROR };
 let restoredAnnounceHold: { runIds: string[]; timer: ReturnType<typeof setTimeout> } | null = null;
-/** Restored runs this boot ended as cut by the restart (restoreSubagentRunsOnce); released with the hold. */
-const restoredCutRunIds = new Set<string>();
+/** Restored runs whose end this boot has written (restoreSubagentRunsOnce): cut by the restart, or answered. Released with the hold. */
+const restoredEndRunIds = new Set<string>();
+/**
+ * FORK 2026-12-25 (bug-log `subagent-cut-by-restart-parent-not-told`): runs the last gateway left at work whose
+ * session row this boot did not find. The boot prunes them (reconcileOrphanedRestoredRuns), so no announce
+ * tells anyone; the release sends their chat a restart-cut notice instead.
+ */
+let restoredCutPrunedRuns: SubagentRunRecord[] = [];
+/**
+ * A pruned run is reported only when it started within the 48 h agent timeout: one older than that was dead
+ * before the stop. Not the 2 h stale rule (subagent-run-liveness.ts), which would drop a worker with no
+ * timeout of its own three hours into its turn.
+ */
+const RESTART_CUT_NOTICE_MAX_AGE_MS = 48 * 60 * 60_000;
 
 function findSessionEntryByKey(store: Record<string, SessionEntry>, sessionKey: string) {
   const direct = store[sessionKey];
@@ -594,7 +607,7 @@ const {
  * lifecycle `end` (or the run's own `agent.wait` answers one), and this recorded the cut run as
  * finished: the parent read its last message as the result (2026-10-09, the J1-J10 synthesis agent
  * killed mid-tool-call). The run stays unended on disk, and the next boot ends it as cut by the
- * restart (restoreSubagentRunsOnce). Same rule as the chat rows, session-lifecycle-state.ts.
+ * restart, or as answered when the row of its session says so (restoreSubagentRunsOnce).
  */
 const completeSubagentRun: typeof completeSubagentRunNow = async (completeParams) => {
   if (isGatewayShuttingDown()) {
@@ -617,6 +630,43 @@ function markRestoredRunCutByRestart(runId: string, entry: SubagentRunRecord, no
   log.info(
     `[subagent-restore] run=${runId} child=${entry.childSessionKey} was in flight at the stop: ended, cut by the restart; its parent is told when this gateway is ready`,
   );
+}
+
+/**
+ * The start of a run gives its record and the row of its session the same time. Only a run that began before it had its record, which comes
+ * after the gateway has accepted it, differs by a moment.
+ */
+const BEGUN_BEFORE_ITS_RECORD_MS = 2_000;
+
+/**
+ * FORK 2026-12-23 (bug-log `pipe-turn-cut-at-the-signal`): the runs that answered while the last gateway was on its way out. It has
+ * recorded no end here, but the row of such a run's session says `done` (gateway/session-lifecycle-state.ts).
+ */
+function endRestoredRunsThatAnswered(): void {
+  const storeCache = new Map<string, Record<string, SessionEntry>>();
+  for (const [runId, entry] of subagentRuns) {
+    if (typeof entry.endedAt === "number" || entry.pauseReason === "sessions_yield") {
+      continue;
+    }
+    const row = loadSubagentSessionEntry(entry.childSessionKey, storeCache);
+    // A steered sub-agent's next run can wait for its place while the end of the stopped one is stored, or that of a run in between:
+    // that is not its answer.
+    const startedAt = entry.startedAt ?? entry.createdAt;
+    const isOfThisRun = Math.abs((row?.startedAt ?? 0) - startedAt) <= BEGUN_BEFORE_ITS_RECORD_MS;
+    if (row?.status !== "done" || typeof row.endedAt !== "number" || !isOfThisRun) {
+      continue;
+    }
+    entry.endedAt = row.endedAt;
+    entry.outcome = withSubagentOutcomeTiming(
+      { status: "ok" },
+      { startedAt: entry.startedAt, endedAt: row.endedAt },
+    );
+    entry.endedReason = SUBAGENT_ENDED_REASON_COMPLETE;
+    restoredEndRunIds.add(runId);
+    log.info(
+      `[subagent-restore] run=${runId} child=${entry.childSessionKey} had answered before the stop: its parent is told when this gateway is ready`,
+    );
+  }
 }
 
 function resumeSubagentRun(runId: string) {
@@ -749,6 +799,28 @@ function holdRestoredAnnounces(runIds: string[]): void {
   restoredAnnounceHold = { runIds, timer };
 }
 
+/** Tell each chat which of its sub-agents the restart cut (subagent-restart-cut-notice.ts). Never blocks the release. */
+function notifyChatsOfRestartCut(
+  pruned: SubagentRunRecord[],
+  announced: SubagentRunRecord[],
+): void {
+  const runs = [
+    ...pruned.map((run) => ({ run, announced: false })),
+    ...announced.map((run) => ({ run, announced: true })),
+  ];
+  if (runs.length === 0) {
+    return;
+  }
+  void sendRestartCutNotices({
+    runs,
+    call: (request) => subagentRegistryDeps.callGateway(request),
+    info: (message) => log.info(message),
+    warn: (message) => log.warn(message),
+  }).catch((err) => {
+    log.warn(`[subagent-restore] restart-cut notices failed: ${String(err)}`);
+  });
+}
+
 /**
  * The gateway can take the announces the boot held (server-startup-post-attach.ts, when the startup
  * gate lifts; the bound timer otherwise): send each once. A held run whose sub-agent turn the restart
@@ -760,19 +832,22 @@ export async function releaseRestoredSubagentAnnounces(
   source: "gateway-ready" | "max-hold" = "gateway-ready",
 ): Promise<number> {
   const hold = restoredAnnounceHold;
+  const pruned = restoredCutPrunedRuns;
+  restoredCutPrunedRuns = [];
   if (!hold) {
+    notifyChatsOfRestartCut(pruned, []);
     return 0;
   }
   restoredAnnounceHold = null;
   clearTimeout(hold.timer);
   await awaitBridgeReattachScan(RESTORED_ANNOUNCE_SCAN_WAIT_MS);
   let cut = 0;
-  const cutRunIds = new Set<string>();
+  const endRunIds = new Set<string>();
   for (const runId of hold.runIds) {
     const entry = subagentRuns.get(runId);
-    if (entry && restoredCutRunIds.has(runId) && owesRestoredAnnounce(entry)) {
-      cutRunIds.add(runId);
-      cut += 1;
+    if (entry && restoredEndRunIds.has(runId) && owesRestoredAnnounce(entry)) {
+      endRunIds.add(runId);
+      cut += entry.outcome?.status === "ok" ? 0 : 1;
       continue;
     }
     if (
@@ -788,25 +863,36 @@ export async function releaseRestoredSubagentAnnounces(
       { startedAt: entry.startedAt, endedAt: entry.endedAt },
     );
     entry.endedReason = SUBAGENT_ENDED_REASON_ERROR;
-    cutRunIds.add(runId);
+    endRunIds.add(runId);
     cut += 1;
   }
-  restoredCutRunIds.clear();
+  restoredEndRunIds.clear();
   if (cut > 0) {
     persistSubagentRuns();
   }
   log.info(
     `[subagent-restore] released ${hold.runIds.length} held announce(s), ${cut} of them for a sub-agent the restart cut source=${source}`,
   );
+  const announcedCut: SubagentRunRecord[] = [];
+  for (const runId of endRunIds) {
+    const entry = subagentRuns.get(runId);
+    if (entry && entry.outcome?.status !== "ok") {
+      announcedCut.push(entry);
+    }
+  }
+  notifyChatsOfRestartCut(pruned, announcedCut);
   for (const runId of hold.runIds) {
     const entry = subagentRuns.get(runId);
-    if (entry && cutRunIds.has(runId)) {
-      // the whole end, as for a run that ends now: session row `failed`, task, hooks, one announce
+    if (entry && endRunIds.has(runId)) {
+      // the whole end, as for a run that ends now: session row, task, hooks, one announce
+      const answered = entry.outcome?.status === "ok";
       void completeSubagentRun({
         runId,
         endedAt: entry.endedAt,
-        outcome: { status: "error", error: SUBAGENT_RESTART_CUT_ERROR },
-        reason: SUBAGENT_ENDED_REASON_ERROR,
+        outcome: answered
+          ? { status: "ok" }
+          : { status: "error", error: SUBAGENT_RESTART_CUT_ERROR },
+        reason: answered ? SUBAGENT_ENDED_REASON_COMPLETE : SUBAGENT_ENDED_REASON_ERROR,
         sendFarewell: true,
         accountId: entry.requesterOrigin?.accountId,
         triggerCleanup: true,
@@ -831,6 +917,21 @@ function restoreSubagentRunsOnce(opts: { holdRestoredAnnounces?: boolean } = {})
     if (restoredCount === 0) {
       return;
     }
+    const liveAtStop: SubagentRunRecord[] = [];
+    if (opts.holdRestoredAnnounces === true) {
+      endRestoredRunsThatAnswered(); // first: a run without an end is dropped when it is old
+      const now = Date.now();
+      for (const entry of subagentRuns.values()) {
+        const since = entry.startedAt ?? entry.createdAt;
+        if (
+          entry.pauseReason !== "sessions_yield" &&
+          typeof entry.endedAt !== "number" &&
+          now - since < RESTART_CUT_NOTICE_MAX_AGE_MS
+        ) {
+          liveAtStop.push(entry);
+        }
+      }
+    }
     if (
       reconcileOrphanedRestoredRuns({
         runs: subagentRuns,
@@ -838,6 +939,14 @@ function restoreSubagentRunsOnce(opts: { holdRestoredAnnounces?: boolean } = {})
       })
     ) {
       persistSubagentRuns();
+    }
+    for (const entry of liveAtStop) {
+      if (subagentRuns.get(entry.runId) !== entry) {
+        restoredCutPrunedRuns.push(entry);
+        log.info(
+          `[subagent-restore] run=${entry.runId} child=${entry.childSessionKey} was at work at the stop and has no usable session row: pruned, its chat is told when this gateway is ready`,
+        );
+      }
     }
     if (subagentRuns.size === 0) {
       return;
@@ -857,10 +966,10 @@ function restoreSubagentRunsOnce(opts: { holdRestoredAnnounces?: boolean } = {})
       for (const [runId, entry] of subagentRuns) {
         if (typeof entry.endedAt !== "number" && entry.pauseReason !== "sessions_yield") {
           markRestoredRunCutByRestart(runId, entry, now);
-          restoredCutRunIds.add(runId);
+          restoredEndRunIds.add(runId);
         }
       }
-      if (restoredCutRunIds.size > 0) {
+      if (restoredEndRunIds.size > 0) {
         persistSubagentRuns();
       }
     }
@@ -1213,7 +1322,8 @@ export function resetSubagentRegistryForTests(opts?: { persist?: boolean }) {
     clearTimeout(restoredAnnounceHold.timer);
     restoredAnnounceHold = null;
   }
-  restoredCutRunIds.clear();
+  restoredEndRunIds.clear();
+  restoredCutPrunedRuns = [];
   if (listenerStop) {
     listenerStop();
     listenerStop = null;

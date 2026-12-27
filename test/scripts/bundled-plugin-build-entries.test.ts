@@ -30,6 +30,15 @@ describe("bundled plugin build entries", () => {
     }
   };
 
+  it("never takes a declaration file (.d.ts, .d.mts, .d.cts) as a build entry", () => {
+    // 2026-12-24: extensions/tinkerclaw-tinker/page-csp-api.d.mts became an entry and the bundler
+    // failed on its bodiless `export const` lines ("Missing initializer in const declaration").
+    const declarations = Object.values(listBundledPluginBuildEntries()).filter((source) =>
+      /\.d\.[cm]?ts$/u.test(source),
+    );
+    expect(declarations).toEqual([]);
+  });
+
   it("includes manifest-less runtime core support packages in dist build entries", () => {
     const entries = listBundledPluginBuildEntries();
 

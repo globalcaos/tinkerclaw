@@ -24,6 +24,7 @@ import {
   type ArchitectureResult,
 } from "./debate-architectures.js";
 import {
+  isAnswer,
   runDebate,
   type ContextMixin,
   type DebateConfig,
@@ -69,30 +70,31 @@ export const raacOrchestrator: DebateOrchestrator = {
 /**
  * 7G adapter: widen an `ArchitectureResult` (fan-out / sequential / tribunal) onto the
  * universal `DebateResult`. These choreographies have no challenge/defend/ratify
- * phases, so the synthesized output becomes a single synthetic round's synthesis and
- * ratification is left empty (the persistence/meta-pattern layer will see a sparse
+ * phases, so the proposals and the synthesized output become a single synthetic round
+ * and ratification is left empty (the persistence/meta-pattern layer will see a sparse
  * trace — expected for non-RAAC orchestrators).
  */
 function architectureResultToDebateResult(ar: ArchitectureResult): DebateResult {
+  const converged = isAnswer(ar.output); // an error text is no agreement
   return {
     task: ar.task,
     rounds: [
       {
         roundNumber: 1,
-        proposals: {},
+        proposals: ar.proposals,
         challenges: {},
         defenses: {},
         synthesis: ar.output,
         ratification: {},
-        converged: true,
+        converged,
         costs: ar.costs,
       },
     ],
-    finalSynthesis: ar.output,
+    finalSynthesis: converged ? ar.output : "",
     totalCosts: ar.costs,
     totalEstimatedCost: ar.totalEstimatedCost,
-    converged: true,
-    convergenceRound: 1,
+    converged,
+    convergenceRound: converged ? 1 : null,
   };
 }
 
@@ -104,10 +106,19 @@ function architectureOrchestrator(
   return {
     id,
     name,
-    async runDebate(task, participants) {
-      // ArchitectureResult adapter: recovery/contextMixin are RAAC-specific seams and
-      // are intentionally not forwarded to the simpler architectures.
-      return architectureResultToDebateResult(await fn(task, participants));
+    async runDebate(task, participants, _config, _recovery, contextMixin) {
+      // ArchitectureResult adapter: recovery is a RAAC-specific seam and is intentionally
+      // not forwarded to the simpler architectures.
+      // FORK 2026-12-24: a resumed thread is not: every proposal is asked with its last synthesis,
+      // as in RAAC. Without it the debate began from nothing and said nothing about that.
+      const prior = contextMixin?.priorSynthesis;
+      const seeded = prior?.trim()
+        ? participants.map((p) => ({
+            ...p,
+            propose: (t: string, role: string) => p.propose(t, role, prior),
+          }))
+        : participants;
+      return architectureResultToDebateResult(await fn(task, seeded));
     },
   };
 }
@@ -151,7 +162,9 @@ export function setExternalOrchestratorLoader(loader: ExternalOrchestratorLoader
  */
 export async function getOrchestrator(id: string): Promise<DebateOrchestrator | null> {
   if (id === "raac") return raacOrchestrator;
-  if (id in BUILTIN_ARCHITECTURE_ORCHESTRATORS) return BUILTIN_ARCHITECTURE_ORCHESTRATORS[id];
+  if (Object.hasOwn(BUILTIN_ARCHITECTURE_ORCHESTRATORS, id)) {
+    return BUILTIN_ARCHITECTURE_ORCHESTRATORS[id];
+  }
   if (externalLoader) {
     try {
       return await externalLoader(id);

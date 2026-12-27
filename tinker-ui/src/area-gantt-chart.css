@@ -353,7 +353,7 @@
     animation: none;
   }
 }
-/* Individual chats no longer carry a Gantt tab (the architect 2026-12-09); the area chart replaces it. */
+/* Individual chats no longer carry a Gantt tab (2026-12-09); the area chart replaces it. */
 [data-gantt-for] {
   display: none !important;
 }
@@ -840,4 +840,92 @@
   background: var(--surface);
   color: var(--text);
   border-color: var(--border);
+}
+
+/* 2026-12-18 subjects weave (tinker-ui/SUBJECTS-WEAVE.md §5): a bar keeps its family hue and takes its
+   subject's texture (report-acts.css sets --subject-texture from data-texture) over the pieces. The running bar's
+   moving stripes are its :after, drawn after this layer, so they stay on top; failed keeps its red edge. */
+.ag-texture {
+  position: absolute;
+  inset: 0;
+  border-radius: 3px;
+  background-image: var(--subject-texture);
+  background-size: var(--subject-texture-size);
+  pointer-events: none;
+}
+/* The subject's icon at the bar's head, as the outcome icon sits at its tail. */
+.ag-subject-icon {
+  position: absolute;
+  z-index: 2;
+  right: 100%;
+  top: 50%;
+  margin-right: 3px;
+  transform: translateY(-50%);
+  font-size: 12px;
+  font-style: normal;
+  line-height: 1;
+  pointer-events: none;
+}
+.ag-chart .ag-task.ag-lit {
+  box-shadow:
+    0 0 0 2px var(--subject, var(--edge)),
+    0 1px 2px #3a291c30;
+}
+.ag-subjects {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 18px 0 0;
+}
+.ag-subjects + .ag-families {
+  margin-top: 8px;
+}
+.ag-subjects > small {
+  margin-right: 2px;
+  font: 700 10px/1 system-ui;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: #6a5a45;
+}
+/* The chart's own button rule outranks the shared badge: restate the badge (subject-groups.ts draws it). */
+.ag-chart .subject-badge {
+  padding: 0.12em 0.55em 0.12em 0.4em;
+  border: 1px solid color-mix(in srgb, var(--subject) 38%, var(--rule, #c9b99a));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--subject) 11%, transparent);
+  font-size: 13px;
+}
+.ag-chart .subject-badge.is-focus {
+  border-color: var(--subject);
+}
+.look-themed .ag-chart .subject-badge {
+  background: color-mix(in srgb, var(--subject) 11%, transparent);
+}
+.ag-chart .ag-subjects-more {
+  padding: 2px 8px;
+  border-radius: 12px;
+  font-size: 12px;
+}
+.ag-tip-subject {
+  margin-top: 6px;
+}
+.ag-tip-subject .subject-badge {
+  cursor: default;
+}
+/* Phone: the same badges in one line that scrolls sideways. */
+.phone .ag-subjects {
+  flex-wrap: nowrap;
+  gap: 4px;
+  margin-top: 12px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.phone .ag-subjects > *,
+.phone .ag-chart .subject-badge {
+  flex: none;
+  font-size: 12px;
+}
+.look-themed .ag-subjects > small {
+  color: var(--muted);
 }

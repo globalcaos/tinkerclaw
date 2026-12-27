@@ -34,14 +34,27 @@ export interface StepIo {
 const DIRECTIVE_RE = /^(out|in):\s*(.+)$/;
 // Other leading step-body directives (the runner parses these itself). We skip
 // past them when scanning for io so directive ORDER (io vs uses/loop/invoke)
-// never matters, and never treat them as prose that ends the io block.
+// never matters, and never treat them as prose that ends the io block. A name
+// missing here hides every `out:`/`in:` below it, and the step then runs unchecked.
 // `invoke skill:` (SS3) is a sibling directive (keyword + " skill:"), so the
 // pattern matches that two-word form, not a bare `invoke:`.
-const OTHER_DIRECTIVE_RE = /^(?:uses|loop|when|return|done|map|filter|onError):|^invoke\s+skill:/i;
+export const OTHER_DIRECTIVE_RE =
+  /^(?:uses|loop|when|return|done|map|filter|keep|onError|allow-tools|max-tokens|max-tool-calls|model|thinking):|^invoke\s+skill:/i;
 // A typed-port value must be a JSON object/array. This guards against a prose
 // line that merely begins with "out:"/"in:" (e.g. "out: of scope, skip") — such
 // a line is left as prose, NOT parsed (and never throws the whole run).
 const looksLikeJson = (s: string): boolean => /^[[{]/.test(s.trim());
+
+/** Does the runner read this line as a directive when it stands in the block at the top of a step? */
+export function isDirectiveLine(line: string): boolean {
+  const trimmed = line.trim();
+  const io = DIRECTIVE_RE.exec(trimmed);
+  return OTHER_DIRECTIVE_RE.test(trimmed) || (io !== null && looksLikeJson(io[2]));
+}
+
+const isPortList = (value: unknown): value is Port[] =>
+  Array.isArray(value) &&
+  value.every((port) => typeof port?.name === "string" && typeof port.from === "string");
 
 /**
  * Parse leading `out:`/`in:` directive lines (single-line JSON values) from a
@@ -68,8 +81,13 @@ export function parseStepIoDirectives(body: string): StepIo {
     } catch (err) {
       throw new Error(`${key}: directive is not valid JSON — ${String(err)}`);
     }
-    if (key === "out") io.out = value as JsonSchema;
-    else io.in = value as Port[];
+    if (key === "out") {
+      io.out = value as JsonSchema;
+    } else if (isPortList(value)) {
+      io.in = value;
+    } else {
+      throw new Error('in: directive must be a list of ports, [{"name": …, "from": …}]');
+    }
   }
   return io;
 }
@@ -101,6 +119,79 @@ export function stripStepIoDirectives(body: string): string {
   return [...kept, ...lines.slice(i)].join("\n").trim();
 }
 
+/** A task that asks for one fenced json block that fits `schema`. */
+export function withSchemaInstruction(prompt: string, schema: JsonSchema): string {
+  return (
+    `${prompt}\n\n---\n**Structured output required.** End your reply with one ` +
+    "```json fenced block that validates against this JSON-Schema (and nothing " +
+    "after it):\n```json\n" +
+    JSON.stringify(schema, null, 2) +
+    "\n```"
+  );
+}
+
+/**
+ * The task of putting a reply into the form of `schema`. Every worker is a new one, so it gets the reply and not the task:
+ * doing that again would repeat what was written or sent.
+ */
+export function correctionTask(
+  reply: string,
+  errorText: string | undefined,
+  schema: JsonSchema,
+): string {
+  return withSchemaInstruction(
+    "Another agent has finished a task. Its reply below does not satisfy the required schema: " +
+      `${errorText}. Do not do the task again and change nothing anywhere. Only put what the ` +
+      "reply says into the required form, and leave out what it does not say.\n\n" +
+      `--- BEGIN REPLY ---\n${reply}\n--- END REPLY ---`,
+    schema,
+  );
+}
+
+/**
+ * Offset in a step body where its own text starts: below the leading directive lines, typed ports
+ * included, and below lines that match `also`. The body's length when it holds nothing else.
+ */
+export function stepTextStart(body: string, also?: RegExp): number {
+  let at = 0;
+  for (const line of body.split("\n")) {
+    const t = line.trim();
+    if (t !== "" && !isDirectiveLine(t) && !also?.test(t)) {
+      return at;
+    }
+    at += line.length + 1;
+  }
+  return body.length;
+}
+
+/**
+ * `md` with every closed code fence blanked out: same length, same line breaks, so an offset found in
+ * the result is good in `md`. A numbered heading quoted in a fence (a sample report, another recipe's
+ * text) is an example, not a step. A fence that is never closed is left as it is.
+ */
+export function maskCodeFences(md: string): string {
+  const lines = md.split("\n");
+  let open: { at: number; marker: string } | undefined;
+  lines.forEach((line, i) => {
+    const m = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!m) {
+      return;
+    }
+    const [, marker, rest] = m;
+    if (!open) {
+      if (marker[0] === "~" || !rest.includes("`")) {
+        open = { at: i, marker };
+      }
+    } else if (marker.startsWith(open.marker) && !rest.trim()) {
+      for (let j = open.at; j <= i; j++) {
+        lines[j] = " ".repeat(lines[j].length);
+      }
+      open = undefined;
+    }
+  });
+  return lines.join("\n");
+}
+
 const JSON_FENCE_RE = /```json\s*\n([\s\S]*?)\n```/gi;
 
 /**
@@ -119,12 +210,29 @@ export function extractTypedOutput(note: string | null | undefined): unknown | u
   }
 }
 
-/** Navigate `obj` by a dotted `path`; empty path returns `obj` itself. */
+/** What a reply says beside the value that `extractTypedOutput` takes from it, with `instead` in the place of that. */
+export function besideTypedOutput(note: string, instead = ""): string {
+  if (extractTypedOutput(note) === undefined) {
+    return note;
+  }
+  const fence = [...note.matchAll(JSON_FENCE_RE)].at(-1);
+  return fence
+    ? note.slice(0, fence.index) + instead + note.slice(fence.index + fence[0].length)
+    : instead;
+}
+
+/**
+ * Navigate `obj` by a dotted `path`; empty path returns `obj` itself. Own fields only: a field the
+ * step never returned must read as missing, not as a member every object inherits (`toString`), or a
+ * guard on it passes.
+ */
 export function dotGet(obj: unknown, path: string): unknown {
   if (path === "") return obj;
   let cur: unknown = obj;
   for (const key of path.split(".")) {
-    if (cur == null || typeof cur !== "object") return undefined;
+    if (cur == null || typeof cur !== "object" || !Object.hasOwn(cur, key)) {
+      return undefined;
+    }
     cur = (cur as Record<string, unknown>)[key];
   }
   return cur;
@@ -206,7 +314,7 @@ export interface ClassifiedError {
  *
  * `missing-var` (a required recipe param/var had no resolved value) is DELIBERATELY
  * excluded too: a retry cannot conjure a value the caller never supplied — the only
- * remedy is to set it (it fails CLEARLY, it does not block-and-wait).
+ * remedy is to set it (the run fails CLEARLY; with `askIfMissing` it asks first).
  */
 const RECOVERABLE_KINDS: ReadonlySet<ErrorKind> = new Set<ErrorKind>([
   "schema-mismatch",

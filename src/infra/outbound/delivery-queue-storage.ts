@@ -43,6 +43,12 @@ export interface QueuedDelivery extends QueuedDeliveryPayload {
   retryCount: number;
   lastAttemptAt?: number;
   lastError?: string;
+  /**
+   * Indices of the parts (in the order deliver.ts sends them) that the channel already confirmed.
+   * A retry skips them, so a batch whose third part failed does not send its first two again
+   * (bug deliver-partial-resend, 2026-12-23).
+   */
+  sentParts?: number[];
 }
 
 export function resolveQueueDir(stateDir?: string): string {
@@ -195,6 +201,30 @@ export async function failDelivery(id: string, error: string, stateDir?: string)
   entry.retryCount += 1;
   entry.lastAttemptAt = Date.now();
   entry.lastError = error;
+  await writeQueueEntry(filePath, entry);
+}
+
+/** Record parts of a queued batch that the channel confirmed, so a retry sends only the rest. */
+export async function markDeliveryPartsSent(
+  id: string,
+  parts: readonly number[],
+  stateDir?: string,
+): Promise<void> {
+  if (parts.length === 0) {
+    return;
+  }
+  const filePath = path.join(resolveQueueDir(stateDir), `${id}.json`);
+  let entry: QueuedDelivery;
+  try {
+    entry = await readQueueEntry(filePath);
+  } catch (err) {
+    if (getErrnoCode(err) === "ENOENT") {
+      return;
+    }
+    throw err;
+  }
+  const merged = new Set([...(entry.sentParts ?? []), ...parts]);
+  entry.sentParts = [...merged].toSorted((a, b) => a - b);
   await writeQueueEntry(filePath, entry);
 }
 

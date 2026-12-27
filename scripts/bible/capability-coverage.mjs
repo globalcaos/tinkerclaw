@@ -180,6 +180,19 @@ const IS_GENERATED = /\.generated\.ts$/;
 export const isGeneratedFile = (name) => IS_GENERATED.test(name);
 
 /**
+ * A one-off job (schedule kind "at", deleteAfterRun) that has already run is finished, not blind:
+ * it will never run again, so nothing can go silent. The cron runner deletes it only after a
+ * successful run, so every one that failed stays behind disabled. 2026-12-24: ten of them pushed
+ * BLIND from 178 to 183. A one-off that never ran, or any recurring job that is switched off,
+ * still counts.
+ */
+export const isFinishedOneShot = (job, st) =>
+  job?.enabled === false &&
+  job?.schedule?.kind === "at" &&
+  job?.deleteAfterRun === true &&
+  Number.isFinite(st?.lastRunAtMs);
+
+/**
  * JUDGEMENTS — the ONLY hand-written content in this file, and each entry carries its reason
  * inline, per the pattern of the `conditional` field in src/infra/instrument-liveness.ts. These are
  * not capability names; they are RULES about how derived rows are scored. Adding a capability name
@@ -269,7 +282,7 @@ function journal(since) {
   const r = spawnSync(
     "journalctl",
     ["--user", "-u", "openclaw-gateway.service", "--since", since, "--no-pager", "-o", "cat"],
-    { encoding: "utf8", timeout: 25_000, maxBuffer: 512 * 1024 * 1024 },
+    { encoding: "utf8", timeout: 120_000, maxBuffer: 512 * 1024 * 1024 }, // 25 s was too short: 24 h of gateway log (~120 MB) took 25.46 s on the Pi, 2026-12-24
   );
   if (r.error || r.status !== 0 || typeof r.stdout !== "string") return null;
   return r.stdout;
@@ -855,8 +868,13 @@ function build(opts) {
   } catch {
     notes.push("cron reports dir unreadable — cron artefact evidence unavailable");
   }
+  let finishedOneShots = 0;
   for (const j of jobs) {
     const st = state[j.id]?.state ?? {};
+    if (isFinishedOneShot(j, st)) {
+      finishedOneShots++;
+      continue;
+    }
     const slug = j.id;
     const art = artefacts.get(slug) ?? 0;
     const receipt = mtime(path.join(OPENCLAW, "cron", "runs", `${j.id}.jsonl`));
@@ -890,6 +908,10 @@ function build(opts) {
       lastSeen: Math.max(art, receipt, st.lastRunAtMs ?? 0),
     });
   }
+  if (finishedOneShots)
+    notes.push(
+      `${finishedOneShots} finished one-off cron job(s) left out (ran once, delete-after-run, kept disabled after a failed run)`,
+    );
 
   // ── runtime stores (R20) ───────────────────────────────────────────────────────────────────
   // A subsystem that writes nothing is a subsystem that ran nothing. Derived by walking the

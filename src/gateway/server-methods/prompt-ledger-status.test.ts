@@ -35,6 +35,9 @@ describe("promptLedger.status", () => {
     ledger.markStarted("k-a", "k-a");
     ledger.refused("wake-k-b", "opus");
     ledger.runEnded("k-c", { ok: true });
+    accept("k-d");
+    ledger.noteTurnText("k-d", SESSION, 5);
+    ledger.runEnded("k-d", { ok: true });
 
     const respond = vi.fn();
     void promptLedgerStatusHandlers["promptLedger.status"]({
@@ -66,11 +69,15 @@ describe("promptLedger.status", () => {
       nextTryAt: expect.any(Number),
     });
     expect(payload.counters).toMatchObject({
-      accepted: 3,
+      accepted: 4,
       waiting: 1,
-      settled: { answered: 1 },
+      settled: { answered: 1, silent: 1 },
       redispatched: { boot: 0, retry: 0 },
     });
+    // What the ticket sweep and the wake watcher read (openclaw-ticket.mjs, wake-on-finish.mjs).
+    expect(payload.silentEnds).toEqual([
+      { sessionKey: SESSION, runId: "k-d", tools: 5, at: expect.any(Number) },
+    ]);
   });
 
   it("is registered, listed and read-only", () => {

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +17,7 @@ const RM = ["r", "m"].join("");
 const RMF = `${RM} -f`;
 
 const HOOK = join(__dirname, "..", "hooks", "hard-rules.mjs");
+const RACE = join(__dirname, "helpers", "grant-race.mjs");
 const dir = mkdtempSync(join(tmpdir(), "aegis-midturn-allow-"));
 const policy = join(dir, "policy.json");
 writeFileSync(
@@ -58,16 +59,17 @@ beforeAll(async () => {
 });
 afterAll(() => server.close());
 
-function run(command: string, tr: string) {
+function run(command: string, tr: string, o: { data?: string; race?: string } = {}) {
   return new Promise<string>((resolve) => {
     const child = execFile(
       process.execPath,
-      [HOOK],
+      o.race ? ["--import", RACE, HOOK] : [HOOK],
       {
         env: {
           ...process.env,
           AMYGDALA_POLICY_PATH: policy,
-          AMYGDALA_DATA_DIR: dir,
+          AMYGDALA_DATA_DIR: o.data ?? dir,
+          ...(o.race ? { GRANT_RACE_DIR: o.race } : {}),
           TYPESAFE_API_KEY: "test-key",
           AMYGDALA_JEV_URL: url,
         },
@@ -190,5 +192,58 @@ describe("hard-rules hook: an Allow he sends while the turn runs counts", () => 
       queued("allow JEV-0B5O1V", 2 * MIN),
     ]);
     expect(await decide(cmd, tr)).toBe("allow");
+  });
+});
+
+// 2026-12-22: the hooks of calls sent together run at once. Each looked for the code in the list of used ones and then
+// wrote it there, so two of them could both find it unused and one Allow let the command run twice.
+describe("hard-rules hook: one Allow is one use", () => {
+  const allowed = (code: string) => transcript([task, queued(`allow ${code}`, 2 * MIN)]);
+  const usesOf = (code: string) =>
+    readFileSync(join(dir, "owner-grants-used.jsonl"), "utf8")
+      .split("\n")
+      .filter((line) => line.includes(`"${code}"`)).length;
+
+  it("two hooks that both find the code unused: one passes", async () => {
+    const cmd = leftovers("race");
+    const code = await codeFor(cmd);
+    const race = mkdtempSync(join(dir, "race-"));
+    const tr = allowed(code);
+    const outs = await Promise.all([run(cmd, tr, { race }), run(cmd, tr, { race })]);
+    expect(outs.filter((out) => !denied(out))).toHaveLength(1);
+    expect(usesOf(code)).toBe(1);
+
+    // The refused one offers a code that still works, not the one that was just used.
+    const next = /allow (AEGIS-[0-9A-Z]{6})/.exec(outs.find(denied) ?? "")?.[1] ?? "";
+    expect(next).not.toBe(code);
+    expect(await decide(cmd, allowed(next))).toBe("allow");
+  });
+
+  it("a code used before there were markers stays used", async () => {
+    const cmd = leftovers("line");
+    const code = await codeFor(cmd);
+    const data = mkdtempSync(join(dir, "data-"));
+    writeFileSync(join(data, "owner-grants-used.jsonl"), `${JSON.stringify({ code })}\n`);
+    expect(denied(await run(cmd, allowed(code), { data }))).toBe(true);
+  });
+
+  it("a marker alone counts as used: its hook may have been cut off before the line", async () => {
+    const cmd = leftovers("marker");
+    const code = await codeFor(cmd);
+    const data = mkdtempSync(join(dir, "data-"));
+    mkdirSync(join(data, "owner-grants-used.d"));
+    writeFileSync(join(data, "owner-grants-used.d", code), "");
+    expect(denied(await run(cmd, allowed(code), { data }))).toBe(true);
+  });
+
+  it("a use that cannot be recorded is no Allow", async () => {
+    const cmd = leftovers("norecord");
+    const code = await codeFor(cmd);
+    const noMarker = mkdtempSync(join(dir, "data-"));
+    writeFileSync(join(noMarker, "owner-grants-used.d"), "a file where the folder should be");
+    expect(denied(await run(cmd, allowed(code), { data: noMarker }))).toBe(true);
+    const noLine = mkdtempSync(join(dir, "data-"));
+    mkdirSync(join(noLine, "owner-grants-used.jsonl"));
+    expect(denied(await run(cmd, allowed(code), { data: noLine }))).toBe(true);
   });
 });

@@ -1,4 +1,4 @@
-// FORK 2026-10-19 (the architect: phone app) — AeroDataBox (RapidAPI), OFF unless AERODATABOX_KEY is set.
+// FORK 2026-10-19 (the owner: phone app) — AeroDataBox (RapidAPI), OFF unless AERODATABOX_KEY is set.
 // Kept as the last link of the chain in case both public pages change shape mid-trip. Not verified
 // live: there is no key on this machine. Endpoint: GET /flights/number/{ident}/{date} (local date).
 import { blankStatus, isoOrNull, scheduledOrDelayed, strOrNull } from "./common.mjs";

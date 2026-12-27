@@ -99,6 +99,22 @@ describe("publishRecipeIndex", () => {
     expect(after.generatedAt).not.toBe(before.generatedAt);
   });
 
+  it("catalogs published at the same moment are written one after the other, the last one stays", async () => {
+    const warns: string[] = [];
+    const log = { warn: (m: string) => warns.push(m) };
+    const long = Array.from({ length: 400 }, (_, i) => entry(`recipe-${i}`));
+    await Promise.all([
+      publishRecipeIndex(long, { stateDir, log }),
+      publishRecipeIndex([entry("alpha")], { stateDir, log }),
+      publishRecipeIndex([entry("beta")], { stateDir, log }),
+    ]);
+    const file = recipeIndexPath(stateDir);
+    const now = JSON.parse(await fs.readFile(file, "utf8")) as { recipes: Array<{ slug: string }> };
+    expect(now.recipes.map((r) => r.slug)).toEqual(["beta"]);
+    expect(warns).toEqual([]);
+    expect(await fs.readdir(path.dirname(file))).toEqual(["recipe-index.json"]);
+  });
+
   it("an unwritable dir does not throw — one warn line", async () => {
     // A regular file where the state dir should be: mkdir fails with ENOTDIR for any
     // user (a chmod-based check passes as root).

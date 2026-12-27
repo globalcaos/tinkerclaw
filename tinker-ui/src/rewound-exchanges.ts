@@ -1,8 +1,8 @@
-// FORK 2026-10-22 (the architect: a Rewind next to a refusal "would remove the last response from context and chat, and put the
+// FORK 2026-10-22 (the owner: a Rewind next to a refusal "would remove the last response from context and chat, and put the
 // prompt's message back in the input text box").
 //
 // WHAT THIS IS FOR. A Rewind takes the tab's LAST exchange out of what the model sees (the gateway forks the session).
-// The page must take it out of what the architect sees too, and keep it out after a reload. Nothing is deleted: the gateway's
+// The page must take it out of what the owner sees too, and keep it out after a reload. Nothing is deleted: the gateway's
 // transcript still holds the rows, so this is a record of "this prompt was rewound at this time" and a filter that
 // swaps the exchange for a one-line placeholder with an Undo. Undo drops the record and the rows are back.
 //

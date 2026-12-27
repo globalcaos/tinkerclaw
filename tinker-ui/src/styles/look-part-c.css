@@ -1,0 +1,322 @@
+/* The right column's model parts of the look, lane C (2026-12-22, from Zen's page (Mia), INVENTORY rows 23, 25-27).
+   Every rule sits under its part's body class (look-parts.ts), so with the parts off nothing here applies. The
+   modules: look-part-quiet-right.ts, look-part-model-table.ts, look-part-model-list.ts. A shut group keeps folding
+   what is not a row (base.css), so the table's header and "more" button only show in an open group. */
+
+/* ── quietRight (row 23): one font, one focus, red only for what cannot be used ── */
+body.look-part-quiet-right .right-panels,
+body.look-part-quiet-right .right-panels * {
+  font-family: inherit !important;
+}
+body.look-part-quiet-right
+  .right-panels
+  :is(.rpanel-header, .rpanel-header-btn, .model-group-label, .model-slider-caption) {
+  text-transform: none !important;
+  letter-spacing: 0 !important;
+}
+body.look-part-quiet-right .right-panels .model-group-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+body.look-part-quiet-right .right-panels .model-slider-caption {
+  font-size: 11px;
+  color: var(--muted);
+}
+/* "Thalamus", not capitals. app.ts paintThalamusTurn writes "THALAMUS" back on every paint, so the case is set here,
+   not in the text. ::first-letter needs a block box, so this one label leaves flex for block flow, with its ▾ floated
+   (a float is not part of the first letter). Its "off" note keeps its own case (.thal-off, base.css). */
+body.look-part-quiet-right #thalamus-panel > .model-group-label {
+  display: block;
+  text-transform: lowercase !important;
+}
+body.look-part-quiet-right #thalamus-panel > .model-group-label::before {
+  float: left;
+  margin-right: 4px;
+}
+body.look-part-quiet-right #thalamus-panel > .model-group-label::first-letter {
+  text-transform: uppercase;
+}
+body.look-part-quiet-right
+  :is(
+    .right-panels .rpanel-doc-link,
+    .right-panels .ai-analysis-btn,
+    #budget-scope-toggle,
+    .right-panels .budget-updated,
+    #model-price-legend,
+    #models-panel .model-badge,
+    #models-panel .model-group-count
+  ) {
+  display: none !important;
+}
+/* No glow on any row: the model in use alone gets the accent bar. */
+body.look-part-quiet-right #models-panel .model-row {
+  --glow-color: transparent !important;
+  --glow-bg: transparent !important;
+  --glow-bg2: transparent !important;
+  --glow-border: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+  animation: none !important;
+}
+body.look-part-quiet-right #models-panel .model-row.model-live {
+  box-shadow: inset 3px 0 0 var(--accent) !important;
+  background: var(--surface2) !important;
+}
+body.look-part-quiet-right
+  #models-panel
+  .model-row:is(.model-row-unroutable, .model-errored, .look-mt-off, :has(.usage-disconnected)) {
+  box-shadow: inset 3px 0 0 #d64545 !important;
+  opacity: 0.6;
+}
+
+/* ── modelTable (row 25): IQ | model | price | quota | 7 days | status | agents ── */
+body.look-part-model-table
+  #models-panel
+  .model-group:is([data-section="models"], [data-section="more-models"])
+  > .model-group-body {
+  grid-template-columns: 30px minmax(0, 1fr) 32px 78px 44px 12px min-content;
+}
+body.look-part-model-table #models-panel :is([data-section="models"], [data-section="more-models"]) > .model-group-body > .model-row > * {
+  grid-row: 1;
+}
+body.look-part-model-table #models-panel :is([data-section="models"], [data-section="more-models"]) > .model-group-body > .model-row > .model-index-col {
+  grid-column: 1;
+  text-align: left !important;
+}
+body.look-part-model-table #models-panel :is([data-section="models"], [data-section="more-models"]) > .model-group-body > .model-row > .model-name-col {
+  grid-column: 2;
+  min-width: 0;
+}
+body.look-part-model-table #models-panel :is([data-section="models"], [data-section="more-models"]) > .model-group-body > .model-row > .look-mt-price {
+  grid-column: 3;
+}
+body.look-part-model-table #models-panel :is([data-section="models"], [data-section="more-models"]) > .model-group-body > .model-row > .look-mt-quota {
+  grid-column: 4;
+}
+body.look-part-model-table #models-panel :is([data-section="models"], [data-section="more-models"]) > .model-group-body > .model-row > .look-mt-tok {
+  grid-column: 5;
+}
+body.look-part-model-table #models-panel :is([data-section="models"], [data-section="more-models"]) > .model-group-body > .model-row > .look-mt-st {
+  grid-column: 6;
+}
+body.look-part-model-table #models-panel :is([data-section="models"], [data-section="more-models"]) > .model-group-body > .model-row > .model-agent-count {
+  grid-column: 7;
+}
+body.look-part-model-table #models-panel :is([data-section="models"], [data-section="more-models"]) > .model-group-body > .model-row > :is(.usage-bars-col, .usage-cost-col),
+body.look-part-model-table #models-panel :is([data-section="models"], [data-section="more-models"]) > .model-group-body > .model-row .model-unroutable-tag {
+  display: none;
+}
+body.look-part-model-table #models-panel .model-group.open > .model-group-body > .look-mt-head {
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
+  gap: 6px;
+  padding: 0 6px 4px;
+  font-size: 10px;
+  color: var(--muted);
+}
+body.look-part-model-table #models-panel .look-mt-head > :is(.look-mt-h-price, .look-mt-h-tok) {
+  text-align: right;
+}
+body.look-part-model-table #models-panel :is(.look-mt-price, .look-mt-tok) {
+  font-size: 11px;
+  text-align: right;
+  color: var(--muted);
+  white-space: nowrap;
+}
+body.look-part-model-table #models-panel .look-mt-quota {
+  font-size: 10px;
+  line-height: 1.2;
+  white-space: nowrap;
+  color: var(--muted);
+}
+body.look-part-model-table #models-panel .look-mt-quota s {
+  display: block;
+  height: 4px;
+  margin: 0 0 2px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--border);
+  text-decoration: none;
+}
+body.look-part-model-table #models-panel .look-mt-quota s i {
+  display: block;
+  height: 100%;
+  background: var(--muted);
+}
+body.look-part-model-table #models-panel .look-mt-quota.low s i {
+  background: #e0a020;
+}
+body.look-part-model-table #models-panel .look-mt-quota.empty s i {
+  background: #d64545;
+}
+body.look-part-model-table #models-panel .look-mt-st {
+  font-size: 0;
+}
+body.look-part-model-table #models-panel .look-mt-st i {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+/* The live glow moves in place between paints, so "in use" follows the row's own class. */
+body.look-part-model-table #models-panel .model-row.model-live .look-mt-st:not(.off) i {
+  background: var(--accent);
+}
+body.look-part-model-table #models-panel .look-mt-st.off i {
+  background: #d64545;
+}
+/* Until "Show N more", the extra rows hide, but a row in use or the last one used stays, as in a shut group (base.css):
+   More models hides its rows, and itself only while none of them is live or recent. */
+body.look-part-model-table
+  #models-panel
+  .model-group.look-mt-few
+  > .model-group-body
+  > .model-row.look-mt-extra:not(.model-live):not(.model-recent),
+body.look-part-model-table
+  #models-panel
+  .model-group.look-mt-hidden
+  > .model-group-body
+  > .model-row:not(.model-live):not(.model-recent),
+body.look-part-model-table
+  #models-panel
+  .model-group.look-mt-hidden:not(:has(.model-row.model-live, .model-row.model-recent)) {
+  display: none;
+}
+body.look-part-model-table #models-panel .model-group.open > .model-group-body > .look-mt-more {
+  display: block;
+  grid-column: 1 / -1;
+  margin: 6px 6px 2px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--muted);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+body.look-part-model-table #models-panel .look-mt-more:hover {
+  color: var(--text);
+  background: var(--surface2);
+}
+
+/* ── modelList (rows 26, 27): the choice as a list; the page's chips stay, hidden, and are pressed from here ── */
+body.look-part-model-list #models-panel .model-selector-row > :is(.model-slider-caption, .model-btn-group) {
+  display: none !important;
+}
+body.look-part-model-list #models-panel .look-ml {
+  display: flex;
+  grid-column: 1 / -1;
+  flex-direction: column;
+  gap: 2px;
+  margin: 4px 6px;
+}
+body.look-part-model-list #models-panel .look-ml-row {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) 30px;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+body.look-part-model-list #models-panel .look-ml-row:hover {
+  background: var(--surface2);
+}
+body.look-part-model-list #models-panel .look-ml-row.rec {
+  border-color: var(--border);
+}
+body.look-part-model-list #models-panel .look-ml-row.on {
+  border-color: var(--accent);
+  background: var(--surface2);
+}
+body.look-part-model-list #models-panel .look-ml-row.on .look-ml-name::before {
+  content: "✓ ";
+  color: var(--accent);
+}
+body.look-part-model-list #models-panel .look-ml-row.off {
+  opacity: 0.55;
+}
+body.look-part-model-list #models-panel .look-ml-row.off small {
+  color: #d64545;
+}
+body.look-part-model-list #models-panel .look-ml-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+body.look-part-model-list #models-panel .look-ml-name small {
+  display: block;
+  overflow: hidden;
+  font-size: 10px;
+  color: var(--muted);
+  text-overflow: ellipsis;
+}
+body.look-part-model-list #models-panel .look-ml-iq {
+  font-size: 11px;
+  color: var(--muted);
+  text-align: right;
+}
+body.look-part-model-list #models-panel .look-ml-swatch svg {
+  display: block;
+  width: 30px;
+  height: 12px;
+}
+/* Row 27: every swatch grey, only the chosen one in colour (the list's and the hidden chips' alike). */
+body.look-part-model-list #models-panel :is(.look-ml-swatch svg, .model-btn .eeg-model-chip) {
+  filter: grayscale(1);
+  opacity: 0.55;
+}
+body.look-part-model-list
+  #models-panel
+  :is(.look-ml-row.on .look-ml-swatch svg, .model-btn[aria-checked="true"] .eeg-model-chip) {
+  filter: none;
+  opacity: 1;
+}
+body.look-part-model-list #models-panel .look-ml-quick {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: repeat(auto-fit, minmax(68px, 1fr));
+  gap: 6px;
+  margin: 4px 6px 10px;
+}
+body.look-part-model-list #models-panel .look-ml-quick-h {
+  grid-column: 1 / -1;
+  padding: 3px 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+body.look-part-model-list #models-panel .look-ml-q {
+  min-width: 62px;
+  padding: 6px 4px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: none;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.2;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+body.look-part-model-list #models-panel .look-ml-q:hover {
+  background: var(--surface2);
+}
+body.look-part-model-list #models-panel .look-ml-q.on {
+  border-color: var(--muted);
+  background: var(--surface2);
+  font-weight: 700;
+}
+body.look-part-model-list #models-panel .look-ml-q.off {
+  opacity: 0.45;
+}

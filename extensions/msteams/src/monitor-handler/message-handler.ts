@@ -558,7 +558,8 @@ export function createMSTeamsMessageHandler(deps: MSTeamsMessageHandlerDeps) {
     // ID via the API (with conversation store caching) so the Graph media
     // download fallback works when the direct Bot Framework download fails.
     if (isDirectMessage && conversationId.startsWith("a:")) {
-      const cached = await conversationStore.get(conversationId);
+      // Only a cache here: when the store cannot be read, ask Graph as for an unknown chat.
+      const cached = await conversationStore.get(conversationId).catch(() => null);
       if (cached?.graphChatId) {
         graphConversationId = cached.graphChatId;
       } else {

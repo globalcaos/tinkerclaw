@@ -761,7 +761,7 @@ check(
 );
 
 // 15 ─ FORK 2026-11-15: turning the phone between landscape and portrait keeps the text at
-// the middle of the screen in place. The flip phone WebView: 922x381 sideways, 411x922 upright.
+// the middle of the screen in place. A foldable phone's WebView: 922x381 sideways, 411x922 upright.
 // Every row re-wraps at the new width; the text under the pane's middle must stay there, within one
 // line, and the turn alone must read no older page. A tab parked at its bottom stays at its bottom.
 const TURNS = [

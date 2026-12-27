@@ -4,9 +4,14 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionEntry } from "../../config/sessions.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { onAgentEvent } from "../../infra/agent-events.js";
 import { runEmbeddedPiAgent, type EmbeddedPiRunResult } from "../embedded-agent.js";
 import { FailoverError } from "../failover-error.js";
-import { persistCliTurnTranscript, runAgentAttempt } from "./attempt-execution.js";
+import {
+  emitAcpLifecycleEnd,
+  persistCliTurnTranscript,
+  runAgentAttempt,
+} from "./attempt-execution.js";
 
 const runCliAgentMock = vi.hoisted(() => vi.fn());
 const runEmbeddedPiAgentMock = vi.hoisted(() => vi.fn());
@@ -116,7 +121,10 @@ describe("CLI attempt execution", () => {
       resolvedThinkLevel: "medium",
       timeoutMs: 1_000,
       runId: params.runId,
-      opts: { senderIsOwner: false } as Parameters<typeof runAgentAttempt>[0]["opts"],
+      opts: {
+        senderIsOwner: false,
+        inputProvenance: { kind: "inter_session" },
+      } as Parameters<typeof runAgentAttempt>[0]["opts"],
       runContext: {} as Parameters<typeof runAgentAttempt>[0]["runContext"],
       spawnedBy: undefined,
       messageChannel: undefined,
@@ -240,6 +248,7 @@ describe("CLI attempt execution", () => {
     expect(runCliAgentMock).toHaveBeenCalledTimes(1);
     expect(runCliAgentMock.mock.calls[0]?.[0]?.cliSessionId).toBeUndefined();
     expect(runCliAgentMock.mock.calls[0]?.[0]?.cliSessionBinding).toBeUndefined();
+    expect(runCliAgentMock.mock.calls[0]?.[0]?.inputProvenance).toEqual({ kind: "inter_session" });
     expect(sessionStore[sessionKey]?.cliSessionBindings?.["claude-cli"]).toBeUndefined();
     expect(sessionStore[sessionKey]?.cliSessionIds?.["claude-cli"]).toBeUndefined();
     expect(sessionStore[sessionKey]?.claudeCliSessionId).toBeUndefined();
@@ -848,5 +857,22 @@ describe("embedded attempt harness pinning", () => {
       "agentHarnessId",
       "claude-cli",
     );
+  });
+});
+
+describe("emitAcpLifecycleEnd", () => {
+  // FORK 2026-12-23: a gateway that is on its way out stores every end without `answered` as cut.
+  it.each([
+    ["has answered", true, { answered: true }],
+    ["has not answered", false, {}],
+  ])("says that a run %s", (_name, answered, says) => {
+    const ends: unknown[] = [];
+    const stop = onAgentEvent((event) => ends.push(event.data));
+    try {
+      emitAcpLifecycleEnd({ runId: "acp-run", answered });
+    } finally {
+      stop();
+    }
+    expect(ends).toEqual([{ phase: "end", endedAt: expect.any(Number), ...says }]);
   });
 });

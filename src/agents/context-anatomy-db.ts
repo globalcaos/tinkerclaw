@@ -1227,6 +1227,7 @@ function agentRootForTree(sessionKey: string): string | null {
 export function querySessionTree(
   sessionKey: string,
   limit = 500,
+  opts: { fields?: "eeg" } = {},
 ): Array<ContextAnatomyEvent & Record<string, unknown>> {
   const root = agentRootForTree(sessionKey);
   if (!root) {
@@ -1240,9 +1241,11 @@ export function querySessionTree(
   // newest `limit` rows; subagent rows only inside the span those cover (plus the slack a fan-out
   // that outruns its last turn needs), under a limit of their own; none at all without own rows.
   const database = openAnatomyDb();
+  // FORK 2026-12-21: the EEG draws a dozen fields; reading and inflating every column of its 5,500 rows held the loop.
+  const columns = opts.fields === "eeg" ? EEG_COLUMNS : "*";
   const own = database
     .prepare(
-      `SELECT * FROM anatomy_events WHERE session_key = ? ORDER BY timestamp_ms DESC, id DESC LIMIT ?`,
+      `SELECT ${columns} FROM anatomy_events WHERE session_key = ? ORDER BY timestamp_ms DESC, id DESC LIMIT ?`,
     )
     .all(sessionKey, limit) as AnatomyRow[];
   if (own.length === 0) {
@@ -1254,17 +1257,30 @@ export function querySessionTree(
     from = Math.min(from, row.timestamp_ms);
     to = Math.max(to, row.timestamp_ms);
   }
+  // FORK 2026-12-21: a key range instead of LIKE, and `+timestamp_ms`, so the read seeks the family through
+  // idx_session_key. LIKE cannot use that index, so the planner walked every row of the span: all 180,414 rows for
+  // Main's 4,007, 16 to 20 s of the gateway's event loop per page load. `;` is the character after `:`.
   const subs = database
     .prepare(
-      `SELECT * FROM anatomy_events
-       WHERE timestamp_ms BETWEEN ? AND ? AND session_key LIKE ?
+      `SELECT ${columns} FROM anatomy_events
+       WHERE session_key >= ? AND session_key < ? AND +timestamp_ms BETWEEN ? AND ?
        ORDER BY timestamp_ms DESC, id DESC LIMIT ?`,
     )
-    .all(from, to + TREE_SUBAGENT_SLACK_MS, `${root}:subagent:%`, limit) as AnatomyRow[];
+    .all(
+      `${root}:subagent:`,
+      `${root}:subagent;`,
+      from,
+      to + TREE_SUBAGENT_SLACK_MS,
+      limit,
+    ) as AnatomyRow[];
   return [...own, ...subs]
     .toSorted((a, b) => a.timestamp_ms - b.timestamp_ms || a.id - b.id)
     .map(parseRow);
 }
+
+/** The columns behind the fields the EEG backfill reads (tinkerclaw-tinker `eegFields`); parseRow leaves the rest empty. */
+const EEG_COLUMNS =
+  "id, session_key, run_id, turn, timestamp_ms, model, provider, duration_ms, effort, context_sent, response_tokens, cache_read_tokens, cache_creation_tokens, user_message";
 
 /** How far past a session's last own row its subagents' rows still belong to it (a long fan-out). */
 const TREE_SUBAGENT_SLACK_MS = 60 * 60 * 1000;

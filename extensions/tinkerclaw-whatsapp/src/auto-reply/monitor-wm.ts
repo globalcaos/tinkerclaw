@@ -270,7 +270,6 @@ export async function monitorWebChannelWm(
       statusController.noteReconnectAttempts(reconnectAttempts);
       statusController.noteConnected();
       whatsappLog.info(`WhatsApp (whatsmeow) connected (account=${account.accountId}, seeded).`);
-      reconnectAttempts = 0;
 
       // FORK 2026-05-01: build the same on-message pipeline the Baileys monitor
       // uses; everything below the adapter is backend-agnostic.
@@ -358,6 +357,9 @@ export async function monitorWebChannelWm(
       // inbound/monitor.ts:736-752).
       activeListenerForOutbound = listener as unknown as ActiveWebListener;
       registerWhatsAppConnectionController(account.accountId, controllerHandle);
+      // Only now is the connection usable: resetting on the bare socket let a failing attach
+      // retry forever at the first backoff step.
+      reconnectAttempts = 0;
 
       whatsappLog.info("Listening for personal WhatsApp inbound messages (whatsmeow backend).");
 

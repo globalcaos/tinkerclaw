@@ -6,18 +6,26 @@ Everything you need to go from `git clone` to a working personal AI assistant, a
 
 ### Quick Start
 
-The installer does it all: `./scripts/setup.sh` checks Node, installs, builds and asks a few questions. The same steps by hand:
+Clone TinkerClaw first. Your agent can change your copy and, with your approval, [send us a pull request](skills/tinkerclaw-change-request/SKILL.md). The OpenClaw npm package installs a different project.
+
+For a fresh Linux or macOS setup, install Git and Node.js 22.14 or newer. Run these commands one at a time. Choose **production** to build the page. Choose **skip** for nightly jobs if you want to try TinkerClaw without scheduling model calls.
 
 ```bash
 git clone https://github.com/globalcaos/tinkerclaw.git
 cd tinkerclaw
-pnpm install
-pnpm build
-openclaw doctor       # generates config + links WhatsApp
-openclaw gateway start
+./scripts/setup.sh
+node scripts/tinker-local.mjs
 ```
 
-Visit **`http://localhost:18789/tinker/`** for the command center. Click the **Tinker logo** or type **`/new`** to get your first morning briefing.
+Open the private link in a browser on the same computer within 30 seconds. Send `/status` in the chat. If the link expires, run the last command again in a second terminal from the same directory. To stop TinkerClaw, press Ctrl+C in the first terminal.
+
+This local launch uses a new profile in `~/.openclaw` and keeps device authentication on. If you already run OpenClaw, keep your current configuration and start command. Use a separate OS account to try these steps without sharing your profile.
+
+If you only want to use the private Windows x64 pilot and already have the file, follow the [installer guide](apps/windows/desktop/README.md).
+
+### Connect a model
+
+Stop TinkerClaw with Ctrl+C. From the clone, run `node openclaw.mjs configure --section model`, choose **Local** for the gateway and follow the prompts for your provider. Start TinkerClaw again with `node scripts/tinker-local.mjs` and open the new link. Your provider may charge for model calls.
 
 ### ⚡ Ride the `develop` Branch
 
@@ -50,11 +58,10 @@ To switch it on, put the token in `~/.openclaw/jev/token`, either as a bare valu
 
 `openclaw jev status` shows where it stands, and Tinker draws the same thing as a small "Jev: on" or "Jev: off" chip beside the composer. Both plugins start in shadow mode, so they record what they would have done and change nothing. Real conversations never go to Jev unless you set `jev.sendRealSituations: true` yourself. `openclaw onboard` offers a token step you can skip, and a non-interactive install only prints the line about where the token goes.
 
-### Required Setup (you must do these)
+### Optional setup
 
-1. **API Key** — At minimum, set up one provider (Anthropic recommended). `openclaw doctor` walks you through this.
-2. **WhatsApp** (optional) — `openclaw channels login --channel whatsapp` to link your phone
-3. **Give your agent a name** — Edit `~/.openclaw/workspace/SOUL.md` to define who your agent is
+1. **WhatsApp** — `node openclaw.mjs channels login --channel whatsapp` to link your phone
+2. **Give your agent a name** — Edit `~/.openclaw/workspace/SOUL.md` to define who your agent is
 
 ### Recommended Config Tweaks
 

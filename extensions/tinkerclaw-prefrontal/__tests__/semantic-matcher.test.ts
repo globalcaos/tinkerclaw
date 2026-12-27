@@ -159,6 +159,12 @@ describe("blendLexicalSemantic", () => {
     expect(blended.matches.find((m) => m.entry.slug === "deploy")!.score).toBeLessThan(7);
   });
 
+  it("never lifts a recovered recipe above a weak lexical winner", () => {
+    const lexical: MatchResult = { matches: [{ entry: DEBUG, score: 4 }], confidence: "low" };
+    const blended = blendLexicalSemantic(lexical, [{ entry: DEPLOY, similarity: 0.8 }]);
+    expect(blended.matches.map((m) => m.entry.slug)).toEqual(["debug", "deploy"]);
+  });
+
   it("recovers a semantic-only match at low confidence", () => {
     const lexical: MatchResult = { matches: [], confidence: "none" };
     const semantic: SemanticMatch[] = [{ entry: DEPLOY, similarity: 0.85 }];
@@ -201,6 +207,30 @@ describe("blendLexicalSemantic", () => {
     // semantic likes deploy, but the +1 agreement bonus can't overtake debug's 9
     const blended = blendLexicalSemantic(lexical, [{ entry: DEPLOY, similarity: 0.99 }]);
     expect(blended.matches[0]?.entry.slug).toBe("debug");
+  });
+
+  it("keeps a weak lexical hit ahead of a strong semantic-only one, and the agreement with it", () => {
+    const lexical: MatchResult = { matches: [{ entry: DEBUG, score: 3 }], confidence: "low" };
+    const blended = blendLexicalSemantic(lexical, [
+      { entry: DEPLOY, similarity: 1 },
+      { entry: DEBUG, similarity: 0.6 },
+    ]);
+    expect(blended.matches.map((m) => m.entry.slug)).toEqual(["debug", "deploy"]);
+    expect(blended.matches[1].score).toBeLessThanOrEqual(blended.matches[0].score);
+    expect(blended.confidence).toBe("low");
+  });
+
+  it("drops the semantic-only hit, not a lexical one, when there are too many", () => {
+    const lexical: MatchResult = {
+      matches: [
+        { entry: entry("a"), score: 4 },
+        { entry: entry("b"), score: 4 },
+        { entry: entry("c"), score: 3 },
+      ],
+      confidence: "low",
+    };
+    const blended = blendLexicalSemantic(lexical, [{ entry: DEPLOY, similarity: 1 }]);
+    expect(blended.matches.map((m) => m.entry.slug)).toEqual(["a", "b", "c"]);
   });
 
   it("respects max", () => {
@@ -258,6 +288,21 @@ describe("smartMatch — lexical-first / semantic-fallback orchestration", () =>
     expect(r.confidence).toBe("low");
     // and it cleared threshold so the caller would seed a plan
     expect(r.matches[0]!.score).toBeGreaterThanOrEqual(3);
+  });
+
+  it("reports as recovered only what is in the result", async () => {
+    const tied: MatchResult = {
+      matches: ["a", "b", "c"].map((slug) => ({ entry: entry(slug), score: 9 })),
+      confidence: "low",
+    };
+    const r = await smartMatch({
+      lexical: tied,
+      prompt: "push my changes live for customers",
+      index: [DEPLOY, DEBUG],
+      embed: stubEmbed,
+    });
+    expect(r.matches.map((m) => m.entry.slug)).toEqual(["a", "b", "c"]);
+    expect(r.recoveredBySemantic).toEqual([]);
   });
 
   it("falls back to lexical-only when no embed seam is wired", async () => {

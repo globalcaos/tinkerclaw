@@ -86,7 +86,7 @@ class GatewaySession(
   private val onEvent: (event: String, payloadJson: String?) -> Unit,
   private val onInvoke: (suspend (InvokeRequest) -> InvokeResult)? = null,
   private val onTlsFingerprint: ((stableId: String, fingerprint: String) -> Unit)? = null,
-  // FORK 2026-10-19 (the architect: phone app) — extra headers on the WebSocket upgrade. The Jarvis build
+  // FORK 2026-10-19 (the owner: phone app) — extra headers on the WebSocket upgrade. The Jarvis build
   // reaches the gateway through the phone door, which wants the device token (X-Jarvis-Device).
   // Given the endpoint, so the caller can keep the token away from any other gateway.
   private val requestHeaders: (GatewayEndpoint) -> Map<String, String> = { emptyMap() },

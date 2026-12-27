@@ -40,8 +40,8 @@ export interface DebateParticipant {
   defend(attacks: string[], role: string): Promise<string>;
   /** Synthesize all proposals, challenges, and defenses. */
   synthesize(proposals: string[], challenges: string[], defenses: string[]): Promise<string>;
-  /** Vote on a synthesis. */
-  ratify(synthesis: string): Promise<"accept" | "reject" | "amend">;
+  /** Vote on a synthesis; null when the call failed, which is no vote. */
+  ratify(synthesis: string): Promise<"accept" | "reject" | "amend" | null>;
 }
 
 export interface DebateCost {
@@ -227,6 +227,11 @@ export function isDropout(text: string): boolean {
   return DROPOUT_SENTINEL.test(text.trim());
 }
 
+/** 7E: true when `text` says something: neither empty nor a failure sentinel. */
+export function isAnswer(text: string): boolean {
+  return text.trim() !== "" && !isDropout(text);
+}
+
 /**
  * 7E: recover a phase's `responses` map in place. For each id whose response is a
  * sentinel, ask `selectBackup(role)` for a not-yet-active backup profile and re-issue
@@ -274,15 +279,18 @@ export async function recoverPhase(
 
 // -- Convergence Detection --
 
+/** The words of a text without the punctuation around them. */
+function bareWords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/\s+/)
+    .map((w) => w.replace(/^[.,;:!?"'()*_`]+|[.,;:!?"'()*_`]+$/g, ""))
+    .filter(Boolean);
+}
+
 /** The words two texts are compared by: no sentence punctuation; numbers count whatever their length. */
 function comparableWords(text: string): Set<string> {
-  return new Set(
-    text
-      .toLowerCase()
-      .split(/\s+/)
-      .map((w) => w.replace(/^[.,;:!?"'()*_`]+|[.,;:!?"'()*_`]+$/g, ""))
-      .filter((w) => w.length > 3 || /\d/.test(w)),
-  );
+  return new Set(bareWords(text).filter((w) => w.length > 3 || /\d/.test(w)));
 }
 
 /**
@@ -294,7 +302,7 @@ export function checkConvergence(
   previousSynthesis: string | undefined,
   threshold: number = DEFAULT_DEBATE_CONFIG.convergenceThreshold,
 ): boolean {
-  if (!previousSynthesis) {
+  if (previousSynthesis === undefined) {
     return false;
   }
 
@@ -303,7 +311,7 @@ export function checkConvergence(
 
   // Two texts of short words only ("yes" / "no") leave nothing to compare by word set.
   if (wordsA.size === 0 && wordsB.size === 0) {
-    return currentSynthesis.trim().toLowerCase() === previousSynthesis.trim().toLowerCase();
+    return bareWords(currentSynthesis).join(" ") === bareWords(previousSynthesis).join(" ");
   }
 
   const intersection = new Set([...wordsA].filter((w) => wordsB.has(w)));
@@ -356,6 +364,50 @@ export function totalDebateCost(costs: DebateCost[]): number {
   return costs.reduce((sum, c) => sum + c.estimatedCost, 0);
 }
 
+// -- Merging --
+
+/** The order in which participants are asked to merge: the synthesizer, then the best at it of the others. */
+export function synthesizerFirst(participants: DebateParticipant[]): DebateParticipant[] {
+  const fitness = (p: DebateParticipant): number =>
+    p.role === "synthesizer" ? 1 : (ROLE_AFFINITY[p.modelId]?.synthesizer ?? 0.5);
+  return participants.toSorted((a, b) => fitness(b) - fitness(a));
+}
+
+/**
+ * One synthesis of what was answered, error texts left out. `mergers` are asked in turn until one gives a text.
+ * Without one it is what the last of them returned, or empty when there was nothing to merge or nobody to ask.
+ * FORK 2026-12-22: pass only participants that answered. A model that is down merges nothing, and the good
+ * proposals were lost with it.
+ */
+export async function mergeAnswers(
+  mergers: DebateParticipant[],
+  answers: { proposals: string[]; challenges?: string[]; defenses?: string[] },
+  costs: DebateCost[],
+): Promise<string> {
+  const answered = (texts: string[] = []): string[] => texts.filter((text) => !isDropout(text));
+  const proposals = answered(answers.proposals);
+  const challenges = answered(answers.challenges);
+  const defenses = answered(answers.defenses);
+  const inputTokens = estimateTokens([...proposals, ...challenges, ...defenses].join(""));
+  let synthesis = "";
+  // No proposal at all: a synthesis would be a text that no participant proposed.
+  for (const merger of proposals.length > 0 ? mergers : []) {
+    synthesis = await merger.synthesize(proposals, challenges, defenses);
+    const outputTokens = estimateTokens(synthesis);
+    costs.push({
+      phase: "synthesize",
+      model: merger.modelId,
+      inputTokens,
+      outputTokens,
+      estimatedCost: estimatePhaseCost(merger.profile, inputTokens, outputTokens),
+    });
+    if (isAnswer(synthesis)) {
+      break;
+    }
+  }
+  return synthesis;
+}
+
 // -- 5-Phase Protocol --
 
 /**
@@ -404,6 +456,7 @@ export async function runDebateRound(
     }),
   );
   const proposals = Object.fromEntries(proposalEntries);
+  const backups: DebateParticipant[] = []; // those that answered in place of a participant
 
   // 7E: detect sentinel proposals and promote a backup rather than letting the
   // sentinel flow into challenge/synthesize as a real proposal (recon Risk 3).
@@ -417,6 +470,9 @@ export async function runDebateRound(
       recovery.selectBackup,
       async (backup, phase) => {
         const text = await recovery.callBackup(backup, phase);
+        if (!isDropout(text)) {
+          backups.push(backup);
+        }
         // The backup is sent the task alone (index.ts callBackup), so that is what it costs.
         costs.push({
           phase,
@@ -437,6 +493,22 @@ export async function runDebateRound(
 
   // A proposal that failed and was not recovered is no proposal: nobody challenges, defends or merges it.
   const standing = participants.filter((p) => !isDropout(proposals[p.modelId]));
+
+  // Nobody answered, backups included: there is nothing to challenge, merge or vote on. A synthesis
+  // of no proposals would be one model's own invention, handed on as what the table agreed.
+  if (standing.length === 0) {
+    return {
+      roundNumber,
+      proposals,
+      challenges: {},
+      defenses: {},
+      synthesis: "",
+      ratification: {},
+      converged: false,
+      costs,
+      ...(dropouts.length > 0 ? { dropouts } : {}),
+    };
+  }
 
   // Phase 2: CHALLENGE (each challenges all others, parallel)
   const challenges: Record<string, Record<string, string>> = {};
@@ -488,32 +560,29 @@ export async function runDebateRound(
   );
   const defenses = Object.fromEntries(defenseEntries);
 
-  // Phase 4: SYNTHESIZE (single synthesizer)
-  const synthesizer = participants.find((p) => p.role === "synthesizer") ?? participants[0];
-  const answered = (text: string): boolean => !isDropout(text);
-  const allProposals = Object.values(proposals).filter(answered);
-  const allChallenges = Object.values(challenges)
-    .flatMap((c) => Object.values(c))
-    .filter(answered);
-  const allDefenses = Object.values(defenses).filter(answered);
-  const synthesis = await synthesizer.synthesize(allProposals, allChallenges, allDefenses);
-  costs.push({
-    phase: "synthesize",
-    model: synthesizer.modelId,
-    inputTokens: estimateTokens(
-      allProposals.join("") + allChallenges.join("") + allDefenses.join(""),
-    ),
-    outputTokens: estimateTokens(synthesis),
-    estimatedCost: estimatePhaseCost(
-      synthesizer.profile,
-      estimateTokens(allProposals.join("") + allChallenges.join("") + allDefenses.join("")),
-      estimateTokens(synthesis),
-    ),
-  });
+  // Phase 4: SYNTHESIZE (single synthesizer: that role first, then whoever else answered this round, backups last).
+  const live = participants.filter((_p, i) => !isDropout(proposalEntries[i][1]));
+  const mergers = [...synthesizerFirst(live), ...backups];
+  const synthesis = await mergeAnswers(
+    mergers,
+    {
+      proposals: Object.values(proposals),
+      challenges: Object.values(challenges).flatMap((c) => Object.values(c)),
+      defenses: Object.values(defenses),
+    },
+    costs,
+  );
+  if (!isAnswer(synthesis)) {
+    dropouts.push({
+      modelId: mergers[0].modelId,
+      phase: "synthesize",
+      reason: mergers.length > 1 ? "stand-in also failed" : "no stand-in available",
+    });
+  }
 
-  // Phase 5: RATIFY (parallel)
+  // Phase 5: RATIFY (parallel). Nobody votes on an error text.
   const ratEntries = await Promise.all(
-    participants.map(async (p) => {
+    (isAnswer(synthesis) ? participants : []).map(async (p) => {
       const vote = await p.ratify(synthesis);
       costs.push({
         phase: "ratify",
@@ -525,14 +594,14 @@ export async function runDebateRound(
       return [p.modelId, vote] as const;
     }),
   );
-  const ratification = Object.fromEntries(ratEntries) as Record<
-    string,
-    "accept" | "reject" | "amend"
-  >;
+  // A model that is down is neither for the synthesis nor against it.
+  const ratification = Object.fromEntries(
+    ratEntries.filter(([, vote]) => vote !== null),
+  ) as DebateRound["ratification"];
 
-  // A failed synthesizer returns the same error text every round, which looks like agreement.
+  // A failed synthesizer returns the same error text, or none, every round: that looks like agreement.
   const converged =
-    !isDropout(synthesis) &&
+    isAnswer(synthesis) &&
     checkConvergenceWithRatification(synthesis, prevRound?.synthesis, ratification, config);
 
   return {
@@ -546,6 +615,14 @@ export async function runDebateRound(
     costs,
     ...(dropouts.length > 0 ? { dropouts } : {}),
   };
+}
+
+/**
+ * The round a debate's result comes from, its votes included: the newest one with a synthesis. An outage in a
+ * later round must not throw away the synthesis the debate already had.
+ */
+export function decidingRound(rounds: DebateRound[]): DebateRound | undefined {
+  return rounds.findLast((r) => isAnswer(r.synthesis)) ?? rounds[rounds.length - 1];
 }
 
 /**
@@ -578,28 +655,31 @@ export async function runDebate(
   let converged = false;
   let convergenceRound: number | null = null;
 
-  // 7F: a non-empty priorSynthesis from a resumed debate seeds round 1 only. It is
-  // context, NOT live state — never replayed as a real round (so it is not pushed
-  // into `rounds` and does not affect convergence), only handed to round 1's propose,
-  // which is charged for reading it.
+  // 7F: a non-empty priorSynthesis from a resumed debate seeds round 1, and the rounds after it
+  // for as long as this debate has no synthesis of its own. It is context, NOT live state — never
+  // replayed as a real round (so it is not pushed into `rounds` and does not affect convergence),
+  // only handed to propose, which is charged for reading it.
   const seedSynthesis = contextMixin?.priorSynthesis?.trim()
     ? contextMixin.priorSynthesis
     : undefined;
 
-  for (let i = 0; i < config.maxRounds; i++) {
+  // The spend is checked after each round, so without a budget not even the first one may start.
+  const maxRounds = config.maxBudgetPerDebate > 0 ? config.maxRounds : 0;
+  for (let i = 0; i < maxRounds; i++) {
     const round = await runDebateRound(
       task,
       participants,
       i + 1,
-      rounds[rounds.length - 1],
+      // A round whose merge failed has no text to refine.
+      rounds.findLast((r) => isAnswer(r.synthesis)),
       config,
       recovery,
-      i === 0 ? seedSynthesis : undefined,
+      seedSynthesis,
     );
     rounds.push(round);
 
     // Nobody answered, backups included: another round would only repeat the failures.
-    if (isDropout(round.synthesis) && Object.values(round.proposals).every(isDropout)) {
+    if (Object.values(round.proposals).every(isDropout)) {
       break;
     }
 
@@ -624,10 +704,11 @@ export async function runDebate(
   }
 
   const allCosts = rounds.flatMap((r) => r.costs);
+  const decided = decidingRound(rounds);
   return {
     task,
     rounds,
-    finalSynthesis: rounds[rounds.length - 1]?.synthesis ?? "",
+    finalSynthesis: decided && isAnswer(decided.synthesis) ? decided.synthesis : "",
     totalCosts: allCosts,
     totalEstimatedCost: totalDebateCost(allCosts),
     converged,

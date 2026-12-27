@@ -1,5 +1,5 @@
 /**
- * FORK 2026-07-27 (the architect's session, after a 4-for-4 failure): verify `🌿 FRACTAL ACTION:`
+ * FORK 2026-07-27 (after a 4-for-4 failure): verify `🌿 FRACTAL ACTION:`
  * claims against the filesystem.
  *
  * THE BUG THIS EXISTS FOR. The fractal reflection is composed in the same breath as the
@@ -14,8 +14,8 @@
  * half of tonight's failures:
  *   1. PATH — a backtick-wrapped path in the claim region must exist on disk.
  *   2. KEY — if the claim also names a bracketed key like `[some-slug]` (our bug-log entry
- *      convention), the named file must actually CONTAIN that key. "I appended an entry to
- *      bug-log.md" passes a path check trivially, since bug-log.md always exists; it is the
+ *      convention), the named file must actually CONTAIN that key. a claim like 'appended an entry to
+ *      bug-log.md' passes a path check trivially, since bug-log.md always exists; it is the
  *      key check that catches it.
  *
  * It is deliberately NOT a proof of work. A claim can still lie about *content* ("I rewrote
@@ -54,7 +54,7 @@ export interface ActionClaimCheck {
  * `[fractal-action-unbacked-claims]` shipped a path check plus a bracketed-key check,
  * and documented: *"a path-only check passes trivially for 'I appended to bug-log.md'"*.
  * The key check was the mitigation — but nothing REQUIRED a key, so a reflection that
- * wrote "Filed a repro in `~/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE/bug-log.md`" with no
+ * wrote "Filed a repro in `TINKER_UI_DESIGN_BIBLE/bug-log.md`" with no
  * key sailed through: the file has existed for months, `exists` was true, zero warnings.
  * That exact sentence was emitted on 2026-08-15 for a repro that was never filed.
  *

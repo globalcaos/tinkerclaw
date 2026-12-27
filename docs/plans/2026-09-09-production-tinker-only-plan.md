@@ -1,9 +1,9 @@
 # Surgical UI retirement: production Tinker only
 
 Date: 2026-09-09
-Status: PARTIAL — the architect approved 2026-09-10. Vite HMR stopped; ui/ trashed; production Tinker on :18793 with /api/ui-state. Stock dashboard HTML still served by live gateway dist until a dist-swap (not done).
+Status: PARTIAL — the owner approved 2026-09-10. Vite HMR stopped; ui/ trashed; production Tinker on :18793 with /api/ui-state. Stock dashboard HTML still served by live gateway dist until a dist-swap (not done).
 Repository: ~/src/tinkerclaw
-Spec derived from the architect's request: remove the development UI and basic OpenClaw UI, carefully; preserve production Tinker. Write the whole plan before doing anything.
+Spec derived from the owner's request: remove the development UI and basic OpenClaw UI, carefully; preserve production Tinker. Write the whole plan before doing anything.
 
 ## Purpose, evidence, and revision rule
 
@@ -110,7 +110,7 @@ Update current setup/development/build instructions, dashboard/launch help, pack
 
 Build/test in an isolated worktree or staging copy carrying the explicitly selected relevant changes; a clean HEAD-only worktree may omit essential uncommitted Tinker work. Record exactly which patches form the candidate. Never overwrite the live tinker-ui/dist during verification.
 
-Keep a known-good deployable production UI/gateway bundle, service definitions and relevant configuration backup. Schedule any gateway reload/dist swap with the architect; use supported deployment/restart tooling, not stop/start chained inside the live assistant process.
+Keep a known-good deployable production UI/gateway bundle, service definitions and relevant configuration backup. Schedule any gateway reload/dist swap with the owner; use supported deployment/restart tooling, not stop/start chained inside the live assistant process.
 
 After candidate production passes browser checks, disable/stop only the identified tinker-ui.service and remove its autostart definition through recoverable archival. Verify port 18790 is closed and no process supervisor relaunches it. Keep tinker-prod-ui.service. Deploy the stock-host removal with the agreed procedure and repeat the checks below. No other host changes.
 
@@ -180,6 +180,6 @@ Rejected shortcuts: deleting all control-ui-named files; only disabling two serv
 
 ## 8. Definition of done and plan review
 
-the architect has approved the interpretation. Both retired surfaces and exclusive code/build plumbing are gone, production Tinker remains at the same bookmark with its functions intact, no dev server returns on startup, clean packaging does not resurrect stock UI, shared APIs retain security, and a tested rollback exists.
+The owner has approved the interpretation. Both retired surfaces and exclusive code/build plumbing are gone, production Tinker remains at the same bookmark with its functions intact, no dev server returns on startup, clean packaging does not resurrect stock UI, shared APIs retain security, and a tested rollback exists.
 
 Planning self-review: request coverage maps to phases B/D/F (dev retirement), C/D/F (stock retirement), and all phases (preserve production). Ownership is serial to avoid shared-file collisions. Complicated parity/separation precede deletion. Unknown consumer details are explicit discovery gates, not asserted facts. No implementation, deployment or source change was performed as part of authoring this plan.

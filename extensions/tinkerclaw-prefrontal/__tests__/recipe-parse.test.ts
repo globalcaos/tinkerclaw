@@ -77,3 +77,23 @@ describe("parseRecipeMd round-trips buildRecipeMd", () => {
     expect(firstSentence("No terminal punctuation here")).toBe("No terminal punctuation here");
   });
 });
+
+describe("recipeStepProse", () => {
+  it.each([
+    "allow-tools: read, grep",
+    "max-tokens: 2000",
+    "max-tool-calls: 10",
+    "model: {{writer_model}}",
+    "thinking: high",
+    "keep: item.score > 3",
+    "uses: book-flight",
+    "invoke skill: echo",
+    'in: [{"name":"ok","from":"steps.1.out.ok"}]',
+  ])("%s is a directive, not prose", (line) => {
+    expect(recipeStepProse(`${line}\n**Done when:** x\n\nPick one.`)).toBe("Pick one.");
+  });
+
+  it("a sentence that starts with Out: is prose", () => {
+    expect(recipeStepProse("out: of scope, skip it.")).toBe("out: of scope, skip it.");
+  });
+});

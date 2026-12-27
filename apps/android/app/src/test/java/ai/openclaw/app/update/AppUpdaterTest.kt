@@ -7,7 +7,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
-// FORK 2026-10-19 (the architect: phone app)
+// FORK 2026-10-19 (the owner: phone app)
 class AppUpdaterTest {
   private val sha = "a".repeat(64)
 

@@ -60,6 +60,20 @@ export type CallEnd = {
   observedModel?: string;
 };
 
+/**
+ * The route key of the model that answered: the one the producer named, under the run's provider. A runner may fall back to
+ * another model than the routed one, and that one earned the result. A dated or suffixed name of the same model is the route.
+ */
+export function answeredKey(e: Pick<CallEnd, "modelKey" | "observedModel">): string {
+  const seen = e.observedModel?.replace(/\[[^\]]*\]$/, "").replace(/-\d{8}$/, "");
+  if (!seen || seen.startsWith("<")) return e.modelKey; // none named, or a placeholder such as `<synthetic>`
+  const at = e.modelKey.indexOf("/") + 1;
+  const id = e.modelKey.slice(at);
+  // First: the route's own id may hold a slash (`openrouter/<vendor>/<model>`), which is no provider of its own.
+  if (seen === id || e.observedModel === id) return e.modelKey;
+  return seen.includes("/") ? seen : `${e.modelKey.slice(0, at)}${seen}`;
+}
+
 const MAX_RUNS = 256;
 const MAX_SENDS = 1024;
 

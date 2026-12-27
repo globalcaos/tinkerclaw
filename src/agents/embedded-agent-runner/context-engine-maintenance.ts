@@ -295,6 +295,9 @@ export function buildContextEngineMaintenanceRuntimeContext(params: {
         });
       const rewriteSessionKey = normalizeSessionKey(params.sessionKey ?? params.sessionId);
       if (params.deferTranscriptRewriteToSessionLane && rewriteSessionKey) {
+        // 2026-12-24 (s17 review round 3, §2.4): enqueued at Normal, with no class. Owner runs enter the chat's session
+        // lane as Owner since s17 round 2 (run.ts), so in the owner's chat this rewrite may now start after a prompt he
+        // queued later. Accepted: it rewrites stored transcript entries and answers nobody.
         return await enqueueCommandInLane(
           resolveSessionLane(rewriteSessionKey),
           async () => await rewriteTranscriptEntriesInFile(),

@@ -14,6 +14,7 @@
 import { emitJConsolidationRun } from "../../infra/events/j-rows.js";
 import type { Skill } from "../storage/types.js";
 import type { ArtifactStore } from "./artifact-store.js";
+import { readUnprocessedEvents, type ConsolidationMarker } from "./consolidation-tail.js";
 import {
   type ConsolidationState,
   type Episode,
@@ -128,6 +129,14 @@ export interface SleepConsolidationConfig {
   episodeDetection?: Partial<EpisodeDetectionConfig>;
   /** Generate a summary for an episode. LLM-backed in production, simple in tests. */
   summarizeEpisode?: (episode: Episode, events: MemoryEvent[]) => string | Promise<string>;
+  /**
+   * FORK 2026-12-26: read only the events after the last processed line, from the file, with
+   * turns for the event loop (consolidation-tail.ts), instead of `store.readAll()`. Ignored when
+   * `reconciliation` is set. The nightly job sets it; other callers keep the full read.
+   */
+  tailRead?: boolean;
+  /** With `tailRead`: give the event loop a turn this often while reading (default 50 ms). */
+  yieldAfterMs?: number;
   /** Directory for gated proposal manifests (default: <events baseDir>). Required when an evolution dep is present. */
   manifestBaseDir?: string;
   /** Opt-in offline recipe-fitness/evolution loop (Upgrade 1). */
@@ -246,14 +255,38 @@ export async function runSleepConsolidation(
   const summarize = config.summarizeEpisode ?? defaultEpisodeSummarizer;
 
   // 1. Get unprocessed events
-  const allEvents = store.readAll();
+  let allEvents: MemoryEvent[] | undefined;
   let unprocessed: MemoryEvent[];
+  let tailMarker: ConsolidationMarker | undefined;
+  const tail = config.tailRead === true && !config.reconciliation;
 
-  if (state.lastConsolidatedEventId) {
-    const lastIdx = allEvents.findIndex((e) => e.id === state.lastConsolidatedEventId);
-    unprocessed = lastIdx >= 0 ? allEvents.slice(lastIdx + 1) : allEvents;
+  if (tail) {
+    // FORK 2026-12-26 (bug id engram-consolidate-blocks-loop): only the bytes after the last
+    // processed line, with turns for the event loop; reconciliation needs every event, so it
+    // keeps the full read below.
+    const read = await readUnprocessedEvents(
+      store.filePath,
+      state.lastConsolidatedEventId,
+      state.lastConsolidatedMarker,
+      { yieldAfterMs: config.yieldAfterMs },
+    );
+    unprocessed = read.events;
+    tailMarker = read.marker;
+    if (tailMarker) {
+      state.lastConsolidatedMarker = tailMarker;
+    } else {
+      delete state.lastConsolidatedMarker;
+    }
   } else {
-    unprocessed = allEvents;
+    allEvents = store.readAll();
+    // A full read advances the id without a byte range: drop a marker that would point behind it.
+    delete state.lastConsolidatedMarker;
+    if (state.lastConsolidatedEventId) {
+      const lastIdx = allEvents.findIndex((e) => e.id === state.lastConsolidatedEventId);
+      unprocessed = lastIdx >= 0 ? allEvents.slice(lastIdx + 1) : allEvents;
+    } else {
+      unprocessed = allEvents;
+    }
   }
 
   if (unprocessed.length === 0) {
@@ -416,6 +449,8 @@ export async function runSleepConsolidation(
   let memoryMd: MemoryMdResult | undefined;
   if (config.reconciliation) {
     const { reconciler, ledger, memoryMdMaxLines } = config.reconciliation;
+    // Reconciliation always takes the full-read path above (`tail` is false when it is set).
+    allEvents ??= store.readAll();
     const ctx = {
       totalMemoryBytes: allEvents.reduce((s, e) => s + e.content.length, 0),
       eventCount: allEvents.length,
@@ -457,7 +492,10 @@ export async function runSleepConsolidation(
   // 4. Update state
   const lastEvent = unprocessed[unprocessed.length - 1];
   state.lastConsolidatedEventId = lastEvent.id;
-  state.lastConsolidatedAt = new Date().toISOString();
+  // The pass START, not its end: an event appended after readAll() above then always has a later
+  // mtime than this stamp, however long the pass took (engram-consolidate.ts skips a session whose
+  // file is older than the stamp; bug id engram-consolidate-blocks-loop).
+  state.lastConsolidatedAt = new Date(start).toISOString();
   state.episodeCount += episodes.length;
 
   const durationMs = Date.now() - start;

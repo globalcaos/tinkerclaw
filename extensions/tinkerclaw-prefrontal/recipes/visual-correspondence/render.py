@@ -17,6 +17,10 @@ import json, sys, html
 spec = json.load(open(sys.argv[1]))
 L, R, links = spec["left"]["items"], spec["right"]["items"], spec["links"]
 li = {x["id"]: i for i, x in enumerate(L)}
+known = {x["id"] for x in R}
+wrong = [f'{k["from"]} -> {k["to"]}' for k in links if k["from"] not in li or k["to"] not in known]
+if wrong:  # leaving a link out would show a covered item as uncovered
+    sys.exit("links to an id that is not among the items: " + ", ".join(wrong))
 if spec.get("sortRight", True):
     def bary(r):
         idx = [li[k["from"]] for k in links if k["to"] == r["id"]]
@@ -29,6 +33,7 @@ unR = [x for x in R if not any(k["to"] == x["id"] for k in links)]
 W, BW, BH, TOP, GAP = 920, 300, 40, 44, 10
 n = max(len(L), len(R)); H = TOP + n * (BH + GAP) + 10
 def ys(items):  # spread a column evenly over the shared height
+    if not items: return []  # an empty side is a valid answer: nothing covers the other one
     step = (H - TOP - 10) / len(items)
     return [TOP + i * step + (step - BH) / 2 for i in range(len(items))]
 yL, yR = ys(L), ys(R)

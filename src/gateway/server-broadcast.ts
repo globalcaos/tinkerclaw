@@ -57,6 +57,11 @@ const EVENT_SCOPE_GUARDS: Record<string, string[]> = {
   // because `amygdala2.feed` serving the same rows is unclassified and so already needs ADMIN.
   "amygdala.hook": [ADMIN_SCOPE],
   "thalamus.refusal": [ADMIN_SCOPE],
+  // FORK 2026-12-20: each step of a ⏪ rerun (thalamus refusal-rerun.ts); its card holds the chat's own words.
+  "thalamus.refusalRerun": [ADMIN_SCOPE],
+  // FORK 2026-12-23: a login that came back. The page's login window waits for it; unlisted, it reached no client, and
+  // the page asked for a code although the login had worked. ADMIN, as the methods that send it need it (auth-reload).
+  "auth.profiles.updated": [ADMIN_SCOPE],
 };
 
 /** Families matched by prefix when no exact entry exists, so a new event of the family is not silently dropped. */

@@ -68,6 +68,12 @@ function extFromMimetype(mimetype: string | null | undefined, mediaType: string)
   return EXT_FALLBACK[mediaType] ?? "bin";
 }
 
+/** The sender chose this name: only its last path part may name a file, or it could land outside outDir. */
+function safeFileName(fileName: string | null | undefined): string | null {
+  const base = fileName?.split(/[\\/]/).pop()?.trim() ?? "";
+  return base === "" || base === "." || base === ".." ? null : base;
+}
+
 function detectMediaType(message: Record<string, unknown>): {
   mediaType: string;
   msgContent: Record<string, unknown>;
@@ -160,7 +166,7 @@ async function downloadById(messageId: string, outDir: string): Promise<void> {
   // Determine output filename
   const ext = extFromMimetype(mimetype, mediaType);
   const safeId = messageId.replace(/[^a-zA-Z0-9_-]/g, "_");
-  const baseName = fileName ?? `${safeId}.${ext}`;
+  const baseName = safeFileName(fileName) ?? `${safeId}.${ext}`;
   const outputPath = path.join(outDir, baseName);
 
   fs.mkdirSync(outDir, { recursive: true });
@@ -189,7 +195,7 @@ function listMedia(opts: { since?: string; chat?: string; limit?: number }): voi
     ? Math.floor(new Date(opts.since).getTime() / 1000)
     : Math.floor(Date.now() / 1000) - 48 * 60 * 60;
 
-  const mediaTypes = ["image", "video", "audio", "document", "sticker", "ptt", "ptv"];
+  const mediaTypes = ["image", "video", "audio", "voice", "document", "sticker", "ptt", "ptv"];
   const typePlaceholders = mediaTypes.map(() => "?").join(", ");
 
   const conditions: string[] = [

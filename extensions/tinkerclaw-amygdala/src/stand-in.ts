@@ -1,6 +1,6 @@
 /**
  * The stand-in judge (FORK 2026-12-05). When Jev, the outside judge, does not answer a step before a tool call (its
- * breaker is open, it timed out or it failed), a Claude model answers the same questions for that one step, so a step a
+ * breaker is open, it timed out or it failed), another model answers the same questions for that one step, so a step a
  * judge could have stopped is not let through unjudged. The owner's wish: Jev is an extra; when it is silent the work must
  * neither stall nor go ahead without its check.
  *
@@ -15,6 +15,10 @@
  *  - under the hourly cap, one call at a time per chat.
  * Anything short of a sure, well-formed answer is no answer: that question takes today's path.
  *
+ * Which model (owner decision, 2026-12-17 21:33): the stand-in only answers Jev's alternatives when Jev is silent, which
+ * is not Claude work. Luna first, then Grok, never Claude (config.ts `standInModels`). The rungs share ONE clock
+ * (`timeoutMs`): Grok gets only what Luna left, so the tool call never waits longer than before.
+ *
  * Safety of the call itself: the model gets the SAME redacted state Jev would have received (the caller's `buildState`,
  * which throws `SendBlocked` where Jev would get nothing), the questions, and no tools (explain-run.ts `toolsOff`: the
  * worker starts with `--tools ""` and no MCP server). The state holds commands and messages others wrote, so the prompt
@@ -22,7 +26,7 @@
  */
 import { randomUUID } from "node:crypto";
 import type { StandInConfig } from "./config.js";
-import { runLadder, type RunOnce } from "./explain.js";
+import type { RunOnce } from "./explain.js";
 export { judgeName } from "./judge-name.js";
 import type { Question, Seam, Situation, Verdict } from "./types.js";
 
@@ -56,7 +60,7 @@ const SILENT: ReadonlySet<string> = new Set(["breaker-open", "timeout", "error"]
  */
 export const SURE_PROB = 0.85;
 
-/** At most this many stand-in calls run at once, over all chats: each starts a Claude process (~300 MB on the Pi). */
+/** At most this many stand-in calls run at once, over all chats. */
 export const MAX_AT_ONCE = 2;
 
 /**
@@ -242,6 +246,61 @@ export interface StandInJudge {
   judge(ask: StandInAsk, o?: { onCall?: () => void }): Promise<StandInResult | null>;
 }
 
+/** A later rung left with less than this (or a quarter of the limit, if smaller) is not started: it could not answer in time. */
+export const MIN_RUNG_MS = 1_500;
+
+/**
+ * Try each route in order under one shared deadline. A rung that times out, fails or answers badly passes to the next with
+ * the time that is left; its own call is aborted at its share of the clock, so no late run keeps going.
+ */
+export async function askRungs<T>(
+  prompt: string,
+  models: readonly string[],
+  run: RunOnce,
+  totalMs: number,
+  parse: (text: string | null | undefined) => T | null,
+  now: () => number = Date.now,
+): Promise<
+  { answer: T; model: string; misses: string[] } | { misses: string[]; timedOut: boolean }
+> {
+  const t0 = now();
+  const misses: string[] = [];
+  let timedOut = false;
+  for (const model of models) {
+    const left = totalMs - (now() - t0);
+    if (misses.length > 0 && left < Math.min(MIN_RUNG_MS, totalMs / 4)) {
+      timedOut = true;
+      break;
+    }
+    const ac = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<"timeout">((res) => {
+      timer = setTimeout(() => {
+        ac.abort(new Error("timeout"));
+        res("timeout");
+      }, left);
+    });
+    try {
+      const got = await Promise.race([run(prompt, model, ac.signal), late]);
+      if (got === "timeout") {
+        timedOut = true;
+        misses.push(`${model}:timeout`);
+        continue;
+      }
+      const answer = parse(got);
+      if (answer) return { answer, model, misses };
+      misses.push(`${model}:${got ? "unparsed" : "empty"}`);
+    } catch (err) {
+      console.error("[amygdala] stand-in rung failed", model, err);
+      misses.push(`${model}:error`);
+    } finally {
+      clearTimeout(timer);
+      if (!ac.signal.aborted) ac.abort(new Error("done"));
+    }
+  }
+  return { misses, timedOut };
+}
+
 export interface StandInDeps {
   config: StandInConfig;
   run: RunOnce;
@@ -253,6 +312,18 @@ export interface StandInDeps {
   /** A sure answer was used (the Jev status turns its fallback on). */
   onAnswered?: (model: string) => void;
   fence?: () => string;
+  /** The running count the limits read; shared by every runtime of one gateway process (runtime.ts). */
+  load?: StandInLoad;
+}
+
+/** What the hourly cap and the one call per chat are measured on: the start of each call, and the chats being answered. */
+export interface StandInLoad {
+  calls: number[];
+  busy: Set<string>;
+}
+
+export function createStandInLoad(): StandInLoad {
+  return { calls: [], busy: new Set() };
 }
 
 const HOUR_MS = 3_600_000;
@@ -266,12 +337,18 @@ export function createStandIn(d: StandInDeps): StandInJudge {
   const now = d.now ?? Date.now;
   const idGen = d.idGen ?? randomUUID;
   const fence = d.fence ?? (() => `DATA-${randomUUID().slice(0, 12)}`);
-  const calls: number[] = [];
-  const busy = new Set<string>();
+  const { calls, busy } = d.load ?? createStandInLoad();
 
-  const line = (s: Situation, qs: readonly Question[], ms: number, tail: string): void =>
+  const first = d.config.models[0] ?? "-";
+  const line = (
+    s: Situation,
+    qs: readonly Question[],
+    ms: number,
+    tail: string,
+    model: string = first,
+  ): void =>
     d.log?.(
-      `[amygdala] stand-in seam=${s.seam} turn=${ident(s.turnId)} questions=${qs.map((q) => ident(q.id)).join(",")} model=${ident(d.config.model)} ms=${ms} ${tail}`,
+      `[amygdala] stand-in seam=${s.seam} turn=${ident(s.turnId)} questions=${qs.map((q) => ident(q.id)).join(",")} model=${ident(model)} ms=${ms} ${tail}`,
     );
 
   return {
@@ -300,27 +377,34 @@ export function createStandIn(d: StandInDeps): StandInJudge {
       busy.add(s.sessionKey);
       try {
         o.onCall?.();
-        const got = await runLadder(
+        const got = await askRungs(
           buildStandInPrompt(state, questions, fence()),
-          [d.config.model],
+          d.config.models,
           d.run,
           d.config.timeoutMs,
-          (text) => parseStandInAnswer(text, questions),
+          // An object with no usable answer is as good as none: the next model gets its turn.
+          (text) => {
+            const answers = parseStandInAnswer(text, questions);
+            return answers && answers.size > 0 ? answers : null;
+          },
+          now,
         );
         const ms = Math.max(0, now() - t0);
-        if ("error" in got) {
-          const timedOut = /: timeout$/.test(got.error);
-          const unparsed = /: (?:not an answer|empty)$/.test(got.error);
+        const tried = got.misses.length > 0 ? ` tried=${got.misses.map(ident).join(",")}` : "";
+        if (!("answer" in got)) {
+          const last = got.misses.at(-1) ?? "";
+          const why = /:(?:unparsed|empty)$/.test(last) ? "unparsed" : "run";
           line(
             s,
             questions,
             ms,
-            timedOut ? "skipped=timeout" : `skipped=error why=${unparsed ? "unparsed" : "run"}`,
+            `${got.timedOut ? "skipped=timeout" : `skipped=error why=${why}`}${tried}`,
+            "-",
           );
-          return { model: d.config.model, verdicts: [], asked: questions.map((q) => q.id) };
+          return { model: first, verdicts: [], asked: questions.map((q) => q.id) };
         }
-        const verdicts = toStandInVerdicts(s, questions, got.explanation, {
-          model: d.config.model,
+        const verdicts = toStandInVerdicts(s, questions, got.answer, {
+          model: got.model,
           ms,
           now: now(),
           idGen,
@@ -329,12 +413,13 @@ export function createStandIn(d: StandInDeps): StandInJudge {
           s,
           questions,
           ms,
-          verdicts.length > 0
+          (verdicts.length > 0
             ? `answered=${verdicts.length}/${questions.length}`
-            : "skipped=unsure",
+            : "skipped=unsure") + tried,
+          got.model,
         );
-        if (verdicts.length > 0) d.onAnswered?.(d.config.model);
-        return { model: d.config.model, verdicts, asked: questions.map((q) => q.id) };
+        if (verdicts.length > 0) d.onAnswered?.(got.model);
+        return { model: got.model, verdicts, asked: questions.map((q) => q.id) };
       } finally {
         busy.delete(s.sessionKey);
       }

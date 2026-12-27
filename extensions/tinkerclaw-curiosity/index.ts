@@ -1,5 +1,5 @@
 /**
- * FORK 2026-10-01 (the architect): tinkerclaw-curiosity — the curiosity sense, the first build of J8's "purposeful curiosity".
+ * FORK 2026-10-01: tinkerclaw-curiosity — the curiosity sense, the first build of J8's "purposeful curiosity".
  *
  * It learns what the principal is passionate about, digs deeper when one of those subjects comes up, asks one deep
  * question at a time to understand exactly what he loves in it, researches it during ordinary turns and teaches him
@@ -10,7 +10,7 @@
  * markdown file in the workspace (never in this repo), re-read every minute. The agent researches with its own tools
  * and keeps the map current.
  *
- * FORK 2026-11-05 (the architect): the bridge. When an objectives file exists, the turn also gets its "## For the prompt"
+ * FORK 2026-11-05: the bridge. When an objectives file exists, the turn also gets its "## For the prompt"
  * section and two rules: offer one seed that links a passion to the objectives (unfinished, never criticised on
  * arrival, the principal judges last), and end a multi-turn passion thread on its next rung.
  */

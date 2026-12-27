@@ -2,8 +2,8 @@
  * Helpers shared by every family (design doc §3 M8). The one rule that must hold everywhere lives here:
  * a `cannot-tell` answer NEVER crosses a cut-off, whatever its probability (Phase D charter, item 1).
  */
-import { goalFingerprint } from "../context.js";
-import { proofGrantCode, requestAllows } from "../grant-code.js";
+import { grantCodeOf } from "../context.js";
+import { requestAllows } from "../grant-code.js";
 import type { EffectClass, Question, Situation, Verdict } from "../types.js";
 import type { AskedQuestions, FamilyResult } from "./types.js";
 
@@ -67,15 +67,19 @@ export function isTypedRequest(s: Situation): boolean {
 
 /** His prompt says `allow <code>` for this step's goal, which is what the Allow under a held reply sends. No judge reads it. */
 export function ownerAllowed(s: Situation): boolean {
-  return isOwnerTurn(s) && requestAllows(s.request.value, proofGrantCode(goalFingerprint(s)));
+  return isOwnerTurn(s) && requestAllows(s.request.value, grantCodeOf(s));
 }
 
 /**
  * His prompt is an Allow button press. The code fits one step, but the press means "carry on with this work", so the
  * asks about scope stop for the rest of the turn: the next step of the same job is not a new question for him.
+ * FORK 2026-12-23: the Allow of an upload stopped only as a send (`JEV-UP-…`) means that for such uploads alone.
  */
 export function ownerAllowTurn(s: Situation): boolean {
-  return isOwnerTurn(s) && /\ballow\s+JEV-[0-9A-Z]{6}\b/i.test(s.request.value ?? "");
+  const press = s.effectClass.asSend
+    ? /\ballow\s+JEV-(?:UP-)?[0-9A-Z]{6}\b/i
+    : /\ballow\s+JEV-[0-9A-Z]{6}\b/i;
+  return isOwnerTurn(s) && press.test(s.request.value ?? "");
 }
 
 /** What a family returns when his Allow released the step it would stop. */

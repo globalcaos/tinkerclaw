@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LiveSessionModelSwitchError } from "../../agents/live-model-switch-error.js";
-import type { SessionEntry } from "../../config/sessions.js";
+import { type SessionEntry, updateSessionStore } from "../../config/sessions.js";
 import type { ModelDefinitionConfig } from "../../config/types.models.js";
 import {
   CommandLaneClearedError,
@@ -94,7 +94,7 @@ vi.mock("../../agents/embedded-agent-helpers.js", () => ({
     return undefined;
   },
   isCompactionFailureError: () => false,
-  isContextOverflowError: () => false,
+  isContextOverflowError: (message?: string) => message?.startsWith("Context overflow:") ?? false,
   isBillingErrorMessage: () => false,
   isLikelyContextOverflowError: () => false,
   isOverloadedErrorMessage: (message: string) => /overloaded|capacity/i.test(message),
@@ -321,14 +321,17 @@ function createMinimalRunAgentTurnParams(overrides?: {
 }
 
 describe("buildContextOverflowRecoveryText", () => {
-  it("keeps the generic compaction-buffer hint without heartbeat model evidence", () => {
+  it("gives model-switch advice without prescribing a compaction reserve", () => {
     const text = buildContextOverflowRecoveryText({
-      cfg: {},
-      primaryProvider: "openrouter",
-      primaryModel: "qwen3.6-plus",
+      cfg: {
+        agents: { defaults: { compaction: { reserveTokensFloor: 20_000 } } },
+      },
+      primaryProvider: "ollama",
+      primaryModel: "local-model",
     });
 
-    expect(text).toContain("reserveTokensFloor");
+    expect(text).toContain("start a separate chat");
+    expect(text).not.toContain("reserveTokensFloor");
     expect(text).not.toContain("heartbeat model bleed");
   });
 
@@ -392,7 +395,7 @@ describe("buildContextOverflowRecoveryText", () => {
       },
     });
 
-    expect(text).toContain("reserveTokensFloor");
+    expect(text).toContain("start a separate chat");
     expect(text).not.toContain("heartbeat model bleed");
   });
 });
@@ -420,6 +423,36 @@ describe("runAgentTurnWithFallback", () => {
     vi.clearAllMocks();
   });
 
+  it("keeps the active transcript when Spark Qwen4 still overflows after compaction", async () => {
+    const followupRun = createFollowupRun();
+    followupRun.run.provider = "spark-ollama";
+    followupRun.run.model = "qwen4:35b-a3b";
+    const reset = vi.fn(async () => true);
+    state.runWithModelFallbackMock.mockResolvedValueOnce({
+      result: {
+        payloads: [],
+        meta: {
+          error: { kind: "context_overflow", message: "Context overflow: prompt too large" },
+        },
+      },
+      provider: followupRun.run.provider,
+      model: followupRun.run.model,
+      attempts: [],
+    });
+
+    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
+    const result = await runAgentTurnWithFallback({
+      ...createMinimalRunAgentTurnParams({ followupRun }),
+      resetSessionAfterCompactionFailure: reset,
+    });
+
+    expect(reset).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      kind: "final",
+      payload: { text: expect.stringContaining("Start a new chat for Spark") },
+    });
+  });
+
   it("forwards the static extra system prompt to CLI backends", async () => {
     state.isCliProviderMock.mockReturnValue(true);
     state.runWithModelFallbackMock.mockImplementationOnce(async (params: FallbackRunnerParams) => ({
@@ -439,7 +472,9 @@ describe("runAgentTurnWithFallback", () => {
     followupRun.run.model = "gpt-5.4";
     followupRun.run.extraSystemPrompt = "dynamic inbound metadata\n\nstable group prompt";
     followupRun.run.extraSystemPromptStatic = "stable group prompt";
+    followupRun.run.inputProvenance = { kind: "inter_session" };
     followupRun.originatingChannel = "telegram";
+    followupRun.answerTo = { channel: "telegram", to: "telegram:999" };
 
     const result = await runAgentTurnWithFallback({
       commandBody: "hello",
@@ -473,8 +508,35 @@ describe("runAgentTurnWithFallback", () => {
         trigger: "user",
         messageChannel: "telegram",
         messageProvider: "telegram",
+        inputProvenance: { kind: "inter_session" },
       }),
     );
+    const { registerAgentRunContext } = await import("../../infra/agent-events.js");
+    expect(registerAgentRunContext).toHaveBeenLastCalledWith(
+      expect.any(String),
+      expect.objectContaining({ answerTo: { channel: "telegram", to: "telegram:999" } }),
+    );
+  });
+
+  // FORK 2026-12-23: a gateway that is on its way out stores every end without `answered` as cut.
+  it.each([
+    ["has answered", [{ text: "final" }], { answered: true }],
+    ["had nothing to say", undefined, {}],
+  ])("says in its end that a turn on a CLI backend %s", async (_name, payloads, says) => {
+    state.isCliProviderMock.mockReturnValue(true);
+    state.runCliAgentMock.mockResolvedValueOnce({ payloads, meta: {} });
+    const { emitAgentEvent } = await import("../../infra/agent-events.js");
+    vi.mocked(emitAgentEvent).mockClear();
+
+    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
+    await runAgentTurnWithFallback(createMinimalRunAgentTurnParams());
+
+    const ends = vi
+      .mocked(emitAgentEvent)
+      .mock.calls.flatMap(([event]) => (event.data.phase === "end" ? [event.data] : []));
+    expect(ends).toEqual([
+      { phase: "end", startedAt: expect.any(Number), endedAt: expect.any(Number), ...says },
+    ]);
   });
 
   it("resolves CLI messageProvider from the live session surface when no origin channel is set", async () => {
@@ -2282,6 +2344,31 @@ describe("runAgentTurnWithFallback", () => {
       expect(result.payload.text).toContain("Agent failed before reply");
       expect(result.payload.text).toContain("incomplete terminal response");
     }
+  });
+
+  // bug id turn-after-a-stop-lost-at-restart: a Stop during the preparation ends the run only at its start. The next prompt's turn can
+  // be at work by then.
+  it.each([
+    ["failed by itself", undefined, "failed"],
+    ["was stopped before it began", new Error("stopped by the user"), "running"],
+  ])("a run that %s: what happens to its chat", async (_what, stop, status) => {
+    const chat = { sessionId: "session", updatedAt: 1, status: "running" } as SessionEntry;
+    vi.mocked(updateSessionStore).mockImplementationOnce(async (_path, change) =>
+      change({ main: chat }),
+    );
+    const controller = new AbortController();
+    if (stop) {
+      controller.abort(stop);
+    }
+    state.runEmbeddedPiAgentMock.mockRejectedValueOnce(stop ?? new Error("fetch failed"));
+
+    const runAgentTurnWithFallback = await getRunAgentTurnWithFallback();
+    await runAgentTurnWithFallback({
+      ...createMinimalRunAgentTurnParams({ opts: { abortSignal: controller.signal } }),
+      storePath: "/nonexistent/sessions.json",
+    });
+
+    expect(chat.status).toBe(status);
   });
 
   it("formats raw Codex API payloads before forwarding verbose external errors", async () => {

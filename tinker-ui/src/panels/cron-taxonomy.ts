@@ -2,7 +2,7 @@
 // groups and subgroups, as tasks already are.
 //
 // THE ROOM, NOT THE FINDINGS. Card order already lives in ui-state
-// (`cron:cardOrder`) because no cron ever reads how the architect arranged the cards.
+// (`cron:cardOrder`) because no cron ever reads how the owner arranged the cards.
 // Groups, membership and the filter chip are the same kind of fact — a layout
 // of the Crons tab, not something a nightly run compounds onto — so they ride
 // the same choices tier rather than growing a second store or borrowing the
@@ -99,7 +99,7 @@ export function parseCronTaxonomy(raw: string): CronTaxonomy {
   }
   const known = new Set(groups.map((g) => g.id));
   // A child whose parent vanished becomes a top-level group rather than
-  // disappearing — the architect named it, the name stays.
+  // disappearing — the owner named it, the name stays.
   for (const group of groups) {
     if (group.parentId && !known.has(group.parentId)) group.parentId = null;
   }

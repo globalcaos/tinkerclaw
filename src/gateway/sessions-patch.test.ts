@@ -539,3 +539,29 @@ describe("gateway sessions patch", () => {
     expect(entry.modelOverride).toBe("hf:moonshotai/Kimi-K2.5");
   });
 });
+
+// FORK 2026-12-18: renaming a worker after its task is not activity; it must not move the chat in newest-first lists.
+describe("sessions.patch — a rename keeps the activity time", () => {
+  const key = "agent:main:tinker:mxold1ab";
+  const old = 1_700_000_000_000;
+  test("a patch of only the display name keeps updatedAt", async () => {
+    const store: Record<string, SessionEntry> = { [key]: { sessionId: "s1", updatedAt: old } };
+    const entry = expectPatchOk(
+      await runPatch({
+        store,
+        storeKey: key,
+        // The shape the sessions.patch handler really passes: it always adds paidModelOk.
+        patch: { key, cookiePhrase: "🧵 New task", cookiePhraseUserSet: true, paidModelOk: false },
+      }),
+    );
+    expect(entry.cookiePhrase).toBe("🧵 New task");
+    expect(entry.updatedAt).toBe(old);
+  });
+  test("any other field still counts as activity", async () => {
+    const store: Record<string, SessionEntry> = { [key]: { sessionId: "s1", updatedAt: old } };
+    const entry = expectPatchOk(
+      await runPatch({ store, storeKey: key, patch: { key, cookiePhrase: "x", label: "y" } }),
+    );
+    expect(entry.updatedAt).toBeGreaterThan(old);
+  });
+});

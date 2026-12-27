@@ -5,12 +5,14 @@
  *   after a prune, and when those writes come through a second store open on the same file.
  * - todayCounts counts by kind in SQL and must equal counting the parsed rows.
  * - The feed reads its decisions once and must return what each helper reading the store itself returned.
+ * - FORK 2026-12-23: a feed reads today's verdicts, decisions and interventions once each.
  * Every database here is a temp file under the OS temp folder.
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseConfig } from "./config.js";
 import { questionRows, rebuildEvents } from "./feed.js";
@@ -178,7 +180,7 @@ describe("spendLast30Days: the 30-day spend from cached whole days", () => {
     expect(sums).toEqual([31, 2, 3, 2, 2, 2]);
   });
 
-  it("a replay's past verdicts, their deletion and a prune drop the cached days, through either store on the file", () => {
+  it("a replay's past verdicts and their deletion drop the day they fall in, a prune every day, through either store on the file", () => {
     const path = join(tempDir(), "amygdala.sqlite");
     const a = openStore(path);
     seedWindow(a);
@@ -191,6 +193,8 @@ describe("spendLast30Days: the 30-day spend from cached whole days", () => {
     };
     // At E: the two edges and the 29 whole days from 13 Oct to 10 Nov.
     const ALL = 31;
+    // FORK 2026-12-25: the two edges and the one day a replay's verdicts fall in.
+    const ONE_DAY = 3;
     check(ALL);
     check(2);
 
@@ -203,12 +207,12 @@ describe("spendLast30Days: the 30-day spend from cached whole days", () => {
     const turnId = `tab-a#replay-${at}`;
     b.saveSituation(situation("rp", at, "tab-a", turnId));
     b.saveVerdicts([verdict("rp-1", at, "rp", 2), verdict("rp-2", at + 60_000, "rp", 4)]);
-    check(ALL);
+    check(ONE_DAY);
     check(2);
 
     // Replaying it again first deletes what it recorded.
     b.deleteReplayTurn(turnId);
-    check(ALL);
+    check(ONE_DAY);
     check(2);
 
     // Retention nulls old records and moves no verdict; the cached days are dropped all the same.
@@ -323,7 +327,12 @@ describe("todayCounts and the feed, reading today's decisions once", () => {
     store.saveVerdicts(old);
   }
 
-  function setup(): { rt: Runtime; store: AmygdalaStore; book: QuestionBook; start: number } {
+  function setup(clock: () => number = () => NOW): {
+    rt: Runtime;
+    store: AmygdalaStore;
+    book: QuestionBook;
+    start: number;
+  } {
     const root = tempDir();
     const dataDir = join(root, "data");
     const store = openStore(join(dataDir, "amygdala.sqlite"));
@@ -336,7 +345,7 @@ describe("todayCounts and the feed, reading today's decisions once", () => {
       apiKey: () => undefined,
       jevOn: () => false,
       emit: () => {},
-      now: () => NOW,
+      now: clock,
       logger: { info() {}, warn() {}, error() {} },
       families: [],
     });
@@ -348,6 +357,78 @@ describe("todayCounts and the feed, reading today's decisions once", () => {
     });
     return { rt, store, book, start: dayBounds(NOW).start };
   }
+
+  it("a feed reads each of today's totals once, also when the status memo has run out", () => {
+    let at = NOW;
+    const { rt } = setup(() => at);
+    rt.status(); // its figures of today, kept for a minute
+    at = NOW + 10_000;
+    rt.feed(); // the 30-day spend's part before today, kept for a minute as well
+    const reads = (): { verdicts: number; decisions: number; interventions: number } => {
+      const spy = vi.spyOn(Database.prototype, "prepare");
+      try {
+        rt.feed();
+        const sql = spy.mock.calls.map(([text]) => text.replace(/\s+/g, " "));
+        return {
+          verdicts: sql.filter((q) => q.includes("FROM verdicts WHERE ts >= ?")).length,
+          decisions: sql.filter((q) => q.includes("FROM decisions WHERE ts >= ? GROUP BY")).length,
+          interventions: sql.filter((q) => q.includes("FROM interventions")).length,
+        };
+      } finally {
+        spy.mockRestore();
+      }
+    };
+    // Interventions: the feed's own list, the cards of the feed's own decisions (rebuildEvents reads them by decision
+    // id since lane b23-amygdala-wa-r2, 967e3755d81), and the status's open ones over its own 36 h.
+    const once = { verdicts: 1, decisions: 1, interventions: 3 };
+    at = NOW + 15_000;
+    expect(reads()).toEqual(once);
+    at = NOW + 66_000; // past the status's minute, inside the 30-day spend's
+    expect(reads()).toEqual(once);
+  });
+
+  it("a feed lists only the interventions it shows, and a tab's feed lists none (2026-12-24)", () => {
+    const { rt } = setup(() => NOW + 15_000);
+    // The feed's own list is the one read with no state; the status and the waits read the open ones.
+    const lists = (q: Parameters<Runtime["feed"]>[0]): Array<number | undefined> => {
+      const spy = vi.spyOn(AmygdalaStore.prototype, "listInterventions");
+      try {
+        rt.feed(q);
+        return spy.mock.calls.filter(([o]) => o?.state === undefined).map(([o]) => o?.limit);
+      } finally {
+        spy.mockRestore();
+      }
+    };
+    // A tab's feed shows no list (its cards come from rebuildEvents), so it reads none.
+    expect(lists({ sessionKey: "agent:main:tinker:tab-a" })).toEqual([]);
+    // The all-tabs feed shows the newest `limit`, so it reads that many, not the 5000 it read before.
+    expect(lists({ limit: 50 })).toEqual([50]);
+  });
+
+  it("a feed that midnight passes in the middle of leaves the new day's status its own figures", () => {
+    const { end } = dayBounds(NOW);
+    let during = 0;
+    // The clock turns after its first, second, … reading of one feed, until a feed is over before it turns.
+    for (let before = 1, turned = true; turned; before++) {
+      let clock = (): number => end - 1;
+      const { rt } = setup(() => clock());
+      let readings = 0;
+      clock = () => (++readings <= before ? end - 1 : end);
+      rt.feed();
+      turned = readings > before;
+      during += turned ? 1 : 0;
+      clock = () => end + 1_000;
+      const { checksToday, heldToday, askedToday, spendEurToday } = rt.status();
+      expect({ before, checksToday, heldToday, askedToday, spendEurToday }).toEqual({
+        before,
+        checksToday: 0,
+        heldToday: 0,
+        askedToday: 0,
+        spendEurToday: 0,
+      });
+    }
+    expect(during).toBeGreaterThan(2);
+  });
 
   it("todayCounts counts by kind in SQL as counting the parsed rows did", () => {
     const { rt, store, start } = setup();
@@ -363,6 +444,55 @@ describe("todayCounts and the feed, reading today's decisions once", () => {
     expect(rt.feed().counts).toEqual(old);
     const st = rt.status();
     expect({ checks: st.checksToday, held: st.heldToday, asked: st.askedToday }).toEqual(old);
+  });
+
+  it("judgedDecisionsSince finds what reading every decision and its labels one by one found", () => {
+    const { store, start } = setup();
+    // d2 judged again later (the last judge label wins), d5 with a non-judge label only, d3 judged twice in one ms.
+    const label = (
+      id: string,
+      target: string,
+      kind: "judge" | "useful",
+      value: -1 | 0 | 1,
+      ts: number,
+    ) =>
+      store.addLabel({
+        id,
+        targetId: target,
+        targetKind: "decision",
+        kind,
+        value,
+        source: "user",
+        weight: 3,
+        ts,
+      });
+    label("l-d2-again", "d2", "judge", -1, NOW - HOUR + 1);
+    label("l-d5-useful", "d5", "useful", 1, NOW - HOUR);
+    label("l-d3-a", "d3", "judge", 1, NOW - 2 * HOUR);
+    label("l-d3-b", "d3", "judge", 0, NOW - 2 * HOUR);
+    // As questionRows read them before 2026-12-22.
+    const old = store
+      .decisionsSince(start)
+      .map((d) => ({ d, labels: store.labelsFor(d.id).filter((l) => l.kind === "judge") }))
+      .filter((x) => x.labels.length > 0)
+      .map((x) => ({ reasonCode: x.d.reasonCode, value: x.labels[x.labels.length - 1]!.value }));
+    expect(old).toEqual([
+      { reasonCode: "table-d3-low[danger-level]", value: -1 },
+      { reasonCode: "table-d3-low[danger-level]", value: 0 },
+    ]);
+    expect(store.judgedDecisionsSince(start).toSorted((a, b) => a.value - b.value)).toEqual(old);
+  });
+
+  it("decisionsNewestSince returns the newest rows of the window as the full read and slice did", () => {
+    const { store, start } = setup();
+    const since = NOW - 36 * HOUR;
+    for (const n of [1, 3, 7, 400, 2.5, 0]) {
+      expect(store.decisionsNewestSince(since, n)).toEqual(store.decisionsSince(since).slice(-n));
+      expect(store.decisionsNewestSince(start, n, TAB)).toEqual(
+        store.decisionsSinceForSession(start, TAB).slice(-n),
+      );
+    }
+    expect(store.decisionsNewestSince(start, 5, "")).toEqual([]);
   });
 
   it("the feed, reading its decisions once, returns what each helper reading the store itself returned", () => {

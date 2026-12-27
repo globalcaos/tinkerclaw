@@ -1,4 +1,4 @@
-// Undo / redo buttons and text selection on a phone (2026-10-23). the architect drew with Ink by mistake and had
+// Undo / redo buttons and text selection on a phone (2026-10-23). The owner drew with Ink by mistake and had
 // no way back; and a long-press selection showed only Android's cut-copy-paste menu, no Highlight /
 // Comment bar, and highlighting was "very hard". Android ends a long-press that becomes a selection with
 // pointercancel, never pointerup, and pdf.js waits for the pointerup. This test replays that gesture.

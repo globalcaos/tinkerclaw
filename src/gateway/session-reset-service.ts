@@ -888,6 +888,10 @@ export async function performGatewaySessionReset(params: {
       subagentControlScope: currentEntry?.subagentControlScope,
       label: currentEntry?.label,
       displayName: currentEntry?.displayName,
+      // FORK 2026-12-19 — the Tinker chat name (u3-tab-naming): every chat keeps its key on /clear now,
+      // and a reset that dropped these turned its name back into a fresh fortune cookie.
+      cookiePhrase: currentEntry?.cookiePhrase,
+      cookiePhraseUserSet: currentEntry?.cookiePhraseUserSet,
       channel: currentEntry?.channel,
       groupId: currentEntry?.groupId,
       subject: currentEntry?.subject,

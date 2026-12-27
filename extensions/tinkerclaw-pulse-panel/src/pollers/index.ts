@@ -15,7 +15,8 @@
  *      ≥2 points as a sparkline and falls back to a text line for ≤1.
  *
  * Errors during a single poll log and skip; the metric retries with a backoff
- * (2, 4, 8 … minutes, capped at its own cadence — see `isDue`). Boot
+ * (2, 4, 8 … minutes, capped at its own cadence — see `isDue`). No answer within
+ * 45 s is such an error. A tick during a running pass does nothing. Boot
  * does an immediate pass for any metric with zero observations so the first
  * data point lands within seconds, not the next tick.
  *
@@ -56,13 +57,14 @@ import { npmDownloadsMonthly, npmDownloadsWeekly } from "./npm.js";
 import { demoWebsiteVisits } from "./website.js";
 import { youtubeChannelStats } from "./youtube.js";
 
-export type PollerFn = (args: string) => Promise<number>;
+/** `cadenceSeconds`: the time between two polls of the metric that asks. */
+export type PollerFn = (args: string, cadenceSeconds?: number) => Promise<number>;
 
 export const POLLER_REGISTRY: Map<string, PollerFn> = new Map([
   ["github.stargazers", githubStargazers],
   // FORK 2026-06-05 — real DAILY clones/views (REST, token), replaces 14d-total-as-daily.
   ["github.traffic.daily", githubTrafficDaily],
-  // FORK 2026-09-10 — the architect's own daily commits / lines on the default branch.
+  // FORK 2026-09-10 — the owner's own daily commits / lines on the default branch.
   ["github.activity", githubActivityDaily],
   ["github.forks", githubForks],
   ["github.open_issues", githubOpenIssues],
@@ -198,10 +200,11 @@ function listPollable(db: Database.Database): PollableMetric[] {
     .all() as PollableMetric[];
 }
 
-function latestObservationTs(db: Database.Database, metricId: string): number {
+/** The newest point that is not later than `now`: one from a wrong clock must not stop the polls until its day. */
+function latestObservationTs(db: Database.Database, metricId: string, now: number): number {
   const row = db
-    .prepare(`SELECT MAX(ts) AS ts FROM observation WHERE metric_id = ?`)
-    .get(metricId) as { ts: number | null };
+    .prepare(`SELECT MAX(ts) AS ts FROM observation WHERE metric_id = ? AND ts <= ?`)
+    .get(metricId, now) as { ts: number | null };
   return row.ts ?? 0;
 }
 
@@ -209,7 +212,7 @@ function latestObservationTs(db: Database.Database, metricId: string): number {
  * FORK 2026-10-07 — consecutive failures per metric, so a metric that keeps
  * failing backs off instead of being retried (and logged) on every tick. A
  * failing metric never gets an observation, so before this it counted as
- * overdue forever: on Goku 21 such metrics × 4 plugin loads wrote ~121k warn
+ * overdue forever: on one install 21 such metrics × 4 plugin loads wrote ~121k warn
  * lines a day, 93% of its gateway journal.
  */
 const failures = new Map<string, { at: number; count: number }>();
@@ -231,10 +234,41 @@ export function isDue(
   return now - lastObservationTs >= cadenceSeconds * 1000;
 }
 
+/**
+ * FORK 2026-12-22: a poll with no answer by now has failed. Most pollers' fetches have no timeout
+ * of their own, and one dead socket held up every metric after it in every pass. It is above the
+ * longest timeout a poller sets itself (30 s) and below the 60 s the page waits for its ↻ button.
+ */
+const POLL_DEADLINE_MS = 45_000;
+
+async function askPoller(poller: PollerFn, args: string, cadenceSeconds: number): Promise<number> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`no answer within ${POLL_DEADLINE_MS / 1000} s`)),
+      POLL_DEADLINE_MS,
+    );
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([poller(args, cadenceSeconds), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function splitSource(source: string): { key: string; args: string } {
   const idx = source.indexOf(":");
   if (idx < 0) return { key: source, args: "" };
   return { key: source.slice(0, idx), args: source.slice(idx + 1) };
+}
+
+/** FORK 2026-12-24: read again when a poll answers, since a metric can be ended while its poll is on the way. */
+function endedAt(db: Database.Database, metricId: string): number | null {
+  const row = db.prepare(`SELECT retired_at FROM metric_definition WHERE id = ?`).get(metricId) as
+    | { retired_at: number | null }
+    | undefined;
+  return row?.retired_at ?? null;
 }
 
 async function pollOne(
@@ -252,7 +286,10 @@ async function pollOne(
     return false;
   }
   try {
-    const value = await poller(args);
+    const value = await askPoller(poller, args, metric.cadence_seconds);
+    if (endedAt(db, metric.id) !== null) {
+      return true;
+    }
     const ts = Date.now();
     recordObservation(cfg, { metric_id: metric.id, value, ts });
     recordPollSuccess(db, metric.id, ts);
@@ -294,27 +331,31 @@ export async function pollMetricNow(
 ): Promise<{ value: number; ts: number }> {
   const db = getDb(cfg);
   const metric = db
-    .prepare(`SELECT id, source, cadence_seconds, retired_at FROM metric_definition WHERE id = ?`)
-    .get(metricId) as (PollableMetric & { retired_at: number | null }) | undefined;
+    .prepare(`SELECT id, source, cadence_seconds FROM metric_definition WHERE id = ?`)
+    .get(metricId) as PollableMetric | undefined;
   if (!metric) throw new Error(`no metric with id ${metricId}`);
-  if (metric.retired_at != null) {
-    throw new Error(
-      `metric ${metricId} was ended on ${new Date(metric.retired_at).toISOString().slice(0, 10)}`,
-    );
-  }
+  const refuseIfEnded = () => {
+    const at = endedAt(db, metricId);
+    if (at !== null) {
+      throw new Error(`metric ${metricId} was ended on ${new Date(at).toISOString().slice(0, 10)}`);
+    }
+  };
+  refuseIfEnded();
   const { key, args } = splitSource(metric.source);
   const poller = POLLER_REGISTRY.get(key);
   if (!poller) throw new Error(`no poller registered for source key "${key}"`);
   let value: number;
   try {
-    value = await poller(args);
+    value = await askPoller(poller, args, metric.cadence_seconds);
   } catch (err) {
     recordPollFailure(db, metricId, err instanceof Error ? err.message : String(err), Date.now());
     throw err;
   }
+  refuseIfEnded();
   const ts = Date.now();
   recordObservation(cfg, { metric_id: metricId, value, ts });
   recordPollSuccess(db, metricId, ts);
+  failures.delete(metricId);
   log.info(`[pulse-panel] on-demand poll ${metricId} → ${value}`);
   return { value, ts };
 }
@@ -323,11 +364,15 @@ export async function pollMetricNow(
  * FORK 2026-06-26 — seed the exact "GitHub stars" curve for a Pulse graph.
  * Reconstructs the true series from GitHub: an origin dot (value 0) at the
  * repo's created_at, then a cumulative point (1, 2, … N) at each stargazer's
- * starred_at. Recorded at the EXACT event timestamps; ON CONFLICT(metric_id,
- * ts) makes it idempotent, so re-running on each boot refreshes the curve and
- * captures any new stars' precise timestamps without duplicating points. The
- * live poller still appends the `now` tip between boots. Best-effort: a
- * GitHub hiccup logs and is retried on the next boot.
+ * starred_at. Recorded at the EXACT event timestamps; a boot only adds the
+ * points that are not there yet, so it captures any new stars' precise
+ * timestamps without duplicating points. The live poller still appends the
+ * `now` tip between boots. Best-effort: a GitHub hiccup logs and is retried on
+ * the next boot.
+ *
+ * FORK 2026-12-24: a point that is there stays as it is. GitHub lists who stars
+ * the repository NOW, so once a star is taken back every later count comes out
+ * one lower than it was that day, and each boot wrote that over the curve.
  *
  * 2026-09-08: applies to EVERY metric whose source key is `github.stargazers`,
  * rather than to one hardcoded metric id pointing at one specific repository.
@@ -342,14 +387,19 @@ async function backfillStargazerTimelines(
       `SELECT id, source FROM metric_definition WHERE source LIKE 'github.stargazers:%' AND retired_at IS NULL`,
     )
     .all() as Array<{ id: string; source: string }>;
+  const hasPoint = db.prepare(`SELECT 1 FROM observation WHERE metric_id = ? AND ts = ?`);
   for (const def of defs) {
     const { args } = splitSource(def.source);
     try {
       const { createdAtMs, starredAtMs } = await fetchStargazerTimeline(args);
-      recordObservation(cfg, { metric_id: def.id, value: 0, ts: createdAtMs });
-      starredAtMs.forEach((ts, i) => {
-        recordObservation(cfg, { metric_id: def.id, value: i + 1, ts });
-      });
+      // By time first: of several stars in one second the last one has the count.
+      const curve = new Map([[createdAtMs, 0]]);
+      starredAtMs.forEach((ts, i) => curve.set(ts, i + 1));
+      for (const [ts, value] of curve) {
+        if (!hasPoint.get(def.id, ts)) {
+          recordObservation(cfg, { metric_id: def.id, value, ts });
+        }
+      }
       log.info(`[pulse-panel] backfilled ${def.id}: 0@created + ${starredAtMs.length} star points`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -367,6 +417,10 @@ async function backfillStargazerTimelines(
  * empty days are recorded as 0 so the line sits on the floor between bursts.
  * Idempotent via ON CONFLICT(metric_id, ts). Sibling metrics for the same
  * owner/repo share one fetch (60s cache in fetchActivityTimeline).
+ *
+ * FORK 2026-12-24: past days only, today is the poller's. A day's point sits at
+ * noon, so one for today was ahead of every poll until then, and the page, which
+ * shows the last reading of a day, kept the count of the boot.
  */
 async function backfillActivityTimelines(
   cfg: ControlPanelResolvedConfig,
@@ -392,10 +446,11 @@ async function backfillActivityTimelines(
       (log.warn ?? log.info).call(log, `[pulse-panel] skip activity backfill ${def.id}: ${msg}`);
     }
   }
+  const todayStart = new Date().setUTCHours(0, 0, 0, 0);
   for (const [repoKey, metrics] of byRepo) {
     const [owner, repo] = repoKey.split("/");
     try {
-      const days = await fetchActivityTimeline(owner, repo);
+      const days = (await fetchActivityTimeline(owner, repo)).filter((d) => d.ts < todayStart);
       for (const m of metrics) {
         for (const d of days) {
           recordObservation(cfg, { metric_id: m.id, value: d[m.metric], ts: d.ts });
@@ -474,8 +529,39 @@ export async function backfillGa4Timelines(
   }
 }
 
-/** One poll pass, then the stale-alert sync. Exported for tests. */
+/** Shared by the boot pass and the timer, and by every load of the plugin in this process. */
+let passRunning = false;
+
+/**
+ * One poll pass, then the stale-alert sync. Exported for tests.
+ *
+ * FORK 2026-12-22: passes never overlap. A metric is due until its poll is recorded, so a pass that
+ * began while a slow one was still at work fetched and recorded the same metrics a second time.
+ */
 export async function tick(
+  cfg: ControlPanelResolvedConfig,
+  log: Logger,
+  opts: { forceMissingOnly: boolean },
+): Promise<void> {
+  if (passRunning) {
+    return;
+  }
+  passRunning = true;
+  try {
+    await pollDueMetrics(cfg, log, opts);
+  } finally {
+    passRunning = false;
+  }
+}
+
+/**
+ * FORK 2026-12-22: a clock that says a day before this was written is wrong. A computer with an empty clock battery
+ * starts in the year 2000 and is set right some seconds later; a poll in between put a point into that year of every
+ * graph, for good.
+ */
+const NO_CLOCK_BEFORE_MS = Date.UTC(2026, 11, 1);
+
+async function pollDueMetrics(
   cfg: ControlPanelResolvedConfig,
   log: Logger,
   opts: { forceMissingOnly: boolean },
@@ -483,8 +569,16 @@ export async function tick(
   const db = getDb(cfg);
   const metrics = listPollable(db);
   const now = Date.now();
+  if (now < NO_CLOCK_BEFORE_MS) {
+    if (opts.forceMissingOnly) {
+      // The pass at the start says it once; the timer's passes come every minute.
+      const day = new Date(now).toISOString().slice(0, 10);
+      (log.warn ?? log.info).call(log, `[pulse-panel] no polls: this computer's clock says ${day}`);
+    }
+    return;
+  }
   for (const m of metrics) {
-    const lastTs = latestObservationTs(db, m.id);
+    const lastTs = latestObservationTs(db, m.id, now);
     const failure = failures.get(m.id);
     if (opts.forceMissingOnly) {
       if (lastTs !== 0) continue;
@@ -498,7 +592,7 @@ export async function tick(
     }
   }
   // FORK 2026-11-21: a graph that stopped gets one task on the owner's list
-  // (and through it a Zen Mail card); it resolves itself when data returns.
+  // (and through it a mail-triage card); it resolves itself when data returns.
   const alert = syncStaleAlert(cfg);
   if (alert.task !== "unchanged" && alert.task !== "no-task-table" && alert.task !== "disabled") {
     log.info(
@@ -507,9 +601,10 @@ export async function tick(
   }
 }
 
-/** Test seam: forget the in-memory backoff between specs. */
+/** Test seam: forget the in-memory backoff and the running pass between specs. */
 export function resetPollerStateForTests(): void {
   failures.clear();
+  passRunning = false;
 }
 
 export function startPollerSubsystem(
@@ -535,7 +630,7 @@ export function startPollerSubsystem(
   // FORK 2026-06-26 — rebuild the exact star-gain curve (origin dot + per-star
   // points) on each boot; idempotent, non-blocking.
   void backfillStargazerTimelines(cfg, log);
-  // FORK 2026-09-10 — rebuild the architect's daily commit/line curve on each boot.
+  // FORK 2026-09-10 — rebuild the owner's daily commit/line curve on each boot.
   void backfillActivityTimelines(cfg, log);
   // FORK 2026-11-21 — refill GA4 website days the poller missed.
   void backfillGa4Timelines(cfg, log);

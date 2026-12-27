@@ -50,6 +50,30 @@ describe("resolveRunPriority", () => {
     expect(resolveRunPriority("agent:main:subagent:abc", desk)).toBe(LanePriority.Background);
   });
 
+  // FORK 2026-12-22: bug-log aged-ticket-beats-owner-prompt, step 2.
+  it("keeps a prompt the owner typed or tapped in a mega-chat at Owner", () => {
+    expect(
+      resolveRunPriority("agent:main:tinker:root1", desk, "22c3b982-3cb3-40ad-815b-b014f4d41ea2"),
+    ).toBe(LanePriority.Owner);
+    expect(
+      resolveRunPriority("agent:main:main", desk, "4a7dbbe5-7f16-4c47-b3f0-2f37804beda2"),
+    ).toBe(LanePriority.Owner);
+  });
+
+  it("ranks an agent's wake into a mega-chat as Normal", () => {
+    for (const runId of [
+      "wake-agent:main:tinker:ticket1-1797893600211",
+      "reminder-tinkerclaw-1797926608308",
+      "longjob-1797930750688-rr3hgv",
+      "bg-turn-bgt-mxxvq101-2fgi72",
+    ]) {
+      expect(resolveRunPriority("agent:main:tinker:root1", desk, runId)).toBe(LanePriority.Normal);
+    }
+    expect(
+      resolveRunPriority("agent:main:tinker:ticket1", desk, "wake-agent:main:tinker:x-1"),
+    ).toBe(LanePriority.Background);
+  });
+
   it("puts reflection and temp runs last", () => {
     expect(resolveRunPriority("agent:main:fractal:abc", desk)).toBe(LanePriority.Side);
     expect(resolveRunPriority("temp:jev-explain:jev-explain-1", desk)).toBe(LanePriority.Side);

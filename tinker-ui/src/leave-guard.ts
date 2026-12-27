@@ -16,6 +16,10 @@
 //   3. leaving a desktop page in any way that was not planned (Back, closing the tab, typing an address)
 //      asks first, with the browser's own "Leave site?" question. Planned leaves say so beforehand
 //      (allowLeave): the page's own reload, the sign-in page, a reload from the keyboard.
+//   4. in the Jarvis phone app there is no new tab: the link a person taps loads in this page, so rule 2 stopped it
+//      and the tap did nothing (2026-12-20: Open on a by-the-way line, then the notice's own "Open it in a new tab").
+//      There, a page of ours that a person asked for opens over the chat instead (openHere), and nothing is reported:
+//      no rule was broken. Rule 2 still stops what nobody asked for, and a form.
 // Each time 1 or 2 acts, a bug is logged with the evidence, a notice says so on screen, and a fix is
 // asked for (at most once per cause in 12 hours), because the guard acting means some code broke the rule.
 //
@@ -23,6 +27,8 @@
 // handling below, never weaken the click rule), or a browser without the Navigation API (2 is then
 // off; 1 and 3 still hold). The browser tells a page that Back was pressed only after it has asked
 // the page whether it may leave, so 3 cannot single out Back: it asks for every unplanned leave.
+
+import { inOneWindowApp } from "./own-page.js";
 
 let leaveAllowedUntil = 0;
 /** A planned leave of the page is about to start: the question in rule 3 is skipped for `ms`. */
@@ -84,16 +90,19 @@ export type NavFacts = {
   hashChange: boolean;
   download: boolean;
   url: string;
+  /** A person's tap on a link started it (here, or inside a framed page: a card, Zen Mail). */
+  asked?: boolean;
 };
 
 /** "stay": the page is not left. "stop": a script or a form is replacing the page. "planned": the page's own
- *  reload or one of the app's own pages. "unplanned": Back or Forward (the browser will not let a page stop those). */
+ *  reload or one of the app's own pages. "unplanned": Back or Forward (the browser will not let a page stop those).
+ *  "over": the phone app only, a page of ours that a person asked for: it opens over the chat. */
 export function navigationVerdict(
   nav: NavFacts,
   here: string,
   appBase: string,
   hostOpensOtherSites = false,
-): "stay" | "stop" | "planned" | "unplanned" {
+): "stay" | "stop" | "planned" | "unplanned" | "over" {
   if (nav.sameDocument || nav.hashChange || nav.download) return "stay";
   if (nav.navigationType === "reload") return "planned"; // a reload comes back to this page
   if (nav.navigationType === "traverse") return "unplanned";
@@ -104,6 +113,10 @@ export function navigationVerdict(
   } catch {
     return "stay";
   }
+  // A file under the app's path (/tinker/diagrams/x.png) is a link like any other; the app itself and its sign-in are not.
+  const appItself =
+    to.protocol !== "blob:" && ["", "index.html", "login"].some((p) => to.pathname === appBase + p);
+  if (hostOpensOtherSites && nav.asked && to.origin === from.origin && !appItself) return "over";
   // The app's own pages (sign-in and back) load in this tab on purpose.
   if (to.origin === from.origin && to.pathname.startsWith(appBase)) return "planned";
   // The Jarvis phone app's WebView has no tabs: it loads a new-tab link here first, then hands any
@@ -218,6 +231,8 @@ export type LeaveGuardDeps = {
   appBase: string;
   /** Rule 3 applies (a desktop layout). On the phone, Back is the app's own key and must not be asked about. */
   askOnLeave: () => boolean;
+  /** The phone app: show a page of ours over the chat (rule 4). */
+  openHere: (url: string) => void;
   /** The chat on screen, which gets the request for a fix. */
   sessionKey: () => string | null;
   /** Files the report; resolves to the file's path. */
@@ -240,7 +255,7 @@ export function installLeaveGuard(deps: LeaveGuardDeps): () => void {
   const { win, doc } = deps;
   let lastHandled = { url: "", at: 0 };
   let lastClick: { html: string; at: number } | null = null;
-  const inJarvisApp = /\bJarvisApp\//.test(win.navigator?.userAgent ?? "");
+  const inJarvisApp = inOneWindowApp(win);
 
   const acted = (
     how: LeaveReport["how"],
@@ -321,9 +336,11 @@ export function installLeaveGuard(deps: LeaveGuardDeps): () => void {
       win.location.href,
     );
     if (!leaves) return;
+    // Report first: the report keeps the link as written, before the guard marks it (2026-12-17: a report showed
+    // the guard's own target="_blank" and read as "a marked link was flagged", hiding what the real link lacked).
+    acted("link", a.href, a, true);
     a.target = "_blank";
     a.rel = "noopener noreferrer";
-    acted("link", a.href, a, true);
   };
   doc.addEventListener("click", onClick, true);
 
@@ -348,18 +365,31 @@ export function installLeaveGuard(deps: LeaveGuardDeps): () => void {
         hashChange: e.hashChange,
         download: e.downloadRequest !== null && e.downloadRequest !== undefined,
         url: e.destination.url,
+        // A framed page may steer this one only after a person's act in it (the browser's own rule), and then the
+        // focus is in that frame. A form's answer cannot be asked for again by address, so a form is never "asked".
+        asked:
+          (e.userInitiated || doc.activeElement?.tagName === "IFRAME") &&
+          (e.formData === null || e.formData === undefined) &&
+          e.sourceElement?.closest?.("form") == null,
       },
       win.location.href,
       deps.appBase,
       inJarvisApp,
     );
+    if (verdict === "over" && e.cancelable) {
+      e.preventDefault();
+      console.info("[leave-guard] opened over the chat", e.destination.url);
+      deps.openHere(e.destination.url);
+      return;
+    }
     if (verdict === "planned") allowLeave(3000);
     if (verdict !== "stop" || !e.cancelable) return;
     e.preventDefault();
     const url = e.destination.url;
     if (lastHandled.url === url && Date.now() - lastHandled.at < 1500) return; // the click rule already handled it
     let opened = false;
-    if (e.userInitiated) {
+    // In the app window.open() loads in this page: it came back here and was stopped and reported a second time.
+    if (e.userInitiated && !inJarvisApp) {
       win.open(url, "_blank", "noopener,noreferrer");
       opened = true;
     }

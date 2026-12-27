@@ -203,6 +203,46 @@ export type RedactionDeps = {
   sweep?: boolean;
 };
 
+/** Shorter old text could sit inside an unrelated answer. */
+const MIN_SUPERSEDED_LENGTH = 40;
+
+/**
+ * FORK 2026-12-21 (bug id `local-status-grounding`): the gateway replaced an answer this page had
+ * already drawn. The server row names the text it replaces (`supersedes`); a row drawn from the
+ * stream has no identity, so that text is swapped in every assistant row that holds it.
+ */
+function sweepSuperseded(page: unknown[], incoming: readonly unknown[]): Row[] {
+  const changed: Row[] = [];
+  for (const m of incoming) {
+    const server = asRow(m);
+    if (!server || !Array.isArray(server.supersedes)) {
+      continue;
+    }
+    const text = plainText(server.content);
+    for (const old of server.supersedes) {
+      if (typeof old !== "string" || old.length < MIN_SUPERSEDED_LENGTH || !text) {
+        continue;
+      }
+      for (const p of page) {
+        const row = asRow(p);
+        if (!row || row === server || String(row.role ?? "").toLowerCase() !== "assistant") {
+          continue;
+        }
+        for (const f of SEEN_FIELDS) {
+          const v = row[f];
+          if (typeof v === "string" && v.includes(old)) {
+            row[f] = v.split(old).join(text);
+            changed.push(row);
+          } else if (replaceDeep(v, old, text)) {
+            changed.push(row);
+          }
+        }
+      }
+    }
+  }
+  return changed;
+}
+
 /**
  * Patch, in `page`, every row whose server copy in `incoming` (a chat.history reply) shows a redaction the page
  * lacks. Returns how many rows changed.
@@ -232,6 +272,11 @@ export function applyRedactedRows(
   }
   const changedRows = new Set<Row>();
   const learnt = new Map<string, string>();
+  if (deps.sweep) {
+    for (const row of sweepSuperseded(page, incoming)) {
+      changedRows.add(row);
+    }
+  }
   for (const m of page) {
     const row = asRow(m);
     if (!row) {

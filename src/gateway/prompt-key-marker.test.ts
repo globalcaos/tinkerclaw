@@ -10,10 +10,12 @@ import {
   buildPromptKeyMarker,
   findPromptKeyMarker,
   findPromptRowClaimedOnBranch,
+  findStrandedPromptRows,
   isPromptKeyMarkerEntry,
   PROMPT_KEY_CUSTOM_TYPE,
   type PromptKeyMarkerRef,
   readPromptKeyMarkerRef,
+  spliceStrandedPromptRows,
 } from "./prompt-key-marker.js";
 import { createTranscriptFixtureSync } from "./server-methods/chat.test-helpers.js";
 import { readSessionMessages } from "./session-utils.fs.js";
@@ -215,6 +217,17 @@ describe("attachPromptKeysToUserRows", () => {
     expect(keyOf(out[0])).toBe("key-original");
   });
 
+  // FORK 2026-12-23 (bug-log `stopped-prompt-answered-for-the-next`): the rows of a prompt that was stopped before its turn
+  // began are written after the next prompt's marker.
+  it("the late row of a stopped prompt does not take the next prompt's key", () => {
+    const stopped = { ...user("the stopped prompt"), idempotencyKey: "key-stopped" };
+    const markers = [at("key-stopped", 1), at("key-next", 1)];
+    const rows = [assistant("before"), stopped, assistant("aborted"), user("the next prompt")];
+    const out = attachPromptKeysToUserRows(rows, markers);
+    expect(out[1]).toEqual(stopped);
+    expect(out[3]).toEqual({ ...user("the next prompt"), idempotencyKey: "key-next" });
+  });
+
   it("skips a synthetic tinker-bridge tool_result row even though it wears role:user", () => {
     const toolResult = {
       role: "user",
@@ -311,7 +324,7 @@ describe("readSessionMessages serves the prompt key on the user row", () => {
     ts: number,
     body: Record<string, unknown>,
   ): string => JSON.stringify({ id, parentId, timestamp: new Date(ts).toISOString(), ...body });
-  const strandedFixture = (name: string, replyTs: number): string[] => {
+  const strandedFixture = (name: string, replyTs: number, notices: string[] = []): string[] => {
     const sessionId = `sess-stranded-${name}`;
     const { dir, transcriptPath } = createTranscriptFixtureSync({
       prefix: `openclaw-stranded-${name}-`,
@@ -328,6 +341,10 @@ describe("readSessionMessages serves the prompt key on the user row", () => {
       type: "message",
       message: { role, content: [{ type: "text", text }], timestamp: ts },
     });
+    const noticeLine = (text: string, i: number) => {
+      const message = { ...assistant(text), provider: "openclaw", model: "gateway-injected" };
+      return treeLine(`n-${i}`, i ? `n-${i - 1}` : "m-b", 2_000, { type: "message", message });
+    };
     fs.appendFileSync(
       transcriptPath,
       [
@@ -335,7 +352,13 @@ describe("readSessionMessages serves the prompt key on the user row", () => {
         treeLine("u-a", "m-a", 1_001, msg("user", "prompt A", 1_001)),
         // prompt B, sent while A's turn runs, lands on the file leaf (u-a)...
         treeLine("m-b", "u-a", 2_000, marker("key-b")),
-        treeLine("u-b", "m-b", 2_001, msg("user", "prompt B", 2_001)),
+        ...notices.map(noticeLine),
+        treeLine(
+          "u-b",
+          notices.length ? `n-${notices.length - 1}` : "m-b",
+          2_001,
+          msg("user", "prompt B", 2_001),
+        ),
         // ...and A's reply is appended to the run's stale leaf (u-a), stranding B.
         treeLine("a-a", "u-a", replyTs, msg("assistant", "answer", replyTs)),
       ].join("\n") + "\n",
@@ -344,7 +367,7 @@ describe("readSessionMessages serves the prompt key on the user row", () => {
     return readSessionMessages(sessionId, path.join(dir, "sessions.json"), transcriptPath) as never;
   };
   const textOf = (row: unknown): string =>
-    ((row as { content: Array<{ text: string }> }).content[0]?.text ?? "") as string;
+    (row as { content: Array<{ text: string }> }).content[0]?.text ?? "";
 
   it("serves a prompt stranded by a concurrent reply, keyed, at its place in time", () => {
     const rows = strandedFixture("race", 3_000);
@@ -352,6 +375,12 @@ describe("readSessionMessages serves the prompt key on the user row", () => {
     expect(keyOf(rows[0])).toBe("key-a");
     expect(keyOf(rows[1])).toBe("key-b");
     expect((rows[1] as { __openclaw?: { stranded?: unknown } }).__openclaw?.stranded).toBe(true);
+  });
+
+  it("serves it also when the gateway has written lines of its own in front of it", () => {
+    const rows = strandedFixture("noticed", 3_000, ["Thinking level set to high.", "Model set."]);
+    expect(rows.map(textOf)).toEqual(["prompt A", "prompt B", "answer"]);
+    expect(keyOf(rows[1])).toBe("key-b");
   });
 
   it("keeps a DELIBERATE fork hidden: the branch moved on before the off-branch row existed", () => {
@@ -454,8 +483,13 @@ describe("appendMissingPromptKeyMarkers (the runner's write)", () => {
     return sm;
   };
 
-  const mark = (sm: SessionManager, promptKeys: readonly string[], ts: number) =>
-    appendMissingPromptKeyMarkers(sm, { promptKeys, sessionKey: SESSION_KEY, ts });
+  const mark = (sm: SessionManager, promptKeys: readonly string[] | undefined, ts: number) =>
+    appendMissingPromptKeyMarkers(sm, {
+      promptKeys,
+      runId: "run-1",
+      sessionKey: SESSION_KEY,
+      ts,
+    });
 
   const transcriptEntries = (transcriptPath: string): Array<Record<string, unknown>> =>
     fs
@@ -614,6 +648,106 @@ describe("appendMissingPromptKeyMarkers (the runner's write)", () => {
     ]);
   });
 
+  // FORK 2026-12-23 (bug-log `waiting-prompt-taken-for-answered`): chat.send writes the marker of a prompt at once, also when a
+  // turn in front of it has not opened the file yet, or never writes to it again.
+  describe("behind the marker of a prompt that waits", () => {
+    /** A chat that has had its first turn. */
+    const established = async (sessionId: string) => {
+      const { dir, transcriptPath } = precreated(sessionId);
+      const send = (key: string) =>
+        SessionManager.open(transcriptPath).appendCustomEntry(
+          PROMPT_KEY_CUSTOM_TYPE,
+          buildPromptKeyMarker({ idempotencyKey: key, sessionKey: SESSION_KEY, ts: 7_000 }),
+        );
+      /** What an attempt of the runner writes: its marker, its row, and what the model said. */
+      const attempt = async (
+        promptKeys: string[] | undefined,
+        text: string,
+        opts: { answer?: Record<string, unknown>; meanwhile?: () => void } = {},
+      ) => {
+        const sm = await openPrepared(transcriptPath, sessionId);
+        mark(sm, promptKeys, 7_100);
+        sm.appendMessage(userRow(text, 7_101));
+        opts.meanwhile?.();
+        sm.appendMessage(assistantRow(`re: ${text}`, 7_102, opts.answer));
+      };
+      const promptRows = () =>
+        readSessionMessages(sessionId, path.join(dir, "sessions.json"), transcriptPath).flatMap(
+          (row) => {
+            const { role, content, supersededIdempotencyKeys } = row as {
+              role?: string;
+              content?: Array<{ text: string }>;
+              supersededIdempotencyKeys?: string[];
+            };
+            return role === "user"
+              ? [[keyOf(row), content?.[0]?.text, ...(supersededIdempotencyKeys ?? [])]]
+              : [];
+          },
+        );
+      await attempt(["key-0"], "prompt zero");
+      return { send, attempt, promptRows };
+    };
+
+    it("each of two prompts that were sent close together gets its own row", async () => {
+      const chat = await established("sess-close-together");
+      chat.send("key-1");
+      chat.send("key-2");
+      await chat.attempt(["key-1"], "one");
+      expect(chat.promptRows()).toEqual([
+        ["key-0", "prompt zero"],
+        ["key-1", "one", "key-2"],
+      ]);
+
+      await chat.attempt(["key-2"], "two");
+      expect(chat.promptRows()).toEqual([
+        ["key-0", "prompt zero"],
+        ["key-1", "one"],
+        ["key-2", "two"],
+      ]);
+    });
+
+    it("a run that answers no prompt takes nobody's key, and the prompt still gets its own", async () => {
+      const chat = await established("sess-run-without-a-prompt");
+      chat.send("key-1");
+      await chat.attempt(undefined, "save what matters");
+      await chat.attempt(["key-1"], "one");
+      expect(chat.promptRows()).toEqual([
+        ["key-0", "prompt zero"],
+        ["run-1", "save what matters"],
+        ["key-1", "one"],
+      ]);
+    });
+
+    it("an attempt that sends its prompt once more does not take the key of the next one", async () => {
+      const chat = await established("sess-sent-once-more");
+      chat.send("key-1");
+      await chat.attempt(["key-1"], "one", {
+        answer: { stopReason: "error", errorMessage: "overloaded" },
+      });
+      chat.send("key-2");
+      await chat.attempt(["key-1"], "one");
+      await chat.attempt(["key-2"], "two");
+      expect(chat.promptRows()).toEqual([
+        ["key-0", "prompt zero"],
+        ["key-1", "one"],
+        ["run-1", "one"],
+        ["key-2", "two"],
+      ]);
+    });
+
+    it("a prompt that was sent during a turn gets its key, although that turn went past its marker", async () => {
+      const chat = await established("sess-sent-during-a-turn");
+      chat.send("key-1");
+      await chat.attempt(["key-1"], "one", { meanwhile: () => chat.send("key-2") });
+      await chat.attempt(["key-2"], "two");
+      expect(chat.promptRows()).toEqual([
+        ["key-0", "prompt zero"],
+        ["key-1", "one"],
+        ["key-2", "two"],
+      ]);
+    });
+  });
+
   // FORK 2026-10-05 (bug-log `steer-written-twice`): the agent:main:tinker:mue2cvin 10-05 08:25 tree,
   // rebuilt with real SessionManagers. A prompt steered into a running turn: chat.send's marker and
   // the delivery callback's keyed row land on the file's leaf, the running turn appends under its
@@ -709,6 +843,7 @@ describe("appendMissingPromptKeyMarkers (the runner's write)", () => {
     };
     const result = appendMissingPromptKeyMarkers(sm, {
       promptKeys: ["key-a", "key-b", "", "key-a", "key-c"],
+      runId: "r",
       sessionKey: "s",
       ts: 9,
     });
@@ -722,10 +857,9 @@ describe("appendMissingPromptKeyMarkers (the runner's write)", () => {
   it("no prompt keys: reads nothing and writes nothing", () => {
     const sm = { getEntries: vi.fn(() => []), appendCustomEntry: vi.fn() };
     for (const promptKeys of [undefined, [], [""]]) {
-      expect(appendMissingPromptKeyMarkers(sm, { promptKeys, sessionKey: "s", ts: 1 })).toEqual({
-        ok: true,
-        appended: [],
-      });
+      expect(
+        appendMissingPromptKeyMarkers(sm, { promptKeys, runId: "r", sessionKey: "s", ts: 1 }),
+      ).toEqual({ ok: true, appended: [] });
     }
     expect(sm.getEntries).not.toHaveBeenCalled();
     expect(sm.appendCustomEntry).not.toHaveBeenCalled();
@@ -745,7 +879,12 @@ describe("appendMissingPromptKeyMarkers (the runner's write)", () => {
       },
     };
     expect(
-      appendMissingPromptKeyMarkers(sm, { promptKeys: ["key-a", "key-b"], sessionKey: "s", ts: 1 }),
+      appendMissingPromptKeyMarkers(sm, {
+        promptKeys: ["key-a", "key-b"],
+        runId: "r",
+        sessionKey: "s",
+        ts: 1,
+      }),
     ).toEqual({ ok: false, appended: ["key-a"], error: boom });
   });
 });
@@ -798,8 +937,169 @@ describe("findPromptRowClaimedOnBranch (the prompt row a retry continues from)",
     expect(findPromptRowClaimedOnBranch(branch, ["k2"])?.entryId).toBe("u2");
   });
 
+  // A run took the stopped prompt's row for its own: the model answered that prompt again and never got this one.
+  it("passes over the late row of a prompt that was stopped before its turn began", () => {
+    const stopped = {
+      type: "message",
+      id: "u1",
+      message: { ...user("the stopped prompt"), idempotencyKey: "k1" },
+    };
+    const branch = [markerEntry("k1"), markerEntry("k2"), stopped, answerEntry("a1")];
+    expect(findPromptRowClaimedOnBranch(branch, ["k2"])).toBeUndefined();
+    expect(findPromptRowClaimedOnBranch([...branch, userEntry("u2")], ["k2"])?.entryId).toBe("u2");
+  });
+
   it("a compaction after the row keeps the prompt path", () => {
     const branch = [markerEntry("k1"), userEntry("u1"), { type: "compaction", id: "c1" }];
     expect(findPromptRowClaimedOnBranch(branch, ["k1"])).toBeUndefined();
+  });
+});
+
+// FORK 2026-12-21: each marker walked the whole abandoned branch again (3.2 s of the event loop on a real chat).
+describe("findStrandedPromptRows on a long abandoned branch", () => {
+  const at = (n: number) => new Date(1_800_000_000_000 + n * 1000).toISOString();
+
+  it("gives the late row of a stopped prompt its own key, not the one of the next prompt", () => {
+    const marker = (id: string, parentId: string, key: string, n: number) => ({
+      id,
+      parentId,
+      type: "custom",
+      customType: PROMPT_KEY_CUSTOM_TYPE,
+      data: { idempotencyKey: key },
+      timestamp: at(n),
+    });
+    const row = (id: string, parentId: string | null, message: object, n: number) => ({
+      id,
+      parentId,
+      type: "message",
+      message,
+      timestamp: at(n),
+    });
+    const root = row("root", null, assistant("before"), 0);
+    const next = row("next", "root", assistant("another run's answer"), 4);
+    const stopped = { ...user("the stopped prompt"), idempotencyKey: "key-stopped" };
+    const forkedOff = [
+      marker("m1", "root", "key-stopped", 1),
+      marker("m2", "m1", "key-next", 2),
+      row("u1", "m2", stopped, 3),
+    ];
+    const rows = findStrandedPromptRows([root, ...forkedOff, next], [root, next]);
+    expect(rows).toEqual([
+      expect.objectContaining({ entryId: "u1", idempotencyKey: "key-stopped" }),
+    ]);
+  });
+
+  it("walks every entry once, and finds the same rows", () => {
+    const pairs = 400;
+    let parentReads = 0;
+    const entry = (id: string, parentId: string | null, rest: Record<string, unknown>) => ({
+      id,
+      ...rest,
+      get parentId() {
+        parentReads += 1;
+        return parentId;
+      },
+    });
+    const root = entry("root", null, {
+      type: "message",
+      message: { role: "user" },
+      timestamp: at(0),
+    });
+    const all = [root];
+    let leaf = "root";
+    for (let i = 0; i < pairs; i += 1) {
+      all.push(
+        entry(`m${i}`, leaf, {
+          type: "custom",
+          customType: "openclaw.prompt-key",
+          data: { idempotencyKey: `k${i}` },
+          timestamp: at(i + 1),
+        }),
+        entry(`u${i}`, `m${i}`, {
+          type: "message",
+          message: { role: "user" },
+          timestamp: at(i + 1),
+        }),
+      );
+      leaf = `u${i}`;
+    }
+    // The served branch went on from the root after the first 100 of them.
+    const next = entry("next", "root", {
+      type: "message",
+      message: { role: "assistant" },
+      timestamp: at(100.5),
+    });
+    all.push(next);
+    const rows = findStrandedPromptRows(all, [root, next]);
+    expect(rows.map((r) => r.entryId)).toEqual(Array.from({ length: 100 }, (_, i) => `u${i}`));
+    expect(parentReads).toBeLessThan(all.length * 6);
+  });
+});
+
+// FORK 2026-12-23 (bug-log `chat-history-costs-whole-chat`): every stranded row looked for its place from the first
+// row of the chat on. One pass places them all.
+describe("spliceStrandedPromptRows", () => {
+  type Row = { idempotencyKey?: string; timestamp?: number | string };
+
+  it("reads each row's time about once", () => {
+    let reads = 0;
+    const rows = Array.from({ length: 1000 }, (_, i) => ({
+      get timestamp() {
+        reads += 1;
+        return i * 10;
+      },
+    }));
+    const stranded = Array.from({ length: 200 }, (_, i) => ({
+      row: { idempotencyKey: `k${i}`, timestamp: i * 50 + 5 },
+      ts: i * 50 + 5,
+    }));
+    const out = spliceStrandedPromptRows(rows, stranded);
+    expect(reads).toBeLessThan(rows.length + stranded.length + 1);
+    expect(out).toHaveLength(1200);
+    expect(out[1]).toBe(stranded[0].row);
+  });
+
+  /** One search from the first row on for each stranded row: what the pass must equal. */
+  function bySearch(rows: Row[], stranded: Array<{ row: Row; ts: number }>): Row[] {
+    const out = [...rows];
+    const served = new Set(rows.map((row) => row.idempotencyKey));
+    for (const s of stranded.toSorted((a, b) => a.ts - b.ts)) {
+      if (served.has(s.row.idempotencyKey)) {
+        continue;
+      }
+      served.add(s.row.idempotencyKey);
+      const at = out.findIndex((row) => new Date(row.timestamp ?? Number.NaN).getTime() > s.ts);
+      out.splice(at < 0 ? out.length : at, 0, s.row);
+    }
+    return out;
+  }
+
+  it("puts every row where a search from the first row on would, whatever the times", () => {
+    let state = 7;
+    const next = (below: number) => {
+      state = (Math.imul(state ^ (state >>> 15), 2_246_822_519) + 0x9e3779b9) | 0;
+      return ((state ^ (state >>> 13)) >>> 0) % below;
+    };
+    let placed = 0;
+    for (let round = 0; round < 300; round++) {
+      // Times out of order, as text, or missing; and keys that are already served.
+      const rows: Row[] = Array.from({ length: next(12) }, (_, i) => {
+        const at = i * 10 + next(25);
+        const timestamp = [at, at, new Date(at).toISOString(), undefined][next(4)];
+        return { timestamp, ...(next(4) === 0 ? { idempotencyKey: `k${next(8)}` } : {}) };
+      });
+      // A message can say a later (or earlier) time than the line that holds it.
+      const stranded = Array.from({ length: next(8) }, () => {
+        const ts = next(140);
+        return {
+          row: { idempotencyKey: `k${next(8)}`, timestamp: ts + [0, 0, 40, -40][next(4)] },
+          ts,
+        };
+      });
+      const expected = bySearch(rows, stranded);
+      expect(spliceStrandedPromptRows(rows, stranded)).toEqual(expected);
+      placed += expected.length - rows.length;
+    }
+    expect(placed).toBeGreaterThan(300); // the rounds had something to place
   });
 });

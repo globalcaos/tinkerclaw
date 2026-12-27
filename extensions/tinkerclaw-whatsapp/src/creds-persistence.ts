@@ -77,11 +77,17 @@ export function enqueueCredsSave(
   credsSaveQueues.set(authDir, next);
 }
 
-export function waitForCredsSaveQueue(authDir?: string): Promise<void> {
+/** Resolves once nothing is queued, including saves added while an earlier one was being written. */
+export async function waitForCredsSaveQueue(authDir?: string): Promise<void> {
   if (authDir) {
-    return credsSaveQueues.get(authDir) ?? Promise.resolve();
+    while (credsSaveQueues.has(authDir)) {
+      await credsSaveQueues.get(authDir);
+    }
+    return;
   }
-  return Promise.all(credsSaveQueues.values()).then(() => {});
+  while (credsSaveQueues.size > 0) {
+    await Promise.all(credsSaveQueues.values());
+  }
 }
 
 export async function waitForCredsSaveQueueWithTimeout(

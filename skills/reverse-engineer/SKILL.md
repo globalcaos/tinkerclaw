@@ -61,6 +61,17 @@ Options go after the command name; the wrapper checks the command first and refu
 
 Choose by what the owner handed you.
 
+### When the program is inside a VMware VM
+
+Run the read-only preflight on the machine that stores the VM. Pass the top-level VMDK, not a split extent. On a remote host, stream the script with one SSH call.
+
+```bash
+ssh <host> 'bash -s -- "/absolute/path/Guest.vmx" "/absolute/path/Guest.vmdk"' \
+  < "{baseDir}/scripts/vmware-preflight.sh"
+```
+
+The check reports host architecture, available tools, whether the VMX contains encryption fields and whether QEMU can read the disk metadata. A `KDMV` signature identifies a VMDK format. VMX encryption fields describe the configuration. Neither alone establishes the state of the guest disk. A successful metadata read still needs a filesystem read to establish access to the application. When inspection fails, report the exact probe and check for an existing authorized export on the same host. An installer bootstrap or user-mode x86 support does not establish that the guest can boot. Keep raw VM metadata and unrelated credential searches out of tool output.
+
 | Target                                                        | First command                                                                                      | Engine                                                | Tested |
 | ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------- | ------ |
 | Electron app, `.asar`, extracted JS tree, minified web bundle | `analyze-javascript-application <path>`                                                            | none                                                  | yes    |
@@ -167,6 +178,8 @@ Everything lands in user space under `~/.local/opt/rea/` (no sudo, about 1.3 GB;
 `rea.sh doctor` names anything that is missing. REA can also use Hopper, IDA and other engines you already own; this skill does not install those.
 
 ## Failures overcome
+
+- 2026-12-16: a VMware guest inspection repeated architecture and hypervisor checks, tried a split extent through NBD, and treated its format signature as proof of encryption. Start with the one-call preflight against the top-level disk, then report whether the requested files were actually extracted.
 
 - 2026-11-27: a whole-app JavaScript analysis was wrapped in `timeout 300` and produced an empty file. REA was still inside its own per-file limit on the third bundle. The rerun with `--source-path`, `--detail summary` and `--evidence_output` returned partial evidence and a named remedy. This is why the timeout rule above exists.
 - 2026-11-27: `rea doctor` reported `healthy: false` and suggested `rea setup` on a machine where every static command worked. Its checks cover agent registration and engines, which this skill does not use.

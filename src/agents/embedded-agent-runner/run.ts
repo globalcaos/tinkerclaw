@@ -6,6 +6,7 @@ import { SILENT_REPLY_TOKEN } from "../../auto-reply/tokens.js";
 import { ensureContextEnginesInitialized } from "../../context-engine/init.js";
 import { resolveContextEngine } from "../../context-engine/registry.js";
 import { resolveChannelReplyTexts } from "../../fork/channel-reply.js";
+import { classifyAssistantOutcome } from "../../fork/turn-outcome.js";
 import { emitAgentPlanEvent } from "../../infra/agent-events.js";
 import { sleepWithAbort } from "../../infra/backoff.js";
 import { freezeDiagnosticTraceContext } from "../../infra/diagnostic-trace-context.js";
@@ -59,6 +60,7 @@ import {
   parseImageSizeError,
   pickFallbackThinkingLevel,
 } from "../embedded-agent-helpers.js";
+import { extractAssistantVisibleText } from "../embedded-agent-utils.js";
 import { isStrictAgenticExecutionContractActive } from "../execution-contract.js";
 import {
   coerceToFailoverError,
@@ -90,6 +92,20 @@ import { buildEmbeddedCompactionRuntimeContext } from "./compaction-runtime-cont
 import { runContextEngineMaintenance } from "./context-engine-maintenance.js";
 import { resolveEmbeddedRunFailureSignal } from "./failure-signal.js";
 import { resolveGlobalLane, resolveSessionLane } from "./lanes.js";
+import { supersedeUngroundedAnswers } from "./local-model-grounding-supersede.js";
+import {
+  currentTurnEvidence,
+  GROUNDING_WITHDRAWN_NOTE,
+  groundingFallbackText,
+  type TurnEvidence,
+  ungroundedAfterRetry,
+} from "./local-model-grounding.js";
+import {
+  isMachinePrompt,
+  isScaffoldedLocalModel,
+  reportBody,
+  resolveLocalAnswerRetryInstruction,
+} from "./local-model-scaffold.js";
 import { log } from "./logger.js";
 import { resolveModelAsync } from "./model.js";
 import { createEmbeddedRunReplayState, observeReplayMetadata } from "./replay-state.js";
@@ -336,12 +352,30 @@ export async function runEmbeddedPiAgent(
   const sessionLane = resolveSessionLane(params.sessionKey?.trim() || params.sessionId);
   const globalLane = resolveGlobalLane(params.lane);
   // FORK 2026-12-11: the shared lane hands a freed slot to the owner's chats first (run-priority.ts).
-  const lanePriority = resolveRunPriority(params.sessionKey);
+  // FORK 2026-12-24 (s17 review round 2, §3): a follow-up run is ranked by the prompts it answers (priorityKey), not
+  // by its fresh run id, and the chat's own session lane gets the same priority: before, it got none, so a prompt the
+  // owner typed waited behind an agent wake queued in the same chat.
+  const lanePriority = resolveRunPriority(
+    params.sessionKey,
+    undefined,
+    params.priorityKey ?? params.runId,
+  );
   const enqueueGlobal =
     params.enqueue ??
-    ((task, opts) => enqueueCommandInLane(globalLane, task, { ...opts, priority: lanePriority }));
+    ((task, opts) =>
+      enqueueCommandInLane(globalLane, task, {
+        ...opts,
+        priority: lanePriority,
+        label: params.sessionKey,
+      }));
   const enqueueSession =
-    params.enqueue ?? ((task, opts) => enqueueCommandInLane(sessionLane, task, opts));
+    params.enqueue ??
+    ((task, opts) =>
+      enqueueCommandInLane(sessionLane, task, {
+        ...opts,
+        priority: lanePriority,
+        label: params.sessionKey,
+      }));
   const channelHint = params.messageChannel ?? params.messageProvider;
   const resolvedToolResultFormat =
     params.toolResultFormat ??
@@ -424,6 +458,7 @@ export async function runEmbeddedPiAgent(
         messageProvider: params.messageProvider ?? undefined,
         trigger: params.trigger,
         channelId: params.messageChannel ?? params.messageProvider ?? undefined,
+        inputProvenanceKind: params.inputProvenance?.kind,
       };
       if (params.trigger === "cron" && hookRunner?.hasHooks("before_agent_reply")) {
         const hookResult = await hookRunner.runBeforeAgentReply(
@@ -713,6 +748,15 @@ export async function runEmbeddedPiAgent(
       let planningOnlyRetryInstruction: string | null = null;
       let reasoningOnlyRetryInstruction: string | null = null;
       let emptyResponseRetryInstruction: string | null = null;
+      // FORK 2026-12-20: one nudge for a small local model's unclear answer (local-model-scaffold.ts).
+      let localAnswerRetryAttempts = 0;
+      let localAnswerRetryInstruction: string | null = null;
+      // FORK 2026-12-21: what the first attempt saw and said, so the answer after the retry is
+      // judged on the whole run, and a still-unsupported status is replaced by code.
+      let localAnswerFirstEvidence: TurnEvidence | undefined;
+      let localAnswerFirstText = "";
+      let localAnswerRetryReason = "";
+      let groundingFallback: string | null = null;
       const ackExecutionFastPathInstruction = resolveAckExecutionFastPathInstruction({
         provider,
         modelId,
@@ -919,11 +963,15 @@ export async function runEmbeddedPiAgent(
             planningOnlyRetryInstruction,
             reasoningOnlyRetryInstruction,
             emptyResponseRetryInstruction,
+            localAnswerRetryInstruction,
           ].filter(
             (value): value is string => typeof value === "string" && value.trim().length > 0,
           );
-          const prompt =
-            promptAdditions.length > 0
+          // FORK 2026-12-21: the local answer retry sends its instruction alone. Sending the task again
+          // made Qwen4 start the task over and invent a new status (17:33 replay, 2026-12-20 22:32).
+          const prompt = localAnswerRetryInstruction
+            ? localAnswerRetryInstruction
+            : promptAdditions.length > 0
               ? `${basePrompt}\n\n${promptAdditions.join("\n\n")}`
               : basePrompt;
           let resolvedStreamApiKey: string | undefined;
@@ -1028,7 +1076,9 @@ export async function runEmbeddedPiAgent(
             contextTokenBudget: ctxInfo.tokens,
             skillsSnapshot: params.skillsSnapshot,
             prompt,
-            transcriptPrompt: params.transcriptPrompt,
+            transcriptPrompt: localAnswerRetryInstruction
+              ? localAnswerRetryInstruction
+              : params.transcriptPrompt,
             promptKeys: params.promptKeys,
             images: params.images,
             imageOrder: params.imageOrder,
@@ -1204,7 +1254,19 @@ export async function runEmbeddedPiAgent(
             currentAuthProfileId: preferredProfileId,
             currentAuthProfileIdSource: params.authProfileIdSource,
           });
-          if (requestedSelection && canRestartForLiveSwitch) {
+          // A Spark Qwen4 precheck rejected the input before inference. Finish
+          // overflow recovery on the selected model before considering a pending switch.
+          const sparkQwenPrecheckOverflow =
+            provider === "spark-ollama" &&
+            modelId === "qwen4:35b-a3b" &&
+            promptErrorSource === "precheck" &&
+            preflightRecovery !== undefined;
+          if (requestedSelection && canRestartForLiveSwitch && sparkQwenPrecheckOverflow) {
+            log.info(
+              `[model-switch] deferred during Spark overflow sessionId=${activeSessionId} target=${requestedSelection.provider}/${requestedSelection.model}`,
+            );
+          }
+          if (requestedSelection && canRestartForLiveSwitch && !sparkQwenPrecheckOverflow) {
             await clearLiveModelSwitchPending({
               cfg: params.config,
               sessionKey: resolvedSessionKey,
@@ -2180,6 +2242,99 @@ export async function runEmbeddedPiAgent(
                 timedOut,
                 attempt,
               });
+          const nextLocalAnswerRetry =
+            !emptyAssistantReplyIsSilent &&
+            !nextPlanningOnlyRetryInstruction &&
+            !nextReasoningOnlyRetryInstruction &&
+            !nextEmptyResponseRetryInstruction &&
+            localAnswerRetryAttempts < 1 &&
+            isScaffoldedLocalModel(effectiveModel)
+              ? resolveLocalAnswerRetryInstruction({
+                  model: effectiveModel,
+                  prompt: params.prompt,
+                  assistantTexts: attempt.assistantTexts,
+                  // The run's own last assistant message; none means no answer.
+                  finalText: attempt.currentAttemptAssistant
+                    ? extractAssistantVisibleText(attempt.currentAttemptAssistant)
+                    : "",
+                  toolCount: attempt.toolMetas?.length ?? 0,
+                  aborted,
+                  timedOut,
+                  stopReason: attempt.lastAssistant?.stopReason,
+                  hadPotentialSideEffects:
+                    resolveAttemptReplayMetadata(attempt).hadPotentialSideEffects,
+                  sentViaMessagingTool: attempt.didSendViaMessagingTool,
+                  turnEvidence: currentTurnEvidence(attempt),
+                })
+              : null;
+          if (isScaffoldedLocalModel(effectiveModel)) {
+            log.info(
+              `[local-scaffold] answer check runId=${params.runId} model=${provider}/${modelId} ` +
+                `verdict=${nextLocalAnswerRetry ? nextLocalAnswerRetry.reason : "ok-or-skipped"} ` +
+                `retry=${localAnswerRetryAttempts}/1 tools=${attempt.toolMetas?.length ?? 0}`,
+            );
+          }
+          if (nextLocalAnswerRetry) {
+            localAnswerRetryAttempts += 1;
+            localAnswerRetryInstruction = nextLocalAnswerRetry.instruction;
+            localAnswerRetryReason = nextLocalAnswerRetry.reason;
+            localAnswerFirstEvidence = currentTurnEvidence(attempt);
+            localAnswerFirstText = attempt.currentAttemptAssistant
+              ? extractAssistantVisibleText(attempt.currentAttemptAssistant)
+              : "";
+            continue;
+          }
+          if (
+            localAnswerRetryAttempts > 0 &&
+            localAnswerFirstEvidence &&
+            isScaffoldedLocalModel(effectiveModel) &&
+            !aborted &&
+            !timedOut &&
+            !attempt.didSendViaMessagingTool
+          ) {
+            const retryEvidence = currentTurnEvidence(attempt);
+            const retryText = attempt.currentAttemptAssistant
+              ? extractAssistantVisibleText(attempt.currentAttemptAssistant)
+              : "";
+            const evidences = [localAnswerFirstEvidence, ...(retryEvidence ? [retryEvidence] : [])];
+            if (
+              retryEvidence &&
+              retryText.trim() &&
+              ungroundedAfterRetry(evidences, reportBody(retryText), isMachinePrompt(params.prompt))
+            ) {
+              groundingFallback = groundingFallbackText(evidences);
+              const rewritten = activeSessionFile
+                ? await supersedeUngroundedAnswers({
+                    sessionFile: activeSessionFile,
+                    sessionKey: params.sessionKey ?? params.sessionId,
+                    replacements: [
+                      { visibleText: retryText, newText: groundingFallback },
+                      { visibleText: localAnswerFirstText, newText: GROUNDING_WITHDRAWN_NOTE },
+                    ],
+                  })
+                : 0;
+              log.info(
+                `[local-scaffold] grounding fallback runId=${params.runId} model=${provider}/${modelId} ` +
+                  `tried=${evidences.reduce((n, e) => n + e.tried.length, 0)} rewritten=${rewritten}`,
+              );
+            } else if (
+              localAnswerRetryReason === "unchecked-status" &&
+              retryText.trim() &&
+              activeSessionFile
+            ) {
+              // The retry took the status back; the answer it corrects must not stay above it.
+              const rewritten = await supersedeUngroundedAnswers({
+                sessionFile: activeSessionFile,
+                sessionKey: params.sessionKey ?? params.sessionId,
+                replacements: [
+                  { visibleText: localAnswerFirstText, newText: GROUNDING_WITHDRAWN_NOTE },
+                ],
+              });
+              log.info(
+                `[local-scaffold] grounding withdrawn runId=${params.runId} model=${provider}/${modelId} rewritten=${rewritten}`,
+              );
+            }
+          }
           if (
             nextPlanningOnlyRetryInstruction &&
             planningOnlyRetryAttempts < maxPlanningOnlyRetryAttempts
@@ -2508,9 +2663,11 @@ export async function runEmbeddedPiAgent(
             : attempt.yieldDetected
               ? "end_turn"
               : (sessionLastAssistant?.stopReason as string | undefined);
-          const terminalPayloads = emptyAssistantReplyIsSilent
-            ? [{ text: SILENT_REPLY_TOKEN }]
-            : payloadsForTerminalPath;
+          const terminalPayloads = groundingFallback
+            ? [{ text: groundingFallback }]
+            : emptyAssistantReplyIsSilent
+              ? [{ text: SILENT_REPLY_TOKEN }]
+              : payloadsForTerminalPath;
           attempt.setTerminalLifecycleMeta?.({
             replayInvalid,
             livenessState,
@@ -2528,8 +2685,9 @@ export async function runEmbeddedPiAgent(
               aborted,
               systemPromptReport: attempt.systemPromptReport,
               finalPromptText: attempt.finalPromptText,
-              finalAssistantVisibleText,
+              finalAssistantVisibleText: groundingFallback ?? finalAssistantVisibleText,
               finalAssistantRawText,
+              finalOutcome: classifyAssistantOutcome(sessionLastAssistant) ?? undefined,
               replayInvalid,
               livenessState,
               agentHarnessResultClassification: attempt.agentHarnessResultClassification,

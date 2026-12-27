@@ -182,7 +182,7 @@ class InvokeDispatcher(
           onFailure = { GatewaySession.InvokeResult.error(code = "UNAVAILABLE", message = "UNAVAILABLE: ${it.message}") },
         )
       // Find my phone: ring at full alarm volume, ignoring silent mode (JarvisRing.kt).
-      // Jarvis calls the architect by voice (JarvisSay.kt): {"text": "..."}; returns at once, speaks in the background.
+      // Jarvis calls the owner by voice (JarvisSay.kt): {"text": "..."}; returns at once, speaks in the background.
       // 2026-10-23 (plan "phone app self-update", layer 1): the six phone verbs, the same code the page
       // and pack scripts use (JarvisVerbs.kt). jarvis.say {text, voice?, buzz?}: buzz = the old
       // locked-phone flag, kept so a Pi script written for the build before still works.

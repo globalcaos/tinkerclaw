@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as chromeModule from "./chrome.js";
 import {
   closePlaywrightBrowserConnection,
+  forceDisconnectPlaywrightForTarget,
   getPageForTargetId,
   listPagesViaPlaywright,
 } from "./pw-session.js";
@@ -30,6 +31,8 @@ function makeBrowser(pages: MockPageSpec[]): BrowserMockBundle {
   const pageObjects = pages.map((spec, index) => {
     const page = {
       on: vi.fn(),
+      addInitScript: vi.fn(async () => {}),
+      evaluate: vi.fn(async () => undefined),
       context: () => context,
       title: vi.fn(async () => spec.title ?? spec.targetId ?? `page-${index + 1}`),
       url: vi.fn(() => spec.url ?? `https://page-${index + 1}.example`),
@@ -242,5 +245,63 @@ describe("pw-session getPageForTargetId", () => {
       "connectOverCDP exploded",
     );
     expect(connectOverCdpSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("connects to a relay tab's own socket, and a reset drops that connection", async () => {
+    const first = makeBrowser([{ targetId: "T1" }]);
+    const second = makeBrowser([{ targetId: "T1" }]);
+    connectOverCdpSpy.mockResolvedValueOnce(first.browser).mockResolvedValueOnce(second.browser);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () =>
+        ({
+          ok: true,
+          json: async () => [
+            { id: "T1", webSocketDebuggerUrl: "ws://127.0.0.1:18792/cdp/page/T1" },
+            { id: "T2", webSocketDebuggerUrl: "ws://127.0.0.1:18792/cdp/page/T2" },
+          ],
+        }) as Response,
+    );
+    try {
+      const page = await getPageForTargetId({ cdpUrl: "http://127.0.0.1:18792", targetId: "T1" });
+      expect(page).toBe(first.pages[0]);
+      expect(connectOverCdpSpy.mock.calls[0]?.[0]).toBe("ws://127.0.0.1:18792/cdp/page/T1");
+      // The tab socket is the endpoint: no /json/version lookup that would hand back the root.
+      expect(getChromeWebSocketUrlSpy).not.toHaveBeenCalled();
+
+      expect(
+        await forceDisconnectPlaywrightForTarget({
+          cdpUrl: "http://127.0.0.1:18792",
+          targetId: "T1",
+        }),
+      ).toBe(true);
+      expect(first.browserClose).toHaveBeenCalled();
+
+      const again = await getPageForTargetId({ cdpUrl: "http://127.0.0.1:18792", targetId: "T1" });
+      expect(again).toBe(second.pages[0]);
+      expect(connectOverCdpSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("keeps the root connection when the tab list has no relay tab socket", async () => {
+    const bundle = makeBrowser([{ targetId: "T1" }]);
+    connectOverCdpSpy.mockResolvedValue(bundle.browser);
+    getChromeWebSocketUrlSpy.mockResolvedValue(null);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () =>
+        ({
+          ok: true,
+          json: async () => [
+            { id: "T1", webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/page/T1" },
+          ],
+        }) as Response,
+    );
+    try {
+      await getPageForTargetId({ cdpUrl: "http://127.0.0.1:9222", targetId: "T1" });
+      expect(connectOverCdpSpy.mock.calls[0]?.[0]).toBe("http://127.0.0.1:9222");
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

@@ -385,6 +385,8 @@ export function regularMayRequest(method, url, canSee) {
   const read = method === "GET" || method === "HEAD";
   if (p === "/api/ui-state" || p === "/tinker/api/ui-state") return read || method === "POST";
   if (p === "/tinker/api/seat" || p === "/tinker/api/jarvis-mute") return read;
+  // The browser's own report of what the page's policy stops; the gateway plugin only logs it (2026-12-23).
+  if (p === "/tinker/api/csp-report") return method === "POST";
   if (p.startsWith(CONTEXT_ANATOMY)) {
     // One chat's call timeline: only a chat this person may see. "before"/"recent" span every chat.
     let sub = p.slice(CONTEXT_ANATOMY.length);

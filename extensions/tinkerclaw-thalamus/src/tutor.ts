@@ -243,16 +243,16 @@ THE TASK:
 export function buildEnhReviewPrompt(s: EnhSnapshot, homeDir: string): string {
   const labels = new Map<string, string>();
   const r = (t: string, n: number): string => cut(redactText(t, { homeDir }, labels), n);
-  const brief = (c: EnhCardBrief) => ({ id: c.cardId, name: c.name, purpose: cut(c.purpose, 160) });
+  // A card's words come from a file on this machine: they leave it redacted like the owner's.
+  const brief = (c: EnhCardBrief) => ({
+    id: c.cardId,
+    name: r(c.name, 120),
+    purpose: r(c.purpose, 160),
+  });
   const input = {
     ...(s.aim ? { ownerAsked: r(s.aim, 700) } : {}),
     shown: s.shown.slice(0, 12).map(brief),
-    used: s.used.slice(0, 12).map((c) => ({
-      id: c.cardId,
-      name: c.name,
-      purpose: cut(c.purpose, 160),
-      onList: c.onList,
-    })),
+    used: s.used.slice(0, 12).map((c) => ({ ...brief(c), onList: c.onList })),
     taskEnded: s.outcome,
   };
   return ENH_INSTRUCTIONS + JSON.stringify(input, null, 1);
@@ -317,6 +317,8 @@ export type TutorDeps = {
   queueMs?: number;
   /** Reviews a day, per kind. */
   dailyCap: { routing: number; enh: number };
+  /** The reviews already on file since a time: what an earlier process of the same day spent of the cap. */
+  doneSince?: (ts: number) => { routing: number; enh: number };
   /** Each eligible run is taken with this probability, so the cap is not spent on the morning. */
   sampleRate: number;
   /** How long a routing review waits for the owner's next prompt before it runs without one. */
@@ -345,24 +347,33 @@ export function createTutor(d: TutorDeps) {
   /** Routing snapshots waiting for the owner's next prompt, by chat. */
   const waiting = new Map<string, RoutingSnapshot>();
   let running = false;
+  let stopped = false;
   let waiters: (() => void)[] = [];
   let day = "";
   const taken = { routing: 0, enh: 0 };
-  /** The slot just taken, given back when the run has nothing to judge. */
-  const lastSlot = { routing: false, enh: false };
 
-  const slot = (kind: "routing" | "enh"): boolean => {
+  /** Take a slot for a snapshot; one that has nothing to judge, or that throws, gives it back. */
+  const take = <T>(kind: "routing" | "enh", of: () => T | undefined): T | undefined => {
     const today = new Date(d.now()).toDateString();
     if (today !== day) {
       day = today;
-      taken.routing = taken.enh = 0;
+      const done = d.doneSince?.(new Date(d.now()).setHours(0, 0, 0, 0));
+      taken.routing = done?.routing ?? 0;
+      taken.enh = done?.enh ?? 0;
     }
     if (taken[kind] >= d.dailyCap[kind] || random() >= d.sampleRate) {
-      return false;
+      return undefined;
     }
     taken[kind]++;
-    lastSlot[kind] = true;
-    return true;
+    let snap: T | undefined;
+    try {
+      snap = of();
+      return snap;
+    } finally {
+      if (snap === undefined) {
+        taken[kind]--;
+      }
+    }
   };
 
   const work = async (j: Job): Promise<void> => {
@@ -438,6 +449,9 @@ export function createTutor(d: TutorDeps) {
     }
   };
   const enqueue = (j: Job): void => {
+    if (stopped) {
+      return;
+    }
     queue.push(j);
     void pump();
   };
@@ -459,32 +473,41 @@ export function createTutor(d: TutorDeps) {
       routingOf: () => RoutingSnapshot | undefined,
       enhOf: () => EnhSnapshot | undefined,
     ): void {
-      const routing = slot("routing") ? routingOf() : undefined;
-      if (routing === undefined && lastSlot.routing) {
-        taken.routing--;
-      }
-      lastSlot.routing = false;
+      const routing = take("routing", routingOf);
       if (routing) {
-        // A newer run in the same chat replaces an older one still waiting: that one is judged without a next prompt.
-        release(routing.sessionKey);
-        waiting.set(routing.sessionKey, routing);
         const key = routing.sessionKey;
         const runId = routing.runId;
-        schedule(() => {
-          if (waiting.get(key)?.runId === runId) {
-            release(key);
-          }
-        }, d.followUpMs);
+        const before = waiting.get(key);
+        if (before?.runId === runId && before.refused) {
+          routing.refused = true;
+        }
+        if (before?.runId === runId) {
+          // The same run ended twice (a retry inside it, or its end sent again): one review, of the later end.
+          taken.routing--;
+          waiting.set(key, routing);
+        } else {
+          // A newer run in the same chat replaces an older one still waiting: that one is judged without a next prompt.
+          release(key);
+          waiting.set(key, routing);
+          schedule(() => {
+            if (waiting.get(key)?.runId === runId) {
+              release(key);
+            }
+          }, d.followUpMs);
+        }
       }
-      const enh = slot("enh") ? enhOf() : undefined;
-      if (enh && (enh.shown.length > 0 || enh.used.some((c) => !c.onList))) {
+      const enh = take("enh", () => {
+        const e = enhOf();
+        return e && (e.shown.length > 0 || e.used.some((c) => !c.onList)) ? e : undefined;
+      });
+      if (enh) {
         enqueue({ kind: "enh", snap: enh });
-      } else if (lastSlot.enh) {
-        taken.enh--;
       }
-      lastSlot.enh = false;
     },
-    /** A refusal was read for this chat's latest turn: the waiting routing review says so. */
+    /**
+     * A refusal was read for this chat's latest turn: the waiting routing review says so. One read before its run ended
+     * reaches the snapshot through the runtime's `refusedAt`, which knows when the run began.
+     */
     noteRefusal(sessionKey: string): void {
       const s = waiting.get(sessionKey);
       if (s) {
@@ -494,14 +517,19 @@ export function createTutor(d: TutorDeps) {
     /** The owner's next prompt in a chat: the waiting routing review reads it, then runs. */
     notePrompt(sessionKey: string, prompt: string): void {
       const s = waiting.get(sessionKey);
-      if (!s) {
+      const words = ownerWords(prompt);
+      // A turn the gateway or another agent opened says nothing about the last answer: keep waiting for the owner.
+      if (!s || !words) {
         return;
       }
-      const words = ownerWords(prompt);
-      if (words) {
-        s.ownerNext = words.slice(0, 1000);
-      }
+      s.ownerNext = words.slice(0, 1000);
       release(sessionKey);
+    },
+    /** The runtime stops: nothing that still waits runs a model for a store that is closed. */
+    stop(): void {
+      stopped = true;
+      waiting.clear();
+      queue.length = 0;
     },
     idle(): Promise<void> {
       if (!running && queue.length === 0) {

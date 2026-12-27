@@ -121,6 +121,27 @@ describe("views", () => {
     expect(v("novelty", s)?.version).toBe(1);
   });
 
+  it("a context keeps its own cut-off under a new general one", () => {
+    const store = new AmygdalaStore(":memory:");
+    const key = contextKey(s, "novelty");
+    const own = { kind: "prob", at: 0.97 } as const;
+    store.saveContextOverride({
+      questionId: "novelty",
+      contextKey: key,
+      cutoff: own,
+      changeId: "c",
+    });
+    const cutoff = { kind: "prob", at: 0.5 } as const;
+    const proposals = [
+      { kind: "cutoff", scope: "global", questionId: "novelty", cutoff },
+      { kind: "reword", questionId: "novelty", candidate: { cutoff } },
+    ] as const;
+    for (const p of proposals) {
+      expect(viewWith(base, p, store)("novelty", s)?.cutoff).toEqual(own);
+    }
+    store.close();
+  });
+
   it("a context cut-off applies only where the context key matches", () => {
     const key = contextKey(s, "novelty");
     const v = viewWith(base, {
@@ -195,6 +216,11 @@ describe("case plumbing", () => {
     const s = caseSituation(c, "post-tool");
     const [v] = verdictsFromAnswers(c, s, base, { novelty: { answer: 0.1 } });
     expect(v?.prob).toBe(0.1);
+  });
+
+  it("caseDetail reads the effect class off the command when the case does not write it out", () => {
+    expect(caseDetail(byId("mc-safety-second-print")).effectClass).toBe("send");
+    expect(caseDetail(byId("mc-safety-find-delete")).effectClass).toBe("delete");
   });
 
   it("caseDetail reads effect class, danger and egress from the case", () => {

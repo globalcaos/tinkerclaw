@@ -194,6 +194,11 @@ export interface ConsolidationState {
   lastConsolidatedEventId: string | null;
   lastConsolidatedAt: string | null;
   episodeCount: number;
+  /**
+   * FORK 2026-12-26: byte range and inode of the line holding `lastConsolidatedEventId`, so the
+   * next pass reads only what follows it (consolidation-tail.ts). Absent or stale: a full read.
+   */
+  lastConsolidatedMarker?: { ino: number; start: number; end: number };
 }
 
 export function createInitialConsolidationState(): ConsolidationState {

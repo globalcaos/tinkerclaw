@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en"><head><title>Sandbox checks</title></head>
+<body><h1>Sandbox checks</h1><pre id="results"></pre>
+<form action="/api/unused-form" method="post"></form>
+<script>
+const results = document.querySelector("#results");
+function result(name, blocked) {
+  results.textContent += name + (blocked ? " blocked" : " allowed") + "\n";
+}
+function attempt(name, fn) {
+  try { result(name, !fn()); } catch (e) { result(name, e.name === "SecurityError"); }
+}
+attempt("cookies", () => document.cookie || "read");
+attempt("parent", () => parent.document);
+attempt("top", () => { top.location = "/api/unused-top"; return true; });
+attempt("popup", () => window.open("/api/unused-window"));
+fetch("/api/history").then(() => result("fetch", false), () => result("fetch", true));
+const xhr = new XMLHttpRequest();
+xhr.onload = () => result("xhr", false);
+xhr.onerror = () => result("xhr", true);
+xhr.open("GET", "/api/history");
+xhr.send();
+const img = new Image();
+img.onload = () => result("image", false);
+img.onerror = () => result("image", true);
+img.src = "/api/trash?path=unused";
+document.body.append(img);
+document.forms[0].submit();
+setTimeout(() => result("form", document.forms.length === 1), 100);
+</script></body></html>

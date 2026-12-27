@@ -1,4 +1,4 @@
-// FORK 2026-10-19 (the architect: phone app) — trip.json / trip-state.json paths, atomic writes, and the
+// FORK 2026-10-19 (the owner: phone app) — trip.json / trip-state.json paths, atomic writes, and the
 // instants each segment stands for. Shared by trip-render.mjs and flight-watch.mjs so both agree on
 // what "next", "departs" and "lands" mean.
 import fs from "node:fs";

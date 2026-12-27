@@ -59,6 +59,12 @@
  * toolSchemas on every call. The CLI writes a call's assistant record only after its message_start,
  * so at the session's first `usage` frame the transcript holds no usage yet; compose() then takes r0
  * from that call's own billed prompt, which is the same figure the file yields a moment later.
+ * FORK 2026-12-22 (bug id call-split-in-the-wrong-place): r0 belongs to the model. Only a session's
+ * first call shows it, because later the estimator's error on the history is in the bill too. So a
+ * chat that changed its model, and an eviction fork (cli-evict.ts; its first calls are copies,
+ * billed for the whole chat), take it from the sessions this process has read that began with the
+ * model. When there is none, the chat keeps its own figure, and the fork measures on the first call
+ * that was made on it.
  *
  * THE ESTIMATOR UNDERCOUNTS WHAT A SESSION ADDS. ceil(chars / 3.5) is low on code and JSON: on four
  * sessions the billed growth was 1.6-2.0x the estimated growth, and by the last call of the three
@@ -97,10 +103,14 @@ export type CliContextSource = {
   refresh(): void;
   /**
    * The billed prompt split into the panel's buckets, all 8 keys, summing to `billed` exactly.
-   * Undefined when `billed` is not > 0 or nothing was ever read.
+   * Undefined when `billed` is not > 0 or nothing was ever read. A `call` that is in the transcript
+   * already (a turn read again after a restart) is composed of what stood before it.
    */
-  compose(billed: number): CallComposition | undefined;
+  compose(billed: number, call?: CliContextCall): CallComposition | undefined;
 };
+
+/** A call as its `message_start` names it: the message.id its records carry, and its model. */
+export type CliContextCall = { id?: string | undefined; model?: string | undefined };
 
 /**
  * FORK 2026-12-13 (Thalamus economy, lane B; ~/Documents/AI_reports/thalamus-economy-2026-12-13/
@@ -157,6 +167,23 @@ const HOOK_SUCCESS_SENT_EVENTS = new Set([
 ]);
 /** The buckets a residual is reconciled against: what the session added. */
 const DYNAMIC_KEYS: readonly CallCompositionKey[] = ["conversation", "toolResults", "userMessage"];
+
+/** How many calls back a reader can still compose (a turn that is read again after a restart). */
+const CALLS_TRACKED = 512;
+
+/** r0 of the last sessions that began with a model, by model (header, r0). */
+const R0_SESSIONS = 9;
+const r0OfSessions = new Map<string, number[]>();
+
+function noteR0(model: string, r0: number): void {
+  r0OfSessions.set(model, [...(r0OfSessions.get(model) ?? []), r0].slice(-R0_SESSIONS));
+}
+
+/** The middle one: a session without tools, or one that began with a long paste, does not decide. */
+function usualR0(model: string | undefined): number | undefined {
+  const seen = (model !== undefined && r0OfSessions.get(model)) || [];
+  return seen.toSorted((a, b) => a - b)[Math.floor(seen.length / 2)];
+}
 
 type RunningKey = Exclude<CallCompositionKey, "systemPrompt">;
 
@@ -315,8 +342,15 @@ export function createCliContextReader(transcriptPath: string): CliContextReader
   let boundaries = 0;
   let lastShed: CliContextShed | undefined;
   let r0: number | undefined;
+  /** The model r0 was measured on, and the model of the last call read. */
+  let r0Model: string | undefined;
+  let lastModel: string | undefined;
   /** message.ids already seen while looking for the first call's usage; dropped once r0 is set. */
   let usageIdsSeen: Set<string> | null = new Set();
+  /** The buckets as they were just before each of the last calls, by message.id. */
+  const tokensBefore = new Map<string, Record<CallCompositionKey, number>>();
+  /** Set for an eviction fork: the time it was written. Older records are copies. */
+  let copiedUntil: string | undefined;
 
   const startOver = () => {
     offset = 0;
@@ -327,7 +361,11 @@ export function createCliContextReader(transcriptPath: string): CliContextReader
     running = emptyRunning();
     toolResultCount = 0;
     r0 = undefined;
+    r0Model = undefined;
+    lastModel = undefined;
     usageIdsSeen = new Set();
+    tokensBefore.clear();
+    copiedUntil = undefined;
   };
 
   const addSplit = (text: string, rest: RunningKey) => {
@@ -347,6 +385,12 @@ export function createCliContextReader(transcriptPath: string): CliContextReader
     userMessage: estimateTokens(running.userMessage),
   });
 
+  /** r0 for a call of `model`; undefined when only the call itself can tell. */
+  const r0For = (model: string | undefined): number | undefined => {
+    const foreign = model !== r0Model && (r0 !== undefined || copiedUntil !== undefined);
+    return (foreign ? usualR0(model) : undefined) ?? r0;
+  };
+
   const shedNow = (): CliContextShed => {
     const t = tokensNow();
     return {
@@ -356,7 +400,9 @@ export function createCliContextReader(transcriptPath: string): CliContextReader
       toolResultCount,
       // What a boundary does NOT reset: the system-prompt snapshot, its moral code, and r0.
       keptSystem:
-        estimateTokens(systemPromptChars) + estimateTokens(moralInSystemPromptChars) + (r0 ?? 0),
+        estimateTokens(systemPromptChars) +
+        estimateTokens(moralInSystemPromptChars) +
+        (r0For(lastModel) ?? 0),
     };
   };
 
@@ -473,9 +519,24 @@ export function createCliContextReader(transcriptPath: string): CliContextReader
     }
   };
 
-  const onAssistant = (message: Rec) => {
-    if (r0 === undefined && usageIdsSeen && message.model !== "<synthetic>") {
-      const id = typeof message.id === "string" ? message.id : undefined;
+  const onAssistant = (record: Rec, message: Rec) => {
+    const id = typeof message.id === "string" ? message.id : undefined;
+    if (id !== undefined && !tokensBefore.has(id)) {
+      tokensBefore.set(id, tokensNow());
+      const oldest = tokensBefore.keys().next().value;
+      if (tokensBefore.size > CALLS_TRACKED && oldest !== undefined) {
+        tokensBefore.delete(oldest);
+      }
+    }
+    const model = typeof message.model === "string" ? message.model : undefined;
+    const synthetic = model === "<synthetic>";
+    if (!synthetic) {
+      lastModel = model;
+    }
+    const copied =
+      copiedUntil !== undefined &&
+      !(typeof record.timestamp === "string" && record.timestamp > copiedUntil);
+    if (r0 === undefined && usageIdsSeen && !synthetic && !copied) {
       const firstRecordOfMessage = id === undefined || !usageIdsSeen.has(id);
       if (id !== undefined) {
         usageIdsSeen.add(id);
@@ -491,7 +552,12 @@ export function createCliContextReader(transcriptPath: string): CliContextReader
           part("cache_read_input_tokens") +
           part("cache_creation_input_tokens");
         if (billed0 > 0) {
-          r0 = Math.max(0, billed0 - sum(Object.values(tokensNow())));
+          const measured = Math.max(0, billed0 - sum(Object.values(tokensNow())));
+          if (copiedUntil === undefined && model !== undefined) {
+            noteR0(model, measured);
+          }
+          r0 = r0For(model) ?? measured;
+          r0Model = model;
           usageIdsSeen = null;
         }
       }
@@ -519,6 +585,10 @@ export function createCliContextReader(transcriptPath: string): CliContextReader
     }
     if (record.type === "system") {
       if (record.subtype === "compact_boundary") {
+        // Before the first call: no compaction of this chat, but the head of an eviction fork.
+        if (tokensBefore.size === 0 && typeof record.timestamp === "string") {
+          copiedUntil = record.timestamp;
+        }
         lastShed = shedNow();
         boundaries += 1;
         running = emptyRunning();
@@ -540,7 +610,7 @@ export function createCliContextReader(transcriptPath: string): CliContextReader
     if (record.type === "user") {
       onUser(record, message);
     } else if (record.type === "assistant") {
-      onAssistant(message);
+      onAssistant(record, message);
     }
   };
 
@@ -624,7 +694,7 @@ export function createCliContextReader(transcriptPath: string): CliContextReader
     return { tokens, r0 };
   };
 
-  const compose = (billed: number): CallComposition | undefined => {
+  const compose = (billed: number, call: CliContextCall = {}): CallComposition | undefined => {
     if (typeof billed !== "number" || !Number.isFinite(billed) || billed <= 0) {
       return undefined;
     }
@@ -632,10 +702,11 @@ export function createCliContextReader(transcriptPath: string): CliContextReader
     if (target <= 0 || !parsedAny) {
       return undefined;
     }
-    const tokens = tokensNow();
+    const written = call.id === undefined ? undefined : tokensBefore.get(call.id);
+    const tokens = written ? { ...written } : tokensNow();
     // r0 not read yet: this is the session's first call, whose assistant record the CLI writes only
     // after message_start, so ITS billed prompt is the one r0 is measured on (header, r0).
-    tokens.toolSchemas += r0 ?? Math.max(0, target - sum(Object.values(tokens)));
+    tokens.toolSchemas += r0For(call.model) ?? Math.max(0, target - sum(Object.values(tokens)));
     return reconcileComposition(tokens, target);
   };
 
@@ -672,7 +743,8 @@ export function cliContextFor(transcriptPath: string): CliContextReader {
   return reader;
 }
 
-/** Test-only: forget every cached reader. */
+/** Test-only: forget every cached reader, and what they measured. */
 export function resetCliContextReadersForTest(): void {
   readers.clear();
+  r0OfSessions.clear();
 }

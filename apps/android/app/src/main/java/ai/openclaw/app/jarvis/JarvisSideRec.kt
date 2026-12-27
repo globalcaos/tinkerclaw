@@ -54,7 +54,7 @@ import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
 import kotlin.math.log10
 
-// FORK 2026-11-23 (the architect: side-key voice recorder). With the phone locked he holds the side key
+// FORK 2026-11-23 (the owner: side-key voice recorder). With the phone locked he holds the side key
 // (Good Lock RegiStar → open app "Jarvis Rec") and the phone starts recording; the same gesture, or
 // Stop in the notification, ends it. The finished file goes to the Pi through the door
 // (PUT /door/backup/file, folder JarvisRec), where a watcher has the laptop transcribe it.

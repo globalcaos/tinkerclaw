@@ -545,6 +545,70 @@ describe("runMemoryFlushIfNeeded", () => {
     expect(compactCall.sessionFile).toContain("large-session.jsonl");
   });
 
+  // FORK 2026-12-21 (bug compaction-gate-counts-everything): the transcript is append-only, so its
+  // size says nothing about the context once a compaction folded the old part.
+  describe("the size a stale total is replaced by", () => {
+    const line = (id: string, parentId: string | null, rest: Record<string, unknown>) =>
+      JSON.stringify({ id, parentId, timestamp: "2026-12-21T12:00:00.000Z", ...rest });
+    const said = (id: string, parentId: string | null, chars: number) =>
+      line(id, parentId, {
+        type: "message",
+        message: { role: "user", content: "x".repeat(chars) },
+      });
+
+    async function preflight(entries: string[]) {
+      const sessionFile = path.join(rootDir, "stale.jsonl");
+      const header = JSON.stringify({ type: "session", version: 3, id: "session", cwd: rootDir });
+      await fs.writeFile(sessionFile, `${[header, ...entries].join("\n")}\n`, "utf8");
+      const sessionEntry: SessionEntry = {
+        sessionId: "session",
+        sessionFile,
+        updatedAt: Date.now(),
+        totalTokens: 4_000_000,
+        totalTokensFresh: false,
+      };
+      await runPreflightCompactionIfNeeded({
+        cfg: { agents: { defaults: { compaction: {} } } },
+        followupRun: createTestFollowupRun({
+          sessionId: "session",
+          sessionFile,
+          sessionKey: "main",
+        }),
+        defaultModel: "anthropic/claude-opus-4-6",
+        agentCfgContextTokens: 100_000,
+        sessionEntry,
+        sessionStore: { main: sessionEntry },
+        sessionKey: "main",
+        isHeartbeat: false,
+        replyOperation: createReplyOperation(),
+      });
+    }
+
+    it("does not compact again a chat whose long past is already folded", async () => {
+      await preflight([
+        said("old", null, 800_000),
+        said("kept", "old", 4_000),
+        line("c1", "kept", { type: "compaction", summary: "folded", firstKeptEntryId: "kept" }),
+        said("new", "c1", 4_000),
+      ]);
+      expect(compactEmbeddedPiSessionMock).not.toHaveBeenCalled();
+    });
+
+    it("still compacts when what came after the last compaction fills the window", async () => {
+      await preflight([
+        said("old", null, 4_000),
+        line("c1", "old", { type: "compaction", summary: "folded", firstKeptEntryId: "old" }),
+        said("new", "c1", 800_000),
+      ]);
+      expect(compactEmbeddedPiSessionMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("still compacts a long chat that was never compacted", async () => {
+      await preflight([said("a", null, 400_000), said("b", "a", 400_000)]);
+      expect(compactEmbeddedPiSessionMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("keeps the active transcript byte threshold inactive unless transcript rotation is enabled", async () => {
     const sessionFile = path.join(rootDir, "large-session-no-rotation.jsonl");
     await fs.writeFile(

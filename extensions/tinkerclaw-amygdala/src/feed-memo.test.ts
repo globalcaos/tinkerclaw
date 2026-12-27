@@ -1,5 +1,6 @@
 /**
- * FORK 2026-11-28: the feed's two cheaper reads answer as the reads they replace did.
+ * FORK 2026-11-28: the feed's cheaper reads answer as the reads they replace did.
+ * - verdictDay: one read of today's verdicts equals the three it replaced.
  * - verdictCountsByQuestionSince: one grouped count equals the per-question parsed read, filtered.
  * - createSpendLast30DaysMemo: equal to spendLast30Days when fresh; today's verdicts show at once; a verdict stamped
  *   before today shows once the memo is older than its age; a new day starts over.
@@ -8,9 +9,15 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildSituation } from "./situation.js";
-import { createSpendLast30DaysMemo, dayBounds, spendLast30Days } from "./spend.js";
+import {
+  createSpendLast30DaysMemo,
+  createTodayFiguresMemo,
+  dayBounds,
+  spendLast30Days,
+} from "./spend.js";
 import { AmygdalaStore } from "./store.js";
 import type { Verdict } from "./types.js";
 
@@ -99,6 +106,79 @@ describe("verdictCountsByQuestionSince", () => {
   });
 });
 
+describe("verdictCountsByQuestionSince plan", () => {
+  it("reads only the verdicts since the cut-off, never the whole table", () => {
+    const store = openStore();
+    const spy = vi.spyOn(Database.prototype, "prepare");
+    let sql = "";
+    try {
+      store.verdictCountsByQuestionSince(NOW);
+      sql = spy.mock.calls[0][0];
+    } finally {
+      spy.mockRestore();
+    }
+    const db = new Database(join(dirs.at(-1)!, "amygdala.sqlite"), { readonly: true });
+    try {
+      const plan = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(NOW) as Array<{ detail: string }>)
+        .map((r) => r.detail)
+        .join(" | ");
+      expect(plan).toContain("SEARCH verdicts USING INDEX v_ts");
+      expect(plan).not.toContain("SCAN");
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("verdictDay (FORK 2026-12-23: today's verdicts, read once per feed)", () => {
+  it("gives the two spends and the counts per question that three reads of the day gave", () => {
+    const store = openStore();
+    seed(store);
+    const { start, end } = dayBounds(NOW);
+    store.saveVerdicts([
+      verdict("at-start", start, 6),
+      verdict("stand-in", NOW - HOUR, 3, { standIn: "judge-b" }),
+      verdict("skipped-only", NOW - HOUR, 4, { questionId: "asked-once" }),
+      verdict("at-now", NOW, 5),
+      // Later today than now, and after today: only the counts, which have no upper bound, take the last one.
+      verdict("later", NOW + HOUR, 1),
+      verdict("tomorrow", end + HOUR, 2),
+    ]);
+    for (const now of [start, start + 1, NOW, NOW + 1, NOW + 2 * HOUR, end - 1]) {
+      expect(store.verdictDay(start, end, now)).toEqual({
+        day: store.verdictSpend(start, end),
+        soFar: store.verdictSpend(start, now),
+        byQuestion: store.verdictCountsByQuestionSince(start),
+      });
+    }
+  });
+
+  it("reads only the verdicts since the start of the day, never the whole table", () => {
+    const store = openStore();
+    const spy = vi.spyOn(Database.prototype, "prepare");
+    let sql = "";
+    try {
+      store.verdictDay(NOW, NOW + DAY, NOW + HOUR);
+      sql = spy.mock.calls[0][0];
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+    const db = new Database(join(dirs.at(-1)!, "amygdala.sqlite"), { readonly: true });
+    try {
+      const plan = (
+        db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(NOW, NOW, NOW) as Array<{ detail: string }>
+      )
+        .map((r) => r.detail)
+        .join(" | ");
+      expect(plan).toContain("SEARCH verdicts USING INDEX v_ts");
+      expect(plan).not.toContain("SCAN");
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe("createSpendLast30DaysMemo", () => {
   it("equals spendLast30Days when fresh and reads the part before today once inside its age", () => {
     const store = openStore();
@@ -144,5 +224,30 @@ describe("createSpendLast30DaysMemo", () => {
     expect(memo(store, tomorrow, RATE)).toEqual(spendLast30Days(store, tomorrow, RATE));
     const other = openStore();
     expect(memo(other, tomorrow, RATE)).toEqual(spendLast30Days(other, tomorrow, RATE));
+  });
+});
+
+describe("createTodayFiguresMemo (FORK 2026-12-22: three runtimes, one read a minute)", () => {
+  const DAY_START = dayBounds(NOW).start;
+
+  it("three callers on one store inside the window read once", () => {
+    const memo = createTodayFiguresMemo<number>(60_000);
+    const read = vi.fn(() => 7);
+    expect(memo("store-a", NOW, DAY_START, read)).toBe(7);
+    expect(memo("store-a", NOW + 10_000, DAY_START, read)).toBe(7);
+    expect(memo("store-a", NOW + 59_999, DAY_START, read)).toBe(7);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads again after the window, on a new day, for another store, and when the clock goes back", () => {
+    const memo = createTodayFiguresMemo<number>(60_000);
+    let n = 0;
+    const read = vi.fn(() => ++n);
+    expect(memo("store-a", NOW, DAY_START, read)).toBe(1);
+    expect(memo("store-a", NOW + 60_000, DAY_START, read)).toBe(2);
+    expect(memo("store-a", NOW + 61_000, DAY_START + DAY, read)).toBe(3);
+    expect(memo("store-b", NOW + 61_000, DAY_START + DAY, read)).toBe(4);
+    expect(memo("store-a", NOW + 1_000, DAY_START + DAY, read)).toBe(5);
+    expect(read).toHaveBeenCalledTimes(5);
   });
 });

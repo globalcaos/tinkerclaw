@@ -8,19 +8,20 @@
  */
 
 import type { Dirent } from "node:fs";
-import { lstat, readdir } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { lstat, readdir, realpath } from "node:fs/promises";
+import { join, relative, sep } from "node:path";
 import type { FactMatcher } from "./matcher.js";
 import {
   ARCHIVE_EXT_RE,
   ownerRoot,
   placeOf,
+  realPathOf,
   SKIP_DIRS,
   SKIP_EXT_RE,
   type PlaceId,
   type Root,
 } from "./places.js";
-import { redactFile, scanFile, type FileKind } from "./redact.js";
+import { FORGET_TMP_RE, redactFile, scanFile, type FileKind } from "./redact.js";
 
 export type FoundFile = {
   path: string;
@@ -40,12 +41,17 @@ export type SkippedFile = {
   path: string;
   place: PlaceId;
   size: number;
-  why: "archive" | "too_large";
+  /** "unreadable": a file, or a folder with all that is in it, that the system does not open for this user. */
+  why: "archive" | "too_large" | "unreadable";
 };
 
 export type SweepResult = {
   found: FoundFile[];
+  /** Files and folders whose own name holds the fact. Nothing here renames them. */
+  named: Array<{ path: string; place: PlaceId }>;
   skipped: SkippedFile[];
+  /** Folders inside a root that are git repositories: their old versions can hold it too. */
+  repos: string[];
   filesRead: number;
   bytesRead: number;
 };
@@ -63,29 +69,49 @@ export type SweepOptions = {
   excludeDirs?: readonly string[];
 };
 
+/** It is there and may hold the fact, so the receipt names it. What vanished meanwhile holds nothing. */
+function isRefused(err: unknown): boolean {
+  const { code } = err as NodeJS.ErrnoException;
+  return code === "EACCES" || code === "EPERM";
+}
+
+/** Every file under the root, by its real path. */
 async function* walk(
   root: Root,
   excludeDirs: ReadonlySet<string>,
+  { repos, skipped }: SweepResult,
 ): AsyncGenerator<{ path: string; size: number; mtimeMs: number }> {
-  const top = await lstat(root.path).catch(() => null);
+  const base = realPathOf(root);
+  const top = await lstat(base).catch(() => null);
   if (!top) {
     return;
   }
   if (top.isFile()) {
-    yield { path: root.path, size: top.size, mtimeMs: top.mtimeMs };
+    yield { path: base, size: top.size, mtimeMs: top.mtimeMs };
     return;
   }
   if (!top.isDirectory()) {
     return;
   }
-  const stack = [root.path];
+  const stack = [base];
   while (stack.length > 0) {
     const dir = stack.pop() as string;
     let entries: Dirent[];
     try {
       entries = await readdir(dir, { withFileTypes: true });
-    } catch {
+    } catch (err) {
+      const path = nameOf(root, dir);
+      // Two roots can lead into it: the more specific one has named it already.
+      if (isRefused(err) && !skipped.some((s) => s.path === path)) {
+        const place = placeOf(root, relative(base, dir), "text");
+        skipped.push({ path, place, size: 0, why: "unreadable" });
+      }
       continue;
+    }
+    const has = (name: string) => entries.some((e) => e.name === name);
+    // `.git` is a file in a worktree or a submodule. A mirror has none: these three lie in it.
+    if (dir !== base && (has(".git") || (has("HEAD") && has("objects") && has("refs")))) {
+      repos.push(dir);
     }
     for (const e of entries) {
       const p = join(dir, e.name);
@@ -98,7 +124,7 @@ async function* walk(
       if (!e.isFile()) {
         continue; // symlinks and sockets: a symlink's target is swept where it really lives
       }
-      const rel = relative(root.path, p);
+      const rel = relative(base, p);
       if (root.include && !root.include(rel)) {
         continue;
       }
@@ -108,6 +134,24 @@ async function* walk(
       }
     }
   }
+}
+
+/** The file as its root is configured: a link in that path stays in the name. */
+function nameOf(root: Root, real: string): string {
+  return join(root.path, relative(realPathOf(root), real));
+}
+
+/** The path down to the first folder or file whose name completes the fact, or null. */
+function namedAfter(path: string, matcher: FactMatcher): string | null {
+  if (!matcher.scan.test(path)) {
+    return null;
+  }
+  for (let end = path.indexOf(sep, 1); end > 0; end = path.indexOf(sep, end + 1)) {
+    if (matcher.scan.test(path.slice(0, end))) {
+      return path.slice(0, end);
+    }
+  }
+  return path;
 }
 
 /** Files read at once: overlaps disk reads with the regex work on the main thread. */
@@ -122,13 +166,23 @@ async function examine(
   let scanned: Awaited<ReturnType<typeof scanFile>>;
   try {
     scanned = await scanFile(f.path, opts.matcher, opts.maxBinaryBytes);
-  } catch {
-    return; // vanished, or unreadable to this user: not a copy this run can reach
+  } catch (err) {
+    if (isRefused(err)) {
+      const place = placeOf(root, relative(realPathOf(root), f.path), "text");
+      result.skipped.push({
+        path: nameOf(root, f.path),
+        place,
+        size: f.size,
+        why: "unreadable",
+      });
+    }
+    return;
   }
   const { kind } = scanned;
-  const place = placeOf(root, relative(root.path, f.path), kind);
+  const place = placeOf(root, relative(realPathOf(root), f.path), kind);
+  const path = nameOf(root, f.path);
   if (scanned.holds === null) {
-    result.skipped.push({ path: f.path, place, size: f.size, why: "too_large" });
+    result.skipped.push({ path, place, size: f.size, why: "too_large" });
     return;
   }
   result.filesRead += 1;
@@ -137,14 +191,14 @@ async function examine(
     return;
   }
   if (kind === "binary") {
-    result.found.push({ path: f.path, place, kind, size: f.size });
+    result.found.push({ path, place, kind, size: f.size });
     return;
   }
   try {
     const out = await redactFile(f.path, opts.matcher, opts.token, { dryRun: opts.dryRun });
     // Held in the raw bytes but on no single line: a match that spans a line break.
     result.found.push({
-      path: f.path,
+      path,
       place,
       kind,
       size: f.size,
@@ -155,7 +209,7 @@ async function examine(
     });
   } catch {
     result.found.push({
-      path: f.path,
+      path,
       place,
       kind,
       size: f.size,
@@ -167,12 +221,23 @@ async function examine(
 }
 
 export async function sweep(opts: SweepOptions): Promise<SweepResult> {
-  const result: SweepResult = { found: [], skipped: [], filesRead: 0, bytesRead: 0 };
-  const excludeDirs = new Set(opts.excludeDirs ?? []);
+  const result: SweepResult = {
+    found: [],
+    named: [],
+    skipped: [],
+    repos: [],
+    filesRead: 0,
+    bytesRead: 0,
+  };
+  const begun = Date.now();
+  const names = new Set<string>();
+  const excludeDirs = new Set(
+    await Promise.all((opts.excludeDirs ?? []).map((d) => realpath(d).catch(() => d))),
+  );
   const seen = new Set<string>();
   const inFlight = new Set<Promise<void>>();
   for (const root of opts.roots) {
-    for await (const f of walk(root, excludeDirs)) {
+    for await (const f of walk(root, excludeDirs, result)) {
       if (seen.has(f.path)) {
         continue;
       }
@@ -183,13 +248,26 @@ export async function sweep(opts: SweepOptions): Promise<SweepResult> {
       if (opts.modifiedSince !== undefined && f.mtimeMs < opts.modifiedSince) {
         continue;
       }
-      if (f.size === 0 || SKIP_EXT_RE.test(f.path) || /\.forget-\d+\.tmp$/.test(f.path)) {
+      for (const path of [nameOf(root, f.path), f.path]) {
+        const name = namedAfter(path, opts.matcher);
+        if (name && !names.has(name)) {
+          names.add(name);
+          result.named.push({
+            path: name,
+            place: placeOf(root, relative(realPathOf(root), f.path), "text"),
+          });
+        }
+      }
+      if (f.size === 0 || SKIP_EXT_RE.test(f.path)) {
         continue;
+      }
+      if (FORGET_TMP_RE.test(f.path) && f.mtimeMs > begun - 1000) {
+        continue; // being written right now; an older one is what a killed gateway left behind
       }
       if (ARCHIVE_EXT_RE.test(f.path)) {
         // An archive is a frozen copy: a backup in a backup folder, an old version anywhere else.
         result.skipped.push({
-          path: f.path,
+          path: nameOf(root, f.path),
           place: root.place === "backups" ? "backups" : "old_versions",
           size: f.size,
           why: "archive",

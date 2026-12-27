@@ -1,17 +1,17 @@
 {
   "name": "openclaw",
   "version": "2026.4.27",
-  "description": "Multi-channel AI gateway with extensible messaging integrations",
+  "description": "TinkerClaw AI gateway. Clone the repository to run it and contribute changes.",
   "keywords": [],
-  "homepage": "https://github.com/openclaw/openclaw#readme",
+  "homepage": "https://github.com/globalcaos/tinkerclaw#quick-start",
   "bugs": {
-    "url": "https://github.com/openclaw/openclaw/issues"
+    "url": "https://github.com/globalcaos/tinkerclaw/blob/main/CONTRIBUTING.md"
   },
   "license": "MIT",
   "author": "",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/openclaw/openclaw.git"
+    "url": "git+https://github.com/globalcaos/tinkerclaw.git"
   },
   "bin": {
     "openclaw": "openclaw.mjs",

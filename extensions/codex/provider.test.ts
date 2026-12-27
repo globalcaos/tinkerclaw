@@ -290,6 +290,17 @@ describe("codex provider", () => {
     ).toBe(true);
   });
 
+  it("offers low→max and no minimal for GPT-6 models (2026-12-18)", () => {
+    const provider = buildCodexProvider();
+    const ids = (modelId: string) =>
+      (
+        provider.resolveThinkingProfile?.({ provider: "codex", modelId } as never)?.levels ?? []
+      ).map((level) => level.id);
+    expect(ids("gpt-6.3-astra")).toEqual(["off", "low", "medium", "high", "xhigh", "max"]);
+    expect(ids("gpt-6-sol")).toContain("max");
+    expect(ids("o4-mini")).not.toContain("max");
+  });
+
   it("declares synthetic auth because the harness owns Codex credentials", () => {
     const provider = buildCodexProvider();
 

@@ -13,6 +13,8 @@ export const TASK_MARK = "⟦TASK⟧";
 export const TASK_MAX_CHARS = 140;
 /** The first line of a ticket's wake, as the watcher writes it. */
 export const WAKE_LINE = "turn finished, continue";
+/** The first line of a ticket's wake when an error cut the turn (wake-on-finish.mjs, 2026-12-21). */
+export const CUT_LINE = "turn cut, not finished";
 
 /** The mark that opens a wake's ticket line: `⟦FROM⟧ <session key>`. */
 export const FROM_MARK = "⟦FROM⟧";
@@ -75,7 +77,8 @@ export function stripTaskLine(text: string): string {
 
 /**
  * The words the blue row of an agent's prompt shows under its badge (`body`: the text after `⟦AGENT:…⟧`). A wake that
- * carries a task line reads `finished: <task line>` in place of `turn finished, continue`; every `⟦TASK⟧` and `⟦FROM⟧`
+ * carries a task line reads `finished: <task line>` in place of `turn finished, continue` (`cut, not finished: …` when
+ * an error cut the turn); every `⟦TASK⟧` and `⟦FROM⟧`
  * line is taken out. A row without either is returned as it is.
  */
 export function agentRowBody(body: string): string {
@@ -86,8 +89,8 @@ export function agentRowBody(body: string): string {
   const rest = stripTaskLine(body);
   const nl = rest.indexOf("\n");
   const first = (nl < 0 ? rest : rest.slice(0, nl)).trim();
-  if (task && first === WAKE_LINE) {
-    return `finished: ${task}${nl < 0 ? "" : rest.slice(nl)}`;
+  if (task && (first === WAKE_LINE || first === CUT_LINE)) {
+    return `${first === CUT_LINE ? "cut, not finished" : "finished"}: ${task}${nl < 0 ? "" : rest.slice(nl)}`;
   }
   return rest;
 }

@@ -10,7 +10,9 @@
 // PACE AUTO (2026-12-13 13:39): ticket chats and spawned workers on Auto are picked by pace too. Their note carries
 // `kind: "pace-auto"` so the feed row names the right rule; a turn that does not pace forgets its session's old note.
 
-export type AutoPickKind = "cron-auto" | "pace-auto";
+// CODE: `kind: "code-opus"` marks a mega-chat's code turn, which Opus leads.
+// QUOTA SHARE (2026-12-21): `kind: "quota-share"` marks a unit placed by strength, room and time to reset together.
+export type AutoPickKind = "cron-auto" | "pace-auto" | "code-opus" | "quota-share";
 export type CronAutoNote = {
   key: string;
   effort: string;

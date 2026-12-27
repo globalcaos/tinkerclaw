@@ -197,6 +197,34 @@ const CASES: Case[] = [
   },
 ];
 
+describe("which card a correction is about", () => {
+  const named = (text: string) => readCorrection(text, cards).named.map((c) => c.id);
+
+  it("leaves out a card it says not to use, with or without the word skill", () => {
+    const forgot = "You forgot to use the youtube skill.";
+    expect(named(`${forgot} Do not use the sharepoint-download skill.`)).toEqual([
+      "skill:youtube-ultimate",
+    ]);
+    expect(named(`${forgot} Next time don't use sharepoint-download for a video.`)).toEqual([
+      "skill:youtube-ultimate",
+    ]);
+  });
+
+  it("keeps a card it says was not used", () => {
+    expect(
+      named("We have a skill for this. You did not use the sharepoint-download skill."),
+    ).toEqual(["skill:sharepoint-download"]);
+  });
+
+  it("takes the kind he says with a bare name: a recipe is not the skill of the same name", () => {
+    expect(named("Use the sharepoint-download recipe for the file")).toEqual([]);
+    expect(named("Use the recipe sharepoint-download for the file")).toEqual([]);
+    expect(named("Use the sharepoint-download skill for the file")).toEqual([
+      "skill:sharepoint-download",
+    ]);
+  });
+});
+
 const words = (raw: string) =>
   raw.replace(/^\[[^\]]*\d{4}-\d{2}-\d{2} \d{2}:\d{2}[^\]]*\]\s*/, "").split("\n\n---\n\n")[0];
 
@@ -317,7 +345,12 @@ describe("the capture", () => {
     expect(t.cap.observe(typed("keep going", { trigger: "cron" }))).toBeUndefined();
     expect(t.cap.observe(typed("⟦AGENT:🌿 Fractal · prompt 3⟧ keep going"))).toBeUndefined();
     expect(t.cap.observe(typed("[System · longjob] keep going"))).toBeUndefined();
+    // No marker in the text, but the gateway recorded where it came from.
+    for (const provenanceKind of ["inter_session", "internal_system"]) {
+      expect(t.cap.observe(typed("keep going", { provenanceKind }))).toBeUndefined();
+    }
     expect(t.rows).toEqual([]);
+    expect(t.cap.observe(typed("keep going", { provenanceKind: "external_user" }))).toBeDefined();
   });
 
   it("does not take the doctrine's words for his: a plain request with the doctrine behind it is no correction", () => {

@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
+import { failStoreReadsUntilLocked } from "../config/sessions/test-helpers.js";
 import { loggingState } from "../logging/state.js";
 import type { RuntimeEnv } from "../runtime.js";
 import { agentCliCommand } from "./agent-via-gateway.js";
@@ -98,6 +99,24 @@ afterEach(() => {
 });
 
 describe("agentCliCommand", () => {
+  it("does not dispatch or fall back when the local session lookup fails", async () => {
+    await withTempStore(async ({ store }) => {
+      const entry = { sessionId: "previous", updatedAt: Date.now() };
+      fs.writeFileSync(store, JSON.stringify({ "agent:main:main": entry }));
+      mockGatewaySuccessReply();
+      const failing = failStoreReadsUntilLocked(store);
+      try {
+        await expect(agentCliCommand({ message: "hello", to: "user123" }, runtime)).rejects.toThrow(
+          store,
+        );
+      } finally {
+        failing.mockRestore();
+      }
+      expect(callGateway).not.toHaveBeenCalled();
+      expect(agentCommand).not.toHaveBeenCalled();
+    });
+  });
+
   it("uses a timer-safe max gateway timeout when --timeout is 0", async () => {
     await withTempStore(async () => {
       mockGatewaySuccessReply();

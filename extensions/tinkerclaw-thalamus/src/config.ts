@@ -99,7 +99,7 @@ export type ThalamusConfig = {
     /**
      * Thalamus owns every model choice that used to name a fixed model: a leaf with no model, a sub-agent spawned with no
      * model, the Claude roles of a round-table. Each keeps its fixed model as the fallback when no pick comes back. A model
-     * named on purpose (by the architect, a script, a recipe step or the agent) is never replaced.
+     * named on purpose (by the owner, a script, a recipe step or the agent) is never replaced.
      */
     ownModelChoices: boolean;
     /** Enforce hands the agent the enhancement short list on every prompt (and answers the Claude Code hook route). Off: it routes but injects nothing, as shadow does. */

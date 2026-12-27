@@ -947,7 +947,7 @@ export function mountContextTimeline(
 
       // Logo from MODEL id, not provider key. OpenRouter GLM/Qwen/Kimi all report
       // provider "openrouter", which is in no icon table — that was the blank circle
-      // on the forensic bars (the architect 2026-09-09). Same resolver as the models panel.
+      // on the forensic bars (2026-09-09). Same resolver as the models panel.
       const iconEl = document.createElement("div");
       iconEl.className = "ct-provider";
       const provider = ev.provider ?? "";

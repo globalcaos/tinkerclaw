@@ -3,8 +3,12 @@ import {
   buildErrorEnvelope,
   classifyAbortCause,
   classifyRawErrorMessage,
+  ERROR_ENVELOPE_CODES,
+  isFailureReply,
   killCauseFromRaw,
+  plainErrorText,
 } from "./error-envelope.js";
+import { outcomeFromEnvelope } from "./turn-outcome.js";
 
 /**
  * FORK 2026-09-03 — SIGTERM cause attribution.
@@ -53,7 +57,7 @@ const exitRaw = (cause: string, opts?: { signal?: string; code?: string; tail?: 
  * The two claims that were false for every cause but the restart. Matched as the
  * exact promise, never as a loose keyword: the HONEST copy legitimately contains
  * the words "restarted" and "resuming" inside its negation ("Nothing restarted
- * and nothing is resuming on its own").
+ * and nothing is resuming on its own", the budget and the unrecorded cause).
  */
 const FALSE_PROMISE = /gateway restarted|resuming it automatically/i;
 
@@ -158,6 +162,60 @@ describe("a cut turn is named by its cause, not by SIGTERM", () => {
   });
 });
 
+// FORK 2026-12-21 — the memory-kill card promised an automatic resume (the gateway makes none) and the
+// idle-timeout card denied any (an open page sends the prompt again after 3 s).
+// The page decides from `recoverable`, so that flag is what each card's words are held to.
+describe("every card says what really happens after it", () => {
+  const PAGE = /may show an orange countdown below and send your message again/;
+  const NOTHING = /nothing is (?:retrying|resuming)/i;
+  const FREE_PROMISE =
+    /I'm (?:retrying|resuming)|am (?:retrying|continuing)|will retry\b|automatic retry is in progress|restarting it/i;
+
+  it.each(ERROR_ENVELOPE_CODES.filter((code) => code !== "tinker_bridge_sigterm"))("%s", (code) => {
+    const env = buildErrorEnvelope({ code });
+    const words = [env.headline, env.explanation, ...(env.suggestedActions ?? [])].join(" ");
+    expect(words.replace("the next turn will retry compaction", "")).not.toMatch(FREE_PROMISE);
+    const pageSendsAgain = outcomeFromEnvelope(env).recoverable;
+    if (PAGE.test(words)) {
+      expect(pageSendsAgain).toBe(true);
+    } else if (NOTHING.test(words)) {
+      expect(pageSendsAgain).toBe(false);
+    }
+  });
+
+  it("a memory kill names the page's countdown and what to do without one", () => {
+    const env = buildErrorEnvelope({ raw: exitRaw("", { signal: "SIGKILL", code: "137" }) });
+    expect(env.headline).toBe("Turn interrupted to free memory");
+    expect(env.explanation).toMatch(PAGE);
+    expect(env.explanation).toMatch(/If you see no countdown.*send "continue"/);
+    expect(env.explanation).not.toMatch(FALSE_PROMISE);
+  });
+
+  it.each([
+    "overloaded",
+    "network_error",
+    "timeout",
+    "tinker_bridge_idle_timeout",
+    "tinker_bridge_run_deadline",
+    "tinker_bridge_fast_fail_init",
+    "tinker_bridge_sigkill",
+    "tinker_bridge_silent",
+  ])("%s: the page may send it again, and the card says so", (code) => {
+    const env = buildErrorEnvelope({ code });
+    expect(env.explanation).toMatch(PAGE);
+    expect(outcomeFromEnvelope(env).recoverable).toBe(true);
+  });
+
+  it.each(["tinker_bridge_nonzero_exit", "provider_generic", "incomplete_turn"])(
+    "%s: nothing retries, and the card says so",
+    (code) => {
+      const env = buildErrorEnvelope({ code });
+      expect(env.explanation).toMatch(/Nothing is retrying\. Send "continue"/);
+      expect(outcomeFromEnvelope(env).recoverable).toBe(false);
+    },
+  );
+});
+
 describe("rate-limit envelopes only promise a retry that exists", () => {
   const raw = "You've hit your session limit · resets 12pm (Europe/Madrid)";
 
@@ -202,6 +260,32 @@ describe("a usage window no retry can outlast makes the envelope fatal", () => {
   });
 });
 
+// FORK 2026-12-22 (bug-log `error-card-on-a-channel`)
+describe("a card in words, for a chat that draws none", () => {
+  it("says what happened, and what to do without a page that sends again", () => {
+    expect(plainErrorText({ headline: "Stopped." })).toBe("⚠️ Stopped.");
+    for (const code of ERROR_ENVELOPE_CODES) {
+      const card = buildErrorEnvelope({ code });
+      const text = plainErrorText(card);
+      expect(text.startsWith(`⚠️ ${card.headline}\n`)).toBe(true);
+      expect(text).not.toMatch(/countdown|Tinker chat/);
+    }
+    expect(plainErrorText(buildErrorEnvelope({ raw: "fetch failed: ECONNRESET" }))).toContain(
+      'Nothing is retrying. Send "continue"',
+    );
+  });
+
+  it("is known for a failure by the outcome beside it, never by its text alone", () => {
+    const card = buildErrorEnvelope({ raw: "fetch failed: ECONNRESET" });
+    const failed = { outcome: outcomeFromEnvelope(card) };
+    const words = plainErrorText(card);
+    expect(isFailureReply({}, `__ERR_ENV__:${JSON.stringify(card)}`)).toBe(true);
+    expect(isFailureReply(failed, words)).toBe(true);
+    expect(isFailureReply(failed, `Two of three are sent.\n\n${words}`)).toBe(false); // it answered first
+    expect(isFailureReply({}, words)).toBe(false);
+  });
+});
+
 describe("envelope hygiene", () => {
   it("does not invent a details object for an unrelated error", () => {
     expect(buildErrorEnvelope({ raw: "401 authentication_error" }).details).toBeUndefined();
@@ -234,5 +318,23 @@ describe("provider safeguard refusal (2026-10-16)", () => {
     expect(env.headline).toMatch(/Anthropic's safety filter/);
     expect(env.explanation).toMatch(/not Amygdala/);
     expect(env.explanation).not.toMatch(/I'm retrying/);
+  });
+});
+
+describe("a login that was renewed under a running turn (2026-12-21)", () => {
+  it("is a cut turn, in the CLI's words and in the API's, and promises no retry", () => {
+    for (const raw of [
+      "Failed to authenticate: OAuth token revoked. Log in again.",
+      '401 {"type":"error","error":{"type":"authentication_error","message":"OAuth access token has been revoked."}}',
+    ]) {
+      expect(classifyRawErrorMessage(raw)).toBe("auth_token_revoked");
+      const env = buildErrorEnvelope({ raw });
+      expect(env.category).toBe("auth");
+      expect(env.fatal).toBe(true);
+      expect(`${env.headline} ${env.explanation}`).not.toMatch(/retrying/);
+    }
+    expect(classifyRawErrorMessage("401 Invalid authentication credentials")).toBe(
+      "auth_401_invalid_credentials",
+    );
   });
 });

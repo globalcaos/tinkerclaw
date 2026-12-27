@@ -93,6 +93,8 @@ export type CronRunOutcome = {
   error?: string;
   /** Optional classifier for execution errors to guide fallback behavior. */
   errorKind?: "delivery-target";
+  /** A restart or a stop of the gateway ended the run. The job stays marked as running, so the next gateway runs it once more. */
+  cutByRestart?: true;
   summary?: string;
   sessionId?: string;
   sessionKey?: string;

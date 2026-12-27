@@ -92,7 +92,13 @@ self.addEventListener("fetch", (e) => {
     e.respondWith(keptPdf(req, decodeURIComponent(path)));
     return;
   }
-  if (path.startsWith("/viewer/")) {
+  // Sandboxed iframe navigations bypass the worker. Cache the original download
+  // only. The reader can open a kept, self-contained file in its offline sandbox.
+  if (path.startsWith("/papers/") && /\.html?$/i.test(path)) {
+    e.respondWith(networkFirst(req, DOCS));
+    return;
+  }
+  if (path.startsWith("/viewer/") || path === "/deck.html") {
     e.respondWith(networkFirst(req, SHELL, req.mode === "navigate" ? SCOPE + path : req));
     return;
   }

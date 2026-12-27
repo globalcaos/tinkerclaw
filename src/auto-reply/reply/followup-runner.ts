@@ -16,8 +16,11 @@ import type { TypingMode } from "../../config/types.js";
 import { logVerbose } from "../../globals.js";
 import { emitAgentEvent, registerAgentRunContext } from "../../infra/agent-events.js";
 import { formatErrorMessage } from "../../infra/errors.js";
+import { followupPriorityKey } from "../../process/lane-priority.js";
 import { isSubagentSessionKey } from "../../routing/session-key.js";
 import { defaultRuntime } from "../../runtime.js";
+import { normalizeOptionalString } from "../../shared/string-coerce.js";
+import { fallbackThinkLevel } from "../../shared/thalamus-role-routing.js";
 import { isInternalMessageChannel } from "../../utils/message-channel.js";
 import { stripHeartbeatToken } from "../heartbeat.js";
 import { isSilentReplyText, SILENT_REPLY_TOKEN } from "../tokens.js";
@@ -184,6 +187,7 @@ export function createFollowupRunner(params: {
     // operation that named none of them would leave every one reported BEHIND while its answer is
     // already being written.
     const promptKeys = resolveFollowupPromptKeys(queued);
+    const joinedWakes = queued.ticketWakeSource && promptKeys.length > 1;
     const replyOperation = createReplyOperation({
       sessionId: run.sessionId,
       sessionKey: replySessionKey ?? "",
@@ -191,6 +195,11 @@ export function createFollowupRunner(params: {
       promptKeys,
       upstreamAbortSignal: opts?.abortSignal,
     });
+    // FORK 2026-12-24 (s17 review round 3, §2.1): the error a run RETURNED, failed in the finally below, after
+    // delivery. Failing at once let the prompt ledger's watcher (one macrotask later) see the item still at the head
+    // of its queue while usage persistence or delivery awaited real I/O: it then kept the key `backlogged`, and the
+    // drain removed the item a moment later with nothing left to end it.
+    let returnedError: Error | undefined;
     try {
       const runId = crypto.randomUUID();
       const shouldSurfaceToControlUi =
@@ -205,6 +214,8 @@ export function createFollowupRunner(params: {
           sessionKey: run.sessionKey,
           verboseLevel: run.verboseLevel,
           isControlUiVisible: shouldSurfaceToControlUi,
+          answerTo: queued.answerTo,
+          promptKeys,
         });
       }
       // FORK 2026-09-24 (TINKER_UI_DESIGN_BIBLE/prompt-queue.md §6.3 / §7 G3, gap C3) —
@@ -325,6 +336,7 @@ export function createFollowupRunner(params: {
                 skillsSnapshot: run.skillsSnapshot,
                 prompt: queued.prompt,
                 transcriptPrompt: queued.transcriptPrompt,
+                promptKeys,
                 extraSystemPrompt: run.extraSystemPrompt,
                 ownerNumbers: run.ownerNumbers,
                 enforceFinalTag: run.enforceFinalTag,
@@ -332,7 +344,12 @@ export function createFollowupRunner(params: {
                 provider,
                 model,
                 ...authProfile,
-                thinkLevel: run.thinkLevel,
+                thinkLevel: fallbackThinkLevel({
+                  thinkSource: run.thinkSource,
+                  thinkLevel: run.thinkLevel,
+                  primaryKey: `${run.provider}/${run.model}`,
+                  key: `${provider}/${model}`,
+                }),
                 verboseLevel: run.verboseLevel,
                 reasoningLevel: run.reasoningLevel,
                 suppressToolErrorWarnings: opts?.suppressToolErrorWarnings,
@@ -340,6 +357,8 @@ export function createFollowupRunner(params: {
                 bashElevated: run.bashElevated,
                 timeoutMs: run.timeoutMs,
                 runId,
+                // FORK 2026-12-24 (s17 review round 2, §3): ranked by the prompts it answers, not the fresh run id.
+                priorityKey: followupPriorityKey(promptKeys),
                 images: queuedImages,
                 imageOrder: queuedImageOrder,
                 allowTransientCooldownProbe: runOptions?.allowTransientCooldownProbe,
@@ -382,11 +401,33 @@ export function createFollowupRunner(params: {
           },
         });
         runResult = fallbackResult.result;
+        if (joinedWakes && runResult.meta?.error) {
+          throw new Error(runResult.meta.error.message);
+        }
+        // FORK 2026-12-24 (s17 review round 2, §4; round 3, §2.1): a run that returned an error and no reply text
+        // is a failed operation, not a completed one. Before, only a joined wake batch checked it; the finally below
+        // completed the operation and the prompt ledger settled the follow-up's prompts `answered`
+        // (prompt-ledger.ts followupOperationEnded). Same rule as the main path (agent-runner-execution.ts,
+        // finalEmbeddedError && !hasPayloadText): an error that came with reply text, such as the embedded runner's
+        // own error bubble, was delivered to the chat and answers the prompt. Failing it would send the prompt again,
+        // up to PROMPT_LEDGER_FAILED_RETRY_MAX times, with one more error bubble each time. Recorded here, failed in
+        // the finally after delivery.
+        if (
+          runResult.meta?.error &&
+          !runResult.payloads?.some((payload) => normalizeOptionalString(payload.text))
+        ) {
+          returnedError = new Error(runResult.meta.error.message);
+        }
         fallbackProvider = fallbackResult.provider;
         fallbackModel = fallbackResult.model;
       } catch (err) {
         const message = formatErrorMessage(err);
         replyOperation.fail("run_failed", err);
+        // A joined run must reject so the drain retains its members. An explicit
+        // abort still stops work, and ordinary follow-ups keep their existing path.
+        if (joinedWakes && !replyOperation.abortSignal.aborted) {
+          throw err;
+        }
         defaultRuntime.error?.(`Followup agent failed before reply: ${message}`);
         return;
       }
@@ -494,7 +535,15 @@ export function createFollowupRunner(params: {
       }
 
       await sendFollowupPayloads(finalPayloads, effectiveQueued);
+    } catch (err) {
+      if (joinedWakes && !replyOperation.result) {
+        replyOperation.fail("run_failed", err);
+      }
+      throw err;
     } finally {
+      if (returnedError) {
+        replyOperation.fail("run_failed", returnedError);
+      }
       replyOperation.complete();
       // Both signals are required for the typing controller to clean up.
       // The main inbound dispatch path calls markDispatchIdle() from the

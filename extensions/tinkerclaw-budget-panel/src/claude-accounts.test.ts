@@ -9,11 +9,14 @@ import {
   claudeSeatWindows,
   knownLimits,
   liveAccountAt,
+  readKeeperReading,
   readReports,
   readVault,
   rememberReport,
   stamp,
   weekOwner,
+  type AccountLimits,
+  type KeeperReading,
 } from "./claude-accounts.js";
 
 /**
@@ -128,6 +131,14 @@ describe("buildReserves", () => {
     });
   });
 
+  it("a model limit filed under the key of its own account is still that model's", () => {
+    const limitHit = { until: THU_17, since: at(13, 20, 45) };
+    const r = buildReserve({ ...base, cooling: { "model:fable@uuid-first": limitHit } });
+    expect(r?.limits.scoped).toEqual({
+      fable: { utilization: 100, resets_at: new Date(THU_17).toISOString() },
+    });
+  });
+
   it("a limit filed while the live account was in use is not pinned on the reserve", () => {
     const r = buildReserve({
       ...base,
@@ -160,7 +171,10 @@ describe("buildReserves", () => {
     });
   });
 
-  it("the keeper's week outranks a stored report, and a reading past its reset is a fresh week", () => {
+  // O4 (2026-12-17): a reading taken before its reset is no longer drawn as a fresh 0 % week (that 0 was
+  // derived, never read, and the page drew it as verified room). The week is unknown until a reading
+  // taken after the reset arrives, and the stored report of the old week goes with it.
+  it("the keeper's week outranks a stored report, and a reading past its reset leaves the week unknown", () => {
     const r = buildReserve({
       ...base,
       readings: {
@@ -173,7 +187,24 @@ describe("buildReserves", () => {
         },
       },
     });
-    expect(r?.limits.seven_day).toEqual({ utilization: 0, resets_at: null });
+    expect(r?.limits.seven_day).toBeUndefined();
+    expect(r?.notes.seven_day).toBeUndefined();
+  });
+
+  it("the keeper's week outranks a stored report while its reset is ahead", () => {
+    const r = buildReserve({
+      ...base,
+      readings: {
+        [GMAIL]: { utilization: 0.9, resetsAt: at(20, 7, 0) / 1000, at: at(13, 6, 0) / 1000 },
+      },
+      reports: {
+        [GMAIL]: {
+          fetchedAt: at(12, 9, 0),
+          limits: { seven_day: { utilization: 80, resets_at: null } },
+        },
+      },
+    });
+    expect(r?.limits.seven_day?.utilization).toBe(90);
   });
 
   it("a 5-hour window the keeper kept rides along while it is open", () => {
@@ -253,22 +284,161 @@ describe("knownLimits", () => {
     });
   });
 
+  it("an account of which only Sonnet's week is still running is known", () => {
+    const report = {
+      limits: {
+        five_hour: { utilization: 80, resets_at: new Date(NOW - 3_600_000).toISOString() },
+        seven_day: { utilization: 70, resets_at: new Date(NOW - 1000).toISOString() },
+        seven_day_sonnet: { utilization: 35, resets_at: new Date(THU_17).toISOString() },
+      },
+      fetchedAt: NOW - 5 * 3_600_000,
+    };
+    expect(knownLimits(GMAIL, { ...input, reports: { [GMAIL]: report } })?.limits).toEqual({
+      seven_day_sonnet: report.limits.seven_day_sonnet,
+    });
+  });
+
   it("CONTROL: nothing known of the account is undefined, not a fabricated 0 %", () => {
     expect(knownLimits(GMAIL, input)).toBeUndefined();
+  });
+
+  // FORK 2026-12-22: while a login gives no token its own report is kept; a reading from ten hours before
+  // it took its place.
+  it("the newer of the two goes first, whichever source it is", () => {
+    const report = {
+      fetchedAt: at(13, 23, 30),
+      limits: { seven_day: { utilization: 40, resets_at: new Date(THU_17).toISOString() } },
+    };
+    const reading = (h: number) => ({
+      utilization: 0.2,
+      resetsAt: THU_17 / 1000,
+      at: at(13, h, 45) / 1000,
+      fiveHour: { utilization: 0.7, resetsAt: at(14, 2, 0) / 1000 },
+    });
+    const known = (h: number) =>
+      knownLimits(GMAIL, {
+        ...input,
+        reports: { [GMAIL]: report },
+        readings: { [GMAIL]: reading(h) },
+      });
+    expect(known(13)).toEqual({ limits: report.limits, notes: { seven_day: "as of 23:30" } });
+    expect(known(23)?.limits).toMatchObject({
+      seven_day: { utilization: 20 },
+      five_hour: { utilization: 70 },
+    });
+  });
+
+  it("an older reading of a week that has ended does not take the new week with it", () => {
+    const k = knownLimits(GMAIL, {
+      ...input,
+      readings: {
+        [GMAIL]: { utilization: 0.9, resetsAt: at(13, 7, 0) / 1000, at: at(13, 6, 0) / 1000 },
+      },
+      reports: {
+        [GMAIL]: {
+          fetchedAt: at(13, 23, 30),
+          limits: { seven_day: { utilization: 4, resets_at: new Date(THU_17).toISOString() } },
+        },
+      },
+    });
+    expect(k?.limits.seven_day?.utilization).toBe(4);
+  });
+
+  it("an account of which only Sonnet's week is known is known, and says how old that is", () => {
+    const sonnet = { utilization: 88, resets_at: new Date(THU_17).toISOString() };
+    const k = knownLimits(GMAIL, {
+      ...input,
+      reports: { [GMAIL]: { fetchedAt: at(13, 21, 2), limits: { seven_day_sonnet: sonnet } } },
+    });
+    expect(k).toEqual({
+      limits: { seven_day_sonnet: sonnet },
+      notes: { seven_day_sonnet: "as of 21:02" },
+    });
+  });
+
+  const win = (utilization: number, ms: number) => ({
+    utilization,
+    resets_at: new Date(ms).toISOString(),
+  });
+  const known = (reading: KeeperReading, fetchedAt: number, limits: AccountLimits) =>
+    knownLimits(GMAIL, {
+      ...input,
+      readings: { [GMAIL]: reading },
+      reports: { [GMAIL]: { fetchedAt, limits } },
+    });
+
+  it("a report fetched after the keeper's reading keeps its own windows", () => {
+    const reading = {
+      utilization: 0.2,
+      resetsAt: THU_17 / 1000,
+      at: at(13, 23, 0) / 1000,
+      fiveHour: { utilization: 0.1, resetsAt: at(14, 3, 0) / 1000 },
+    };
+    const k = known(reading, at(13, 23, 20), {
+      seven_day: win(90, THU_17),
+      five_hour: win(70, at(14, 3, 0)),
+    });
+    expect(k?.limits.seven_day?.utilization).toBe(90);
+    expect(k?.limits.five_hour?.utilization).toBe(70);
+    expect(k?.notes).toEqual({ seven_day: "as of 23:20", five_hour: "as of 23:20" });
+    // What that report does not give still comes from the reading.
+    expect(known(reading, at(13, 23, 20), {})?.limits.seven_day?.utilization).toBe(20);
+  });
+
+  it("a 5-hour window outlives the week it was read in", () => {
+    const k = knownLimits(GMAIL, {
+      ...input,
+      readings: {
+        [GMAIL]: {
+          utilization: 0.9,
+          resetsAt: at(14, 0, 0) / 1000,
+          at: at(13, 23, 50) / 1000,
+          fiveHour: { utilization: 1, resetsAt: at(14, 2, 0) / 1000 },
+        },
+      },
+    });
+    expect(k?.limits).toEqual({ five_hour: win(100, at(14, 2, 0)) });
   });
 });
 
 describe("files", () => {
-  it("rememberReport keeps the newest report per account", () => {
-    const file = join(tempDir(), "deep", "claude-accounts.json");
+  it("rememberReport waits for another process that is writing the file, and keeps its account", async () => {
+    const file = join(tempDir(), "claude-accounts.json");
     const limits = { seven_day: { utilization: 10, resets_at: null } };
-    rememberReport(file, GMAIL, limits, 2000);
-    rememberReport(file, GMAIL, { seven_day: { utilization: 5, resets_at: null } }, 1000);
-    rememberReport(file, WORK, limits, 3000);
+    // The other process has read the file and holds its lock. The test runner stands in for it.
+    writeFileSync(
+      `${file}.lock`,
+      JSON.stringify({ pid: process.ppid, createdAt: new Date().toISOString() }),
+    );
+    const mine = rememberReport(file, GMAIL, limits, 2000);
+    await new Promise((r) => setTimeout(r, 60));
+    writeFileSync(file, JSON.stringify({ [WORK]: { limits, fetchedAt: 3000 } }));
+    rmSync(`${file}.lock`);
+    await mine;
     expect(readReports(file)).toEqual({
       [GMAIL]: { limits, fetchedAt: 2000 },
       [WORK]: { limits, fetchedAt: 3000 },
     });
+  });
+
+  it("rememberReport keeps the newest report per account", async () => {
+    const file = join(tempDir(), "deep", "claude-accounts.json");
+    const limits = { seven_day: { utilization: 10, resets_at: null } };
+    await rememberReport(file, GMAIL, limits, 2000);
+    await rememberReport(file, GMAIL, { seven_day: { utilization: 5, resets_at: null } }, 1000);
+    await rememberReport(file, WORK, limits, 3000);
+    expect(readReports(file)).toEqual({
+      [GMAIL]: { limits, fetchedAt: 2000 },
+      [WORK]: { limits, fetchedAt: 3000 },
+    });
+  });
+
+  it("rememberReport replaces a damaged file", async () => {
+    const file = join(tempDir(), "claude-accounts.json");
+    writeFileSync(file, '{"owner@acme.ai": {');
+    const limits = { seven_day: { utilization: 10, resets_at: null } };
+    await rememberReport(file, GMAIL, limits, 2000);
+    expect(readReports(file)).toEqual({ [GMAIL]: { limits, fetchedAt: 2000 } });
   });
 
   it("a report is credited only when its token is the one in Claude Code's login file", () => {
@@ -293,6 +463,13 @@ describe("files", () => {
       readings: {},
       switchLog: "",
     });
+  });
+
+  it("a readings file that holds only null reads as empty", () => {
+    const dir = tempDir();
+    writeFileSync(join(dir, "readings.json"), "null");
+    expect(readKeeperReading(GMAIL, dir)).toBeUndefined();
+    expect(readVault(dir).readings).toEqual({});
   });
 
   it("the vault lists one account per e-mail folder", () => {
@@ -334,6 +511,23 @@ describe("three subscriptions, two on one mail domain (2026-12-02)", () => {
     ]);
     expect(accountLabel(SECOND, accounts)).toBe("second");
   });
+
+  it("orders them by their stored reports when the keeper has no reading", () => {
+    const stored = (utilization: number, ms: number) => ({
+      fetchedAt: at(13, 9, 0),
+      limits: { seven_day: { utilization, resets_at: new Date(ms).toISOString() } },
+    });
+    const r = buildReserves({
+      live: SECOND,
+      accounts,
+      readings: {},
+      reports: { [GMAIL]: stored(97, at(21, 7, 0)), [WORK]: stored(99, THU_17) },
+      cooling: {},
+      switchLog: "",
+      now: NOW,
+    });
+    expect(r.map((x) => x.account)).toEqual([WORK, GMAIL]);
+  });
 });
 
 describe("claudeSeatWindows", () => {
@@ -349,8 +543,24 @@ describe("claudeSeatWindows", () => {
       claudeSeatWindows(
         { five_hour: { utilization: 5, resets_at: "2026-12-11T20:00:00Z" }, seven_day: week },
         iso,
+        Date.parse("2026-12-11T18:00:00Z"),
       ),
     ).toHaveLength(2);
+  });
+  it("skips a 5-hour window whose reset has passed (it already reset; 2026-12-21 false hold)", () => {
+    const now = Date.parse("2026-12-20T23:06:55Z");
+    const stale = { utilization: 100, resets_at: "2026-12-20T23:00:00+00:00" };
+    expect(claudeSeatWindows({ five_hour: stale, seven_day: week }, iso, now)).toEqual([
+      { usedPercent: 33, resetAtMs: Date.parse("2026-12-17T16:00:00Z") },
+    ]);
+  });
+  it("keeps a full 5-hour window that has not reset yet (the hold stays)", () => {
+    const now = Date.parse("2026-12-20T22:30:00Z");
+    const full = { utilization: 100, resets_at: "2026-12-20T23:00:00+00:00" };
+    expect(claudeSeatWindows({ five_hour: full, seven_day: week }, iso, now)).toEqual([
+      { usedPercent: 100, resetAtMs: Date.parse("2026-12-20T23:00:00Z") },
+      { usedPercent: 33, resetAtMs: Date.parse("2026-12-17T16:00:00Z") },
+    ]);
   });
   it("is empty (seat unverified) when the 7-day window is missing", () => {
     expect(claudeSeatWindows({ five_hour: null, seven_day: null }, iso)).toEqual([]);

@@ -15,7 +15,9 @@ const { runBootOnce } = await import("./boot.js");
 const { resolveAgentIdFromSessionKey, resolveAgentMainSessionKey, resolveMainSessionKey } =
   await import("../config/sessions/main-session.js");
 const { resolveStorePath } = await import("../config/sessions/paths.js");
+const { resolveColdStorePath } = await import("../config/sessions/store-layout.js");
 const { loadSessionStore, saveSessionStore } = await import("../config/sessions/store.js");
+const { failStoreReadsUntilLocked } = await import("../config/sessions/test-helpers.js");
 
 describe("runBootOnce", () => {
   type BootWorkspaceOptions = {
@@ -243,6 +245,49 @@ describe("runBootOnce", () => {
       });
 
       expectMainSessionRestored({ storePath, sessionKey, expectedSessionId: existingSessionId });
+    });
+  });
+
+  // FORK 2026-12-24: the run takes the main chat's entry over, so it must know what to put back.
+  it("does not run, and keeps the main chat, when sessions.json cannot be read", async () => {
+    await withBootWorkspace({ bootContent: "health check" }, async (workspaceDir) => {
+      const cfg = {};
+      const { sessionKey, storePath } = resolveMainStore(cfg);
+      const existingSessionId = "main-session-unread";
+      await saveSessionStore(storePath, {
+        [sessionKey]: { sessionId: existingSessionId, updatedAt: Date.now() },
+      });
+      agentCommand.mockResolvedValue(undefined);
+
+      const failing = failStoreReadsUntilLocked(storePath);
+      const result = await runBootOnce({ cfg, deps: makeDeps(), workspaceDir });
+      failing.mockRestore();
+
+      expectMainSessionRestored({ storePath, sessionKey, expectedSessionId: existingSessionId });
+      expect(result).toEqual({ status: "failed", reason: expect.stringContaining(storePath) });
+      expect(agentCommand).not.toHaveBeenCalled();
+    });
+  });
+
+  it("runs and restores the main chat when only sessions.cold.json cannot be read", async () => {
+    await withBootWorkspace({ bootContent: "health check" }, async (workspaceDir) => {
+      const cfg = {};
+      const { sessionKey, storePath } = resolveMainStore(cfg);
+      const existingSessionId = "main-session-cold-unread";
+      await saveSessionStore(storePath, {
+        [sessionKey]: { sessionId: existingSessionId, updatedAt: Date.now() },
+      });
+      mockAgentUpdatesMainSession(storePath, sessionKey);
+
+      await fs.writeFile(resolveColdStorePath(storePath), "{", "utf-8");
+      try {
+        await expect(runBootOnce({ cfg, deps: makeDeps(), workspaceDir })).resolves.toEqual({
+          status: "ran",
+        });
+        expectMainSessionRestored({ storePath, sessionKey, expectedSessionId: existingSessionId });
+      } finally {
+        await fs.rm(resolveColdStorePath(storePath), { force: true });
+      }
     });
   });
 

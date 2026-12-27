@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { resolveOpenClawAgentDir } from "../agents/agent-paths.js";
 import {
   listAgentIds,
@@ -11,6 +12,11 @@ import {
   loadAuthProfileStoreWithoutExternalProfiles,
   replaceRuntimeAuthProfileStoreSnapshots,
 } from "../agents/auth-profiles.js";
+import { resolveAuthStorePath } from "../agents/auth-profiles/path-resolve.js";
+import {
+  fillResolvedSecretRefs,
+  rememberResolvedSecretRefs,
+} from "../agents/auth-profiles/runtime-snapshots.js";
 import type { AuthProfileStore } from "../agents/auth-profiles/types.js";
 import {
   clearRuntimeConfigSnapshot,
@@ -44,6 +50,8 @@ type SecretsRuntimeRefreshContext = {
   explicitAgentDirs: string[] | null;
   loadAuthStore: (agentDir?: string) => AuthProfileStore;
   loadablePluginOrigins: ReadonlyMap<string, PluginOrigin>;
+  /** The login files as they were when the snapshot read them, by agent dir. */
+  authStoreStamps: ReadonlyMap<string, string>;
 };
 
 const RUNTIME_PATH_ENV_KEYS = [
@@ -97,7 +105,42 @@ function cloneRefreshContext(context: SecretsRuntimeRefreshContext): SecretsRunt
     explicitAgentDirs: context.explicitAgentDirs ? [...context.explicitAgentDirs] : null,
     loadAuthStore: context.loadAuthStore,
     loadablePluginOrigins: new Map(context.loadablePluginOrigins),
+    authStoreStamps: new Map(context.authStoreStamps),
   };
+}
+
+/** Changes whenever the login file of an agent, or the main agent's it takes logins over from, is written. */
+function authStoreStamp(agentDir: string): string {
+  return [resolveAuthStorePath(agentDir), resolveAuthStorePath()]
+    .map((file) => {
+      try {
+        const stat = fs.statSync(file);
+        return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+      } catch {
+        return "none"; // missing, or in a folder the gateway may not enter
+      }
+    })
+    .join("|");
+}
+
+/**
+ * FORK 2026-12-22 (bug-log `secrets-reload-old-login`): a snapshot can be activated long after it read the logins. A
+ * secret from a command takes seconds, and a failed reload puts the snapshot before it back. A store that was written
+ * since is read again; a secret ref that is still the same keeps its value, a new one is resolved when it is used.
+ */
+function readChangedAuthStoresAgain(
+  authStores: PreparedSecretsRuntimeSnapshot["authStores"],
+  context: SecretsRuntimeRefreshContext,
+): PreparedSecretsRuntimeSnapshot["authStores"] {
+  return authStores.map((entry) => {
+    const stamp = context.authStoreStamps.get(entry.agentDir);
+    return stamp === undefined || stamp === authStoreStamp(entry.agentDir)
+      ? entry
+      : {
+          agentDir: entry.agentDir,
+          store: fillResolvedSecretRefs(structuredClone(context.loadAuthStore(entry.agentDir))),
+        };
+  });
 }
 
 function clearActiveSecretsRuntimeState(): void {
@@ -107,6 +150,7 @@ function clearActiveSecretsRuntimeState(): void {
   setRuntimeConfigSnapshotRefreshHandler(null);
   clearRuntimeConfigSnapshot();
   clearRuntimeAuthProfileStoreSnapshots();
+  rememberResolvedSecretRefs([]);
 }
 
 function collectCandidateAgentDirs(
@@ -276,6 +320,7 @@ export async function prepareSecretsRuntimeSnapshot(params: {
   const candidateDirs = params.agentDirs?.length
     ? [...new Set(params.agentDirs.map((entry) => resolveUserPath(entry, runtimeEnv)))]
     : collectCandidateAgentDirs(resolvedConfig, runtimeEnv);
+  const authStoreStamps = new Map(candidateDirs.map((dir) => [dir, authStoreStamp(dir)]));
   if (includeAuthStoreRefs) {
     for (const agentDir of candidateDirs) {
       authStores.push({
@@ -297,6 +342,7 @@ export async function prepareSecretsRuntimeSnapshot(params: {
       explicitAgentDirs: params.agentDirs?.length ? [...candidateDirs] : null,
       loadAuthStore: fastPathLoadAuthStore,
       loadablePluginOrigins: params.loadablePluginOrigins ?? new Map<string, PluginOrigin>(),
+      authStoreStamps,
     });
     return snapshot;
   }
@@ -371,6 +417,7 @@ export async function prepareSecretsRuntimeSnapshot(params: {
     explicitAgentDirs: params.agentDirs?.length ? [...candidateDirs] : null,
     loadAuthStore: params.loadAuthStore ?? loadAuthProfileStoreForSecretsRuntime,
     loadablePluginOrigins,
+    authStoreStamps,
   });
   return snapshot;
 }
@@ -385,7 +432,10 @@ export function activateSecretsRuntimeSnapshot(snapshot: PreparedSecretsRuntimeS
       explicitAgentDirs: null,
       loadAuthStore: loadAuthProfileStoreForSecretsRuntime,
       loadablePluginOrigins: new Map<string, PluginOrigin>(),
+      authStoreStamps: new Map<string, string>(),
     } satisfies SecretsRuntimeRefreshContext);
+  rememberResolvedSecretRefs(next.authStores.map((entry) => entry.store));
+  next.authStores = readChangedAuthStoresAgain(next.authStores, refreshContext);
   setRuntimeConfigSnapshot(next.config, next.sourceConfig);
   replaceRuntimeAuthProfileStoreSnapshots(next.authStores);
   activeSnapshot = next;

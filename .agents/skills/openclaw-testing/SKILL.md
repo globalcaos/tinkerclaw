@@ -532,9 +532,12 @@ scheduler-owned CI plan for image kind, package, live image, lane, and
 credential needs. Docker lane definitions live in the single scenario catalog
 `scripts/lib/docker-e2e-scenarios.mjs`; planner logic lives in
 `scripts/lib/docker-e2e-plan.mjs`. `scripts/docker-e2e.mjs` converts plan and
-summary JSON into GitHub outputs and step summaries. Every scheduler run writes
-`.artifacts/docker-tests/**/summary.json` plus `failures.json`. Read those
-before rerunning. Lane entries include `command`, `rerunCommand`, status,
+summary JSON into GitHub outputs and step summaries. When its lanes are done, a
+scheduler run writes `.artifacts/docker-tests/**/summary.json` plus
+`failures.json`. Read those before rerunning. A run that stops before the lanes
+(preflight, package prep, image build) or in the cleanup smoke after them writes
+neither: read its console output.
+Lane entries include `command`, `rerunCommand`, status,
 timing, timeout state, image kind, and log file path. The summary also includes
 top-level phase timings for preflight, image build, package prep, lane pools,
 and cleanup. Use `pnpm test:docker:timings <summary.json>` to rank slow lanes

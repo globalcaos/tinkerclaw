@@ -136,7 +136,7 @@ describe("quota-headroom effort bias", () => {
 });
 
 describe('"Branch" layer — compound-prompt fan-out', () => {
-  it("counts two independent asks in the architect's compound prompt", () => {
+  it("counts two independent asks in the owner's compound prompt", () => {
     const rec = classifyComplexity(
       "Update your model allocation code and dynamic workflows to spin multiple subagents when I ask for multiple things in the same prompt. Inform me of the name we should call it and its online presence.",
     );
@@ -160,6 +160,13 @@ describe('"Branch" layer — compound-prompt fan-out', () => {
     const g = buildEffortGuidance("refactor the session store module for clarity", "neutral");
     expect(g).not.toBeNull();
     expect(g).not.toContain("branch_decompose");
+  });
+
+  it("two asks in four words are split too", () => {
+    expect(buildEffortGuidance("Fix login; send invoice", "neutral")).toContain(
+      '<branch_decompose asks="2">',
+    );
+    expect(buildEffortGuidance("Fix login", "neutral")).toBeNull();
   });
 
   it("a multi-ask prompt injects branch_decompose fan-out guidance", () => {

@@ -17,7 +17,8 @@ const harness = vi.hoisted(() => {
         listeners.delete(listener);
       },
       kill: () => undefined,
-      send: async () => {
+      send: async ({ onOpen }: { onOpen: () => void }) => {
+        onOpen();
         for (const line of state.lines) {
           for (const listener of [...listeners]) {
             listener({ type: "stream_line", line });
@@ -37,6 +38,22 @@ vi.mock("./worker-pool.js", () => ({
   }),
 }));
 
+/** The info lines of the bridge, on top of its real logger. */
+const logged = vi.hoisted(() => ({ info: [] as string[] }));
+vi.mock("openclaw/plugin-sdk/runtime-env", async () => {
+  const actual = await vi.importActual<typeof import("openclaw/plugin-sdk/runtime-env")>(
+    "openclaw/plugin-sdk/runtime-env",
+  );
+  return {
+    ...actual,
+    createSubsystemLogger: (subsystem: string) => ({
+      ...actual.createSubsystemLogger(subsystem),
+      info: (line: string) => logged.info.push(line),
+    }),
+  };
+});
+
+import { onAgentEvent } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { decideChannelReply } from "./channel-reply.js";
 import type { CcStreamStdoutLine } from "./protocol.js";
 import { createClaudeCodeStreamFn } from "./stream.js";
@@ -180,6 +197,18 @@ describe("channel reply: the 15:46 mic-drop turn", () => {
     });
   });
 
+  it("gives the channel an answer that opens with an indented line as it was written", async () => {
+    const answer = "    const port = 8080;\n    listen(port);\n\nThat is the whole server.";
+    const message = await runTurn({
+      lines: toolLoopTurn(["Looking at the server file."], answer),
+      channel: "whatsapp",
+      sessionKey: "agent:main:whatsapp:group:120363000000000001@g.us",
+    });
+    const stamp = message.channelReply as { kind: string; from: number };
+    expect(stamp.kind).toBe("final");
+    expect(textOf(message).slice(stamp.from)).toBe(answer);
+  });
+
   it("leaves a webchat (Tinker) run unstamped", async () => {
     const message = await runTurn({
       lines: toolLoopTurn(NARRATION, "NO_REPLY"),
@@ -197,6 +226,118 @@ describe("channel reply: the 15:46 mic-drop turn", () => {
       sessionKey: "agent:main:main",
     });
     expect(message).not.toHaveProperty("channelReply");
+  });
+});
+
+// FORK 2026-12-24 (silent tail): a webchat turn gets no channel stamp, so nothing said that a turn which wrote a
+// sentence, ran tools and then only the silent token holds no result, and the prompt ledger settled it `answered`.
+describe("silent tail: the final-text event of a webchat turn", () => {
+  const SENTENCE = "Reading the build log to find the step that failed.";
+  const FIVE_TOOLS = [SENTENCE, "", "", "", ""];
+  const TICKET = "agent:main:tinker:silent-tail";
+
+  /** The same turn as a live CLI sends it: a block's deltas first, then the `assistant` line of that one block. */
+  function asLiveDeltas(lines: CcStreamStdoutLine[]): CcStreamStdoutLine[] {
+    type Message = { id: string; content: Array<{ type: string; text?: string }> };
+    const live: CcStreamStdoutLine[] = [];
+    const send = (event: Record<string, unknown>) =>
+      live.push(
+        asLine({ type: "stream_event", session_id: SESSION, parent_tool_use_id: null, event }),
+      );
+    for (const line of lines) {
+      const { type, message } = line as { type: string; message?: Message };
+      if (type !== "assistant" || !message) {
+        live.push(line);
+        continue;
+      }
+      const { id, content } = message;
+      send({ type: "message_start", message: { id, role: "assistant" } });
+      for (const [index, block] of content.entries()) {
+        const { text = "" } = block;
+        const half = Math.ceil(text.length / 2);
+        send({ type: "content_block_start", index, content_block: { type: block.type } });
+        for (const part of [text.slice(0, half), text.slice(half)].filter(Boolean)) {
+          send({ type: "content_block_delta", index, delta: { type: "text_delta", text: part } });
+        }
+        live.push(
+          asLine({
+            type,
+            session_id: SESSION,
+            message: { id, role: "assistant", content: [block] },
+          }),
+        );
+        send({ type: "content_block_stop", index });
+      }
+      send({ type: "message_stop" });
+    }
+    return live;
+  }
+
+  /** Runs one turn. -> its message, its final-text events and its `[silent-tail]` log lines */
+  async function endOf(
+    steps: string[],
+    answer: string,
+    channel: string | undefined,
+    send = (lines: CcStreamStdoutLine[]) => lines,
+  ) {
+    logged.info.length = 0;
+    const events: Array<Record<string, unknown>> = [];
+    const off = onAgentEvent((evt) => {
+      if (evt.runId === `run-${TICKET}` && evt.data.phase === "final-text") {
+        events.push({ sessionKey: evt.sessionKey, ...evt.data });
+      }
+    });
+    try {
+      const lines = send(toolLoopTurn(steps, answer));
+      const message = await runTurn({ lines, channel, sessionKey: TICKET });
+      return { message, events, log: logged.info.filter((l) => l.startsWith("[silent-tail]")) };
+    } finally {
+      off();
+    }
+  }
+
+  it.each([{ form: "whole lines" }, { form: "live deltas", send: asLiveDeltas }])(
+    "marks a sentence, five tools and then only NO_REPLY, text intact ($form)",
+    async ({ send }) => {
+      const { message, events, log } = await endOf(FIVE_TOOLS, "NO_REPLY", "webchat", send);
+      const text = `${SENTENCE}\n\nNO_REPLY`;
+      expect(textOf(message)).toBe(text);
+      expect(message).not.toHaveProperty("channelReply");
+      expect(events).toEqual([
+        {
+          sessionKey: TICKET,
+          phase: "final-text",
+          textLen: text.length,
+          tail: text,
+          silentAfterTools: true,
+          tools: 5,
+        },
+      ]);
+      expect(log).toEqual([
+        `[silent-tail] runId=run-${TICKET} tools=5 narration=${SENTENCE.length + 2} sessionKey=${TICKET}`,
+      ]);
+    },
+  );
+
+  it("does not mark a turn that answers after its tools", async () => {
+    const { events, log } = await endOf(FIVE_TOOLS, "The lint step failed.", "webchat");
+    const text = `${SENTENCE}\n\nThe lint step failed.`;
+    expect(events).toEqual([
+      { sessionKey: TICKET, phase: "final-text", textLen: text.length, tail: text },
+    ]);
+    expect(log).toEqual([]);
+  });
+
+  it("leaves a chat-channel turn to its own stamp, and a run with no channel alone", async () => {
+    for (const channel of ["whatsapp", undefined]) {
+      const { message, events, log } = await endOf(FIVE_TOOLS, "NO_REPLY", channel);
+      expect(message.channelReply).toEqual(
+        channel ? { kind: "silent", textLength: textOf(message).length } : undefined,
+      );
+      expect(events).toHaveLength(1);
+      expect(events[0]).not.toHaveProperty("silentAfterTools");
+      expect(log).toEqual([]);
+    }
   });
 });
 
@@ -233,6 +374,13 @@ describe("decideChannelReply", () => {
     expect(
       decideChannelReply({ text: "Checking.Done, nothing to add. NO_REPLY", toolTextOffsets: [9] }),
     ).toMatchObject({ verdict: "final", stamp: { kind: "final", from: 9 } });
+  });
+
+  it("skips the empty lines after the last tool, not the first line's indentation", () => {
+    const text = "Checking.\n \t\n\r\n\tDone";
+    expect(decideChannelReply({ text, toolTextOffsets: [9] }).stamp).toMatchObject({
+      from: text.indexOf("\tDone"),
+    });
   });
 
   it("ignores offsets outside the text", () => {

@@ -17,7 +17,12 @@ import { statSync } from "node:fs";
 import { appendFile, readFile, writeFile } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import { reposOf, searchHistory } from "./history.js";
-import { purgeTranscriptIndexes, resyncMemoryIndexes, type GetMemoryManager } from "./indexes.js";
+import {
+  purgeTranscriptIndexes,
+  resyncMemoryIndexes,
+  type GetMemoryManager,
+  type IndexItem,
+} from "./indexes.js";
 import {
   buildMatcher,
   FactError,
@@ -27,6 +32,7 @@ import {
 } from "./matcher.js";
 import {
   displayPath,
+  realPathOf,
   resolveEngramBaseDir,
   resolveRoots,
   type PlaceId,
@@ -88,7 +94,25 @@ export const FOLLOW_UP_DELAYS_MS = [60_000, 600_000] as const;
 type ForgetState = {
   pending: Map<string, { key: string; expires: number }>;
   queue: Promise<unknown>;
-  timers: Set<ReturnType<typeof setTimeout>>;
+  /** The follow-up passes still to come, and those that run. */
+  followUps: Set<DuePass>;
+};
+type FollowUpJob = {
+  matcher: FactMatcher;
+  token: string;
+  fact: string;
+  startedMs: number;
+  /** Null when the receipt could not be saved: the passes run all the same. */
+  receiptPath: string | null;
+  dir: string;
+  id: string;
+};
+type DuePass = {
+  timer: ReturnType<typeof setTimeout>;
+  env: ForgetEnv;
+  job: FollowUpJob;
+  /** Once its time has come: a stop waits for this one instead of starting another. */
+  running?: Promise<void>;
 };
 const STATE_KEY = Symbol.for("openclaw.tinkerclaw-forget.state");
 /** Read by total-recall: it drops its memoised event stores and packs when this moves. */
@@ -101,7 +125,7 @@ function bumpForgetEpoch(): void {
 
 export function forgetState(): ForgetState {
   const g = globalThis as Record<symbol, ForgetState | undefined>;
-  g[STATE_KEY] ??= { pending: new Map(), queue: Promise.resolve(), timers: new Set() };
+  g[STATE_KEY] ??= { pending: new Map(), queue: Promise.resolve(), followUps: new Set() };
   return g[STATE_KEY];
 }
 
@@ -212,6 +236,15 @@ function recordSweep(
 ): string[] {
   const redacted: string[] = [];
   const mb = env.config.maxBinaryScanMB;
+  for (const n of sw.named) {
+    const what = `the name of ${displayPath(n.path, env.home)}`;
+    push(items, n.place, {
+      path: what,
+      status: "out_of_reach",
+      holds: true,
+      detail: `${what} holds it, and nothing here renames a file or a folder: rename or delete it by hand`,
+    });
+  }
   for (const f of sw.found) {
     if (f.kind === "binary") {
       continue; // judged after the indexes are rebuilt
@@ -232,16 +265,22 @@ function recordSweep(
   }
   for (const s of sw.skipped) {
     const path = displayPath(s.path, env.home);
-    push(items, s.place, {
-      path,
-      status: "out_of_reach",
-      detail:
-        s.why === "archive"
-          ? `${path} is an archive or encrypted bundle: it may hold it, and nothing here can open it`
-          : `${path} is a ${Math.round(s.size / 1e6)} MB binary store, over the ${mb} MB cap: not searched`,
-    });
+    const why: Record<typeof s.why, string> = {
+      archive: "is an archive or encrypted bundle: it may hold it, and nothing here can open it",
+      too_large: `is a ${Math.round(s.size / 1e6)} MB binary store, over the ${mb} MB cap: not searched`,
+      unreadable: "is closed to this user: it may hold it, and it was not searched",
+    };
+    push(items, s.place, { path, status: "out_of_reach", detail: `${path} ${why[s.why]}` });
   }
   return redacted;
+}
+
+/** A file can be named after the fact, and the receipt never holds the fact: not in a path either. */
+function hideFact(items: Phase["items"], matcher: FactMatcher, token: string): void {
+  for (const it of [...items.values()].flat()) {
+    it.path = it.path.replace(matcher.replace, token);
+    it.detail = it.detail?.replace(matcher.replace, token);
+  }
 }
 
 async function judgeBinaries(
@@ -269,7 +308,29 @@ async function judgeBinaries(
       }
       continue;
     }
-    const still = await fileHolds(f.path, matcher).catch(() => false);
+    const report = (status: ReceiptItem["status"], detail: string) => {
+      if (!same) {
+        push(items, f.place, { path, status, detail });
+      } else if (same.status !== "failed") {
+        // A rebuild that failed stays failed: its owner could do it, and its reason is in the row.
+        same.status = status;
+        same.detail = detail;
+      }
+    };
+    let still: boolean;
+    try {
+      still = await fileHolds(f.path, matcher);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code ?? String(err);
+      if (code !== "ENOENT") {
+        report(
+          "failed",
+          `${path} is a binary store that held it and could not be read again (${code}): assume it still does`,
+        );
+        continue;
+      }
+      still = false; // its owner dropped the store
+    }
     if (!still) {
       if (!same) {
         push(items, f.place, {
@@ -280,12 +341,12 @@ async function judgeBinaries(
       }
       continue;
     }
-    const detail = `${path} is a binary store that still holds it after the rebuilds; nothing here can edit it: rebuild or delete it`;
-    if (same) {
-      same.status = "out_of_reach";
-      same.detail = detail;
-    } else {
-      push(items, f.place, { path, status: "out_of_reach", detail });
+    // A rebuild that failed stays failed: its owner could do it, and its reason is in the row.
+    if (same?.status !== "failed") {
+      report(
+        "out_of_reach",
+        `${path} is a binary store that still holds it after the rebuilds; nothing here can edit it: rebuild or delete it`,
+      );
     }
   }
 }
@@ -293,20 +354,26 @@ async function judgeBinaries(
 async function recordHistory(
   env: ForgetEnv,
   rootList: readonly Root[],
+  reposInside: readonly string[],
   matcher: FactMatcher,
   items: Phase["items"],
 ): Promise<void> {
   if (!env.config.gitHistory) {
     return;
   }
-  const repos = await reposOf(
-    rootList.map((r) => ({
-      path: r.path,
+  const repos = await reposOf([
+    ...rootList.map((r) => ({
+      path: realPathOf(r),
       isFile: statSync(r.path, { throwIfNoEntry: false })?.isFile() ?? false,
       topGlob: r.topGlob,
     })),
-  );
-  for (const h of await searchHistory({ repos, literals: matcher.literals })) {
+    ...reposInside.map((path) => ({ path, isFile: false })),
+  ]);
+  for (const h of await searchHistory({
+    repos,
+    literals: matcher.literals,
+    posix: matcher.posix,
+  })) {
     const repo = displayPath(h.repo, env.home);
     if (h.commits === 0) {
       push(items, "old_versions", { path: `git history of ${repo}`, status: "not_present" });
@@ -315,6 +382,7 @@ async function recordHistory(
     push(items, "old_versions", {
       path: `git history of ${repo}`,
       status: "out_of_reach",
+      holds: h.commits !== null,
       detail:
         h.commits === null
           ? `the git history of ${repo} could not be searched (${h.error}); assume old commits hold it`
@@ -397,7 +465,7 @@ export async function runForget(req: ForgetRequest, env: ForgetEnv): Promise<Rec
       push(items, "search_index", it);
     }
     await judgeBinaries(env, sw, matcher, apply, items);
-    await recordHistory(env, rootList, matcher, items);
+    await recordHistory(env, rootList, sw.repos, matcher, items);
     for (const remote of env.config.remoteCopies) {
       push(items, "backups", {
         path: remote,
@@ -412,6 +480,8 @@ export async function runForget(req: ForgetRequest, env: ForgetEnv): Promise<Rec
         "the model provider received every chat turn that held it, this request included; what it keeps follows its own retention, and nothing here can delete it",
     });
 
+    hideFact(items, matcher, token);
+
     const receipt: Receipt = {
       id: receiptId(now),
       at: now.toISOString(),
@@ -419,7 +489,9 @@ export async function runForget(req: ForgetRequest, env: ForgetEnv): Promise<Rec
       label,
       fact: { kind: matcher.kind, spellings: matcher.variants },
       places: buildPlaces(items),
-      searched: rootList.map((r) => displayPath(r.path, env.home)),
+      searched: [...new Set(rootList.map((r) => displayPath(r.path, env.home)))].map((p) =>
+        p.replace(matcher.replace, token),
+      ),
     };
     env.log?.(
       `[forget] ${receipt.mode} ${receipt.id}: read ${sw.filesRead} files (${Math.round(sw.bytesRead / 1e6)} MB) in ${Date.now() - startedMs} ms; ` +
@@ -427,13 +499,19 @@ export async function runForget(req: ForgetRequest, env: ForgetEnv): Promise<Rec
     );
     if (apply) {
       const dir = join(env.stateDir, "data", "forget");
-      receipt.file = displayPath(await writeReceipt(dir, receipt), env.home);
+      try {
+        receipt.file = displayPath(await writeReceipt(dir, receipt), env.home);
+      } catch (err) {
+        // The files are clean already: the person must hear what was done, and the later passes must run.
+        console.error("[forget] the receipt could not be saved", err);
+        receipt.note = `The receipt could not be saved (${String(err)}): this answer is its only copy.`;
+      }
       scheduleFollowUps(env, {
         matcher,
         token,
         fact,
         startedMs,
-        receiptPath: join(dir, "receipts", `${receipt.id}.json`),
+        receiptPath: receipt.file ? join(dir, "receipts", `${receipt.id}.json`) : null,
         dir,
         id: receipt.id,
       });
@@ -450,6 +528,12 @@ export async function runForget(req: ForgetRequest, env: ForgetEnv): Promise<Rec
   });
 }
 
+/**
+ * A file's time is that of the last clock tick, and some disks count in steps of two seconds: a write
+ * can carry a time a little before the moment it came after.
+ */
+const FILE_TIME_LAG_MS = 2_000;
+
 /** One later pass over everything changed since the apply began: the request's own copies. */
 export async function followUpPass(
   env: ForgetEnv,
@@ -463,15 +547,16 @@ export async function followUpPass(
       token: job.token,
       dryRun: false,
       maxBinaryBytes: 0,
-      modifiedSince: job.startedMs,
+      modifiedSince: job.startedMs - FILE_TIME_LAG_MS,
       excludeDirs: [join(env.stateDir, "data", "forget")],
     });
     const text = sw.found.filter((f) => f.kind === "text");
     const redacted = text.filter((f) => f.wrote).map((f) => f.path);
+    const indexes: IndexItem[] = [];
     if (redacted.length > 0) {
       bumpForgetEpoch();
-      await purgeTranscriptIndexes({ engramBaseDir, redacted, dryRun: false });
-      await resyncMemoryIndexes({
+      indexes.push(...(await purgeTranscriptIndexes({ engramBaseDir, redacted, dryRun: false })));
+      const memory = await resyncMemoryIndexes({
         agentIds: env.agentIds,
         getManager: env.getMemoryManager,
         fact: job.fact,
@@ -479,63 +564,98 @@ export async function followUpPass(
         sessionFilesByAgent: sessionFilesByAgent(env.stateDir, redacted),
         dryRun: false,
       });
+      indexes.push(...memory);
     }
     return {
       at: new Date().toISOString(),
       files: text.length,
       copies: text.reduce((n, f) => n + (f.copies ?? 0), 0),
-      failed: text.filter((f) => (f.unredacted ?? 0) > 0).length,
+      failed:
+        text.filter((f) => (f.unredacted ?? 0) > 0).length +
+        indexes.filter((it) => it.status === "failed").length,
     };
   });
 }
 
-function scheduleFollowUps(
-  env: ForgetEnv,
-  job: {
-    matcher: FactMatcher;
-    token: string;
-    fact: string;
-    startedMs: number;
-    receiptPath: string;
-    dir: string;
-    id: string;
-  },
-): void {
-  const state = forgetState();
-  for (const delay of env.followUpDelaysMs ?? FOLLOW_UP_DELAYS_MS) {
-    const timer = setTimeout(() => {
-      state.timers.delete(timer);
-      void (async () => {
-        try {
-          const pass = await followUpPass(env, job);
-          const receipt = JSON.parse(await readFile(job.receiptPath, "utf8")) as Receipt;
-          receipt.followUps = [...(receipt.followUps ?? []), pass];
-          await writeFile(job.receiptPath, `${JSON.stringify(receipt, null, 2)}\n`, {
-            mode: 0o600,
-          });
-          await appendFile(
-            join(job.dir, "receipts.md"),
-            `  - follow-up ${pass.at.slice(0, 16).replace("T", " ")} for ${job.id}: ${plural(pass.copies, "new copy", "new copies")} in ${plural(pass.files, "file")}${pass.failed ? `, ${pass.failed} FAILED` : ""}\n`,
-          );
-          env.log?.(
-            `[forget] follow-up ${job.id}: ${plural(pass.copies, "copy", "copies")} in ${plural(pass.files, "file")}`,
-          );
-        } catch (err) {
-          console.error("[forget] follow-up pass failed", err);
-        }
-      })();
-    }, delay);
-    timer.unref?.();
-    state.timers.add(timer);
+/** One pass, added to the receipt. Never throws. */
+async function runFollowUp(env: ForgetEnv, job: FollowUpJob): Promise<void> {
+  try {
+    const pass = await followUpPass(env, job);
+    env.log?.(
+      `[forget] follow-up ${job.id}: ${plural(pass.copies, "copy", "copies")} in ${plural(pass.files, "file")}`,
+    );
+    const { receiptPath } = job;
+    if (!receiptPath) {
+      return;
+    }
+    // In the queue as well: two passes that end together would each add their line to the receipt as it was before both.
+    await serialized(async () => {
+      const receipt = JSON.parse(await readFile(receiptPath, "utf8")) as Receipt;
+      receipt.followUps = [...(receipt.followUps ?? []), pass];
+      await writeFile(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
+      await appendFile(
+        join(job.dir, "receipts.md"),
+        `  - follow-up ${pass.at.slice(0, 16).replace("T", " ")} for ${job.id}: ${plural(pass.copies, "new copy", "new copies")} in ${plural(pass.files, "file")}${pass.failed ? `, ${pass.failed} FAILED` : ""}\n`,
+      );
+    });
+  } catch (err) {
+    console.error("[forget] follow-up pass failed", err);
   }
 }
 
-export function stopFollowUps(): void {
-  const state = forgetState();
-  for (const t of state.timers) {
-    clearTimeout(t);
+function scheduleFollowUps(env: ForgetEnv, job: FollowUpJob): void {
+  const { followUps } = forgetState();
+  for (const delay of env.followUpDelaysMs ?? FOLLOW_UP_DELAYS_MS) {
+    const timer = setTimeout(() => {
+      due.running = runFollowUp(env, job).finally(() => followUps.delete(due));
+    }, delay);
+    const due: DuePass = { timer, env, job };
+    timer.unref?.();
+    followUps.add(due);
   }
-  state.timers.clear();
+}
+
+/**
+ * How long a stop waits for the last passes. The gateway gives its whole stop 25 s and ends itself
+ * after that (src/cli/gateway-cli/run-loop.ts); a pass only reads the files changed since the apply.
+ */
+export const STOP_PASS_MAX_MS = 10_000;
+
+/**
+ * The gateway stops. A pass still to come lives only in this process (the fact is never written to
+ * disk), so it runs now, once per request: dropped, the chat record would keep the request's own
+ * copies. One that has begun is waited for in the same way (FORK 2026-12-24). A pass that does not
+ * end in time is named in the receipts, never lost in silence.
+ */
+export async function finishFollowUps(): Promise<void> {
+  const { followUps } = forgetState();
+  const open = new Map<string, DuePass>();
+  for (const due of followUps) {
+    clearTimeout(due.timer);
+    open.set(due.job.id, due);
+  }
+  followUps.clear();
+  if (open.size === 0) {
+    return;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const cap = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, STOP_PASS_MAX_MS);
+  });
+  const passes = [...open.values()].map(({ env, job, running }) =>
+    (running ?? runFollowUp(env, job)).then(() => {
+      open.delete(job.id);
+    }),
+  );
+  await Promise.race([Promise.all(passes), cap]);
+  clearTimeout(timer);
+  for (const { job } of open.values()) {
+    console.error(`[forget] the gateway stopped before the follow-up of ${job.id} was finished`);
+    await appendFile(
+      join(job.dir, "receipts.md"),
+      `  - follow-up for ${job.id} NOT finished: the gateway stopped first, so the request itself may still be in the chat record. Ask again to forget it.\n`,
+    ).catch(() => {});
+  }
 }
 
 export { compactReceipt, FactError, formatReceipt };

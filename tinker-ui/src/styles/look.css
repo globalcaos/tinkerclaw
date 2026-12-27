@@ -129,6 +129,88 @@ body:has(> .topbar-card) #global-hint {
 #settings-menu .settings-switch-error .settings-switch-state {
   border-color: var(--red);
 }
+/* FORK 2026-12-22: the Jarvis figure's group (butler-switch.ts fillFigure): on/off, then his looks with a preview. */
+#settings-menu .settings-group-head {
+  padding: 4px 10px 2px;
+  font-weight: 600;
+}
+#settings-menu .figure-looks > summary {
+  padding: 4px 10px;
+  cursor: pointer;
+  color: var(--muted);
+}
+#settings-menu .figure-body {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 4px 6px 6px;
+  max-height: min(60vh, 420px);
+  overflow-y: auto;
+}
+#settings-menu .figure-preview {
+  flex: none;
+  width: 84px;
+  height: 112px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface2);
+}
+#settings-menu .figure-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+#settings-menu .figure-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+  font-size: 12px;
+}
+#settings-menu .figure-row-name {
+  width: 74px;
+  flex: none;
+  color: var(--muted);
+}
+#settings-menu .figure-row button.figure-opt {
+  width: auto;
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  font-size: 12px;
+}
+#settings-menu .figure-row button.figure-swatch {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 2px solid var(--border);
+  border-radius: 50%;
+}
+#settings-menu .figure-row button[aria-checked="true"]::after {
+  content: none;
+}
+#settings-menu .figure-row button.figure-opt[aria-checked="true"] {
+  border-color: var(--accent);
+  background: var(--surface2);
+}
+#settings-menu .figure-row button.figure-swatch[aria-checked="true"] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent);
+}
+#settings-menu .figure-select {
+  max-width: 150px;
+  font: inherit;
+  font-size: 12px;
+}
+#settings-menu button.figure-reset {
+  width: auto;
+  align-self: flex-start;
+  padding: 5px 9px;
+  min-height: 32px;
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
 /* ── a color theme ── */
 body.look-themed
   :is(
@@ -156,6 +238,13 @@ body.look-themed .chat-input textarea {
 }
 body.look-themed .chat-input textarea:focus {
   border-color: var(--accent);
+}
+/* FORK 2026-12-20: the dictation colours take the theme's own signal colours. */
+body.look-themed .dict-overlay .dict-low {
+  color: var(--red);
+}
+body.look-themed .dict-overlay .dict-doubt {
+  color: var(--orange);
 }
 body.look-themed .chat-input button:not(.rec-btn) {
   color: var(--look-on-accent);
@@ -255,7 +344,7 @@ body.look-themed .rim-handle:focus-visible {
   --look-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 14a9 9 0 0 1 18 0c0 3-3 4-5 2l-4-4-4 4c-2 2-5 1-5-2zM12 12V8'/%3E%3C/svg%3E");
 }
 
-/* A theme other than the original hides the left column (the architect, 2026-12-13): the chat takes its 48 px, and the column
+/* A theme other than the original hides the left column (2026-12-13): the chat takes its 48 px, and the column
    slides in over the page while the mouse is near the window's left edge (nav-peek.ts puts body.look-nav-peek). Only
    with a mouse: a touch screen keeps the column where it was. The logo, the exec panel and the timeline's left
    margin follow the column; the gateway lights come and go with it. A card open from the column keeps it out. */
@@ -687,4 +776,195 @@ body.look-simple.look-eclipse
 }
 #look-assistants small {
   color: var(--muted);
+}
+
+/* ── Detail: "Projects first" (look.ts, look-settings.ts LookChoices.detail; 2026-12-15) ──
+   Independent of the colour: every rule hangs from body.look-projects and uses only the page's variables. Nothing here
+   removes a control from the page; it hides the engineering instruments, and "More" (#look-more) brings the side bar's
+   other buttons back. Decisions waiting for the reader (#pending-panel) and the guard's questions stay in view. */
+#settings-menu .look-menu-heading {
+  margin: 4px 8px 2px;
+  color: var(--muted);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+body.look-projects:not(.phone) #app {
+  --projects-panel-width: 360px;
+  grid-template-columns: 232px 1fr var(--projects-panel-width);
+  grid-template-rows: 82px 1fr 0;
+}
+/* Keep the sliding panel as wide as its open track. The default 420px panel clips the last model shortcut. */
+body.look-projects:not(.phone) #app .right-panels {
+  width: var(--projects-panel-width);
+}
+body.look-projects:not(.phone) #app.right-collapsed {
+  grid-template-columns: 232px 1fr 0;
+}
+/* The left column: the chat, the projects by name, the assistants, "More". */
+body.look-projects:not(.phone) .sidebar {
+  /* A colour theme slides the bar out of a mouse page (the peek column above); the projects need it in its column. */
+  position: static;
+  width: auto;
+  transform: none;
+  visibility: visible;
+  align-items: stretch;
+  padding-right: 8px;
+  padding-left: 8px;
+}
+body.look-projects:not(.phone, .look-nav-open) .sidebar > .nav-sep,
+body.look-projects:not(.phone, .look-nav-open)
+  .sidebar
+  > .nav-btn:not([data-tab="chat"], [data-tab="agents"], #projects-btn, .nav-active),
+body.look-projects:not(.phone, .look-nav-open)
+  .sidebar
+  > .nav-more
+  > .nav-btn:not([data-tab="agents"], .nav-active) {
+  display: none;
+}
+body.look-projects:not(.phone) .sidebar .nav-btn,
+body.look-projects:not(.phone) #look-more {
+  display: flex;
+  flex: none;
+  justify-content: flex-start;
+  gap: 12px;
+  width: 100%;
+  padding: 0 9px;
+}
+body.look-projects:not(.phone) .sidebar .nav-btn::after,
+body.look-projects:not(.phone) #look-more::after {
+  content: attr(data-hint);
+  overflow: hidden;
+  color: var(--text);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+body.look-projects:not(.phone) .sidebar .nav-btn[data-plain]::after {
+  content: attr(data-plain);
+}
+/* The projects stand in the column, always open, in place of the button's pop-over. */
+body.look-projects:not(.phone) .sidebar > #projects-btn {
+  display: none;
+}
+body.look-projects:not(.phone) #projects-list,
+body.look-projects:not(.phone) #projects-list[hidden] {
+  position: static;
+  /* !important: base.css hides every [hidden] with !important, and here the list stays open. */
+  display: block !important;
+  width: auto;
+  padding: 6px 0;
+  overflow: visible;
+  border: 0;
+  background: none;
+}
+/* Quiet right: the model choice, "More models" and the effort. The rest waits behind Full. */
+body.look-projects
+  :is(
+    #sessions-panel,
+    #prefrontal-panel,
+    #amygdala-panel,
+    .bottom-right-panel,
+    #bottom-right-panel
+  ),
+body.look-projects #models-panel :is([data-section="thalamus"], [data-section="cache"]),
+body.look-projects:not(.look-part-activity-line) #models-panel [data-section="eeg"],
+body.look-projects:not(.look-part-model-table) #models-panel [data-section="models"],
+body.look-projects :is(#ft-pause, #ft-play, #ft-restart, #ft-restart-fe, #budget-refresh) {
+  display: none;
+}
+/* No counts, no Gantt, no second line of numbers. */
+body.look-projects
+  :is(.model-group-count, .area-pill--quiet, #desktop-area-gantt, #desktop-area-chart) {
+  display: none !important;
+}
+/* The ticket rail is tucked behind "More": it shows while the side bar's rest is open. */
+/* look part noTicketRail: a rail the reader showed from the ⚙ card stays shown (body.look-rail-shown, only ever set
+   while that part is on). */
+body.look-projects:not(.look-nav-open):not(.look-rail-shown) #app.tk-on .tk-rail {
+  display: none;
+}
+body.look-projects:not(.look-nav-open):not(.look-rail-shown) #app.tk-on .chat-area {
+  /* The rail is hidden here, so the chat takes back the width it gave the rail. */
+  margin-right: 0;
+  padding-left: 0;
+}
+/* On a phone the side bar is already a drawer: the projects open inside it, the right stays as quiet as above. */
+body.look-projects.phone #projects-list[hidden] {
+  display: block !important;
+}
+
+/* ── The parts of the look (look-parts.ts, 2026-12-22, from Zen's page) ──
+   Precedence: a part that is ON wins over Detail "Projects first". "Projects first" hides whole sections; a part the
+   reader switched on that draws in one of them keeps it in view (the models and eeg rules above carry :not() for
+   look-part-model-table and look-part-activity-line). A lane that finds another such clash writes its exemption the
+   same way, in the Projects first rule, never by raising its own rule's weight. Each lane's own styles live in
+   styles/look-part-<lane>.css, every rule under its body.look-part-* class. */
+#settings-menu .look-parts-group > summary {
+  margin: 2px 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+  list-style-position: inside;
+}
+#settings-menu .look-parts-group > summary:hover {
+  background: var(--surface2);
+}
+#settings-menu .look-parts-group[open] > summary {
+  color: var(--muted);
+}
+#settings-menu .look-parts-group > .settings-switch,
+#settings-menu .look-parts-group > button {
+  padding-left: 18px;
+}
+/* The morph without View Transitions (look-morph.ts): the columns slide for a moment, never under reduced motion. */
+@media (prefers-reduced-motion: no-preference) {
+  body.look-morphing #app {
+    transition: grid-template-columns 250ms ease;
+  }
+  body.look-morphing :is(.sidebar, .right-panels, .topbar) {
+    transition: opacity 250ms ease;
+  }
+}
+
+/* 2026-12-24: the language row (settings-button.ts choices): the value by name, no pill; the names as chips under it. */
+#settings-menu button.settings-switch[aria-controls] .settings-switch-state {
+  padding: 2px 9px;
+  color: var(--text);
+}
+#settings-menu button.settings-switch[aria-controls] .settings-switch-state b {
+  display: none;
+}
+#settings-menu .settings-switch-label {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#settings-menu .settings-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 2px 6px 6px 34px;
+}
+#settings-menu .settings-choices[hidden] {
+  display: none;
+}
+#settings-menu .settings-choices button.settings-choice {
+  width: auto;
+  padding: 5px 9px;
+  min-height: 32px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: none;
+  font-size: 12px;
+}
+#settings-menu .settings-choices button.settings-choice::after {
+  content: none;
+}
+#settings-menu .settings-choices button.settings-choice[aria-checked="true"] {
+  border-color: var(--accent);
+  color: var(--text);
+  background: var(--surface2);
 }

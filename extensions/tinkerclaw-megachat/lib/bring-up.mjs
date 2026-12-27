@@ -1,6 +1,6 @@
 /**
  * FORK 2026-12-13 (bring-up selection, shared objective t-mxltzv1y971s): what the one butler brings up, and where.
- * the architect 13:38: he rarely opens Zen Mail, misses answers, wants less talk and one butler across chats.
+ * The owner 13:38: he rarely opens Zen Mail, misses answers, wants less talk and one butler across chats.
  *
  * Pure policy, no I/O, no sends. The caller feeds it candidates (any source; `fromZenTopic` maps a Zen Mail topic)
  * and the ledger it returned last time, and gets back at most ONE "By the way" line for the chat at hand, the

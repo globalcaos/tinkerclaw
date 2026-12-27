@@ -11,6 +11,7 @@ import { PLACEHOLDER_TOKEN, createDoor, sha256Hex } from "./door.mjs";
 const GATEWAY_TOKEN = "REAL-GATEWAY-SECRET-1234567890";
 const ALICE = "alice-personal-token-aaaa";
 const BOB = "bob-personal-token-bbbb";
+const PAGE_POLICY = "script-src 'self' 'nonce-n1'; frame-ancestors 'self'";
 
 let tmp, upstreamServer, upstreamPort, seenHttp, seenWs, door, doorPort, tableFile;
 
@@ -79,8 +80,11 @@ before(async () => {
       s.writeHead(200, {
         "content-type": "text/html",
         "set-cookie": `tinker_gateway=${GATEWAY_TOKEN}`,
+        "content-security-policy": PAGE_POLICY,
       });
-      s.end(`<html><script>window.__TINKER_CONFIG={"token":"${GATEWAY_TOKEN}"}</script></html>`);
+      s.end(
+        `<html><script nonce="n1">window.__TINKER_CONFIG={"token":"${GATEWAY_TOKEN}"}</script></html>`,
+      );
     } else {
       s.writeHead(200, { "content-type": "application/json" });
       s.end("{}");
@@ -161,6 +165,15 @@ describe("door", () => {
     assert.ok(!r.body.includes(GATEWAY_TOKEN));
     assert.ok(r.body.includes(PLACEHOLDER_TOKEN));
     assert.equal(r.headers["set-cookie"], undefined);
+  });
+
+  it("the page's policy goes through, and still names the nonce of the script whose token was swapped", async () => {
+    const { cookie } = await login(ALICE);
+    const r = await req("GET", "/tinker/", { headers: { cookie, accept: "text/html" } });
+    assert.equal(r.headers["content-security-policy"], PAGE_POLICY);
+    assert.ok(
+      r.body.includes(`<script nonce="n1">window.__TINKER_CONFIG={"token":"${PLACEHOLDER_TOKEN}"}`),
+    );
   });
 
   it("chat WebSocket: the connect frame carries the real token, identity comes from the door", async () => {

@@ -1,4 +1,4 @@
-// FORK 2026-08-24 (the architect) — ONE LIVE BLOCK PER TURN, not one chat row per finished stage.
+// FORK 2026-08-24 — ONE LIVE BLOCK PER TURN, not one chat row per finished stage.
 //
 // What was wrong with the row-per-stage shape it replaces:
 //
@@ -20,7 +20,7 @@
 // entry with no unit-test harness, so a rule left inlined there is a rule with no test.
 
 /**
- * FORK 2026-08-24 (the architect) — the breakdown is a TREE, not a flat list.
+ * FORK 2026-08-24 — the breakdown is a TREE, not a flat list.
  *
  * "Total Recall" is a member of the `before_prompt_build` chain AND measures its own internals, so
  * it is a child that is also a parent. A flat `Array<{id,ms}>` could express only one of those, and

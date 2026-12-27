@@ -2,10 +2,12 @@
 // Every chat answer that ENDS on this page gives its purple lines to the queue the wav folder feeds otherwise
 // (startVoicePolling in voice-in-browser.ts): the queue keeps its rules (the chat on screen, one at a time, ⏹ drops the
 // rest) and asks this list instead of the gateway. History is never read here, so a load or a reload speaks nothing.
+// FORK 2026-12-21 (bug id browser-voice-unfed): app.ts must hand this list to the queue whenever the browser speaks.
 
 import { isFractalRunId } from "./fractal-run-id.js";
 import { fractalParentRunOfSessionKey, replyTextOf } from "./fractal-turn.js";
 import { chatTail, VOICE_MAX_AGE_MS, type VoiceFetch, type VoiceLine } from "./voice-in-browser.js";
+import type { VoicePresence } from "./voice-presence.js";
 
 type Answer = { session: string; run: string; text: string; at: number; readAs: string | null };
 
@@ -31,6 +33,21 @@ export function finishedAnswer(
   return text.trim() ? { session, run, text } : null;
 }
 
+/**
+ * FORK 2026-12-21: where the open chat speaks (a hosted install without areas), a visible, focused page is enough: the
+ * reader may wait for a long answer without touching anything, longer than the presence gate lasts. `open` is asked each
+ * time, since the areas can be switched on in an open page; the gate then holds as it does for a mega-chat.
+ */
+export function openChatPresence(gate: VoicePresence, open: () => boolean): VoicePresence {
+  return {
+    fresh: (now) => open() || gate.fresh(now),
+    typing: (now) => !open() && gate.typing(now),
+    presentAt: (t) => open() || gate.presentAt(t),
+    presentSince: (now) => (open() ? 0 : gate.presentSince(now)),
+    onChange: gate.onChange,
+  };
+}
+
 const SAID_KEY = "tinker.voiceSaid"; // what this browser has said, for its other windows
 const KEEP = 100;
 
@@ -48,6 +65,12 @@ export function createAnswerLines(opts: {
   purple: (text: string) => string[];
   /** The speaker name `purple` goes by. The page learns it after it has loaded, so answers are read again when it changes. */
   name: () => string;
+  /** The key the page knows a chat by; an event may carry its other form, and the queue compares whole keys. */
+  session?: (key: string) => string;
+  /** False while the voice is off: an answer that ends then is never read, not even once it is on again. */
+  listening?: () => boolean;
+  /** True where a new answer takes the place of the chat's older ones that have not been said yet. */
+  newestOnly?: () => boolean;
 }): {
   /** A chat event arrived. True when it left something to speak. */
   note: (event: unknown) => boolean;
@@ -121,13 +144,20 @@ export function createAnswerLines(opts: {
   return {
     note: (event) => {
       const a = finishedAnswer(event);
-      if (!a) {
+      if (!a || opts.listening?.() === false) {
         return false;
       }
       prune();
       const before = seq;
-      answers.push({ ...a, at: Date.now(), readAs: null });
+      const session = opts.session?.(a.session) ?? a.session;
+      answers.push({ ...a, session, at: Date.now(), readAs: null });
       read();
+      if (seq > before && opts.newestOnly?.()) {
+        const own = `${chatTail(session)}|${a.run}|`;
+        for (const l of lines) {
+          l.heard ||= l.session === session && !keys.get(l.id)?.startsWith(own);
+        }
+      }
       return seq > before;
     },
     recent: async () => {

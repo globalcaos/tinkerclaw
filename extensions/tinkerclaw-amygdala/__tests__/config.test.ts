@@ -87,10 +87,10 @@ describe("selfModification", () => {
 
 // FORK 2026-12-05: the stand-in judge (stand-in.ts).
 describe("standIn", () => {
-  it("defaults to on with Sonnet, 12 s and 30 calls an hour, and takes only Claude models", () => {
+  it("defaults to on with Luna then Grok, 12 s and 30 calls an hour, and never takes a Claude model", () => {
     expect(parseConfig({}).standIn).toEqual({
       mode: "on",
-      model: "claude-code/claude-sonnet-5-5",
+      models: ["openai-codex/gpt-6-luna", "xai/grok-4.7"],
       timeoutMs: 12_000,
       hourlyCap: 30,
     });
@@ -99,10 +99,17 @@ describe("standIn", () => {
     });
     expect(c.standIn).toEqual({
       mode: "off",
-      model: "claude-code/claude-sonnet-5-5",
+      models: ["xai/grok-4.6"],
       timeoutMs: 8000,
       hourlyCap: 5,
     });
+    expect(
+      parseConfig({ standIn: { models: ["claude-code/claude-sonnet-5-5", "xai/grok-4.7"] } })
+        .standIn.models,
+    ).toEqual(["xai/grok-4.7"]);
+    expect(
+      parseConfig({ standIn: { model: "claude-code/claude-sonnet-5-5" } }).standIn.models,
+    ).toEqual(["openai-codex/gpt-6-luna", "xai/grok-4.7"]);
     expect(parseConfig({ standIn: { mode: "maybe" } }).standIn.mode).toBe("on");
   });
 });

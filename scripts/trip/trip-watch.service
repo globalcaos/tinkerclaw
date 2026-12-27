@@ -1,4 +1,4 @@
-# FORK 2026-10-19 (the architect: phone app) — one flight-watch pass; started by trip-watch.timer.
+# FORK 2026-10-19 (phone app) — one flight-watch pass; started by trip-watch.timer.
 # Install: cp trip-watch.service trip-watch.timer ~/.config/systemd/user/
 #          systemctl --user daemon-reload && systemctl --user enable --now trip-watch.timer
 # Adjust the checkout path below if the repo is not at ~/src/tinkerclaw.

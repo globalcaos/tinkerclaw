@@ -32,4 +32,11 @@ describe("private GitLab destinations", () => {
     );
     expect(cls("curl -s -X POST https://api.github.com/repos/x/y/pulls")).toBe("send");
   });
+  it("keeps the class of an upload to the GitLab API, nowhere else (2026-12-22)", () => {
+    expect(cls("curl --data name=x https://gitlab.com/api/v4/projects")).toBe("other");
+    expect(cls("curl -X PUT --data name=x https://gitlab.com/api/v4/projects/1")).toBe("other");
+    expect(cls("wget --post-data=name=x https://gitlab.com/api/v4/projects")).toBe("other");
+    expect(cls("curl --data name=x https://gitlab.com/owner/x")).toBe("send");
+    expect(cls("curl --data name=x https://gitlab.com/api/v4/projects example.com/b")).toBe("send");
+  });
 });

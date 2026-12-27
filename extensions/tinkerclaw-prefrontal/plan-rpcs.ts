@@ -1,6 +1,7 @@
-import path from "node:path";
 import Ajv from "ajv";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/core";
 import {
+  PrefrontalKitRunParamsSchema,
   PrefrontalPlanSetParamsSchema,
   PrefrontalPlanStepParamsSchema,
   PrefrontalPlanGetParamsSchema,
@@ -11,6 +12,9 @@ import {
   type PrefrontalPlanCloseParams,
 } from "openclaw/plugin-sdk/fork-prefrontal-schema";
 import { PlanStore } from "./plan-store.js";
+import { loadRecipeText, parseKitStepsAndParallelism } from "./recipe-runner.js";
+import { splitFrontmatter } from "./recipe-text.js";
+import { fullSessionKey } from "./session-key.js";
 
 // ajv-formats is not a project dependency; the input param schemas (set/step/get/close)
 // do not use date-time format (that only appears on the output Plan type), so no addFormats needed.
@@ -20,6 +24,9 @@ const vSet = ajv.compile(PrefrontalPlanSetParamsSchema);
 const vStep = ajv.compile(PrefrontalPlanStepParamsSchema);
 const vGet = ajv.compile(PrefrontalPlanGetParamsSchema);
 const vClose = ajv.compile(PrefrontalPlanCloseParamsSchema);
+// FORK 2026-12-22: the plan schema leaves kitRef open; one that names a file to read must have the shape
+// prefrontal.recipe.run asks for.
+const vKitRef = ajv.compile(PrefrontalKitRunParamsSchema.properties.kitRef);
 
 type Validator = ReturnType<typeof ajv.compile>;
 
@@ -37,9 +44,14 @@ export interface PlanRpcsDeps {
   store: PlanStore;
   ownRecipesDir?: string;
   recipeInstallSandbox?: string;
+  config?: OpenClawConfig;
 }
 
 export function createPlanRpcs(deps: PlanRpcsDeps) {
+  const withFullKey = <T extends { sessionKey: string }>(params: T): T => ({
+    ...params,
+    sessionKey: fullSessionKey(params.sessionKey, deps.config),
+  });
   return {
     "prefrontal.plan.set": async (raw: unknown) => {
       // Pre-validate kitRef-only shape: allow empty steps[] when kitRef is provided.
@@ -52,15 +64,20 @@ export function createPlanRpcs(deps: PlanRpcsDeps) {
         Array.isArray(rawObj.steps) &&
         rawObj.steps.length === 0
       ) {
-        const seeded = await readStepsFromKit(rawObj.kitRef as string, deps);
+        const kitRef = validateOrThrow<string>(
+          vKitRef,
+          rawObj.kitRef,
+          "prefrontal.plan.set: kitRef",
+        );
+        const seeded = await readStepsFromRecipe(kitRef, deps);
         if (seeded.length === 0) {
-          throw new Error(
-            `prefrontal.plan.set: kit ${rawObj.kitRef} has no parsable steps in body`,
-          );
+          throw new Error(`prefrontal.plan.set: kit ${kitRef} has no parsable steps in body`);
         }
         rawObj.steps = seeded;
       }
-      const p = validateOrThrow<PrefrontalPlanSetParams>(vSet, raw, "prefrontal.plan.set");
+      const p = withFullKey(
+        validateOrThrow<PrefrontalPlanSetParams>(vSet, raw, "prefrontal.plan.set"),
+      );
       const plan = await deps.store.set({
         sessionKey: p.sessionKey,
         intent: p.intent,
@@ -72,17 +89,23 @@ export function createPlanRpcs(deps: PlanRpcsDeps) {
       return { planId: plan.runId, path: deps.store.filePathPublic(p.sessionKey) };
     },
     "prefrontal.plan.step": async (raw: unknown) => {
-      const p = validateOrThrow<PrefrontalPlanStepParams>(vStep, raw, "prefrontal.plan.step");
+      const p = withFullKey(
+        validateOrThrow<PrefrontalPlanStepParams>(vStep, raw, "prefrontal.plan.step"),
+      );
       await deps.store.step(p);
       return { ok: true } as const;
     },
     "prefrontal.plan.get": async (raw: unknown) => {
-      const p = validateOrThrow<PrefrontalPlanGetParams>(vGet, raw, "prefrontal.plan.get");
+      const p = withFullKey(
+        validateOrThrow<PrefrontalPlanGetParams>(vGet, raw, "prefrontal.plan.get"),
+      );
       const plan = await deps.store.get(p.sessionKey);
       return { plan };
     },
     "prefrontal.plan.close": async (raw: unknown) => {
-      const p = validateOrThrow<PrefrontalPlanCloseParams>(vClose, raw, "prefrontal.plan.close");
+      const p = withFullKey(
+        validateOrThrow<PrefrontalPlanCloseParams>(vClose, raw, "prefrontal.plan.close"),
+      );
       return await deps.store.close(p);
     },
   };
@@ -92,47 +115,21 @@ function cryptoRandomId(): string {
   return `run-${Math.random().toString(36).slice(2, 10)}-${Date.now().toString(36)}`;
 }
 
-async function readStepsFromKit(
+/** The step titles of a recipe, found and parsed the way prefrontal.recipe.run does it. */
+async function readStepsFromRecipe(
   kitRef: string,
-  deps: { ownRecipesDir?: string; recipeInstallSandbox?: string },
+  deps: PlanRpcsDeps,
 ): Promise<Array<{ title: string }>> {
-  const fs = await import("node:fs/promises");
-  const [owner, slug] = kitRef.split("/");
-  const candidates: string[] = [];
-  if (deps.ownRecipesDir) candidates.push(path.join(deps.ownRecipesDir, slug, "kit.md"));
-  if (deps.recipeInstallSandbox)
-    candidates.push(path.join(deps.recipeInstallSandbox, owner, slug, "kit.md"));
-  for (const p of candidates) {
-    try {
-      const text = await fs.readFile(p, "utf-8");
-      const steps = parseStepsFromKitBody(text);
-      if (steps.length > 0) return steps;
-    } catch {
-      // try next candidate
-    }
+  const text = await loadRecipeText(
+    kitRef,
+    deps.ownRecipesDir ?? "",
+    deps.recipeInstallSandbox ?? "",
+  );
+  const { steps } = parseKitStepsAndParallelism(text);
+  if (steps.length > 0) {
+    return steps.map(({ title }) => ({ title }));
   }
-  throw new Error(`prefrontal.plan.set: kit ${kitRef} not found in ${candidates.join(" or ")}`);
-}
-
-function parseStepsFromKitBody(text: string): Array<{ title: string }> {
-  // Strip frontmatter, then collect step lines.
-  // Handles two formats:
-  //   1. Plain numbered list:  "1. Explore"
-  //   2. Heading-style steps:  "### 1. Explore"  (used by all migrated kits)
-  const body = text.replace(/^---\n[\s\S]+?\n---\n/, "");
-  const steps: Array<{ title: string }> = [];
-  for (const line of body.split("\n")) {
-    // Match "### 1. Title" or "## 1. Title" (heading-style, real kits)
-    const headingMatch = /^#{1,6}\s+\d+\.\s+(.+)$/.exec(line);
-    if (headingMatch) {
-      steps.push({ title: headingMatch[1].trim() });
-      continue;
-    }
-    // Match plain numbered list "1. Title" (used in tests / simple kits)
-    const listMatch = /^\s*\d+\.\s+(.+)$/.exec(line);
-    if (listMatch) {
-      steps.push({ title: listMatch[1].trim() });
-    }
-  }
-  return steps;
+  // Without step headings a plain numbered list is the steps; beside them it is part of a step's text.
+  const { body } = splitFrontmatter(text);
+  return Array.from(body.matchAll(/^[ \t]*\d+\.[ \t]+(\S.*)$/gm), (m) => ({ title: m[1].trim() }));
 }

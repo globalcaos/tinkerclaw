@@ -237,9 +237,9 @@ Map the worker over each element; drop a failed element.
 `;
 
 // A guarded step whose guard EVALUATION errors (non-recoverable) — onError: retry
-// must NOT retry it. The `when:` references a real earlier field (passes the seed
-// checkWhenRefs gate) but compares it to a non-ref, non-JSON token, so evaluateWhen
-// THROWS (a WhenEvalError) at runtime — exercising the guard-eval non-recoverable path.
+// must NOT retry it. The `when:` can be read before the run (the step it reads has no value
+// yet) but compares the number of that step with a text, so evaluateWhen THROWS (a
+// WhenEvalError) at runtime — exercising the guard-eval non-recoverable path.
 const GUARD_FAIL_KIT = `---
 schema: "kit/1.0"
 slug: "guard-host"
@@ -262,10 +262,10 @@ out: {"type":"object","properties":{"x":{"type":"number"}},"required":["x"]}
 Produce x.
 
 ### 2. Guarded
-when: steps.1.out.x == broken-expression
+when: steps.1.out.x > "two"
 onError: retry 5
 
-This step's guard is malformed; evaluation errors.
+This step's guard cannot compare the two; evaluation errors.
 `;
 
 describe("SS5a catchable recovery", () => {

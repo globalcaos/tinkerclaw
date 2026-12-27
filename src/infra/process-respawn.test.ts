@@ -25,6 +25,7 @@ vi.mock("./container-environment.js", () => ({
 import {
   respawnGatewayProcessForUpdate,
   restartGatewayProcessWithFreshPid,
+  restartKeepsThisProcess,
 } from "./process-respawn.js";
 
 const originalArgv = [...process.argv];
@@ -72,6 +73,30 @@ function expectLaunchdSupervisedWithoutKickstart(params?: { launchJobLabel?: str
   expect(triggerOpenClawRestartMock).not.toHaveBeenCalled();
   expect(spawnMock).not.toHaveBeenCalled();
 }
+
+// FORK 2026-12-22: asked before the restart, when nothing is torn down yet.
+describe("restartKeepsThisProcess", () => {
+  it.each([
+    ["OPENCLAW_NO_RESPAWN", "linux", { OPENCLAW_NO_RESPAWN: "1", OPENCLAW_SYSTEMD_UNIT: "g" }],
+    ["a systemd unit", "linux", { OPENCLAW_SYSTEMD_UNIT: "openclaw-gateway.service" }],
+    ["no supervisor", "linux", {}],
+    ["Windows without a Scheduled Task", "win32", {}],
+    ["a container", "container", {}],
+    ["a container with a supervisor", "container", { OPENCLAW_SYSTEMD_UNIT: "g" }],
+  ])("tells what the restart does with %s", (_name, where, env) => {
+    delete process.env.OPENCLAW_NO_RESPAWN;
+    clearSupervisorHints();
+    setPlatform(where === "win32" ? "win32" : "linux");
+    isContainerEnvironmentMock.mockReturnValue(where === "container");
+    Object.assign(process.env, env);
+    spawnMock.mockReturnValue({ pid: 4242, unref: vi.fn() });
+
+    const keeps = restartKeepsThisProcess();
+
+    expect(spawnMock).not.toHaveBeenCalled();
+    expect(keeps).toBe(restartGatewayProcessWithFreshPid().mode === "disabled");
+  });
+});
 
 describe("restartGatewayProcessWithFreshPid", () => {
   it("returns disabled when OPENCLAW_NO_RESPAWN is set", () => {

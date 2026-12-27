@@ -27,6 +27,7 @@ import { registerCache } from "../infra/cache-accounting.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { redactDeep, redactText } from "../secret-keeper/api.js";
 import { safeJsonStringify } from "../utils/safe-json.js";
+import { writePackedDump } from "./dump-file.js";
 import { isForensicMode } from "./mode.js";
 import { parseSystemPromptSections } from "./parse-system-prompt.js";
 import {
@@ -708,13 +709,17 @@ export async function captureForensicDump(input: ForensicDumpInput): Promise<voi
   upsertRun(sk, dump, input.runId);
 
   if (isForensicMode()) {
-    const now = new Date();
-    const ts = now.toISOString().replace(/[:.]/g, "").slice(0, -1) + "Z";
-    fs.mkdirSync(DUMP_DIR, { recursive: true });
-    const json = safeJsonStringify(dump) ?? JSON.stringify(dump);
-    const filename = `${ts}_${sanitizeFilenameSegment(input.sessionKey)}_${sanitizeFilenameSegment(input.provider)}_${sanitizeFilenameSegment(input.model)}.json`;
-    fs.writeFileSync(path.join(DUMP_DIR, filename), json, "utf-8");
+    await archiveDump(input, dump);
   }
+}
+
+// FORK 2026-12-24 (bug id `forensic-dumps-fill-disk`): the archive copy is packed (`.json.zst`, see dump-file.ts),
+// off the event loop. The dump was redacted in buildDump before this point; packing changes no byte of it.
+function archiveDump(input: ForensicDumpInput, dump: unknown): Promise<string> {
+  const ts = new Date().toISOString().replace(/[:.]/g, "").slice(0, -1) + "Z";
+  const json = safeJsonStringify(dump) ?? JSON.stringify(dump);
+  const base = `${ts}_${sanitizeFilenameSegment(input.sessionKey)}_${sanitizeFilenameSegment(input.provider)}_${sanitizeFilenameSegment(input.model)}`;
+  return writePackedDump(DUMP_DIR, base, json);
 }
 
 // ─── Legacy: always writes to disk (kept for backwards compat) ───
@@ -724,12 +729,5 @@ export async function writeForensicDump(input: ForensicDumpInput): Promise<strin
 
   upsertRun(sk, dump, input.runId);
 
-  const now = new Date();
-  const ts = now.toISOString().replace(/[:.]/g, "").slice(0, -1) + "Z";
-  fs.mkdirSync(DUMP_DIR, { recursive: true });
-  const json = safeJsonStringify(dump) ?? JSON.stringify(dump);
-  const filename = `${ts}_${sanitizeFilenameSegment(input.sessionKey)}_${sanitizeFilenameSegment(input.provider)}_${sanitizeFilenameSegment(input.model)}.json`;
-  const filePath = path.join(DUMP_DIR, filename);
-  fs.writeFileSync(filePath, json, "utf-8");
-  return filePath;
+  return archiveDump(input, dump);
 }

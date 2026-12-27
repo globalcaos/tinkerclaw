@@ -66,6 +66,13 @@ describe("prompts and answers", () => {
     expect(p).not.toContain("/home/owner");
     expect(p).toContain('"ownerNext": "none yet"');
     expect(buildEnhReviewPrompt(enh, "/home/owner")).toContain('"onList": false');
+    const own = { cardId: "skill:x", name: "x", purpose: "reads /home/owner/a, mails a@b.example" };
+    const list = buildEnhReviewPrompt(
+      { ...enh, shown: [own], used: [{ ...own, onList: true }] },
+      "/home/owner",
+    );
+    expect(list).not.toContain("/home/owner");
+    expect(list).not.toContain("a@b.example");
   });
 
   it("read a routing verdict; refuse anything else", () => {
@@ -94,7 +101,14 @@ describe("prompts and answers", () => {
 });
 
 describe("createTutor", () => {
-  function make(o: { sampleRate?: number; cap?: number; answer?: string } = {}) {
+  function make(
+    o: {
+      sampleRate?: number;
+      cap?: number;
+      answer?: string;
+      done?: { routing: number; enh: number };
+    } = {},
+  ) {
     const routed: RoutingReviewRow[] = [];
     const listed: EnhReviewRow[] = [];
     const timers: (() => void)[] = [];
@@ -112,6 +126,7 @@ describe("createTutor", () => {
       ladder: ["m/x"],
       timeoutMs: 1000,
       dailyCap: { routing: o.cap ?? 5, enh: o.cap ?? 5 },
+      ...(o.done ? { doneSince: () => o.done! } : {}),
       sampleRate: o.sampleRate ?? 1,
       followUpMs: 600_000,
       save: { routing: (r) => routed.push(r), enh: (r) => listed.push(r) },
@@ -202,6 +217,67 @@ describe("createTutor", () => {
     await t.tutor.idle();
     expect(t.listed).toHaveLength(1);
     expect(t.tutor.waiting()).toBe(1);
+  });
+
+  const none = () => undefined;
+  const CHAT = "agent:main:tinker:a";
+
+  // A refusal read before its run ended reaches the review through the runtime's refusedAt: runtime.test.ts.
+  it("a refusal read while no review of the chat waits is not put on the chat's next run", async () => {
+    const other = make();
+    other.tutor.noteRefusal(CHAT);
+    other.tutor.notePrompt(CHAT, "try it another way"); // a new turn: the refusal was the last one's
+    other.tutor.afterRun(() => routing(), none);
+    other.tutor.notePrompt(CHAT, "thanks");
+    await other.tutor.idle();
+    expect(other.prompts[0]).not.toContain('"refused": true');
+  });
+
+  it("a turn no person wrote does not end the wait for the owner's next words", async () => {
+    const t = make();
+    t.tutor.afterRun(() => routing(), none);
+    t.tutor.notePrompt(CHAT, "[System] The gateway restarted.");
+    expect(t.tutor.waiting()).toBe(1);
+    t.tutor.notePrompt(CHAT, "no, the other file");
+    await t.tutor.idle();
+    expect(t.prompts[0]).toContain("no, the other file");
+  });
+
+  it("a run that ends twice is reviewed once, on its later end", async () => {
+    const t = make({ cap: 2 });
+    t.tutor.afterRun(() => routing({ ended: "error" }), none);
+    t.tutor.afterRun(() => routing({ ended: "end" }), none);
+    t.tutor.notePrompt(CHAT, "thanks");
+    await t.tutor.idle();
+    expect(t.routed).toHaveLength(1);
+    expect(t.prompts[0]).not.toContain('"error"');
+    // The second end cost no slot: the cap still has room for another run.
+    t.tutor.afterRun(() => routing({ runId: "run-2" }), none);
+    expect(t.tutor.waiting()).toBe(1);
+  });
+
+  it("counts what the day already spent before a restart, and gives back the slot of a snapshot that throws", async () => {
+    const spent = make({ cap: 2, done: { routing: 2, enh: 0 } });
+    spent.tutor.afterRun(() => routing(), none);
+    expect(spent.tutor.waiting()).toBe(0);
+    const t = make({ cap: 1 });
+    expect(() =>
+      t.tutor.afterRun(() => {
+        throw new Error("database is locked");
+      }, none),
+    ).toThrow("database is locked");
+    t.tutor.afterRun(() => routing(), none);
+    expect(t.tutor.waiting()).toBe(1);
+  });
+
+  it("asks no model after it is stopped, whatever its timers do", async () => {
+    const t = make();
+    t.tutor.afterRun(() => routing(), none);
+    t.tutor.stop();
+    for (const fire of t.timers) fire();
+    t.tutor.afterRun(none, () => enh);
+    await t.tutor.idle();
+    expect(t.prompts).toEqual([]);
   });
 
   it("a failed ladder is saved as failed", async () => {

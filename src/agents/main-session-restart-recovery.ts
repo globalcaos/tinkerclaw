@@ -12,13 +12,24 @@ import {
   type SessionEntry as TranscriptEntry,
 } from "@mariozechner/pi-coding-agent";
 import { resolveStateDir } from "../config/paths.js";
-import { type SessionEntry, loadSessionStore, updateSessionStore } from "../config/sessions.js";
-import { classifyAssistantOutcome } from "../fork/turn-outcome.js";
+import {
+  type SessionEntry,
+  loadSessionStore,
+  loadSessionStoreEntry,
+  updateSessionStore,
+} from "../config/sessions.js";
+import { classifyAssistantOutcome, isGatewayNotice, isSentCopy } from "../fork/turn-outcome.js";
 import { callGateway } from "../gateway/call.js";
 import { type RestartNoticeHow, takeRestartContext } from "../gateway/restart-notice.js";
 import { readSessionMessages } from "../gateway/session-utils.fs.js";
-import { awaitBridgeReattachScan, bridgeReattachFor } from "../infra/bridge-reattach.js";
+import { clearAgentRunContext, registerAgentRunContext } from "../infra/agent-events.js";
+import {
+  awaitBridgeReattachScan,
+  bridgeReattachFor,
+  wasRunStopped,
+} from "../infra/bridge-reattach.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
+import { getQueueSize } from "../process/command-queue.js";
 import { CommandLane } from "../process/lanes.js";
 import {
   isAcpSessionKey,
@@ -26,8 +37,11 @@ import {
   isSubagentSessionKey,
   parseAgentSessionKey,
 } from "../routing/session-key.js";
-import { isPayPerTokenModel } from "../shared/thalamus-supply.js";
+import { deliveryContextKey } from "../utils/delivery-context.shared.js";
+import type { DeliveryContext } from "../utils/delivery-context.types.js";
+import { isDeliverableMessageChannel } from "../utils/message-channel.js";
 import { planContinuation } from "./embedded-agent-runner/continuation.js";
+import { resolveEmbeddedSessionLane } from "./embedded-agent-runner/lanes.js";
 import { appendInterruptedRun } from "./interrupted-run-ledger.js";
 import { findDanglingToolCall } from "./interrupted-run-probe.js";
 import { resolveAgentSessionDirs } from "./session-dirs.js";
@@ -113,16 +127,49 @@ export function getMainSessionRecoveryVerdict(sessionKey: string): MainRecoveryV
 let recoveryPassScheduled = false;
 let recoveryFirstPassEnded = false;
 
+/** A start takes minutes when a channel or a service of a plugin is slow. One that fails in between never schedules the pass. */
+const SLOW_START_MS = 5 * 60_000;
+let recoveryExpectedUntil = 0;
+
 /**
- * True while recovery may still send a resume into this session: its first pass has not ended and has
+ * A gateway starts, in a new process or in the same one (no supervisor): what the pass before it decided is over. FORK 2026-12-23
+ * (bug-log `answer-to-somebody-else`): the start notes the cut runs first and schedules the pass last. In between the channels
+ * already bring what was written while the gateway was down, so the pass counts as one to come from the noting on.
+ */
+function expectRecoveryPass(): void {
+  recoveryExpectedUntil = Date.now() + SLOW_START_MS;
+  recoveryPassScheduled = false;
+  recoveryFirstPassEnded = false;
+  recoveryRetryArmed = false;
+  recoveryVerdicts.clear();
+}
+
+/**
+ * True while recovery may still send a resume into this session: its first pass is to come or has not ended, and has
  * not decided this session yet, or a failed resume will be tried again by recovery's own retry.
  */
 export function isMainSessionRecoveryPending(sessionKey: string): boolean {
   const verdict = recoveryVerdicts.get(sessionKey);
-  if (recoveryPassScheduled && !recoveryFirstPassEnded) {
+  if (recoveryPassScheduled ? !recoveryFirstPassEnded : Date.now() < recoveryExpectedUntil) {
     return verdict === undefined || verdict === "failed";
   }
   return recoveryRetryArmed && verdict === "failed";
+}
+
+/** After its ack a resumed run needs some seconds until it stands in its chat's lane, more on a cold start; never this long. */
+const RESUME_START_MS = 60_000;
+
+/**
+ * FORK 2026-12-22 (bug-log `heartbeat-ahead-of-recovery`): true while the turn that a restart cut in this chat goes before a
+ * heartbeat: recovery has not gone on with it yet, or its run is still on the way to the chat's lane. A Stop ends that turn.
+ */
+export function doesCutTurnGoFirst(storePath: string, sessionKey: string): boolean {
+  const entry = loadSessionStoreEntry(storePath, sessionKey);
+  return (
+    entry?.status === "running" &&
+    (isMainSessionRecoveryPending(sessionKey) ||
+      Date.now() - (entry.lastResumeAt ?? 0) < RESUME_START_MS)
+  );
 }
 
 function noteRecoveryPassEnded(retryArmed: boolean): void {
@@ -138,6 +185,7 @@ export function __setMainSessionRecoveryStateForTest(state: {
   retryArmed?: boolean;
   verdicts?: Record<string, MainRecoveryVerdict>;
 }): void {
+  recoveryExpectedUntil = 0;
   recoveryPassScheduled = state.scheduled;
   recoveryFirstPassEnded = state.firstPassEnded;
   recoveryRetryArmed = state.retryArmed ?? false;
@@ -173,6 +221,9 @@ function shouldSkipMainRecovery(entry: SessionEntry, sessionKey: string): boolea
  * its own key (gateway/prompt-ledger-replay.ts); when the ledger does not hold it, a `lost` row tells the page to fire
  * it again once (infra/fractal/prompt-state.ts). A held cc-bridge worker is still reattached as before: that turn goes
  * on by itself, with nothing sent.
+ * After a full restart there is none to reattach: `freeze_thaw.py sweep-workers` stops every Fractal worker (rule
+ * of 2026-10-19), so the ledger runs the whole reflection again, even one that had already answered (2026-12-17
+ * 21:16; bug-log `fractal-rerun-after-restart`).
  */
 export type FractalRecoveryDeps = {
   /** Whether the prompt ledger holds this key (it then re-sends it after the recovery pass). */
@@ -375,7 +426,7 @@ function assistantTurnHasPendingToolUse(message: unknown): boolean {
 }
 
 /**
- * FORK 2026-05-31 (the architect directive): is the session idle — i.e. did its last
+ * FORK 2026-05-31 (the owner directive): is the session idle — i.e. did its last
  * turn already COMPLETE, so there is nothing to resume? Distinguishes the three
  * tail shapes the 2026-05-10 change collapsed into one "not resumable" verdict:
  *   - no meaningful message (empty transcript) → tinker-bridge mid-flight → NOT idle (resume)
@@ -385,7 +436,13 @@ function assistantTurnHasPendingToolUse(message: unknown): boolean {
  * Returning true here is what breaks the phantom-resume loop on idle sessions.
  */
 function isIdleCompletedTail(messages: unknown[], activeRunStartedAt?: number): boolean {
-  const lastMeaningful = messages.toReversed().find(isMeaningfulTailMessage);
+  // FORK 2026-12-23 (bug-log `notice-taken-for-answer`): a line that the gateway writes does not end the turn at work: "Model set
+  // to …" for each prompt from a page with a chosen model, the copy of a message to a channel. One about a failure still counts.
+  const besideTheTurn = (m: unknown) =>
+    (isGatewayNotice(m) || isSentCopy(m)) && !classifyAssistantOutcome(m);
+  const lastMeaningful = messages
+    .toReversed()
+    .find((m) => isMeaningfulTailMessage(m) && !besideTheTurn(m));
   if (!lastMeaningful || getMessageRole(lastMeaningful) !== "assistant") {
     return false;
   }
@@ -428,7 +485,7 @@ export function hostBootedAtMs(now: number = Date.now(), uptimeS: number = os.up
 
 /**
  * FORK 2026-10-01 — a reboot is not a gateway restart. The plain resume said "The gateway
- * restarted" after a freeze and power-off as well (OrbisVision worker, interrupted 06:35, back
+ * restarted" after a freeze and power-off as well (a work worker, interrupted 06:35, back
  * 07:13): the agent wrote that cause into a status file, and its earlier probes and /tmp files
  * were gone without it knowing why. When the interrupted turn's newest transcript entry is older
  * than this boot, the machine went down: returns the boot time, else null.
@@ -465,7 +522,7 @@ export function buildResumeMessage(
   dangling?: DanglingToolCall | null,
   rebootedAt?: number | null,
 ): string {
-  // FORK 2026-05-30 (the architect directive): the resume must be LEGIBLE. The user
+  // FORK 2026-05-30 (the owner directive): the resume must be LEGIBLE. The user
   // wants a brief "here's where I'm picking up" note — which plan step, what's
   // already on disk vs. half-written — so they can see whether the restart
   // cost much work and that resume actually worked, THEN seamless continuation.
@@ -505,7 +562,7 @@ function isGatewayDispatchTimeout(err: unknown): boolean {
   return err instanceof Error && /gateway timeout after \d+ms/.test(err.message);
 }
 
-type ResumeVerdict = "resumed" | "dispatched" | "failed";
+type ResumeVerdict = "resumed" | "dispatched" | "failed" | "idle";
 
 export async function markSessionFailed(params: {
   storePath: string;
@@ -567,7 +624,8 @@ async function settleIdleSession(params: { storePath: string; sessionKey: string
 
 /**
  * FORK 2026-09-29 (lifecycles.md L4b) — the visible "Gateway restarted" row in each chat recovery
- * resumes: when it paused, when it came back, why, and how it resumed (gateway/restart-notice.ts).
+ * takes up: when it paused, when recovery wrote the row, why, and the way it chose. It is posted before
+ * the resume is sent, so it says "recovery pending", never that the turn runs (gateway/restart-notice.ts).
  *
  * It replaces the 2026-05-10 `chat.inject` error envelope. That one was an assistant MESSAGE: it
  * became the transcript tail, so a promptless `Agent.continue()` refused it, and the next prompt's
@@ -609,7 +667,8 @@ type ResumePlan = {
  * FORK 2026-09-30 (lifecycles.md L4b) — how this interrupted session comes back:
  *   - an embedded turn continues from its transcript when the transcript allows it;
  *   - a cc-bridge turn whose worker the bridge adopted, frozen mid-turn, is REATTACHED: the
- *     continued run takes the live worker's turn (src/infra/bridge-reattach.ts);
+ *     continued run takes the live worker's turn (src/infra/bridge-reattach.ts). FORK 2026-12-22: whatever model the
+ *     session names: on Auto that is the one of the turn before (agent-command.ts takes the held turn's own);
  *   - anything else gets the resume prompt, as before (a cc-bridge turn lives in its CLI session,
  *     so without a held worker only a prompt reaches it).
  */
@@ -618,16 +677,17 @@ function planResume(
   sessionKey: string,
   transcriptPath: string | undefined,
 ): ResumePlan {
-  const provider = entry.providerOverride ?? entry.modelProvider;
+  const held = bridgeReattachFor(sessionKey);
+  if (held) {
+    return {
+      how: "reattached",
+      continueFromTranscript: true,
+      dispatch: held.state === "pending",
+    };
+  }
+  // FORK 2026-12-25 (bug-log `resume-on-another-model`): the turn goes on on the model it ran on, so that model's provider decides.
+  const provider = entry.runModel?.provider ?? entry.providerOverride ?? entry.modelProvider;
   if (provider === "claude-code") {
-    const held = bridgeReattachFor(sessionKey);
-    if (held) {
-      return {
-        how: "reattached",
-        continueFromTranscript: true,
-        dispatch: held.state === "pending",
-      };
-    }
     return { how: "prompted", continueFromTranscript: false, dispatch: true };
   }
   return canContinueFromTranscript(transcriptPath)
@@ -662,36 +722,87 @@ function canContinueFromTranscript(transcriptPath: string | undefined): boolean 
   }
 }
 
+/** A question older than this is not answered on a channel any more, only in the session (the WhatsApp plugin's own limit for late messages). */
+const LATE_ANSWER_MS = 12 * 60 * 60_000;
+
 /**
- * The model this session is explicitly pinned to, if any.
- *
- * FORK 2026-07-29: a user-pinned model was replaced by another one after a restart.
- * Measured: `agent:main:main` held `providerOverride=xai / modelOverride=grok-4.5 (source=user)`,
- * the gateway restarted, and the resumed turn ran `codex/gpt-5.6-sol`.
- *
- * `server-methods/agent.ts` does resolve a session's model itself (resolveSessionModelRef), but
- * recovery dispatches DURING STARTUP — the same window in which the gateway was still answering
- * `chat.history` with "unavailable during gateway startup". Ambient resolution against a store
- * that may still be warming is not something a replayed turn should depend on, so state the
- * pinned model explicitly instead of hoping it is inferred.
+ * The runs that were under way when this gateway started, per store and session (markRunningMainSessionsAsInterrupted). A prompt
+ * that comes before recovery reaches its chat writes its own address and start into the session.
  */
-async function readPinnedModel(
-  storePath: string,
-  sessionKey: string,
-): Promise<{ provider: string; model: string } | undefined> {
-  try {
-    const store = await loadSessionStore(storePath);
-    const entry = store?.[sessionKey];
-    const provider = entry?.providerOverride;
-    const model = entry?.modelOverride;
-    if (typeof provider === "string" && provider && typeof model === "string" && model) {
-      // Paid pins must go through the normal stored-selection admission check.
-      return isPayPerTokenModel(provider, model) ? undefined : { provider, model };
-    }
-  } catch (err) {
-    log.warn(`could not read pinned model for ${sessionKey}: ${String(err)}`);
+const cutRuns = new Map<string, Map<string, CutRun>>();
+type CutRun = Pick<SessionEntry, "runAnswerTo" | "startedAt">;
+
+/** One wait per session for all the prompts that wait for recovery's run, so that they go on in the order in which they came. */
+const waitsForCutTurn = new Map<string, Promise<void>>();
+
+/**
+ * FORK 2026-12-22 (lifecycles.md L4b, bug-log `answer-to-somebody-else`): a prompt that is answered at another address than the run
+ * a restart cut in this chat waits here until recovery's run is in the chat's lane; from there on it is a prompt that came while a
+ * run is at work. A prompt that was first took the cut turn, and its answer with it: a question of the web page was answered on
+ * somebody's phone. One with the same address does not wait: it may take the turn.
+ */
+export async function letCutTurnGoFirst(params: {
+  storePath: string;
+  sessionKey: string;
+  answerTo?: DeliveryContext;
+}): Promise<void> {
+  const { storePath, sessionKey } = params;
+  const cut = cutRuns.get(path.resolve(storePath))?.get(sessionKey);
+  if (!cut || deliveryContextKey(cut.runAnswerTo) === deliveryContextKey(params.answerTo)) {
+    return;
   }
-  return undefined;
+  let wait = waitsForCutTurn.get(sessionKey);
+  if (!wait) {
+    const lane = resolveEmbeddedSessionLane(sessionKey);
+    wait = (async () => {
+      let until = Number.POSITIVE_INFINITY; // its minute begins when the pass is scheduled: a slow start comes to that later
+      while (
+        Date.now() < until &&
+        getQueueSize(lane) === 0 &&
+        doesCutTurnGoFirst(storePath, sessionKey)
+      ) {
+        if (recoveryPassScheduled && until === Number.POSITIVE_INFINITY) {
+          until = Date.now() + RESUME_START_MS;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+    })().finally(() => waitsForCutTurn.delete(sessionKey));
+    waitsForCutTurn.set(sessionKey, wait);
+  }
+  await wait;
+}
+
+/**
+ * FORK 2026-12-22 (lifecycles.md L4b, bug-log `phone-answer-lost-at-restart`) — the chat on a channel that the cut run would have
+ * answered by itself (`SessionEntry.runAnswerTo`), as fields of an `agent` call. Nothing for any other run: the session's last
+ * channel can belong to another message, and the answer to a prompt of the web page must not go to somebody's phone.
+ */
+function readAnswerAddress(storePath: string, sessionKey: string) {
+  const atStart = cutRuns.get(path.resolve(storePath));
+  const run = atStart ? atStart.get(sessionKey) : loadSessionStoreEntry(storePath, sessionKey);
+  const { channel, to, accountId, threadId } = run?.runAnswerTo ?? {};
+  if (!channel || !to || !isDeliverableMessageChannel(channel)) {
+    return undefined;
+  }
+  if (Date.now() - (run?.startedAt ?? 0) > LATE_ANSWER_MS) {
+    log.info(`too late to answer on ${channel}; the answer stays in the session: ${sessionKey}`);
+    return undefined;
+  }
+  return {
+    channel,
+    to,
+    ...(accountId ? { accountId } : {}),
+    ...(threadId != null ? { threadId: String(threadId) } : {}),
+  };
+}
+
+/** False once the user has stopped the chat, or another run of it has ended. */
+function isStillCut(storePath: string, sessionKey: string): boolean {
+  const cut = cutRuns.get(path.resolve(storePath))?.get(sessionKey);
+  return (
+    loadSessionStoreEntry(storePath, sessionKey)?.status === "running" &&
+    !wasRunStopped(sessionKey, cut?.startedAt)
+  );
 }
 
 async function resumeMainSession(params: {
@@ -704,31 +815,44 @@ async function resumeMainSession(params: {
 }): Promise<ResumeVerdict> {
   let dispatched = false;
   const plan = params.plan ?? { how: "prompted", continueFromTranscript: false, dispatch: true };
+  const runId = crypto.randomUUID();
   try {
     await postRestartNotice({ sessionKey: params.sessionKey, how: plan.how });
-    const pinned = await readPinnedModel(params.storePath, params.sessionKey);
+    // FORK 2026-12-22 (bug-log `stop-lost-at-restart`): the notice can take five seconds. Meanwhile the user can stop the chat, and
+    // somebody's prompt can take the turn that the bridge holds.
+    const held = bridgeReattachFor(params.sessionKey);
+    if (!held && !isStillCut(params.storePath, params.sessionKey)) {
+      log.info(`not resuming; the session was stopped meanwhile: ${params.sessionKey}`);
+      return "idle";
+    }
+    const dispatch = plan.dispatch && held?.state !== "claimed";
+    const answerTo = readAnswerAddress(params.storePath, params.sessionKey);
+    if (answerTo && dispatch) {
+      // The run that goes on has the address too (session-lifecycle-state.ts stores it at its start), should a restart cut it again.
+      registerAgentRunContext(runId, { sessionKey: params.sessionKey, answerTo });
+    }
     const baseParams = {
       message: buildResumeMessage(params.dangling, params.rebootedAt),
       sessionKey: params.sessionKey,
-      idempotencyKey: crypto.randomUUID(),
-      deliver: false,
+      idempotencyKey: runId,
+      ...(answerTo ? { ...answerTo, deliver: true, bestEffortDeliver: true } : { deliver: false }),
       lane: CommandLane.Main,
+      // FORK 2026-12-22 (bug-log `daily-reset-counts-as-new`): it goes on with a turn, so it begins no new session (agent.ts).
+      inputProvenance: { kind: "internal_system", sourceTool: "restart-recovery" },
       ...(plan.continueFromTranscript ? { continueFromTranscript: true } : {}),
+      // FORK 2026-12-25 (bug-log `resume-on-another-model`, owner order 12-21): the cut turn goes on on the model it ran on, which
+      // the gateway reads from its own store (SessionEntry.runModel). The session's pin was sent before: a caller without
+      // allowModelOverride is refused it (8 of 8 resumes 12-23..12-25), and a pin is not what an Auto turn ran on: a GPT turn
+      // came back on Opus.
+      resumeOnRunModel: true,
     };
     try {
-      if (plan.dispatch) {
+      if (dispatch) {
         await callGateway<{ runId: string }>({
           method: "agent",
-          params: pinned
-            ? { ...baseParams, provider: pinned.provider, model: pinned.model }
-            : baseParams,
+          params: baseParams,
           timeoutMs: 10_000,
         });
-        if (pinned) {
-          log.info(
-            `resuming ${params.sessionKey} on its pinned ${pinned.provider}/${pinned.model}`,
-          );
-        }
       } else {
         // The architect's own prompt reached the held worker first and took its turn. Nothing is
         // sent; the bookkeeping below still settles the session.
@@ -746,34 +870,8 @@ async function resumeMainSession(params: {
         log.info(
           `resume dispatched to ${params.sessionKey} but the gateway did not ack in time; treating as dispatched, not retrying`,
         );
-      } else if (!pinned) {
-        // `agent` rejects provider/model from a caller without allowModelOverride. Resuming the turn
-        // at all matters more than resuming it on the right model, so never let the override be the
-        // reason recovery fails — retry once without it, loudly.
-        throw err;
       } else {
-        log.warn(
-          `resume with pinned ${pinned.provider}/${pinned.model} failed (${String(err)}); retrying without the model override`,
-        );
-        try {
-          await callGateway<{ runId: string }>({
-            method: "agent",
-            params: baseParams,
-            timeoutMs: 10_000,
-          });
-        } catch (retryErr) {
-          // FORK 2026-09-30 — the same rule as the first call (`isGatewayDispatchTimeout`): a missed
-          // ack is a delivered prompt. Read as a failure it armed the retry pass AND the restart
-          // skill's own fallback, and a live test got its chat resumed twice (01:21:58, 01:22:17,
-          // 01:22:30).
-          if (!isGatewayDispatchTimeout(retryErr)) {
-            throw retryErr;
-          }
-          dispatched = true;
-          log.info(
-            `resume dispatched to ${params.sessionKey} (without the model override) but the gateway did not ack in time; treating as dispatched, not retrying`,
-          );
-        }
+        throw err;
       }
     }
     await updateSessionStore(
@@ -815,6 +913,7 @@ async function resumeMainSession(params: {
     );
     return dispatched ? "dispatched" : "resumed";
   } catch (err) {
+    clearAgentRunContext(runId);
     log.warn(`failed to resume interrupted main session ${params.sessionKey}: ${String(err)}`);
     return "failed";
   }
@@ -845,10 +944,13 @@ export async function markRunningMainSessionsAsInterrupted(params: {
 }): Promise<{ marked: number; skipped: number }> {
   const result = { marked: 0, skipped: 0 };
   const storePath = path.join(path.resolve(params.sessionsDir), "sessions.json");
+  expectRecoveryPass();
   await updateSessionStore(
     storePath,
     (store) => {
       const now = Date.now();
+      const cut = new Map<string, CutRun>();
+      cutRuns.set(storePath, cut);
       for (const [sessionKey, entry] of Object.entries(store)) {
         if (!entry || entry.status !== "running") {
           continue;
@@ -857,6 +959,7 @@ export async function markRunningMainSessionsAsInterrupted(params: {
           result.skipped++;
           continue;
         }
+        cut.set(sessionKey, { runAnswerTo: entry.runAnswerTo, startedAt: entry.startedAt });
         if (entry.abortedLastRun) {
           // Already marked — recovery will pick it up.
           continue;
@@ -954,7 +1057,11 @@ async function recoverStore(params: {
   for (const [sessionKey, entry] of Object.entries(store).toSorted(([a], [b]) =>
     a.localeCompare(b),
   )) {
-    if (!entry || entry.status !== "running" || entry.abortedLastRun !== true) {
+    // FORK 2026-12-22 (bug id held-turn-left-in-window): a turn the bridge holds goes on where it was cut, without a prompt,
+    // and only its run thaws the worker. So the boot-storm window does not hold it back: not here, where the sweep left
+    // the session unmarked inside the window, and not below.
+    const heldTurn = bridgeReattachFor(sessionKey)?.state === "pending";
+    if (!entry || entry.status !== "running" || (entry.abortedLastRun !== true && !heldTurn)) {
       continue;
     }
     if (shouldSkipMainRecovery(entry, sessionKey)) {
@@ -1006,14 +1113,14 @@ async function recoverStore(params: {
     //     common tinker-bridge case.
     // The chip wording deliberately omits any "please retry" hint; we
     // promise the user we are picking up where we stopped.
-    // FORK 2026-05-31 (the architect directive): do NOT resume an IDLE session whose
+    // FORK 2026-05-31 (the owner directive): do NOT resume an IDLE session whose
     // last turn already completed. The 2026-05-10 change disabled the tail
     // check entirely to keep tinker-bridge mid-flight recovery working, but that
     // also resurrected every completed session on each restart — firing a
     // phantom [System] continue at a turn with nothing to resume (the "talked
     // with no prompt" loop). isIdleCompletedTail still resumes the empty
     // transcript (tinker-bridge mid-flight) and the dangling-tool_use cases.
-    // FORK 2026-07-31 (the architect, measured incident: gateway restart SIGTERMed a
+    // FORK 2026-07-31 (measured incident: gateway restart SIGTERMed a
     // tinker-bridge agent mid-tool; the thinking indicator vanished and no answer
     // ever arrived). The idle check below has a BLIND SPOT that no amount of
     // staring at `messages` can close, so do NOT "simplify" this probe away:
@@ -1105,7 +1212,16 @@ async function recoverStore(params: {
     // lets the boot-storm window sit between them, where it can hold back a
     // duplicate resume WITHOUT stranding an idle session and WITHOUT opening a
     // `detected` ledger row that no `resumed`/`resume-failed` row ever closes.
-    if (!dangling && isIdleCompletedTail(messages, entry.startedAt)) {
+    //
+    // FORK 2026-12-16 (bug-log `restart-held-turn-settled-idle`) — a cc-bridge worker the boot scan
+    // adopted FROZEN MID-TURN and no run has taken yet is positive proof the turn did not finish,
+    // like a dangling tool call, and it outranks the tail shape. Measured: the drain froze a worker
+    // while its Stop hook ran, so the answer was written but not yet saved; the tail was a
+    // gateway-injected "Model reset to default" row written during the run; the idle branch settled
+    // the chat, nothing thawed the worker, and the answer reached the transcript 171 s after it was
+    // written, only when the next prompt took the turn. A claimed turn keeps the old path: a run
+    // already holds it.
+    if (!dangling && !heldTurn && isIdleCompletedTail(messages, entry.startedAt)) {
       log.info(`skipping resume; last turn already completed (idle): ${sessionKey}`);
       await settleIdleSession({ storePath: params.storePath, sessionKey });
       recoveryVerdicts.set(sessionKey, "idle");
@@ -1133,11 +1249,20 @@ async function recoverStore(params: {
     // the user types first `body.ts` consumes the flag as before. Clearing it
     // here would discard a genuine interruption that outlives the window.
     const ageMs = resumeAgeMs(entry, Date.now());
-    if (isWithinResumeCooldown(ageMs)) {
+    if (!heldTurn && isWithinResumeCooldown(ageMs)) {
       log.info(
         `skipping resume; a resume was already dispatched ${ageMs}ms ago (boot-storm window ${RESUME_COOLDOWN_MS}ms): ${sessionKey}`,
       );
       recoveryVerdicts.set(sessionKey, "cooldown");
+      result.skipped++;
+      continue;
+    }
+
+    // FORK 2026-12-22 (bug-log `stop-lost-at-restart`): the sessions before this one take up to ten seconds each, and the user can
+    // stop this one meanwhile. A turn the bridge still holds was not stopped: another run of its chat has ended.
+    if (!heldTurn && !isStillCut(params.storePath, sessionKey)) {
+      log.info(`skipping resume; the session was stopped meanwhile: ${sessionKey}`);
+      recoveryVerdicts.set(sessionKey, "idle");
       result.skipped++;
       continue;
     }
@@ -1167,7 +1292,7 @@ async function recoverStore(params: {
       plan: planResume(entry, sessionKey, transcriptPath),
       rebootedAt: rebootedAtMs(newestTimestampMs(messages), hostBootedAtMs()),
     });
-    const resumed = verdict !== "failed";
+    const resumed = verdict === "resumed" || verdict === "dispatched";
     recoveryVerdicts.set(sessionKey, verdict);
     if (dangling) {
       // FORK 2026-07-31 — close the ledger entry opened at detection time so the
@@ -1185,6 +1310,8 @@ async function recoverStore(params: {
     if (resumed) {
       params.resumedSessionKeys.add(sessionKey);
       result.recovered++;
+    } else if (verdict === "idle") {
+      result.skipped++;
     } else {
       result.failed++;
     }
@@ -1254,6 +1381,7 @@ export function scheduleRestartAbortedMainSessionRecovery(
   const initialDelay = params.delayMs ?? DEFAULT_RECOVERY_DELAY_MS;
   const maxRetries = params.maxRetries ?? MAX_RECOVERY_RETRIES;
   const resumedSessionKeys = new Set<string>();
+  expectRecoveryPass();
   recoveryPassScheduled = true;
 
   const attemptRecovery = (attempt: number, delay: number) => {

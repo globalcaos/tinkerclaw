@@ -1,4 +1,4 @@
-// Selecting, comments and press and hold, v2 (the architect 2026-11-15 17:01). One check per requirement, as the laptop
+// Selecting, comments and press and hold, v2 (2026-11-15 17:01). One check per requirement, as the laptop
 // (MODE=desktop, 1744x1360) and as his phone (MODE=phone, 411x922 at dpr 2.625):
 //   R1 two clicks (two taps) on a word with no tool or 💬 Comment on select it with its menu (laptop: pdf.js's bar
 //      with Comment and Highlight; phone: the reader's bar and handles), no marking, no comment box; the selection

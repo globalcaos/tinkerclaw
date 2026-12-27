@@ -12,11 +12,17 @@
 //   node wake-on-finish.mjs --watch <slaveKey> --wake <masterKey> \
 //        [--label "<name>"] [--brief] [--message "turn finished, continue"] \
 //        [--max-chars 4000] [--timeout 3600] [--ready-file /tmp/x.ready] \
-//        [--armed-at <epoch ms>] [--record <file.json>]
+//        [--armed-at <epoch ms>] [--record <file.json>] \
+//        [--no-turn-grace 600] [--queued-limit 1800]
 //
 //   --brief      send ONLY the short line, never the slave's reply text. Use when the
 //                master must not read the slave's answer (it audits the artifact instead).
 //   default      carry the slave's whole final message into the wake prompt.
+//   --no-turn-grace  seconds the slave may stay idle, with nothing queued for it, before the master hears that no
+//                turn is coming (exit 5). Two polls in a row must find it so.
+//   --queued-limit   seconds a prompt the gateway accepted for the slave may wait for its turn before the master
+//                hears of it, once (the record keeps that for a re-armed watcher); the watch goes on.
+//                Both: a value that is no number above 0 is refused, and the default stands.
 //
 // The wake prompt is prefixed with `⟦AGENT:<label>⟧` so it lands in the master's tab as a
 // blue agent bubble titled with the SLAVE's tab name — the human sees which agent woke
@@ -33,6 +39,7 @@
 // Exit codes (the record follows them, so a kill and a done duty cannot be confused):
 //   0  the wake was delivered (the gateway acked the send)      record deleted
 //   4  the watcher's own --timeout ran out (its wake was tried)  record deleted
+//   5  no turn of the slave ran and nothing was queued for it: the master was told   record deleted
 //   3  the wake was not delivered (the gateway never acked it)   record kept: a re-arm owes it
 //   2  bad usage or no token                                     record kept
 //   killed by a signal (unit stopped, machine stopped)           record kept
@@ -69,9 +76,26 @@ if (!SLAVE || !MASTER) {
 const ARMED_AT_ARG = Number(arg("armed-at"));
 const ARMED_AT = Number.isFinite(ARMED_AT_ARG) && ARMED_AT_ARG > 0 ? ARMED_AT_ARG : Date.now();
 const RECORD = arg("record");
+// 2026-12-24 (bug-log `wake-armed-with-no-turn`): a script armed a watcher on an idle ticket and took that for sending
+// its message. No turn was coming, and the master heard of it only from the 6 h timeout.
+const NO_TURN_GRACE_MS = secondsArg("no-turn-grace", 600);
+const QUEUED_LIMIT_MS = secondsArg("queued-limit", 1800);
+/** Both count from here, not from the arm: a watcher started again gives the restarted gateway time to resume. */
+const STARTED_AT = Date.now();
 const EXIT_DELIVERED = 0;
 const EXIT_UNDELIVERED = 3;
 const EXIT_TIMED_OUT = 4;
+const EXIT_NO_TURN = 5;
+/** A flag in seconds, as ms. NaN would pass every deadline at once, so what is no number above 0 is refused. */
+function secondsArg(name, byDefault) {
+  const given = arg(name);
+  const seconds = given === undefined ? byDefault : Number(given);
+  if (Number.isFinite(seconds) && seconds > 0) return seconds * 1000;
+  console.error(
+    `wake-on-finish: --${name} ${JSON.stringify(given)} is no number of seconds above 0: using ${byDefault}`,
+  );
+  return byDefault * 1000;
+}
 /** The duty is done: drop its record so no re-arm starts this watcher again. */
 function settleRecord(why) {
   if (!RECORD) return;
@@ -82,7 +106,28 @@ function settleRecord(why) {
     console.error(`wake record not removed (${why}): ${err?.message ?? err}`);
   }
 }
+/** The record as it is on disk; null when there is none, or none that reads. */
+function readRecord() {
+  try {
+    return RECORD ? JSON.parse(fs.readFileSync(RECORD, "utf8")) : null;
+  } catch {
+    return null;
+  }
+}
+/** Keep in the record which waiting prompt the master was told of, for a watcher that is armed again from it. */
+function recordQueuedTold({ key, acceptedAt }) {
+  const record = readRecord();
+  if (!record) return; // the duty was dropped: a write would bring it back
+  const tmp = `${RECORD}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify({ ...record, queuedTold: { key, acceptedAt } }, null, 2));
+    fs.renameSync(tmp, RECORD);
+  } catch (err) {
+    console.error(`the queued notice is not in the wake record: ${err?.message ?? err}`);
+  }
+}
 let timedOut = false;
+let noTurn = false;
 
 const WS_URL = (process.env.OPENCLAW_GATEWAY_URL ?? "http://127.0.0.1:18789").replace(
   /^http/,
@@ -148,6 +193,26 @@ function limitRetryAt(text, now = Date.now()) {
   const t = d.getTime() <= now ? d.getTime() + 24 * 3600_000 : d.getTime();
   return t + 60_000;
 }
+// 2026-12-21: a worker's turn ended on a login renewal ("OAuth token revoked") and its master read "turn finished,
+// continue". Any error envelope means the turn was cut, so the wake says that. The first line is the one
+// the page knows (tinker-ui/src/wake-task.ts CUT_LINE).
+const CUT_LINE = "turn cut, not finished";
+/**
+ * What cut the turn, in the envelope's words, or null when the reply is an answer. The envelope can follow what the turn
+ * had already written. A turn a person stopped, or one that paused on purpose ("interrupted"), is not work to restart.
+ */
+function cutBy(text) {
+  const at = text?.lastIndexOf("__ERR_ENV__:{") ?? -1;
+  if (at < 0) return null;
+  try {
+    const env = JSON.parse(text.slice(at + "__ERR_ENV__:".length));
+    return env.category === "interrupted"
+      ? null
+      : env.headline || "an error from the model's provider";
+  } catch {
+    return at === 0 ? "an error from the model's provider" : null; // not JSON to the end: a reply that quotes one
+  }
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
 const MASTER_CHECK_MS = Number(process.env.WOF_MASTER_CHECK_MS ?? 10_000);
 const MAX_LIMIT_RETRIES = 6;
@@ -159,22 +224,20 @@ const waitUntil = (at) => sleep(LIMIT_WAIT_MS ?? at - Date.now());
 
 let done = false;
 let watchingMaster = false; // after the wake: keep the socket alive while the master's answer is checked
-async function wake(body, why) {
+async function wake(body, why, keySuffix = "") {
   if (done) return;
   done = true;
   const label = LABEL || "Agent";
-  await deliver(`⟦AGENT:${label}⟧ ` + body, why, 0);
+  await deliver(`⟦AGENT:${label}⟧ ` + body, why, 0, keySuffix);
 }
-async function deliver(message, why, tries) {
-  watchingMaster = true;
-  const sentAt = Date.now();
-  let acked = false;
+/** One message into the master's chat, tried 6 times. -> true once the gateway took it. */
+async function sendToMaster(message, keySuffix, why) {
   for (let i = 0; i < 6; i++) {
     try {
       const body = {
         key: MASTER,
         message,
-        idempotencyKey: `wake-${SLAVE}-${ARMED_AT}${tries ? `-r${tries}` : ""}`,
+        idempotencyKey: `wake-${SLAVE}-${ARMED_AT}${keySuffix}`,
       };
       try {
         // 2026-10-15: the slave speaks to its master; the gateway checks the chain (bible §5.8AG).
@@ -184,14 +247,21 @@ async function deliver(message, why, tries) {
         if (!/additional propert|unexpected property/i.test(String(err?.message ?? err))) throw err;
         await req("sessions.send", body);
       }
-      acked = true;
       console.error(`woke ${MASTER} (${why})`);
-      break;
+      return true;
     } catch (err) {
       console.error("wake failed:", err?.message ?? err);
       await sleep(SEND_RETRY_MS);
     }
   }
+  return false;
+}
+// keySuffix: a notice that is not the final wake keeps its own idempotency key, so a lost ack on it can
+// never make the gateway drop the real final wake as a duplicate (round-2 review, 2026-12-24).
+async function deliver(message, why, tries, keySuffix = "") {
+  watchingMaster = true;
+  const sentAt = Date.now();
+  const acked = await sendToMaster(message, `${keySuffix}${tries ? `-r${tries}` : ""}`, why);
   if (timedOut) {
     settleRecord("timeout");
   } else if (acked) {
@@ -226,6 +296,7 @@ async function deliver(message, why, tries) {
         message.endsWith(note) ? message : message + note,
         `retry ${tries + 1} after a limit`,
         tries + 1,
+        keySuffix,
       );
     }
     break;
@@ -234,7 +305,7 @@ async function deliver(message, why, tries) {
   try {
     ws.close();
   } catch {}
-  process.exit(timedOut ? EXIT_TIMED_OUT : EXIT_DELIVERED);
+  process.exit(timedOut ? EXIT_TIMED_OUT : noTurn ? EXIT_NO_TURN : EXIT_DELIVERED);
 }
 
 // A `final` chat event is NOT the end of the turn. An agent run emits a `final` for every
@@ -271,27 +342,23 @@ let lastState = "";
 // the gateway's single thread) to read one; 14 watchers polling it made it the gateway's biggest load (bug
 // `wake-watchers-list-every-session`). `search` with the full key filters before the rows are built (<50 ms) and
 // returns the same row. Search is a substring match, so the exact-key find below stays.
+/** null: the gateway answered and lists no such chat. Throws when it did not answer with a list. */
 async function slaveRow() {
   const list = await req("sessions.list", { search: SLAVE });
-  return (list?.sessions ?? []).find((x) => x?.key === SLAVE) ?? null;
-}
-async function slaveStatus() {
-  try {
-    return (await slaveRow())?.status ?? null;
-  } catch {
-    return null;
-  }
+  if (!Array.isArray(list?.sessions)) throw new Error("sessions.list answered with no list");
+  return list.sessions.find((x) => x?.key === SLAVE) ?? null;
 }
 // 2026-09-29 (J11 round 14): the gateway reported an openai-codex slave `done` (run.live false,
 // 47 s) while its transcript kept growing with tool calls for minutes, and the watcher woke the
 // master on an empty finish. The transcript is the ground truth: a last entry that is a tool
 // result, or an assistant turn that stopped to call tools, means the slave is still working.
+/** null: the chat has no row; undefined: the gateway did not answer. */
 async function lastTranscriptEntry() {
   try {
     const h = await req("chat.history", { sessionKey: SLAVE, limit: 1 });
     return (h?.messages ?? []).at(-1) ?? null;
   } catch {
-    return null;
+    return undefined;
   }
 }
 const textOnly = (m) =>
@@ -301,13 +368,129 @@ const textOnly = (m) =>
         .map((b) => b.text ?? "")
         .join("")
     : msgText(m);
+/**
+ * 2026-12-24 (bug-log `silent-tail-settled-answered`): a turn can run tools and then end on the silent token alone.
+ * chat.history does not show that token, so its last row is the sentence before the tools and reads as the answer. The
+ * gateway's prompt ledger knows. -> how many tools the watched turn ran before it went silent; null when it spoke, or
+ * when the gateway cannot say (an older one).
+ */
+async function silentAfterTools() {
+  try {
+    const ends = (await req("promptLedger.status", {}))?.silentEnds ?? [];
+    return ends.find((e) => e?.sessionKey === SLAVE && e.at > ARMED_AT)?.tools ?? null;
+  } catch {
+    return null;
+  }
+}
+// The ticket's own key and task lines, for a wake that is not about a finished turn.
+const MARK_LINES = SHORT.split("\n").filter((l) => /^⟦(?:FROM|TASK)⟧/.test(l));
+/** Local time, "YYYY-MM-DD HH:MM": a watch can start on one day and speak on the next. */
+function stamp(ms) {
+  const d = new Date(ms);
+  const two = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+}
+/** The prompts of the slave that the gateway's ledger still owes an answer, oldest first; null when it cannot say. */
+async function owedPrompts() {
+  try {
+    const open = (await req("promptLedger.status", {}))?.open;
+    return Array.isArray(open) ? open.filter((e) => e?.sessionKey === SLAVE) : null;
+  } catch {
+    return null;
+  }
+}
+const toldBefore = readRecord()?.queuedTold ?? null; // by the watcher this one replaces
+let turnSeen = false; // only for the check below: whether a turn FINISHED is decided by sawRunning
+let lastHeld = toldBefore; // the prompt last seen waiting for its turn
+let queuedTold = toldBefore !== null;
+let emptyPolls = 0; // in a row: idle, and nothing queued
+/**
+ * All that waits for the slave: `owed`, then what only a holder in memory has (the ledger leaves out sub-agents, temp chats
+ * and cron). The first of them is kept in lastHeld.
+ */
+function heldPrompts(owed, row) {
+  const inMemory = (row?.pendingPrompts ?? []).filter((p) => !owed.some((e) => e.key === p.key));
+  const held = [...owed, ...inMemory.map((p) => ({ ...p, acceptedAt: p.since }))];
+  lastHeld = held[0] ?? lastHeld;
+  return held;
+}
+/** Whether the master is to hear of `held` by now: that its first prompt still waits, or that there is none. */
+function isDue([first]) {
+  if (!first) return Date.now() - STARTED_AT >= NO_TURN_GRACE_MS;
+  return !queuedTold && Date.now() - Math.max(first.acceptedAt, STARTED_AT) >= QUEUED_LIMIT_MS;
+}
+/**
+ * Whether the slave shows no turn since the arm, neither in these two reads nor before them. What does show one is kept:
+ * turnSeen, and sawRunning for a turn that runs now. A read the gateway did not answer (undefined) is no proof.
+ */
+function showsNoTurn(row, tail) {
+  const isTurnRow = ["user", "assistant", "toolResult"].includes(tail?.role);
+  const rowAt = isTurnRow ? (tail.timestamp ?? 0) : 0;
+  const lastAt = Math.max(row?.startedAt ?? 0, row?.endedAt ?? 0, rowAt);
+  if (row?.status === "running") sawRunning = true;
+  if (sawRunning || row?.run?.live === true || lastAt > ARMED_AT) turnSeen = true;
+  return !turnSeen && row !== undefined && tail !== undefined;
+}
+/** Why no turn is coming, for the master. `row`: the slave's, null when the gateway lists no such chat. */
+function noTurnReason(row) {
+  if (lastHeld)
+    return `no turn ran and nothing is queued for it any more: prompt ${lastHeld.key}, accepted ${stamp(lastHeld.acceptedAt)}, left the queue without a turn (stopped, dropped or failed)`;
+  if (row === null)
+    return "no turn ran and nothing is queued for it: the gateway lists no such chat (a wrong key, or a chat that was deleted or never started)";
+  return "no turn ran and nothing is queued for it: the wake was armed outside a turn, so the message it was meant to carry was never sent";
+}
+/**
+ * The slave is idle and no turn of it was seen yet. Nothing queued for it after the grace, twice in a row: no turn is
+ * coming, so the master is told now and the watch ends. A prompt that waits past the limit: the master is told once and
+ * the watch goes on. What the gateway did not answer is never read as idle: the next poll asks again.
+ */
+async function checkNoTurn(row, tail, isPoll) {
+  const emptyBefore = emptyPolls;
+  emptyPolls = 0;
+  if (!showsNoTurn(row, tail)) return;
+  if (Date.now() - STARTED_AT < Math.min(NO_TURN_GRACE_MS, QUEUED_LIMIT_MS)) return;
+  const owed = await owedPrompts();
+  if (owed === null || !isDue(heldPrompts(owed, row))) return;
+  // The ledger can answer late: the queued turn may have started since the reads above, or even ended, and "nothing is
+  // queued" is then the sign of a turn that ran. So the chat is read again, and only what it shows now is told. Events and
+  // the timeout came in meanwhile too (sawRunning, done).
+  const rowNow = await slaveRow().catch(() => undefined);
+  const tailNow = await lastTranscriptEntry();
+  if (done || !showsNoTurn(rowNow, tailNow)) return;
+  const held = heldPrompts(owed, rowNow);
+  if (!isDue(held)) return;
+  const [first] = held;
+  if (first) {
+    const state = `${first.state}${first.lastError ? ` (${first.lastError})` : ""}`;
+    const next = first.nextTryAt ? `, next try ${stamp(first.nextTryAt)}` : "";
+    const place = held.length > 1 ? `, first of ${held.length} for this chat` : "";
+    const text = `${SLAVE}: accepted, no turn yet after ${Math.round((Date.now() - first.acceptedAt) / 60_000)} min: prompt ${first.key}, accepted ${stamp(first.acceptedAt)}, is ${state}${next}${place}. Still watching: you are woken when a turn of it ends`;
+    queuedTold = await sendToMaster(
+      [`⟦AGENT:${LABEL || "Agent"}⟧ ${text}`, ...MARK_LINES].join("\n"),
+      "-queued",
+      "a prompt waits for its turn",
+    );
+    if (queuedTold) recordQueuedTold(first);
+    return;
+  }
+  if (!isPoll) return; // a check between two polls is no second look
+  emptyPolls = emptyBefore + 1;
+  if (emptyPolls < 2) return;
+  noTurn = true;
+  return wake(
+    [`${SLAVE}, armed ${stamp(ARMED_AT)}: ${noTurnReason(rowNow)}`, ...MARK_LINES].join("\n"),
+    "no turn, nothing queued",
+    "-no-turn",
+  );
+}
 let busyLogged = false;
 let checking = false;
 async function checkDone(why) {
   if (done || checking) return;
   checking = true;
   try {
-    const st = await slaveStatus();
+    const row = await slaveRow().catch(() => undefined); // undefined: no answer; null: no such chat
+    const st = row?.status ?? null;
     if (st === "running") {
       sawRunning = true;
       stillWorking("running again after a finish (a queued turn started)");
@@ -318,7 +501,11 @@ async function checkDone(why) {
       // A reply written since we armed proves the slave ran, even if every event of its run fell
       // inside a gateway outage and we never saw it running.
       if (tail.role === "assistant" || tail.role === "toolResult") sawRunning = true;
-      if (tail.role === "toolResult" || tail.stopReason === "toolUse") {
+      // A turn that ended silent shows a tool step as its last row too, and it is over.
+      if (
+        (tail.role === "toolResult" || tail.stopReason === "toolUse") &&
+        (await silentAfterTools()) === null
+      ) {
         sawRunning = true;
         stillWorking("mid-tool-loop again after a finish");
         if (!busyLogged)
@@ -331,7 +518,8 @@ async function checkDone(why) {
         if (t) lastReply = t;
       }
     }
-    if (!sawRunning || st == null) return;
+    if (!sawRunning) return await checkNoTurn(row, tail, why === "poll");
+    if (st == null) return;
     if (Date.now() < graceUntil) return; // inside the empty-finish grace: the 10 s poll must not wake
     if (SETTLE_MS > 0 && !settleDue) {
       if (!settleTimer) {
@@ -346,6 +534,12 @@ async function checkDone(why) {
       }
       return;
     }
+    const tools = await silentAfterTools();
+    if (tools !== null)
+      return wake(
+        `${SHORT_THEN}— but the turn ended silent after ${tools} tool${tools === 1 ? "" : "s"}: it wrote no text after its last tool. Its last text in the chat is from before that tool and may be only narration. Check what it did, or ask it for the result.`,
+        `slave ended silent after ${tools} tool(s) (${why})`,
+      );
     // 2026-09-25 (seen twice, rounds 3 and 9 of the KPI loop): a run can end with an EMPTY
     // final ~15 s after the send, the gateway then re-delivers the same prompt and the real
     // run starts. Waking on that empty finish hands the master nothing. So an empty finish
@@ -374,6 +568,14 @@ async function checkDone(why) {
         `⟦AGENT:${label}⟧ ${SHORT_THEN}— but the watched turn was cut by the Claude usage limit, which has now reset. Read its transcript and send the turn again.`,
         `slave hit a limit (${why})`,
         0,
+      );
+    }
+    const cut = cutBy(lastReply);
+    if (cut) {
+      const head = SHORT.replace(/^turn finished, continue/, CUT_LINE);
+      return wake(
+        `${head}${head.includes("\n") ? "\n" : " "}— ${cut}. The work of that turn is not done: tell the watched session to continue where it stopped.`,
+        `slave cut by an error (${why})`,
       );
     }
     if (!lastReply && !BRIEF)
@@ -465,14 +667,16 @@ function connect() {
               fs.writeFileSync(READY_FILE, String(Date.now()));
             } catch {}
           }
-          console.error(`armed: watching ${SLAVE} -> waking ${MASTER} as "${LABEL}"`);
-          // Safety net: a missed event must not stall the loop, so poll the run state too. 20 s since 2026-12-08
-          // (was 10 s): a turn's end often shows only in the run state, so this poll still finds most finishes,
-          // and every watcher's poll is also a chat.history read while its chat is idle.
-          pollTimer = setInterval(
-            () => checkDone("poll"),
-            Number(process.env.WOF_POLL_MS ?? 20000),
+          // Safety net: a missed event must not stall the loop, so poll the run state too. 120 s since 2026-12-23
+          // (20 s since 2026-12-08, 10 s before): every poll is a sessions.list and, while the chat is idle, a
+          // chat.history read; seven watchers made 11.4 of the gateway's 34 chat.history calls a minute while its
+          // event loop was blocked 697 s in 28 min (bug-log `wake-watchers-poll-history`). The event path and the
+          // re-check on reconnect stay; a lost event now costs up to two minutes, not a missed wake.
+          const pollMs = Number(process.env.WOF_POLL_MS ?? 120_000);
+          console.error(
+            `armed: watching ${SLAVE} -> waking ${MASTER} as "${LABEL}" (poll every ${pollMs / 1000} s)`,
           );
+          pollTimer = setInterval(() => checkDone("poll"), pollMs);
         })
         .catch((e) => {
           console.error("connect failed:", e?.message ?? e);

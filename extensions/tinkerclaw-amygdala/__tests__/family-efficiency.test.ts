@@ -188,13 +188,12 @@ describe("efficiency: procedure choice", () => {
 });
 
 describe("efficiency: questionsFor", () => {
-  it("post-tool asks progress-made only when the counts say stuck", () => {
+  it("post-tool asks progress-made only where an answer can lead to a warning", () => {
     expect(f.questionsFor("post-tool", sit("post-tool", stuck(3)), freshState())).toEqual([
       "progress-made",
     ]);
-    expect(f.questionsFor("post-tool", sit("post-tool", stuck(0, 8)), freshState())).toEqual([
-      "progress-made",
-    ]);
+    // Results that repeat without an error never warn, whatever the judge says, so nothing is asked about them.
+    expect(f.questionsFor("post-tool", sit("post-tool", stuck(0, 9)), freshState())).toEqual([]);
     expect(f.questionsFor("post-tool", sit("post-tool", stuck(2, 7)), freshState())).toEqual([]);
   });
 

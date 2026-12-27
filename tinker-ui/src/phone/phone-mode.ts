@@ -1,4 +1,4 @@
-// FORK 2026-10-19 (the architect: phone app) — Tinker phone mode.
+// FORK 2026-10-19 (the owner: phone app) — Tinker phone mode.
 //
 // The owner may have only a phone (a ~412 CSS px wide screen),
 // and the Jarvis app is a WebView of this very page through the phone door. The desktop layout is
@@ -48,6 +48,10 @@ export interface PhoneModeDeps {
    */
   waitsForOwner?(tabId: string): boolean;
   switchToTab(id: string): void;
+  /** FORK 2026-12-24 (phone menu): the desktop area tab's click, the area's mega-chat, opened again when it is closed. */
+  openArea?(areaId: string): void;
+  /** FORK 2026-12-24 (phone menu): one line per pick in the menu, for the page-load log (no desk names or ids). */
+  reportMenu?(detail: string): void;
   /** The same close path as the desktop tab ✕ (chained pairs close together). */
   closeTab(id: string): void;
   /** The same path as the desktop #tab-add button. */
@@ -287,6 +291,7 @@ const TOOL_ICONS: Record<string, string> = {
   terminal:
     '<rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="m7 9.5 3 2.5-3 2.5M12.5 15h4.5"/>',
 };
+TOOL_ICONS.pagesettings = TOOL_ICONS.settings;
 const tool = (act: string, label: string): string =>
   `<button type="button" class="phone-sheet-tool" data-phone-act="${act}" aria-label="${label}" title="${label}">` +
   `<svg viewBox="0 0 24 24" aria-hidden="true">${TOOL_ICONS[act]}</svg></button>`;
@@ -356,14 +361,14 @@ export function initPhoneMode(
     `<span class="phone-caret" aria-hidden="true">▾</span>` +
     // FORK 2026-10-27 — another chat has an unread result: the dropdown is where to find it.
     `<span class="phone-unread-dot phone-unread-elsewhere" aria-label="unread result in another chat" hidden></span></button>` +
-    // FORK 2026-12-13 (compact head, the architect 11:49): the Gantt is its icon (phone.css glyph), Tasks its number,
+    // FORK 2026-12-13 (compact head, the owner 11:49): the Gantt is its icon (phone.css glyph), Tasks its number,
     // Auto-remind its toggle (long press: the interval).
     `<button type="button" class="phone-gantt" id="phone-gantt" aria-label="Gantt" aria-controls="phone-area-chart" hidden></button>` +
     // FORK 2026-12-11 (tasks panel): Tasks beside the Gantt, the same chats; its badge is drawn in render().
     `<button type="button" class="phone-gantt phone-tasks" id="phone-tasks" aria-controls="phone-tasks-pane" hidden><span class="tasks-btn-badge"></span></button>` +
     // FORK 2026-12-12 (mega-chat reminder): the Auto-remind switch right of Tasks, shown with it.
     reminderSwitchHtml({ id: "phone-remind", state: null, phone: true, hidden: true }) +
-    // FORK 2026-10-19 (the architect: phone app) — the trip corner lives here inside the Jarvis app, so no
+    // FORK 2026-10-19 (the owner: phone app) — the trip corner lives here inside the Jarvis app, so no
     // floating button covers the chat. Hidden in a plain browser (no JarvisNative).
     `<button type="button" class="phone-hbtn" id="phone-trip-btn" aria-label="Trip" hidden>✈</button>` +
     // FORK 2026-10-19: app settings were missing or unreachable — the app's own settings
@@ -376,7 +381,7 @@ export function initPhoneMode(
     `<button type="button" class="phone-hbtn" id="phone-more-btn" aria-label="Panels">⋯</button>`;
   if (app) app.insertBefore(header, app.firstChild);
   const tripBtn = header.querySelector<HTMLElement>("#phone-trip-btn");
-  // 2026-10-20 (the architect): ✈ and ⚙ live in the tab dropdown's bottom row now.
+  // 2026-10-20: ✈ and ⚙ live in the tab dropdown's bottom row now.
   if (tripBtn) tripBtn.hidden = true;
   const settingsBtn = header.querySelector<HTMLElement>("#phone-settings-btn");
   if (settingsBtn) settingsBtn.hidden = true;
@@ -407,7 +412,7 @@ export function initPhoneMode(
   const toolsSlot = doc.createElement("div");
   toolsSlot.className = "phone-drawer-tools";
   toolsSlot.hidden = true;
-  // 2026-10-19 (the architect): no "New session in this chat" in the phone drawer.
+  // 2026-10-19: no "New session in this chat" in the phone drawer.
 
   let active = false;
   let leftOpen = false;
@@ -503,7 +508,7 @@ export function initPhoneMode(
   execTab.el.setAttribute("aria-controls", "exec-panel");
   const ticketsTab = rimTab(
     "phone-tab-tickets",
-    "Tickets",
+    "Workers",
     "left",
     () => ticketsOpen,
     (open) => (open ? openTickets() : closeAll()),
@@ -697,7 +702,8 @@ export function initPhoneMode(
     // FORK 2026-12-11 (tasks panel): the Gantt's own rule, so desk and phone show it together.
     const tasks = header.querySelector<HTMLButtonElement>("#phone-tasks")!;
     tasks.hidden = !group || !deps.toggleTasks;
-    if (group) tasks.setAttribute("aria-label", `${group.name} tasks`);
+    // FORK 2026-12-18 (subjects weave): the count opens the Docket face of the pane; it stays a number.
+    if (group) tasks.setAttribute("aria-label", `${group.name} Docket`);
     const tasksBadge = tasks.querySelector<HTMLElement>(".tasks-btn-badge")!;
     const badgeHtml = tasksBadgeHtml((group && deps.tasksBadge?.()) || { count: 0, dot: null });
     if (tasksBadge.innerHTML !== badgeHtml) tasksBadge.innerHTML = badgeHtml;
@@ -748,7 +754,7 @@ export function initPhoneMode(
         deps.waitsForOwner ? deps.waitsForOwner(id) : Boolean(deps.isUnread?.(id));
       elsewhere.hidden = !tabs.some((t) => t.id !== activeId && waits(t.id));
     }
-    // 2026-10-21 (the architect): the row of buttons goes at the TOP of the list, and gains the PDF reader
+    // 2026-10-21: the row of buttons goes at the TOP of the list, and gains the PDF reader
     // on the file read last. Before: the list ended in it (2026-10-20). 📄 works in a plain browser
     // too (tinker-prod-ui serves the reader under /pdf/); ✈ ⚙ ⌨ need the Jarvis app.
     const inApp = Boolean((win as Window & { JarvisNative?: unknown }).JarvisNative);
@@ -756,11 +762,13 @@ export function initPhoneMode(
       `<div class="phone-sheet-row phone-sheet-tools" role="presentation">` +
       tool("new", "New mega-chat") +
       tool("pdf", "PDF reader") +
-      // 2026-10-21 (the architect): Zen Mail like the PDF reader: tinker-prod-ui serves it under /zen/.
+      // 2026-10-21: Zen Mail like the PDF reader: tinker-prod-ui serves it under /zen/.
       tool("zen", "Zen Mail") +
       (inApp
         ? tool("trip", "Trip") + tool("settings", "App settings") + tool("terminal", "Pi terminal")
-        : "") +
+        : // FORK 2026-12-23: a plain phone browser has no app settings, and the column's ⚙ is off-screen; this
+          // opens that ⚙ card (the Español switch, the look) from the list.
+          tool("pagesettings", "Settings")) +
       `</div>`;
     const rowHtml = (t: PhoneTab, head = "", fold = ""): string => {
       const running = deps.isRunning(t.id);
@@ -858,9 +866,6 @@ export function initPhoneMode(
         const own = g.tabIds
           .map((id) => byId.get(id))
           .filter((t): t is PhoneTab => t !== undefined);
-        if (own.length === 0) {
-          continue;
-        }
         const rootTab = g.rootId ? own.find((t) => t.id === g.rootId) : undefined;
         const tickets = own.filter((t) => t !== rootTab);
         const isFolded = tickets.length > 0 && folded.has(g.id);
@@ -868,8 +873,11 @@ export function initPhoneMode(
         if (rootTab) {
           rows += rowHtml(rootTab, g.id, fold);
         } else {
+          // FORK 2026-12-24 (phone menu): an area whose mega-chat is not open (no chat open at all, or only tickets) is
+          // still listed, as on the desktop's area bar, and a tap on its heading opens its mega-chat as the area tab does.
+          // Before, such an area was left out, or drawn as a heading a tap went through.
           rows +=
-            `<div class="phone-sheet-area" role="presentation" data-phone-area="${esc(g.id)}">` +
+            `<div class="phone-sheet-area" role="button" data-phone-area="${esc(g.id)}" data-phone-open-area="${esc(g.id)}">` +
             `<span class="tab-icon"><span class="tab-icon-glyph">${deps.label ? deps.label(esc(g.icon)) : esc(g.icon)}</span></span>` +
             `<span class="phone-sheet-area-name">${esc(g.name)}</span>` +
             fold +
@@ -994,7 +1002,7 @@ export function initPhoneMode(
     }
   };
   // What a tap on the sheet means, read off the element it landed on.
-  type SheetHit = { kind: "fold" | "close" | "menu" | "act" | "tab"; id: string };
+  type SheetHit = { kind: "fold" | "close" | "menu" | "act" | "area" | "tab"; id: string };
   const sheetHit = (target: EventTarget | null): SheetHit | null => {
     const t = (target as Node | null)?.nodeType === 1 ? (target as HTMLElement) : null;
     if (!t || !sheet.contains(t)) return null;
@@ -1006,6 +1014,8 @@ export function initPhoneMode(
     if (menu) return { kind: "menu", id: menu.dataset.phoneMenu ?? "" };
     const act = t.closest<HTMLElement>("[data-phone-act]");
     if (act) return { kind: "act", id: act.dataset.phoneAct ?? "" };
+    const area = t.closest<HTMLElement>("[data-phone-open-area]");
+    if (area) return { kind: "area", id: area.dataset.phoneOpenArea ?? "" };
     const row = t.closest<HTMLElement>("[data-phone-tab]");
     if (row) return { kind: "tab", id: row.dataset.phoneTab ?? "" };
     return null;
@@ -1068,6 +1078,12 @@ export function initPhoneMode(
       showPdfReader("/zen/", doc, "Zen Mail");
       return;
     }
+    if (act === "pagesettings") {
+      closeAll();
+      // Next tick: the card shuts on any click outside it, and this tap is still bubbling.
+      win.setTimeout(() => doc.getElementById("nav-settings")?.click(), 0);
+      return;
+    }
     if (act === "trip" || act === "settings" || act === "terminal") {
       closeAll();
       (
@@ -1082,11 +1098,40 @@ export function initPhoneMode(
       doc.getElementById("sessions-panel")?.scrollIntoView?.({ block: "start" });
       return;
     }
+    if (hit.kind === "area") {
+      closeAll();
+      showChatView();
+      const areaId = hit.id;
+      deps.openArea?.(areaId);
+      // Leaving a ticket, the mega-chat comes on screen after a 150 ms slide (app.ts showAreaRoot). Success is that
+      // area's own mega-chat on screen, not merely another chat.
+      win.setTimeout(() => {
+        const root = deps.areaGroups?.()?.find((g) => g.id === areaId)?.rootId ?? null;
+        reportMenuTap("area", root !== null && deps.getActiveTabId() === root);
+      }, 400);
+      return;
+    }
     if (hit.kind === "tab") {
       closeAll();
       showChatView();
+      const before = deps.getActiveTabId();
       deps.switchToTab(hit.id);
+      const after = deps.getActiveTabId();
+      reportMenuTap("row", after === hit.id, before === hit.id ? "already on screen" : "");
     }
+  };
+  // FORK 2026-12-24 (phone menu): every pick in the menu says whether the chat on screen changed, to the console and
+  // to the page-load log (deps.reportMenu), so "a tap did nothing" is a log line, never a silence. No desk names or ids.
+  const reportMenuTap = (kind: "row" | "area", switched: boolean, note = ""): void => {
+    const groups = deps.areaGroups?.() ?? null;
+    const detail =
+      `stage=${kind} switched=${switched}` +
+      (groups ? ` areas=${groups.length}` : "") +
+      ` online=${win.navigator?.onLine !== false}` +
+      (note ? ` note=${note.replace(/\s+/g, "-")}` : "");
+    if (switched || note) console.info(`[phone] menu ${detail}`);
+    else console.error(`[phone] menu tap did not switch the chat: ${detail}`);
+    deps.reportMenu?.(detail);
   };
   const onBackdropClick = (): void => {
     closeAll();
@@ -1375,7 +1420,7 @@ export function initPhoneMode(
   win.addEventListener("resize", onMq);
   win.addEventListener("resize", syncKeyboard);
   win.visualViewport?.addEventListener("resize", syncKeyboard);
-  // FORK 2026-10-19 (the architect: phone app) — inside the Jarvis app's WebView every vh unit (vh, dvh, svh,
+  // FORK 2026-10-19 (the owner: phone app) — inside the Jarvis app's WebView every vh unit (vh, dvh, svh,
   // lvh) resolves to 0 while innerHeight is right (measured on WebView 155), which drew #app at 0 px:
   // a black screen. phone.css sizes heights from --phone-vh, kept here from innerHeight.
   const syncPhoneVh = () => {

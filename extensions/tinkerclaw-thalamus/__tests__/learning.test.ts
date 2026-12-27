@@ -13,6 +13,7 @@ import type { CallRouteCall } from "../../../src/infra/thalamus-call-router.js";
 import { HAIKU, NOW, OPUS, R, supplies } from "../../../src/shared/thalamus-v4.test-support.js";
 import type { AgentEventLike } from "../src/cache-feed.js";
 import { parseConfig } from "../src/config.js";
+import { createLearning } from "../src/learning-run.js";
 import { createRuntime, type RuntimeDeps } from "../src/runtime.js";
 import { ThalamusStore } from "../src/store.js";
 
@@ -153,10 +154,20 @@ describe("the decision records what the read said", () => {
   });
 
   it("leaves out an outcome whose decision was written before those columns existed", async () => {
-    const t = make({ mode: "shadow" });
+    const root = mkdtempSync(join(tmpdir(), "thalamus-legacy-"));
+    dirs.push(root);
+    const file = join(root, "ledger.sqlite");
+    const store = new ThalamusStore(file);
+    const t = { ...make({ mode: "shadow" }, { store }), store };
     await t.rt.start();
-    ledger(t, 2);
-    expect(t.store.outcomeFacts()).toHaveLength(2);
+    ledger(t, 3);
+    expect(store.outcomeFacts()).toHaveLength(3);
+    const raw = new Database(file);
+    raw.exec("UPDATE decisions SET domain = NULL WHERE id = 'run-0:0'");
+    raw.exec("UPDATE decisions SET step_kind = NULL WHERE id = 'run-1:0'");
+    raw.close();
+    expect(store.outcomeFacts().map((f) => f.ts)).toEqual([NOW + 2]);
+    store.close();
   });
 });
 
@@ -222,6 +233,28 @@ describe("the nightly run", () => {
     await t.rt.learningRun({ dry: false });
     const again = await t.rt.learningRun({ dry: true });
     expect(again.ok && again.report.estimates).toMatchObject({ changed: 0, new: 0, movers: [] });
+  });
+
+  it("two runs asked for at once take turns", async () => {
+    let inside = 0;
+    let most = 0;
+    const run = async () => {
+      inside += 1;
+      most = Math.max(most, inside);
+      await new Promise((r) => setTimeout(r, 5));
+      inside -= 1;
+      return undefined;
+    };
+    const store = new ThalamusStore(":memory:");
+    const learning = createLearning({
+      cfg: () => parseConfig({ mode: "shadow", learning: { enabled: true } }),
+      store: () => store,
+      now: () => NOW,
+      cardLoop: () => ({ run }),
+    });
+    const both = await Promise.all([learning.run({ dry: false }), learning.run({ dry: false })]);
+    expect(both.map((r) => r.ok)).toEqual([true, true]);
+    expect(most).toBe(1);
   });
 
   it("joins an outcome to the model that answered, never to the pick", async () => {
@@ -312,6 +345,44 @@ describe("the router uses what was learned, and only when told to", () => {
   it("leaves the router on the public map when apply is off, however much was learned", async () => {
     const off = await after(300, { learning: { enabled: true } });
     expect(off.after).toBeCloseTo(off.before, 12);
+  });
+
+  it("a run gives the router the refusals it read too, without a restart", async () => {
+    const t = make({ mode: "shadow", learning: { enabled: true, apply: true } });
+    await t.rt.start();
+    const medical =
+      "My doctor prescribed a medication dose; what are the side effects and symptoms of this treatment";
+    ledger(t, 4, { model: OPUS, text: medical, refused: (i) => i < 2 });
+    expect(t.rt.explain("run-3:0")).toMatchObject({ chosen: OPUS, vetoes: [] });
+    await t.rt.learningRun({ dry: false });
+    getCallRouter()!.observe(call(4, medical));
+    expect(t.rt.explain("run-4:0")).toMatchObject({ chosen: HAIKU, vetoes: [{ key: OPUS }] });
+  });
+
+  it("a refusal recorded since the start keeps the model off that topic after the next run", async () => {
+    const t = make({ mode: "shadow", learning: { enabled: true, apply: true } });
+    await t.rt.start();
+    const medical =
+      "My doctor prescribed a medication dose; what are the side effects and symptoms of this treatment";
+    ledger(t, 4, { model: OPUS, text: medical, refused: (i) => i < 2 });
+    const topic = t.store.outcomeFacts()[0].topic;
+    expect(topic).not.toBe("none");
+    const offered = (): string[] => {
+      const about = { ...plan, task: { ...plan.task, topic } };
+      const dec = t.rt
+        .scheduler()!
+        .priceUnit(
+          about,
+          about.units[0],
+          { nowMs: NOW, ledger: new Map(), conversationKey: "c", slackSec: 0, index: 0 },
+          board(),
+        )!;
+      return dec.options.map((o) => o.rung.key);
+    };
+    expect(offered()).toContain(OPUS);
+    await t.rt.learningRun({ dry: false });
+    expect(offered()).not.toContain(OPUS);
+    expect(offered()).toContain(HAIKU);
   });
 
   it("a store that already holds a run gives the router its estimates at start, with no new run", async () => {

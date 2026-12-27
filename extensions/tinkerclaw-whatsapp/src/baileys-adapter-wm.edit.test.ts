@@ -7,6 +7,7 @@ function fakeClient() {
     editMessage: vi.fn(async () => ({ id: "EDIT1", timestamp: 2 })),
     sendMessage: vi.fn(async () => ({ id: "NEW1", timestamp: 1 })),
     sendRawMessage: vi.fn(async () => ({ id: "RAW", timestamp: 1 })),
+    sendReaction: vi.fn(async () => ({ id: "REACT1", timestamp: 1 })),
     setGroupName: vi.fn(async () => undefined),
     setGroupPhoto: vi.fn(async () => "pic1"),
     leaveGroup: vi.fn(async () => undefined),
@@ -78,6 +79,19 @@ describe("wm adapter quoted reply", () => {
     const client = fakeClient();
     await adapter(client).sendMessage(CHAT, { text: "plain" });
     expect(client.sendMessage).toHaveBeenCalledWith(CHAT, { conversation: "plain" });
+  });
+});
+
+describe("wm adapter reaction", () => {
+  it.each([
+    ["us, for our own message", { fromMe: true }, "34600000000:12@s.whatsapp.net"],
+    ["the chat's peer, for their message", { fromMe: false }, CHAT],
+  ])("names %s as the sender", async (_label, author, sender) => {
+    const client = fakeClient();
+    await adapter(client).sendMessage(CHAT, {
+      react: { text: "👍", key: { remoteJid: CHAT, id: "M1", ...author } },
+    });
+    expect(client.sendReaction).toHaveBeenCalledWith(CHAT, sender, "M1", "👍");
   });
 });
 

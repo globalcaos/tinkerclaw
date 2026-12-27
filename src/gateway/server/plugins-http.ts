@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { markMainThreadCallback } from "../../infra/main-thread-scope.js";
 import type { createSubsystemLogger } from "../../logging/subsystem.js";
 import type { PluginRegistry } from "../../plugins/registry.js";
 import { resolveActivePluginHttpRouteRegistry } from "../../plugins/runtime.js";
@@ -134,7 +135,13 @@ export function createGatewayPluginRequestHandler(params: {
             client: runtimeClient,
             isWebchatConnect: () => false,
           },
-          async () => route.handler(req, res),
+          // FORK 2026-12-21: named for the stall watchdog, at most 4 segments of the path and never its query.
+          async () =>
+            markMainThreadCallback(
+              "http",
+              pathContext.canonicalPath.split("/").slice(0, 5).join("/"),
+              route.handler,
+            )(req, res),
         );
         if (handled !== false) {
           return true;

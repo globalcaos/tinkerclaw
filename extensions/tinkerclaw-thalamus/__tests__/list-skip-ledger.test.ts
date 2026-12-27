@@ -276,6 +276,8 @@ describe("the seam records why the list was local", () => {
       skipReason: "not-allowed",
       skipDetail: "private-source",
     });
+    // No call, no call time.
+    expect(store.getUse("run-1")?.jevMs).toBeUndefined();
   });
 
   it("a real conversation with real sending off: not-allowed, real-not-allowed", async () => {

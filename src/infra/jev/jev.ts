@@ -14,6 +14,21 @@ import type { JevQuestion, JevSituation, JevVerdict } from "./types.js";
  */
 export const JEV_MAX_WAIT_MS = 1_000;
 
+/**
+ * Our own freezes (2026-12-21). While the event loop is blocked nothing can read Jev's answer, and when it runs again Node
+ * serves the expired timer BEFORE the socket, so an answer that came in time was thrown away: 940 of 1,108 timeouts had a
+ * freeze inside the call, against 14 % of the answers. When the loop was blocked for STALL_MS or more during a call, the
+ * expired clock leaves ARRIVED_GRACE_MS to read what has already arrived. A slow Jev on a free loop still fails at 1 s.
+ */
+const TICK_MS = 100;
+const STALL_MS = 250;
+const ARRIVED_GRACE_MS = 150;
+
+/** A timeout during which our own event loop was blocked: no evidence that Jev is down. */
+function wasStalled(err: unknown): boolean {
+  return err instanceof Error && (err as { stalled?: unknown }).stalled === true;
+}
+
 export interface JevTransport {
   post(
     url: string,
@@ -32,8 +47,21 @@ function namedError(name: string, message: string): Error {
 export const fetchTransport: JevTransport = {
   async post(url, body, headers, timeoutMs) {
     const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), timeoutMs);
     const t0 = Date.now();
+    let blockedMs = 0;
+    let lastTick = t0;
+    const tick = (): void => {
+      const at = Date.now();
+      blockedMs += Math.max(0, at - lastTick - TICK_MS);
+      lastTick = at;
+    };
+    const ticker = setInterval(tick, TICK_MS);
+    let timer = setTimeout(() => {
+      tick();
+      if (blockedMs < STALL_MS) return ctl.abort();
+      // One pass of the event loop after the grace, so a second freeze cannot cut the read the same way.
+      timer = setTimeout(() => setImmediate(() => ctl.abort()), ARRIVED_GRACE_MS);
+    }, timeoutMs);
     try {
       const res = await fetch(url, {
         method: "POST",
@@ -44,17 +72,25 @@ export const fetchTransport: JevTransport = {
       let json: unknown;
       try {
         json = await res.json();
-      } catch {
+      } catch (err) {
+        // FORK 2026-12-17: the ceiling can fire after the headers and before the body (a blocked event loop). That call
+        // ran out of time; read as `json: undefined` it was journaled as "no-answers status=200" while Jev was healthy.
+        if (ctl.signal.aborted) throw err;
         json = undefined;
       }
       return { status: res.status, json, ms: Date.now() - t0 };
     } catch (err) {
       // Never forward the original error: its text may echo request details.
-      if (ctl.signal.aborted) throw namedError("TimeoutError", "jev request timed out");
+      if (ctl.signal.aborted) {
+        throw Object.assign(namedError("TimeoutError", "jev request timed out"), {
+          stalled: blockedMs >= STALL_MS,
+        });
+      }
       void err;
       throw namedError("NetworkError", "jev network error");
     } finally {
       clearTimeout(timer);
+      clearInterval(ticker);
     }
   },
 };
@@ -141,7 +177,7 @@ function shapeOf(a: unknown): string {
  * One journal line for a failed call whose cause the verdict row cannot keep (added 2026-11-20). In the week to that
  * day, 304 of 1,878 end-of-turn verdicts were skipped as "error" (16 %, against under 1 % before and after a tool),
  * and nothing said which branch failed: the state build, the network, the HTTP status, or an answer left out.
- * Identifiers only (cause, status, error name or type, question ids, an answer's field names): never an error
+ * Identifiers only (cause, status, error name or type, question ids, an answer's or a body's field names): never an error
  * message, the key or situation text. A missing key and a timeout stay silent; both are counted already.
  */
 function failLine(cause: string, ids: readonly string[], extra: Record<string, string> = {}): void {
@@ -235,7 +271,11 @@ export class JevClient<S extends JevSituation = JevSituation, Q extends JevQuest
         pending.push(i);
       }
     });
-    if (pending.length === 0) return out as JevVerdict[];
+    if (pending.length === 0) {
+      // No call is made: a half-open breaker's one probe must not stay taken (it would never close again).
+      this.breaker.release();
+      return out as JevVerdict[];
+    }
 
     const fill = (why: Skip): void => {
       for (const i of pending) out[i] = this.skipped(s, qs[i], why);
@@ -246,6 +286,7 @@ export class JevClient<S extends JevSituation = JevSituation, Q extends JevQuest
     const body = { model: this.o.model, state, questions };
     const headers = { Authorization: `Bearer ${key}`, "Content-Type": "application/json" };
 
+    const startedAt = this.now();
     let res: { status: number; json: unknown; ms: number };
     try {
       res = await this.transport.post(
@@ -256,9 +297,13 @@ export class JevClient<S extends JevSituation = JevSituation, Q extends JevQuest
       );
     } catch (err) {
       // Only the error's name is inspected; its message is never propagated (it could echo the key).
-      this.breaker.recordFailure();
+      if (wasStalled(err)) {
+        this.breaker.release();
+      } else {
+        this.breaker.recordFailure(startedAt);
+        this.o.report?.({ ok: false });
+      }
       this.breakerNote();
-      this.o.report?.({ ok: false });
       const timedOut = err instanceof Error && err.name === "TimeoutError";
       if (!timedOut) {
         failLine(
@@ -274,14 +319,19 @@ export class JevClient<S extends JevSituation = JevSituation, Q extends JevQuest
     const json = res.json;
     const answers = isRecord(json) && isRecord(json.answers) ? json.answers : undefined;
     if (res.status !== 200 || !answers) {
-      this.breaker.recordFailure();
+      this.breaker.recordFailure(startedAt);
       this.breakerNote();
       this.o.report?.({ ok: false, status: res.status });
       const e = isRecord(json) && isRecord(json.error) ? json.error : undefined;
       failLine(
         res.status !== 200 ? "http" : "no-answers",
         pending.map((i) => qs[i].id),
-        { status: ident(res.status), ...(e ? { errType: ident(e.type ?? e.code) } : {}) },
+        {
+          status: ident(res.status),
+          ...(e ? { errType: ident(e.type ?? e.code) } : {}),
+          // What a 200 without answers carried: its top-level field names, or "undefined" for a body that was not JSON.
+          ...(res.status === 200 ? { body: shapeOf(json) } : {}),
+        },
       );
       fill("error");
       return out as JevVerdict[];
@@ -307,7 +357,7 @@ export class JevClient<S extends JevSituation = JevSituation, Q extends JevQuest
       this.cache.set(keys[i], v);
     }
     if (anyMissing) failLine("answer", missing, { got: shapes.join(",") });
-    if (anyMissing) this.breaker.recordFailure();
+    if (anyMissing) this.breaker.recordFailure(startedAt);
     else this.breaker.recordSuccess();
     this.breakerNote();
     this.o.report?.(anyMissing ? { ok: false, status: res.status } : { ok: true });

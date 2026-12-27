@@ -17,7 +17,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // stdin (the idiom of worker.steer.test.ts: the constructor spawns nothing).
 const harness = vi.hoisted(() => {
   type StreamLineListener = (evt: { type: string; line: unknown }) => void;
-  const state: { lines: unknown[]; sent: string[]; gate: Promise<void> | null } = {
+  // `opening` is what the CLI prints before it goes silent (behind `gate`), `lines` what comes after.
+  const state: {
+    opening: unknown[];
+    lines: unknown[];
+    sent: string[];
+    gate: Promise<void> | null;
+  } = {
+    opening: [],
     lines: [],
     sent: [],
     gate: null,
@@ -36,16 +43,21 @@ const harness = vi.hoisted(() => {
       kill,
       // Like worker.ts: record what would be written, then replay the CLI's lines (the `result`
       // line included) as stream_line events and resolve with that result line.
-      send: async (params: { userText: string }) => {
+      send: async (params: { userText: string; onOpen: () => void }) => {
+        const print = (lines: unknown[]) => {
+          for (const line of lines) {
+            for (const listener of listeners) {
+              listener({ type: "stream_line", line });
+            }
+          }
+        };
+        params.onOpen();
         state.sent.push(params.userText);
+        print(state.opening);
         if (state.gate) {
           await state.gate;
         }
-        for (const line of state.lines) {
-          for (const listener of listeners) {
-            listener({ type: "stream_line", line });
-          }
-        }
+        print(state.lines);
         return state.lines.find((line) => (line as { type?: unknown }).type === "result");
       },
     };
@@ -141,8 +153,10 @@ const COMPACTED_LINE = "⚙️ Compacted the Claude CLI's context (167.5k → 21
 
 const MODEL = { api: "anthropic-messages", provider: "claude-code", id: "claude-opus-5" };
 
+const RUN = { __openclawRunId: "run-cli-command", __openclawSessionKey: "agent:main:main" };
+
 /** Starts one turn through the real stream fn against the fake worker above. */
-function startTurn(userContent: string, lines: CcStreamStdoutLine[]) {
+function startTurn(userContent: string, lines: CcStreamStdoutLine[], options: object = RUN) {
   harness.state.lines = lines;
   return createClaudeCodeStreamFn()(
     MODEL as never,
@@ -150,11 +164,12 @@ function startTurn(userContent: string, lines: CcStreamStdoutLine[]) {
       systemPrompt: "cli-command test",
       messages: [{ role: "user", content: userContent }],
     } as never,
-    { __openclawRunId: "run-cli-command", __openclawSessionKey: "agent:main:main" } as never,
+    options as never,
   );
 }
 
 beforeEach(() => {
+  harness.state.opening = [];
   harness.state.lines = [];
   harness.state.sent = [];
   harness.state.gate = null;
@@ -195,6 +210,9 @@ describe("extractCliCommand (A6 (i), pure)", () => {
       `/compact${UI_FRACTAL_SUFFIX}\n\n---\n\n<active_recipe title="x" path="/r.md">`,
       "/compact",
     ],
+    ["a recipe's own head", "/compact\n\n---\n\nkind: kit/1.0\nslug: x\n", "/compact"],
+    ["a recipe under a heading", "/compact\n\n---\n\n# RECIPE x\n", "/compact"],
+    ["a notice of the gateway", "/compact\n\n---\n\n[System] It restarted.", "/compact"],
     ["the gateway's colon form", "/compact: keep the plan", "/compact keep the plan"],
     ["any case in, the canonical name out", "/COMPACT", "/compact"],
   ])("%s", (_label, input, expected) => {
@@ -220,6 +238,15 @@ describe("extractCliCommand (A6 (i), pure)", () => {
       "an unrecognised block before the new marker",
       `/compact\n\n---\n\nalso remember the auth work${UI_FRACTAL_MARKER_SUFFIX}`,
     ],
+    // FORK 2026-12-22 (bug id compact-drops-instructions): these were taken for appended blocks, and dropped.
+    ...[
+      "Quote the FRACTAL reflection section word for word.",
+      "Keep what the ⟦FRACTAL-DOCTRINE⟧ marker and <active_recipe> are for.",
+      "Keep the plan:\n\n# Recipe for the soup\n\nkind: kit/1.0 stays as it is.",
+    ].map((words): [string, string] => [
+      "the owner's own words after a rule",
+      `/compact keep the plan\n---\n${words}`,
+    ]),
     ["empty", ""],
     ["not a string", undefined],
   ])("%s → null", (_label, input) => {
@@ -375,13 +402,13 @@ describe("the watchdog does not SIGTERM a /compact turn (A6 (i))", () => {
   });
 
   /** One turn whose CLI stays silent past the init window, then ends. Returns the kill calls. */
-  async function silentTurn(userContent: string): Promise<unknown[][]> {
+  async function silentTurn(userContent: string, options?: object): Promise<unknown[][]> {
     vi.useFakeTimers();
     let release: () => void = () => undefined;
     harness.state.gate = new Promise<void>((resolve) => {
       release = () => resolve();
     });
-    const stream = await startTurn(userContent, [INIT, EMPTY_RESULT]);
+    const stream = await startTurn(userContent, [INIT, EMPTY_RESULT], options);
     await vi.advanceTimersByTimeAsync(FAST_FAIL_INIT_SILENT_MS + 30_000);
     const kills = [...harness.kill.mock.calls];
     release();
@@ -395,6 +422,16 @@ describe("the watchdog does not SIGTERM a /compact turn (A6 (i))", () => {
 
   it("still fast-fails a silent prose turn (control)", async () => {
     expect(await silentTurn(`${STAMP}hi`)).toEqual([["SIGTERM", "fast-fail-init-stall"]]);
+  });
+
+  // FORK 2026-12-22: calls without a run id (a side question, a title, a summary) with the same system prompt share one
+  // worker for as long as it lives, so its context fills up too.
+  it.each([
+    ["a run", RUN],
+    ["a call without a run id", {}],
+  ])("lets the CLI compact on its own in %s", async (_name, options) => {
+    harness.state.opening = [INIT, COMPACTING];
+    expect(await silentTurn(`${STAMP}hi`, options)).toEqual([]);
   });
 });
 

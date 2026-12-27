@@ -106,7 +106,7 @@ function collectTopLevelPublicSurfaceEntries(pluginDir) {
 
       const normalizedName = dirent.name.toLowerCase();
       if (
-        normalizedName.endsWith(".d.ts") ||
+        /\.d\.[cm]?ts$/u.test(normalizedName) ||
         /^config-api\.(?:[cm]?[jt]s)$/u.test(normalizedName) ||
         normalizedName.includes(".test.") ||
         normalizedName.includes(".spec.") ||

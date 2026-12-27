@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Open local PDFs in the pdf-review viewer. Installed as the desktop's default PDF app.
+"""Open local PDFs and HTML decks in the pdf-review viewer. Installed as the desktop's default PDF app.
 
 Each file is linked into papers/open/<hash of its folder>/ so the loopback server can serve it,
 the server is started if it is down, and the viewer opens in a Chrome app window.
@@ -10,7 +10,6 @@ the server is started if it is down, and the viewer opens in a Chrome app window
                               a hand-built, doubly-encoded link gave a silent 404, grey page, "of 0")
   PDF_REVIEW_DRY=<path>       write the URLs to <path> instead of opening a window (tests)
 """
-import hashlib
 import json
 import os
 import subprocess
@@ -21,7 +20,10 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-BASE = "http://127.0.0.1:18820"
+sys.path.insert(0, str(ROOT))
+from review_files import READER_SUFFIXES, link_paper
+
+BASE = "http://127.0.0.1:" + str(int(os.environ.get("PDF_REVIEW_PORT", 18820)))
 # The address other devices use to reach the viewer through Tinker's /pdf/ proxy. Default: this machine's
 # Tinker. Set PDF_REVIEW_DOOR, or put the URL in ~/.config/pdf-review/door, to hand out a LAN/tailnet link.
 _DOOR_FILE = Path.home() / ".config" / "pdf-review" / "door"
@@ -58,16 +60,8 @@ def register_origin(path):
         print(f"origin not recorded: {e}", file=sys.stderr)
 
 
-def viewer_url(pdf):
-    folder = ROOT / "papers" / "open" / hashlib.sha1(str(pdf.parent).encode()).hexdigest()[:10]
-    folder.mkdir(parents=True, exist_ok=True)
-    link = folder / pdf.name
-    if link.is_symlink():
-        link.unlink()
-    elif link.exists():
-        raise RuntimeError(f"{link} is a real file, not a link this script made; leaving it alone")
-    link.symlink_to(pdf)
-    path = "/" + link.relative_to(ROOT).as_posix()
+def viewer_url(paper):
+    path = link_paper(ROOT, paper)
     register_origin(path)
     # Encoded twice: the viewer decodes `file=` once, and the path must stay a URL path after that
     # (a "#" or "%" in a file name would otherwise break it).
@@ -99,11 +93,14 @@ def main(files):
             return 1
     urls = []
     for f in files:
-        pdf = Path(urllib.parse.unquote(f[7:]) if f.startswith("file://") else f).expanduser().resolve()
-        if not pdf.is_file():
-            notify(f"Not found: {pdf}")
+        paper = Path(urllib.parse.unquote(f[7:]) if f.startswith("file://") else f).expanduser().resolve()
+        if not paper.is_file():
+            notify(f"Not found: {paper}")
             continue
-        urls.append(viewer_url(pdf))
+        if paper.suffix.lower() not in READER_SUFFIXES:
+            notify(f"Expected a PDF or HTML presentation: {paper}")
+            continue
+        urls.append(viewer_url(paper))
     if link_only:
         for url in urls:
             print(door_url(url))

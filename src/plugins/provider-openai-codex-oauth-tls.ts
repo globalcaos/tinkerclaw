@@ -122,12 +122,29 @@ export async function runOpenAIOAuthTlsPreflight(options?: {
 
 export function formatOpenAIOAuthTlsPreflightFix(
   result: Exclude<OpenAIOAuthTlsPreflightResult, { ok: true }>,
+  platform: NodeJS.Platform = process.platform,
 ): string {
   if (result.kind !== "tls-cert") {
     return [
       "OpenAI OAuth prerequisites check failed due to a network error before the browser flow.",
       `Cause: ${result.message}`,
       "Verify DNS/firewall/proxy access to auth.openai.com and retry.",
+    ].join("\n");
+  }
+  if (platform === "win32") {
+    // Homebrew advice means nothing on Windows. There the usual cause is a company network that
+    // inspects HTTPS with its own root certificate; the launcher starts Node with --use-system-ca,
+    // so a root that is in the Windows certificate store is trusted.
+    return [
+      "OpenAI OAuth prerequisites check failed: Node/OpenSSL cannot validate TLS certificates.",
+      `Cause: ${result.code ? `${result.code} (${result.message})` : result.message}`,
+      "",
+      "Fix (Windows):",
+      "- This network probably inspects HTTPS with its own certificate (company proxy or antivirus).",
+      "- Ask IT to install that root certificate in Windows (Trusted Root Certification Authorities), or use another network.",
+      "- Or save the root certificate as a .pem file and set NODE_EXTRA_CA_CERTS to its path.",
+      "- If you run openclaw from a terminal, start Node with --use-system-ca so it reads the Windows store.",
+      "- Retry the OAuth login flow.",
     ].join("\n");
   }
   const certBundlePath = resolveCertBundlePath();

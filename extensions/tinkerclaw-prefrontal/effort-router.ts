@@ -4,7 +4,7 @@
 //   recommendEffort / buildEffortGuidance (FORK 2026-05-29) — scores the
 //   user prompt and auto-adapts Jarvis's reasoning posture along FOUR tiers
 //   (trivial → standard → deep → ultra). The recommendation is injected into
-//   the turn as prependSystemContext so Jarvis scales thinking budget, model
+//   the turn as prependContext so Jarvis scales thinking budget, model
 //   tier, orchestration mode (solo / parallel subagents / full workflow) and
 //   token generosity to the task — "up to ultracode, generous with tokens".
 //
@@ -32,6 +32,7 @@
 import { recordAlgorithmOutcome } from "openclaw/plugin-sdk/fork-instrumentation";
 import { declareInstrument, noteInstrumentFired } from "openclaw/plugin-sdk/fork-instrumentation";
 import { stripPromptEnvelope } from "openclaw/plugin-sdk/fork-prompt-envelope";
+import { hasKeyword, hasWords } from "./keyword-match.js";
 
 /** Stable instrument id — it is grepped and it appears in liveness reports. Do not rename. */
 const EFFORT_ROUTE_INSTRUMENT_ID = "prefrontal:effort-route";
@@ -64,7 +65,9 @@ const MINIMAL_KEYWORDS = [
 
 const MAXIMUM_KEYWORDS = [
   "architect",
+  "architecture",
   "design",
+  "redesign",
   "debug complex",
   "research",
   "investigate",
@@ -75,14 +78,15 @@ const MAXIMUM_KEYWORDS = [
 ];
 
 export function classifyEffort(taskDescription: string): EffortLevel {
-  const lower = taskDescription.toLowerCase();
-
   // Check maximum-effort signals first — they override short-message heuristics.
-  if (MAXIMUM_KEYWORDS.some((kw) => lower.includes(kw))) {
+  if (MAXIMUM_KEYWORDS.some((kw) => hasKeyword(taskDescription, kw))) {
     return "maximum";
   }
 
-  if (lower.length < 50 && MINIMAL_KEYWORDS.some((kw) => lower.includes(kw))) {
+  if (
+    taskDescription.length < 50 &&
+    MINIMAL_KEYWORDS.some((kw) => hasKeyword(taskDescription, kw))
+  ) {
     return "minimal";
   }
 
@@ -96,7 +100,7 @@ export type ComplexityLevel = "trivial" | "standard" | "deep" | "ultra";
 export type OrchestrationMode = "solo" | "parallel" | "workflow";
 
 // FORK 2026-06-22: quota-headroom bias. When the weekly token quota is mostly
-// unspent (e.g. Monday morning, ~100% left) the architect wants the auto-allocator to
+// unspent (e.g. Monday morning, ~100% left) the owner wants the auto-allocator to
 // "go aggressive in choosing both model and effort on the fly" — so a high
 // headroom bumps every non-trivial turn up one gear, and a tight quota pulls it
 // down one. Pure acks/greetings (trivial) are never escalated: spending opus on
@@ -155,22 +159,31 @@ export interface EffortRecommendation {
 // Signals that a task is genuinely hard / broad and rewards more reasoning.
 const DEEP_KEYWORDS = [
   "architect",
+  "architecture",
+  "architectural",
   "design",
+  "redesign",
   "investigate",
   "research",
   "audit",
+  "audita*",
+  "auditoría",
+  "auditoria",
   "analyze",
   "analyse",
-  "refactor",
+  "refactor*",
   "migrate",
   "rewrite",
   "debug",
+  "debuga*",
+  "debugu*",
   "root cause",
   "trace",
   "compare",
   "evaluate",
   "review",
   "plan",
+  "planif*",
   "optimize",
   "optimise",
   "security",
@@ -183,18 +196,23 @@ const ULTRA_KEYWORDS = [
   "comprehensive",
   "exhaustive",
   "thorough",
+  "be generous",
+  "in one shot",
+  "entire codebase",
+  "deep dive",
+];
+
+// FORK 2026-12-22: plain words that only hint at breadth. However many a prompt has, they count as one sign: "is
+// everything fully charged?" must not order a workflow.
+const BREADTH_KEYWORDS = [
   "everything",
   "end to end",
   "end-to-end",
   "fully",
   "all the",
   "as capable",
-  "be generous",
   "no questions",
-  "in one shot",
-  "every ",
-  "entire codebase",
-  "deep dive",
+  "every",
   "across the",
 ];
 
@@ -315,24 +333,23 @@ export function classifyComplexity(
   prompt: string,
   bias: EffortBias = "neutral",
 ): EffortRecommendation {
-  const lower = prompt.toLowerCase();
   const words = (prompt.trim().match(/\S+/g) ?? []).length;
   const clauses = countClauses(prompt);
   const hasCode = /```|\b\w+\.(ts|tsx|js|mjs|py|json|css|html|sh|md)\b|\bfunction\b|=>/.test(
     prompt,
   );
   const hasPaths = /(^|\s)[~./][\w./-]*\/[\w./-]+/.test(prompt);
-  const deepHits = DEEP_KEYWORDS.filter((kw) => lower.includes(kw));
-  const ultraHits = ULTRA_KEYWORDS.filter((kw) => lower.includes(kw));
-  // Word-boundary match for trivial keywords so 2-char tokens ("no", "ok", "hi")
-  // don't match as substrings inside real words ("another", "lookup", "this")
-  // (review finding 2026-05-29). And a trivial turn must have NO deep/ultra verbs.
-  const promptWords = new Set(lower.match(/[a-z']+/g) ?? []);
+  const deepHits = DEEP_KEYWORDS.filter((kw) => hasKeyword(prompt, kw));
+  const strongHits = ULTRA_KEYWORDS.filter((kw) => hasKeyword(prompt, kw));
+  const breadthHits = BREADTH_KEYWORDS.filter((kw) => hasWords(prompt, kw));
+  const ultraHits = [...strongHits, ...breadthHits];
+  const ultraSigns = strongHits.length + Math.min(1, breadthHits.length);
+  // A trivial turn must have NO deep/ultra verbs.
   const trivialHit =
     words <= 8 &&
     deepHits.length === 0 &&
     ultraHits.length === 0 &&
-    TRIVIAL_KEYWORDS.some((kw) => (kw.includes(" ") ? lower.includes(kw) : promptWords.has(kw)));
+    TRIVIAL_KEYWORDS.some((kw) => hasWords(prompt, kw));
   const questionsAsked = (prompt.match(/\?/g) ?? []).length;
   const independentAsks = countIndependentAsks(prompt);
 
@@ -359,16 +376,22 @@ export function classifyComplexity(
   if (hasCode) score += 1;
   if (hasPaths) score += 1;
   score += Math.min(4, deepHits.length); // up to +4 for distinct deep verbs
-  score += Math.min(4, ultraHits.length * 2); // ultra words weigh double, cap +4
+  score += Math.min(4, ultraSigns * 2); // ultra signs weigh double, cap +4
   if (questionsAsked >= 3) score += 1;
 
   let level: ComplexityLevel;
   // Trivial = an explicit conversational/ack keyword, or a tiny no-signal turn.
-  // Anything with real verbs, length, or code/paths is at least standard.
-  if (trivialHit || (words <= 4 && score === 0)) level = "trivial";
-  else if (score >= 7 || ultraHits.length >= 2) level = "ultra";
-  else if (score >= 4) level = "deep";
-  else level = "standard";
+  // Anything with real verbs, length, or code/paths is at least standard, and so are two asks
+  // in four words ("Fix login; send invoice"): they are to be split.
+  if (trivialHit || (words <= 4 && score === 0 && independentAsks < 2)) {
+    level = "trivial";
+  } else if (score >= 7 || ultraSigns >= 2) {
+    level = "ultra";
+  } else if (score >= 4) {
+    level = "deep";
+  } else {
+    level = "standard";
+  }
   // Floor: 3+ distinct hard verbs is deep work even if other signals are light.
   if (level === "standard" && deepHits.length >= 3) level = "deep";
 
@@ -411,9 +434,10 @@ export function classifyComplexity(
 }
 
 /**
- * Build the prependSystemContext block that auto-adapts Jarvis's posture for
+ * Build the prependContext block that auto-adapts Jarvis's posture for
  * this turn. Returns null for trivial turns (no guidance needed — keep them
- * cheap and fast). Used by the before_prompt_build hook.
+ * cheap and fast). Used by the before_prompt_build hook, which leaves the block
+ * out when `featureFlags.effortRouting` is off.
  */
 export function buildEffortGuidance(
   prompt: string,

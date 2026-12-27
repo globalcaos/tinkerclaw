@@ -509,7 +509,7 @@ export function createSessionStatusTool(opts?: {
                   // Only model=default (kind reset) drops the pin.
                   isDefault: false,
                 },
-          markLiveSwitchPending: true,
+          liveSwitchSource: "session-status tool",
         });
         if (applied.updated) {
           store[resolved.key] = nextEntry;

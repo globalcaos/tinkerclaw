@@ -28,6 +28,15 @@ describe("CDI: returns 0 for unanimous proposals", () => {
     expect(result.cdi).toBeCloseTo(0, 1);
   });
 
+  it.each([true, false])("two models that both answer %s everywhere are not diverse", (error) => {
+    const errors = [error, error, error, error];
+    expect(measureCDI({ a: errors, b: [...errors] }).cdi).toBe(0);
+  });
+
+  it("a model that always fails has nothing in common with one that never does", () => {
+    expect(measureCDI({ a: [true, true, true], b: [false, false, false] }).cdi).toBe(1);
+  });
+
   it("single model produces CDI = 0 (no pairs)", () => {
     const result = measureCDI({
       onlyModel: [true, false, true],
@@ -183,6 +192,30 @@ describe("7C: provider-diversity LOCK on the default catalog", () => {
     // Best-effort: non-empty, WARN fired (documented "return chosen as-is + WARN").
     expect(chosen.length).toBeGreaterThan(0);
     expect(onWarn).toHaveBeenCalled();
+  });
+});
+
+describe("7C: provider-diversity LOCK on a catalog of one's own", () => {
+  const choose = (resolveRef: (p: ProviderProfile) => string, onWarn = vi.fn()) => ({
+    chosen: selectModelsForDebateWithProviderDiversity(DEFAULT_PROVIDER_PROFILES, {
+      resolveRef,
+      affinity: ROLE_AFFINITY,
+      onWarn,
+    }).map((p) => p.modelId),
+    onWarn,
+  });
+
+  it("leaves one participant when every role has the same provider, and says so once", () => {
+    const { chosen, onWarn } = choose((p) => `one-provider/${p.role}`);
+    expect(chosen).toHaveLength(1);
+    expect(onWarn).toHaveBeenCalledTimes(1);
+    expect(onWarn).toHaveBeenCalledWith(expect.stringContaining("with 1 unique-provider"));
+  });
+
+  it("drops nobody when every role has a provider of its own", () => {
+    const { chosen, onWarn } = choose((p) => `provider-of-${p.role}/model`);
+    expect(chosen).toEqual(DEFAULT_PROVIDER_PROFILES.map((p) => p.modelId));
+    expect(onWarn).not.toHaveBeenCalled();
   });
 });
 

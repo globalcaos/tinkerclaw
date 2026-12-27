@@ -13,7 +13,11 @@
  * this file as `openclaw/plugin-sdk/fork-prompt-envelope`.
  */
 
-import { APPENDED_PROMPT_BLOCKS, withoutLeadingPromptBlocks } from "./appended-prompt-blocks.js";
+import {
+  APPENDED_PROMPT_BLOCKS,
+  withoutLeadingPromptBlocks,
+  withoutTurnContracts,
+} from "./appended-prompt-blocks.js";
 import { stripTapMarker } from "./tap-marker.js";
 
 /** The web chat's header in front of a prompt it relays: `Sender (untrusted metadata):` and a fenced JSON block. */
@@ -72,6 +76,14 @@ function dropHead(prompt: string, label: boolean): string {
   }
 }
 
+/**
+ * FORK 2026-12-18: the prompt with the wrappers in front taken off (sender block, system-event lines, abort note, stamp,
+ * leading prompt blocks) but the agent label KEPT, so a reader can tell whose notice it is (a ⏳ longjob from a 🦞 butler).
+ */
+export function promptHead(prompt: string): string {
+  return dropHead(prompt, false);
+}
+
 /** True when the gateway, a job or an agent wrote this prompt, so no word of it is the owner's. */
 export function isAgentPrompt(prompt: string | undefined): boolean {
   if (!prompt) {
@@ -85,7 +97,8 @@ export function isAgentPrompt(prompt: string | undefined): boolean {
  * off. An agent's prompt keeps its words and loses only its label.
  */
 export function stripPromptEnvelope(prompt: string): string {
-  let s = withoutLeadingPromptBlocks(prompt).replace(BOOTSTRAP_WARNING, "");
+  // FORK 2026-12-19 (big green helper notice): the mega-chat front desk behind the words is cut too.
+  let s = withoutLeadingPromptBlocks(withoutTurnContracts(prompt)).replace(BOOTSTRAP_WARNING, "");
   for (const re of APPENDED_PROMPT_BLOCKS) {
     const m = re.exec(s);
     if (m) {

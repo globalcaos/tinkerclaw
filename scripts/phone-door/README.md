@@ -60,11 +60,11 @@ with `"src":"tap"` as taps.
 ## Run
 
 ```bash
-node scripts/phone-door/devices.mjs add "the architect flip phone"   # prints the token ONCE and a pairing URL (15 min, one use)
-PHONE_DOOR_BIND=100.64.0.20 node scripts/phone-door/door.mjs
+node scripts/phone-door/devices.mjs add "Alex flip phone"   # prints the token ONCE and a pairing URL (15 min, one use)
+PHONE_DOOR_BIND=<tailnet-ip> node scripts/phone-door/door.mjs
 ```
 
-On the phone, in this order (2026-10-19: the architect's scan gave a blank page because Tailscale was off, then the app asked for its own QR):
+On the phone, in this order (2026-10-19: The owner's scan gave a blank page because Tailscale was off, then the app asked for its own QR):
 
 1. Turn Tailscale on. The pairing URL is a tailnet address, so without it the page is blank. `tailscale status` on the laptop shows the phone as offline when this is the cause, and `audit.jsonl` has no request from it.
 2. Open the pairing URL in the phone's browser, then tap **Download the Jarvis app** and install it.
@@ -118,7 +118,7 @@ Tunables in `config.json` (defaults = the values that were hardcoded): `buzz.lon
 prints the result; `--shot out.jpg` saves a screenshot; `--eval-file f.js` reads the JS from a file. A UI
 change for the phone is checked with it, not with a hand-built script in `/tmp`. Touch handlers can be
 exercised by dispatching synthetic `PointerEvent`s (`pointerType:"touch"`) through `--eval`, as long as the
-needed view is already on screen: never switch the architect's view to set up a test.
+needed view is already on screen: never switch the owner's view to set up a test.
 
 ## The app icon's number (2026-10-28)
 

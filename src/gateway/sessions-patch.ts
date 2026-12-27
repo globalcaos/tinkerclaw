@@ -94,6 +94,8 @@ export async function applySessionsPatchToStore(params: {
   storeKey: string;
   patch: SessionsPatchParams;
   loadGatewayModelCatalog?: () => Promise<ModelCatalogEntry[]>;
+  /** "agent" when the client is not the owner's page (code rule, 2026-12-17). */
+  modelPinBy?: "agent";
 }): Promise<{ ok: true; entry: SessionEntry } | { ok: false; error: ErrorShape }> {
   const { cfg, store, storeKey, patch } = params;
   const now = Date.now();
@@ -117,10 +119,25 @@ export async function applySessionsPatchToStore(params: {
   };
 
   const existing = store[storeKey];
+  // FORK 2026-12-18: a rename is not activity. A patch that only sets the display name (the ticket tool names a
+  // worker after its task) keeps `updatedAt`, so a renamed sleeping chat keeps its place in the newest-first lists.
+  // The gateway handler always adds `paidModelOk` (false unless an admin asked), so a key whose value is undefined or
+  // false says nothing and does not make the patch more than a rename.
+  const nameOnly = Object.entries(patch).every(
+    ([k, v]) =>
+      k === "key" ||
+      k === "cookiePhrase" ||
+      k === "cookiePhraseUserSet" ||
+      v === undefined ||
+      (k === "paidModelOk" && v === false),
+  );
   const next: SessionEntry = existing
     ? {
         ...existing,
-        updatedAt: Math.max(existing.updatedAt ?? 0, now),
+        updatedAt:
+          nameOnly && typeof existing.updatedAt === "number"
+            ? existing.updatedAt
+            : Math.max(existing.updatedAt ?? 0, now),
       }
     : { sessionId: randomUUID(), updatedAt: now };
 
@@ -447,7 +464,7 @@ export async function applySessionsPatchToStore(params: {
           model: resolvedDefault.model,
           isDefault: true,
         },
-        markLiveSwitchPending: true,
+        liveSwitchSource: "sessions.patch Auto",
       });
     } else if (raw !== undefined) {
       const trimmed = normalizeOptionalString(raw) ?? "";
@@ -499,7 +516,8 @@ export async function applySessionsPatchToStore(params: {
           model: resolved.ref.model,
           isDefault,
         },
-        markLiveSwitchPending: true,
+        liveSwitchSource: "sessions.patch model",
+        ...(params.modelPinBy ? { pinnedBy: params.modelPinBy } : {}),
       });
       if (isPaid) {
         next.approvedPaidModel = paidModelKey(resolved.ref.provider, resolved.ref.model);

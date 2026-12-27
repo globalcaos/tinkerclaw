@@ -3,7 +3,7 @@
 // reach, and pdf.js keeps the top row. The outline pdf.js opens for some papers would cover the page,
 // so it starts closed there. Widening the window (unfolding the phone) moves them back.
 //
-// Two ways to read (the architect 2026-10-21: "no need to + - since zooming is done by pinching. However,
+// Two ways to read (2026-10-21: "no need to + - since zooming is done by pinching. However,
 // swipe right and left should change page in page view mode, but we should have a continuous view
 // mode where I only need to scroll down to keep reading"):
 //   - ↕ Scroll: one column of pages at the screen's width, a small gap between them;
@@ -15,7 +15,7 @@ const app = window.PDFViewerApplication;
 await app.initializedPromise;
 await prefsReady;
 
-// A phone turned sideways is ~880 px wide but only ~410 tall: it is still a phone (the architect 2026-10-23,
+// A phone turned sideways is ~880 px wide but only ~410 tall: it is still a phone (2026-10-23,
 // the landscape toolbar ran past the screen in one line).
 const narrow = matchMedia("(max-width: 700px), (pointer: coarse) and (max-height: 500px)");
 // 2026-11-12: on a phone the whole toolbar shows at once: upright at the bottom, wrapped into rows;

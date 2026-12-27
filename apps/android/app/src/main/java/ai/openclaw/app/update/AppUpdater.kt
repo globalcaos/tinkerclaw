@@ -30,7 +30,7 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
 
-// FORK 2026-10-19 (the architect: phone app) — the Jarvis app updates itself from the phone door: it reads
+// FORK 2026-10-19 (the owner: phone app) — the Jarvis app updates itself from the phone door: it reads
 // <door>/door/app/latest.json, and when the versionCode is newer it offers the APK, checks its
 // sha256 and hands it to PackageInstaller. No Play Store, no sideloading by hand from a trip.
 

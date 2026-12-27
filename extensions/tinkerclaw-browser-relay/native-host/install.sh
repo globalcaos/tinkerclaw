@@ -1,7 +1,7 @@
 #!/bin/sh
 # Register the Tinkerclaw local helper with Chrome for the Browser Relay plugin (FORK 2026-10-15).
-# Run on the machine where Chrome runs (the architect's laptop), not on the gateway's machine.
-#   sh install.sh [extension-id]     default: the unpacked relay's id on the architect's laptop
+# Run on the machine where Chrome runs (the owner's laptop), not on the gateway's machine.
+#   sh install.sh [extension-id]     default: the unpacked relay's id on the owner's laptop
 set -eu
 ID="${1:-bdocoajkojgompbciinnhdkfagggaedj}"
 HERE="$(cd "$(dirname "$0")" && pwd)"

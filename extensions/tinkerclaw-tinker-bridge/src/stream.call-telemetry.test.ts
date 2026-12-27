@@ -431,6 +431,25 @@ describe("cc-bridge call telemetry (stream:call)", () => {
       expect(calls).toEqual(["refresh", "compose:142106"]);
     });
 
+    // FORK 2026-12-22: by its id the reader knows a call that is replayed, and the model decides about the tools.
+    it("tells the reader which call was billed", () => {
+      const asked: unknown[] = [];
+      const reader = {
+        refresh: () => undefined,
+        compose: (_billed: number, call?: unknown) => {
+          asked.push(call);
+          return COMPOSITION;
+        },
+      };
+      const message = { id: "msg_7", model: "claude-haiku-4-5", usage: PROMPT_USAGE };
+      capture("run-composition-call", () => {
+        const t = createBridgeCallTelemetry("run-composition-call", undefined, () => reader);
+        t.observe(streamEvent({ type: "message_start", message }));
+        t.close();
+      });
+      expect(asked).toEqual([{ id: "msg_7", model: "claude-haiku-4-5" }]);
+    });
+
     it("sends the usage frame without a composition when there is no transcript yet", () => {
       const frames = capture("run-composition-none", () => {
         const t = createBridgeCallTelemetry(

@@ -161,7 +161,7 @@ export function reminderStepLinksHtml(refs: readonly ReminderStepRef[]): string 
         return (
           `<button type="button" class="reminder-step-link${r.level ? ` reminder-step-link--${esc(r.level)}` : ""}"` +
           ` data-tasks-open-card="${esc(r.card)}" data-tasks-open-step="${esc(r.step)}"` +
-          ` title="Open on the Tasks board">${esc(label)}${esc(quiet)}</button>`
+          ` title="Open on the Docket">${esc(label)}${esc(quiet)}</button>`
         );
       })
       .join("") +
@@ -270,8 +270,8 @@ export function viewForStep(
 }
 
 /**
- * Where a link to a card's step lands on the drawn board: the step's row, else its card. A finished single ask
- * draws no step row (stepsHtml keeps it minimal), so a reminder that named it lands on the card (2026-12-14).
+ * Where a link to a card's step lands on the drawn board: the step's row, else its card. A task folded under "N more
+ * tasks" draws no row, so a reminder that named it lands on the card (2026-12-14; the Docket lists all tasks, 12-18).
  * Null when the ids are not task ids or the card is not drawn.
  */
 export function stepTarget(

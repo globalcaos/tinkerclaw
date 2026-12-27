@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   EEG_STOPS,
   EEG_PROVIDER_COLORS,
@@ -80,7 +80,7 @@ const mainX = (svg: string): number => {
 };
 const svgHeight = (svg: string): number => Number(/height="([\d.]+)"/.exec(svg)?.[1] ?? 0);
 
-describe("segment length = euro cost (the architect 2026-06-20: §1 grid)", () => {
+describe("segment length = euro cost (2026-06-20: §1 grid)", () => {
   // FORK 2026-10-01: these compared the HEIGHT OF TWO SEPARATE PAPERS. That stopped meaning
   // anything when the pitch became per-tab (eegPxPerEuro): a one-sample paper draws its one sample
   // at the target height whatever it cost, because that sample IS the tab's median. "Length = euro
@@ -163,7 +163,7 @@ describe("segment length = euro cost (the architect 2026-06-20: §1 grid)", () =
   // because €264.08/mo over the measured trailing-30d burn makes one turn worth ~€0.005, far under
   // the €0.178 the drawn-length floor charged the ledger. Subscription work drew as a flat mat and
   // only metered calls carried length. That floor was also what made the grid read tens of euros
-  // over a paper worth cents, which is what the architect reported.
+  // over a paper worth cents, which is what the owner reported.
   //
   // The ledger is exact now and the PITCH adapts to the tab, so prepaid turns carry honest,
   // legible length: the fix was the axis calibration, never re-inflating relCost. Do NOT do that.
@@ -217,11 +217,11 @@ const mainLenOf = (svg: string, runId: string): number => {
   return Number(m[1]) - Number(m[2]);
 };
 
-describe("the € grid reads REAL euros of this tab (the architect 2026-10-01)", () => {
+describe("the € grid reads REAL euros of this tab (2026-10-01)", () => {
   // The review measured this exact shape at 1874x over-statement: the clock was fed
   // eegClampEuros(), which floored EVERY sample at EEG_MIN_LEN / EEG_PX_PER_EURO = €0.1778. A tool
   // call with no tokens — cost €0 — charged the grid €0.1778, so the axis was really a sample count
-  // wearing a euro label, and the architect read tens of euros off a paper worth fractions of a cent.
+  // wearing a euro label, and the owner read tens of euros off a paper worth fractions of a cent.
   it("200 tool calls and 40 cheap turns do not invent euros that were never spent", () => {
     const store = new EegTraceStore();
     let t = T0;
@@ -278,7 +278,7 @@ describe("the € grid reads REAL euros of this tab (the architect 2026-10-01)",
   });
 });
 
-describe("every euro of axis advance is covered by ink (the architect 2026-10-01)", () => {
+describe("every euro of axis advance is covered by ink (2026-10-01)", () => {
   // Bug seen: empty stretches of graph the grid still counted as spend.
   // Free work (a tool call) buys no euros, so it takes no vertical space of its own — but it does
   // NOT pile up either, because the costed run it happens inside is accruing while it runs. The
@@ -323,10 +323,10 @@ describe("every euro of axis advance is covered by ink (the architect 2026-10-01
 // sharing (tool/sub, model, effort) for the whole session — and the bucket was sorted oldest-first,
 // so `i < STRAND_CAP` kept the ten OLDEST and silently dropped everything after them. The dropped
 // strands were still in the clock, so they bought axis advance and drew no ink. Newest-at-top means
-// the missing ones were the RECENT ones: the top of the paper, where the architect looks for what just
+// the missing ones were the RECENT ones: the top of the paper, where the owner looks for what just
 // happened, was the emptiest part. The cap's stated purpose is "so a big fan-out doesn't overwhelm
 // the paper", and a fan-out is a CONCURRENT burst, not a lifetime.
-describe("STRAND_CAP is per concurrency burst, newest kept (the architect 2026-10-01)", () => {
+describe("STRAND_CAP is per concurrency burst, newest kept (2026-10-01)", () => {
   const branchRuns = (svg: string): string[] =>
     [...svg.matchAll(/<path class="eeg-branch"[^>]*data-eeg-run="([^"]+)"/g)].map((m) => m[1]);
 
@@ -413,7 +413,7 @@ describe("STRAND_CAP is per concurrency burst, newest kept (the architect 2026-1
 // of the paper, reloaded forever. The spend clock already refuses to believe such a sample is still
 // running (EEG_LIVE_GRACE_MS) and collapses its euros to a step, but that bounds the euro ACCRUAL
 // and the branch GEOMETRY ignored it. Now the geometry is clamped to the same grace window.
-describe("an un-ended branch is clamped to the live grace window (the architect 2026-10-01)", () => {
+describe("an un-ended branch is clamped to the live grace window (2026-10-01)", () => {
   it("a tool orphaned hours ago draws a stub, not a hairline across the whole paper", () => {
     const store = new EegTraceStore();
     const now = Date.now();
@@ -491,7 +491,7 @@ describe("an un-ended branch is clamped to the live grace window (the architect 
   });
 });
 
-describe("the scale ADAPTS so real euros stay readable (the architect 2026-10-01)", () => {
+describe("the scale ADAPTS so real euros stay readable (2026-10-01)", () => {
   // At true subscription-amortised prices one opus turn is worth ~€0.005. On the old fixed 90px/€
   // axis twenty of them drew a ~320px mat and every length assertion compared a floor with a floor.
   // The pitch is now derived from the tab's OWN spend, so a typical turn draws a readable height.
@@ -692,7 +692,7 @@ describe("eegCostWidthPx", () => {
     );
   });
 
-  // FORK 2026-08-13: the defect the architect caught — Fable ($50/Mtok, the dearest model we
+  // FORK 2026-08-13: the defect the owner caught — Fable ($50/Mtok, the dearest model we
   // can reach) was drawing 14.4x THINNER than Sol ($30), because Fable was on the
   // measured Anthropic basis and Sol on the invented ÷4.65 blanket. Every prepaid seat
   // now shares one basis, so sticker order must hold across vendors.
@@ -737,7 +737,7 @@ describe("eegCostWidthPx", () => {
     expect(sol).toBeGreaterThan(opus);
   });
 
-  // FORK 2026-08-12: the PROPERTY linear buys, and the reason the architect kept it — the
+  // FORK 2026-08-12: the PROPERTY linear buys, and the reason the owner kept it — the
   // drawn ratio equals the cost ratio. Under the log axis this was ~2.5×; here it is
   // the true ~30×. Guard it, because it is the only thing that makes the stroke
   // width quantitative rather than merely ordinal.
@@ -894,7 +894,7 @@ const CHIP_MIN_BOX_PX = 26; // app.ts floor: a minimum, never a maximum
 const CHIP_SANE_MAX_PX = 44; // the row is two chips tall; a runaway box would eat the panel
 const chipBoxFor = (widest: number) => Math.max(Math.ceil(widest) + CHIP_PAD_PX, CHIP_MIN_BOX_PX);
 
-describe("eegCostWidthLogPx — the bounded surfaces (the architect 2026-08-28)", () => {
+describe("eegCostWidthLogPx — the bounded surfaces (2026-08-28)", () => {
   // THE reason the scale exists. Under linear, six models drew as the identical 26px
   // slab (clipped by the SVG box, not by any constant anyone could grep for) while the
   // whole prepaid block sat on the 0.35px floor. Flat at BOTH ends of the range.
@@ -959,7 +959,7 @@ describe("eegCostWidthLogPx — the bounded surfaces (the architect 2026-08-28)"
     );
   });
 
-  // What log BUYS at the bottom, and the half of the architect's report the top-end fix
+  // What log BUYS at the bottom, and the half of the owner's report the top-end fix
   // doesn't cover: under linear, fable/opus/sonnet/haiku were 2.6/1.3/0.52/0.35px —
   // haiku pinned to the floor and indistinguishable from a local grep. Under log they
   // are STRICTLY separated, no ties, no clamp doing the work.
@@ -1086,7 +1086,7 @@ describe("eegCostWidthLogPx — the bounded surfaces (the architect 2026-08-28)"
 // The central point now carries BOTH scales, so a surface can never accidentally
 // invent its own: renderCostCol reads .width, renderModelChip + the paper read
 // .logWidth, and nothing computes a third.
-describe("resolveEegPaint carries both scales (the architect 2026-08-28)", () => {
+describe("resolveEegPaint carries both scales (2026-08-28)", () => {
   it("exposes width (linear) and logWidth (log) from the same run descriptor", () => {
     const run = { model: "github-copilot/gpt-5.5", provider: "github-copilot" };
     const paint = resolveEegPaint(run);
@@ -1212,6 +1212,24 @@ describe("eegProviderPaint", () => {
   });
 });
 
+it("scans prices once for both Opus 5.6 widths and looks up a different route afresh", () => {
+  eegRelCost("claude-code/claude-opus-5-5");
+  const probe = vi.spyOn(EEG_COST_TABLE[0].modelMatch, "test");
+  try {
+    const seat = eegRelCost("claude-opus-5-6", "claude-code");
+    eegCostWidthPx("claude-code/claude-opus-5-6", "medium");
+    eegCostWidthLogPx("claude-opus-5-6", "medium", "claude-code");
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(eegRelCost("claude-opus-5-6", "openrouter/anthropic")).toBe(20);
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(eegRelCost("openrouter/anthropic/claude-opus-5.6")).toBe(20);
+    expect(eegRelCost("claude-code/claude-opus-5-6")).toBe(seat);
+    expect(seat).toBeCloseTo(eegRelCost("claude-code/claude-opus-5-5"), 8);
+  } finally {
+    probe.mockRestore();
+  }
+});
+
 // FORK 2026-09-02: the Fable 5.1 cost was wrong; on the subscription, Claude models cost
 // about 112 times less than list. 2026-09-23 correction: MEASURED with list-priced cache
 // reads, the Max 20× seat returns ~44× list at our 75% use (59× at 100%), not 112× — the
@@ -1300,7 +1318,7 @@ describe("EegTraceStore basics", () => {
 // depending on a switch — one tab's spend, then the union across tabs — using the same euro glyphs,
 // and it moved every strand's position when flipped. The whole surface is gone: no taggedSamples,
 // no overlay option, no dim. The paper shows the viewed tab, its own subagents and its own tools.
-describe("per tab only — no cross-session overlay surface (the architect 2026-10-01)", () => {
+describe("per tab only — no cross-session overlay surface (2026-10-01)", () => {
   it("EegTraceStore exposes no taggedSamples() for an all-scope overlay", () => {
     const store = new EegTraceStore();
     expect((store as unknown as Record<string, unknown>).taggedSamples).toBeUndefined();
@@ -1335,7 +1353,7 @@ describe("record() upserts by runId", () => {
   });
 });
 
-describe("branch never paints into the label row (the architect 2026-06-23: weird max↔high loop on the labels)", () => {
+describe("branch never paints into the label row (2026-06-23: weird max↔high loop on the labels)", () => {
   const TOP_PAD = 26;
   const allBranchYs = (svg: string): number[] => {
     const ys: number[] = [];
@@ -1498,7 +1516,7 @@ describe("google gradient", () => {
   });
 });
 
-describe("EEG concurrency = depth-shaded stack (bible §5.8h / §5.84, the architect 2026-06-14)", () => {
+describe("EEG concurrency = depth-shaded stack (bible §5.8h / §5.84, the owner 2026-06-14)", () => {
   const concurrent = (n: number, over: Partial<EegSample> = {}): string => {
     const store = new EegTraceStore();
     store.record(sample({ runId: "main", subagent: false }));
@@ -1522,7 +1540,7 @@ describe("EEG concurrency = depth-shaded stack (bible §5.8h / §5.84, the archi
   const branchStrokes = (svg: string): string[] =>
     [...svg.matchAll(/class="eeg-branch"[^>]*?stroke="([^"]+)"/g)].map((m) => m[1]);
 
-  it("draws one strand per concurrent subagent with the BOTTOM whitened, front pure brand (the architect 2026-07-20)", () => {
+  it("draws one strand per concurrent subagent with the BOTTOM whitened, front pure brand (2026-07-20)", () => {
     const strokes = branchStrokes(concurrent(3));
     expect(strokes).toHaveLength(3);
     expect(strokes[2]).toBe(ANTHROPIC_STROKE); // front/top of the pile = full brand color
@@ -1542,11 +1560,11 @@ describe("EEG concurrency = depth-shaded stack (bible §5.8h / §5.84, the archi
       Number(m[1]),
     );
     expect(ops).toHaveLength(3);
-    expect(ops[2]).toBeGreaterThan(ops[0]); // front solid, bottom of the pile faded (the architect 2026-07-20)
+    expect(ops[2]).toBeGreaterThan(ops[0]); // front solid, bottom of the pile faded (2026-07-20)
   });
 });
 
-describe("tool calls branch off the trunk (the architect 2026-06-25: scope C — see EVERY tool call, color+thickness over precise cost)", () => {
+describe("tool calls branch off the trunk (2026-06-25: scope C — see EVERY tool call, color+thickness over precise cost)", () => {
   it("eegToolIdentity maps a gemini-backed skill (nano-banana) to the google/rainbow identity", () => {
     const id = eegToolIdentity("Bash", "python3 scripts/generate_image.py --prompt 'a cat'");
     expect(id.provider).toBe("google");
@@ -1699,7 +1717,7 @@ const branchColX = (svg: string, runId: string): number => {
   return nums.length >= 8 ? nums[6] : -1;
 };
 
-describe("a branch never takes a column it did not earn (the architect 2026-11-13: faint lines swinging min↔medium)", () => {
+describe("a branch never takes a column it did not earn (2026-11-13: faint lines swinging min↔medium)", () => {
   const opus = { model: "claude-opus-5-5", provider: "claude-code" };
 
   it("a tool call keeps the column of the turn that made it — it never swings to Min", () => {
@@ -1859,7 +1877,7 @@ describe("a branch never takes a column it did not earn (the architect 2026-11-1
   });
 });
 
-describe("close-stale + prompt anchors + prompt-break (the architect 2026-06-19)", () => {
+describe("close-stale + prompt anchors + prompt-break (2026-06-19)", () => {
   // FORK 2026-10-01 (finding 8): TOOL strands are swept too. A tool's end stamp is written only
   // while its tab is being viewed, so switching tabs between a tool's start and its result leaves
   // it open forever — and the sweep used to skip it because `subagent` is false. Main-session
@@ -1892,7 +1910,7 @@ describe("close-stale + prompt anchors + prompt-break (the architect 2026-06-19)
     expect(svg).toContain("<title>hello &lt;world&gt;</title>");
   });
 
-  it("draws the turn boundary as a YELLOW rule carrying data-eeg-prompt-text (the architect 2026-06-22)", () => {
+  it("draws the turn boundary as a YELLOW rule carrying data-eeg-prompt-text (2026-06-22)", () => {
     const store = new EegTraceStore();
     store.record(sample({ runId: "r1" }));
     store.turnEnd({
@@ -2038,7 +2056,7 @@ describe("close-stale + prompt anchors + prompt-break (the architect 2026-06-19)
   });
 
   it("a subagent branch never draws above the label row (no max↔high loop on the labels)", () => {
-    // the architect 2026-06-23: a high subagent splitting off a max trunk near the TOP used to arc
+    // The owner 2026-06-23: a high subagent splitting off a max trunk near the TOP used to arc
     // above TOP_PAD into the column labels and loop max→high→max. Every branch y must clamp.
     const store = new EegTraceStore();
     store.record(
@@ -2126,7 +2144,7 @@ describe("close-stale + prompt anchors + prompt-break (the architect 2026-06-19)
   });
 });
 
-describe("whitening only on REAL overlap + per-model lanes (the architect 2026-06-25)", () => {
+describe("whitening only on REAL overlap + per-model lanes (2026-06-25)", () => {
   const lum = (hex: string): number => {
     const n = parseInt(hex.slice(1), 16);
     return 0.299 * ((n >> 16) & 255) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255);
@@ -2215,7 +2233,7 @@ describe("whitening only on REAL overlap + per-model lanes (the architect 2026-0
 // EARNED by real temporal overlap. The old allocator gave every distinct group a
 // permanent lane numbered per RAW chosenLevel, so it spread strands that were merely
 // sequential and collided strands that were genuinely parallel — inverted on both axes.
-describe("lane offsets encode REAL concurrency (the architect 2026-07-28)", () => {
+describe("lane offsets encode REAL concurrency (2026-07-28)", () => {
   const branchCols = (svg: string): { run: string; col: number }[] =>
     [
       ...svg.matchAll(
@@ -2393,7 +2411,7 @@ describe("eegEffectiveLevel — graphs the REQUESTED level, never char-bucketed 
   });
 });
 
-describe("eegStrandShade — overlap pile whitens the BOTTOM (the architect 2026-07-20)", () => {
+describe("eegStrandShade — overlap pile whitens the BOTTOM (2026-07-20)", () => {
   const brand = { stroke: "#E8702A", isRainbow: false };
 
   it("bottom of a 3-stack (idx 0) is the whitest, front (idx 2) keeps pure brand color", () => {
@@ -2419,13 +2437,13 @@ describe("eegStrandShade — overlap pile whitens the BOTTOM (the architect 2026
   });
 });
 
-// FORK 2026-08-06 (the architect: central paint resolution). resolveEegPaint is THE
+// FORK 2026-08-06 (the owner: central paint resolution). resolveEegPaint is THE
 // entry point every surface uses; these tests lock the OpenRouter vendor paints
-// to the VALUES MEASURED IN OSCAR'S LIVE EEG SNAPSHOT that day (qwen #C382FB
+// to the VALUES MEASURED IN THE OWNER'S LIVE EEG SNAPSHOT that day (qwen #C382FB
 // w=6.98, kimi #07B2FE w=17.44) — i.e. they assert the design, not the code.
 // Before 2026-08-04 these runs painted gray + default width, because the vendor
 // branch was unreachable (callers passed only the provider string "openrouter").
-describe("resolveEegPaint — the central point (the architect 2026-08-06)", () => {
+describe("resolveEegPaint — the central point (2026-08-06)", () => {
   it("openrouter vendor runs resolve by MODEL id: color + cost width", () => {
     const qwen = resolveEegPaint({ model: "qwen/qwen3.8-max", provider: "openrouter" });
     expect(qwen.stroke).toBe("#C382FB");
@@ -2509,7 +2527,7 @@ describe("resolveEegPaint — the central point (the architect 2026-08-06)", () 
   });
 });
 
-// FORK 2026-08-06 #2 (the architect: unify the thinking-indicator glows on the EEG
+// FORK 2026-08-06 #2 (the owner: unify the thinking-indicator glows on the EEG
 // trace color). resolveEegGlowColor is the ONE source for chat indicator, tab
 // glow, model-row glow, session-row glow and RECIPES node glow.
 describe("resolveEegGlowColor — glows wear the EEG trace color", () => {

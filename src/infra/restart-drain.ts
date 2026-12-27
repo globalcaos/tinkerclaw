@@ -13,10 +13,13 @@
  *   participant = {
  *     drain(budgetMs, othersSettled?): Promise<RestartDrainReport>,
  *     release(): void | Promise<void>,
+ *     outlives?(sessionId): boolean,
  *   }
  * `othersSettled` (since 2026-12-11) resolves once every OTHER participant's drain has settled. A
  * participant may ignore it (the embedded runner and the cc-bridge do); `preparing` uses it to stop
- * waiting a short grace after the runners are done (createPreparingPromptTracker below). The state
+ * waiting a short grace after the runners are done (createPreparingPromptTracker below).
+ * `outlives` (since 2026-12-22): this session's turn is in a process of its own, which goes on
+ * after this one has gone. A restart leaves its run alone (`outlivesRestart`). The state
  * object may also carry `releaseListeners` (core's own bookkeeping for setRestartAwareTimeout); a
  * participant outside core neither reads nor writes it, and may create the object without it.
  */
@@ -42,6 +45,8 @@ export type RestartDrainParticipant = {
   /** `othersSettled` resolves once every other participant's drain has settled (optional to use). */
   drain(budgetMs: number, othersSettled?: Promise<void>): Promise<RestartDrainReport>;
   release(): void | Promise<void>;
+  /** This session's turn is in a process that goes on without this one. */
+  outlives?(sessionId: string): boolean;
 };
 
 type DrainState = {
@@ -77,6 +82,11 @@ export function registerRestartDrainParticipant(
 
 export function isRestartDrainActive(): boolean {
   return state().active;
+}
+
+/** Does a participant have this session's turn in a process of its own, for the next gateway to go on with? */
+export function outlivesRestart(sessionId: string): boolean {
+  return [...state().participants.values()].some((p) => p.outlives?.(sessionId) === true);
 }
 
 export type RestartDrainResult = {

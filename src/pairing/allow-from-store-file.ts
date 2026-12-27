@@ -204,10 +204,15 @@ export async function readAllowFromFileWithExists(params: {
     return { entries: [], exists: false };
   }
 
-  const { value, exists } = await readJsonFileWithFallback<AllowFromStore>(params.filePath, {
+  const stored = await readJsonFileWithFallback<AllowFromStore>(params.filePath, {
     version: 1,
     allowFrom: [],
-  });
+  }).catch(() => null);
+  if (!stored) {
+    // Unreadable: nobody counts as approved, as in the sync reader below.
+    return { entries: [], exists: true };
+  }
+  const { value, exists } = stored;
   const entries = params.normalizeStore(value);
   setAllowFromFileReadCache({
     cacheNamespace: params.cacheNamespace,

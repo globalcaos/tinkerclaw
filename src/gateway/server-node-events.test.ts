@@ -143,6 +143,7 @@ vi.mock("../infra/node-pairing.js", () => ({
 
 import type { CliDeps } from "../cli/deps.js";
 import type { HealthSummary } from "../commands/health.js";
+import { createSubsystemLogger } from "../logging/subsystem.js";
 import type { NodeEventContext } from "./server-node-events-types.js";
 import {
   getRecentNodePresencePersistCountForTests,
@@ -178,7 +179,7 @@ function buildCtx(): NodeEventContext {
     getHealthCache: () => null,
     refreshHealthSnapshot: async () => ({}) as HealthSummary,
     loadGatewayModelCatalog: async () => [],
-    logGateway: { warn: () => {} },
+    logGateway: createSubsystemLogger("gateway"),
   };
 }
 
@@ -609,7 +610,7 @@ describe("voice transcript events", () => {
   it("does not block agent dispatch when session-store touch fails", async () => {
     const warn = vi.fn();
     const ctx = buildCtx();
-    ctx.logGateway = { warn };
+    ctx.logGateway.warn = warn;
     updateSessionStoreMock.mockRejectedValueOnce(new Error("disk down"));
 
     await handleNodeEvent(ctx, "node-v3", {
@@ -883,7 +884,7 @@ describe("agent request events", () => {
   it("disables delivery when route is unresolved instead of falling back globally", async () => {
     const warn = vi.fn();
     const ctx = buildCtx();
-    ctx.logGateway = { warn };
+    ctx.logGateway.warn = warn;
 
     await handleNodeEvent(ctx, "node-route-miss", {
       event: "agent.request",
@@ -984,7 +985,7 @@ describe("agent request events", () => {
   it("declines non-image attachments cleanly when parse throws UnsupportedAttachmentError", async () => {
     const warn = vi.fn();
     const ctx = buildCtx();
-    ctx.logGateway = { warn };
+    ctx.logGateway.warn = warn;
 
     parseMessageWithAttachmentsMock.mockRejectedValueOnce(
       Object.assign(new Error("attachment a.pdf: non-image attachments not supported"), {

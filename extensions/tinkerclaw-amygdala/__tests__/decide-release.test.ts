@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { TurnContexts } from "../src/context.js";
 import { decide, type DecideDeps, type DecideInput } from "../src/decide.js";
+import { createSafetyFamily } from "../src/families/safety.js";
 import type { Family } from "../src/families/types.js";
+import { proofGrantCode } from "../src/grant-code.js";
 import { QuestionBook } from "../src/question-book.js";
 import { AmygdalaStore } from "../src/store.js";
 
@@ -118,6 +120,78 @@ describe("an open proof names what releases the next try (holdNeeds, 2026-10-29)
     expect(db.prepare("SELECT released_by FROM holds").get()).toMatchObject({
       released_by: "owner",
     });
+  });
+});
+
+describe("the owner's Allow while the judge is out", () => {
+  it("closes the hold it answers and is the reason on record", async () => {
+    const chat = "agent:main:tinker:t1";
+    const store = new AmygdalaStore(":memory:");
+    const book = new QuestionBook({ seedDir });
+    const safety = createSafetyFamily({ book });
+    let held = true;
+    let n = 0;
+    const deps: DecideDeps = {
+      jev: {
+        ask: async (s, qs) =>
+          qs.map((q) => ({
+            id: `v${++n}`,
+            situationId: s.id,
+            questionId: q.id,
+            questionVersion: q.version,
+            type: q.type,
+            answer: 0,
+            prob: 0,
+            confidence: 0,
+            cacheHit: false,
+            latencyMs: 0,
+            tokensIn: 0,
+            tokensOut: 0,
+            costUsd: 0,
+            skipped: "error" as const,
+            ts: 1,
+          })),
+      },
+      book,
+      store,
+      contexts: new TurnContexts({ store, now: () => 1000 }),
+      // The first try is stopped; from then on the real family decides.
+      families: [
+        {
+          ...safety,
+          decide: (...a) =>
+            held
+              ? { response: proof, drivers: [], reasonCode: "table-d2-medium" }
+              : safety.decide(...a),
+        },
+      ],
+      config: { mode: "enforce", failClosedOnLevel3: false },
+      floorActive: () => true,
+      now: () => 1000,
+      idGen: () => `o${++n}`,
+    };
+    const step = (request: string): DecideInput => ({
+      ...input,
+      payload: {
+        ...input.payload,
+        sessionKey: chat,
+        toolInput: { command: "cp /w/new.conf /w/app.conf" },
+      },
+      session: { ...input.session, request, turnKind: "owner" },
+    });
+    expect((await decide(deps, step("use the new one"))).decision.response.kind).toBe("proof");
+    const goal = deps.contexts.recentHolds(chat)[0].goalFp;
+    expect(store.getOpenHold(goal)).toBeDefined();
+
+    held = false;
+    const freed = await decide(deps, step(`allow ${proofGrantCode(goal)}`));
+    expect(freed.decision).toMatchObject({
+      response: { kind: "proceed" },
+      family: "safety",
+      reasonCode: "evidence-released-owner[]",
+    });
+    expect(store.getOpenHold(goal)).toBeUndefined();
+    expect(store.listInterventions({ state: "open" })).toHaveLength(0);
   });
 });
 

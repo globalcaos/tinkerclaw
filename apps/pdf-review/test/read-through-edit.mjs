@@ -76,6 +76,10 @@ await page.addInitScript(({ NATIVE, CLIP_MS, WAV }) => {
   const bytes = Uint8Array.from(atob(WAV), (c) => c.charCodeAt(0));
   const fetch0 = window.fetch;
   window.fetch = function (url, opts) {
+    // Provide the silent engine's menu entry even on a host without installed voices.
+    if (String(url).endsWith("/api/voices")) {
+      return Promise.resolve(Response.json({ default: "kokoro:test", voices: ["kokoro:test"] }));
+    }
     if (String(url).endsWith("/api/tts")) {
       window.__rt.tts.push(JSON.parse(opts?.body || "{}").text || "");
       return Promise.resolve(new Response(bytes, { status: 200, headers: { "Content-Type": "audio/wav" } }));

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
+import { buildErrorEnvelope, plainErrorText } from "../../src/fork/error-envelope";
 import {
   answerTextOf,
   deriveOutcome,
@@ -172,6 +173,18 @@ describe("answerTextOf — a real answer survives, scaffolding does not", () => 
   it("keeps a partial answer and drops the envelope after it", () => {
     const text = 'Here is half an answer.\n__ERR_ENV__:{"kind":"error","headline":"boom"}';
     expect(answerTextOf(text, typed())).toBe("Here is half an answer.");
+  });
+
+  // FORK 2026-12-22 (bug id error-card-on-a-channel)
+  it("drops the words in which a chat on a channel was told of the failure, and keeps the answer above", () => {
+    const envelope = buildErrorEnvelope({ raw: "fetch failed: ECONNRESET" });
+    const outcome = typed({ source: "envelope", envelope: { ...envelope } });
+    const words = plainErrorText(envelope);
+    expect(answerTextOf(words, outcome)).toBe("");
+    expect(answerTextOf(`Two of three are sent.\n\n${words}`, outcome)).toBe(
+      "Two of three are sent.",
+    );
+    expect(answerTextOf(words, typed())).toBe(words); // no envelope beside it: the model's own text
   });
 
   it("drops the gateway's pre-content placeholder", () => {

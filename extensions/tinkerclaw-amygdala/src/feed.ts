@@ -172,19 +172,17 @@ export function questionRows(
   store: AmygdalaStore,
   book: QuestionBook,
   dayStart: number,
-  // FORK 2026-10-29: `store.decisionsSince(dayStart)`, when the caller (the feed) has already read it.
-  rows?: ReturnType<AmygdalaStore["decisionsSince"]>,
+  /** FORK 2026-12-23: today's answers per question, when the caller has read them already (the feed). */
+  todayByQuestion: ReadonlyMap<string, number> = store.verdictCountsByQuestionSince(dayStart),
 ): QuestionRowOut[] {
-  const decisions = rows ?? store.decisionsSince(dayStart);
   const agree = new Map<string, { yes: number; total: number }>();
-  for (const d of decisions) {
-    const labels = store.labelsFor(d.id).filter((l) => l.kind === "judge");
-    if (labels.length === 0) continue;
-    const last = labels[labels.length - 1]!;
+  // FORK 2026-12-22: only today's judged decisions, in one join (store.ts judgedDecisionsSince), not every decision
+  // of the day and its labels one query at a time.
+  for (const d of store.judgedDecisionsSince(dayStart)) {
     for (const id of parseDrivers(d.reasonCode)) {
       const a = agree.get(id) ?? { yes: 0, total: 0 };
       a.total += 1;
-      if (last.value === 1) a.yes += 1;
+      if (d.value === 1) a.yes += 1;
       agree.set(id, a);
     }
   }
@@ -194,7 +192,6 @@ export function questionRows(
     const p = f === -1 ? -1 : FAMILY_PAPER[f]!.prompts.indexOf(id);
     return (f === -1 ? FAMILY_PAPER.length : f) * 1000 + (p === -1 ? 999 : p);
   };
-  const todayByQuestion = store.verdictCountsByQuestionSince(dayStart);
   return book
     .ids()
     .map((id) => book.get(id)!)
@@ -232,7 +229,8 @@ export function rebuildEvents(
     sessionKey?: string;
     /**
      * FORK 2026-10-29: what the read below returns (the tab's decisions since `since` when `sessionKey` is set, else
-     * every tab's, oldest first), when the caller, the feed, has already read it.
+     * every tab's, oldest first), when the caller, the feed, has already read it. Since 2026-12-22 the feed passes
+     * only the newest `limit` of them (store.ts decisionsNewestSince): the slice below keeps exactly those.
      */
     rows?: ReturnType<AmygdalaStore["decisionsSince"]>;
   },
@@ -246,21 +244,25 @@ export function rebuildEvents(
   ).slice(-o.limit);
   // A decision can carry two interventions: its own and a refusal strip the merge outranked (decide.ts `refusalAlso`).
   const byDecision = new Map<string, ReturnType<AmygdalaStore["listInterventions"]>>();
-  for (const i of store.listInterventions({ sinceTs: o.since, limit: 5000 })) {
+  for (const i of store.interventionsOf(rows.map((d) => d.id))) {
     const list = byDecision.get(i.decisionId) ?? [];
     list.push(i);
     byDecision.set(i.decisionId, list);
   }
+  // FORK 2026-12-24: every row's situation record and verdicts in two statements, not two per row (800 a feed).
+  const situationIds = rows.map((d) => d.situationId);
+  const records = store.situationRecords(situationIds);
+  const verdictsBySituation = store.verdictsForSituations(situationIds, { withStandIn: true });
   const decisionEvents: DecisionEvent[] = [];
   const interventions: InterventionEvent[] = [];
   for (const d of rows) {
-    const s: Situation | undefined = store.situationRecord(d.situationId);
+    const s: Situation | undefined = records.get(d.situationId);
     if (!s || (o.sessionKey !== undefined && s.sessionKey !== o.sessionKey)) continue;
     const ivs = byDecision.get(d.id) ?? [];
     const iv = ivs.find((i) => i.kind === d.response.kind) ?? ivs[0];
     const ctx = {
       situation: s,
-      verdicts: store.queryVerdicts({ situationId: d.situationId, withStandIn: true }),
+      verdicts: verdictsBySituation.get(d.situationId) ?? [],
       decision: d,
       decisionId: d.id,
       book,

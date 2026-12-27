@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SubagentRunRecord } from "../../agents/subagent-registry.js";
 import type { OpenClawConfig } from "../../config/config.js";
+import { __testing as bridgeReattach } from "../../infra/bridge-reattach.js";
 import {
   __testing as abortTesting,
   getAbortMemory,
@@ -18,6 +19,7 @@ import {
   shouldSkipMessageByAbortCutoff,
   tryFastAbortFromMessage,
 } from "./abort.js";
+import { persistAbortTargetEntry } from "./commands-session-store.js";
 import { enqueueFollowupRun, getFollowupQueueDepth, type FollowupRun } from "./queue.js";
 import { __testing as queueCleanupTesting } from "./queue/cleanup.js";
 import { buildTestCtx } from "./test-ctx.js";
@@ -496,6 +498,38 @@ describe("abort detection", () => {
     expect(entry.abortCutoffMessageSid).toBe("55");
     expect(entry.abortCutoffTimestamp).toBe(1234567890000);
   });
+
+  // FORK 2026-12-22 (bug-log `stop-lost-at-restart`): in the first seconds after a restart a cut turn has no run yet. Its session
+  // stayed `running`, so recovery went on with the work that was stopped.
+  it.each(["the message /stop", "the command /stop"])(
+    "%s settles a session whose turn a restart cut",
+    async (how) => {
+      const sessionKey = "agent:main:telegram:direct:123";
+      const { storePath, cfg } = await createAbortConfig();
+      const cut = { sessionId: "session-cut", updatedAt: 1, startedAt: 1, status: "running" };
+      await fs.writeFile(storePath, JSON.stringify({ [sessionKey]: cut }));
+      const held: string[] = [];
+      bridgeReattach.setStop((key) => held.push(key));
+
+      if (how === "the message /stop") {
+        const address = { from: "telegram:123", to: "telegram:123" };
+        expect((await runStopCommand({ cfg, sessionKey, ...address })).handled).toBe(true);
+        expect(held).toEqual([sessionKey]); // the turn that the bridge holds ends too
+      } else {
+        const sessionStore = { [sessionKey]: { ...cut, status: "running" as const } };
+        const entry = sessionStore[sessionKey];
+        await persistAbortTargetEntry({ entry, key: sessionKey, sessionStore, storePath });
+      }
+
+      bridgeReattach.reset();
+      const store = JSON.parse(await fs.readFile(storePath, "utf8")) as Record<string, unknown>;
+      expect(store[sessionKey]).toMatchObject({
+        status: "done",
+        endedAt: expect.any(Number),
+        abortedLastRun: true,
+      });
+    },
+  );
 
   it("does not persist cutoff metadata when native /stop targets a different session", async () => {
     const slashSessionKey = "telegram:slash:123";

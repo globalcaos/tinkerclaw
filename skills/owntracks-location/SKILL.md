@@ -94,7 +94,7 @@ Named locations with haversine distance queries.
 
 ```bash
 # Add a place
-node scripts/places.mjs add "Home" 41.3200 1.8900 home "Townsville"
+node scripts/places.mjs add "Home" 48.8566 2.3522 home "Paris"
 node scripts/places.mjs add "Gym" 40.4168 -3.7038 gym "City Gym"
 
 # Where am I? (reads OwnTracks latest + finds nearest named place)

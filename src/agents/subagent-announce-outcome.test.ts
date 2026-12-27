@@ -1,4 +1,5 @@
 import { describe, expect, test } from "vitest";
+import { buildErrorEnvelope } from "../fork/error-envelope.js";
 import {
   buildEmptyResultReplyInstruction,
   describeAnnounceOutcome,
@@ -35,6 +36,37 @@ describe("describeAnnounceOutcome", () => {
       const out = describeAnnounceOutcome({ status: "ok", rawFindings: raw });
       expect(out.producedNoOutput).toBe(true);
     }
+  });
+
+  test("a run that ended on an error envelope is cut, not completed (login renewal, 2026-12-21)", () => {
+    const raw = "Failed to authenticate: OAuth token revoked. Log in again.";
+    const out = describeAnnounceOutcome({
+      status: "ok",
+      rawFindings: `__ERR_ENV__:${JSON.stringify(buildErrorEnvelope({ raw }))}`,
+    });
+    expect(out.statusLabel).toMatch(/^cut before it finished: Turn cut: the Claude login changed/);
+    expect(out.findings).toContain("Its task is not done");
+    expect(out.findings).toContain(raw);
+    expect(out.findings).not.toContain("__ERR_ENV__");
+    // text the turn had written before the cut stays with it; a turn a person stopped was not cut by an error
+    const env = buildErrorEnvelope({ raw });
+    const half = describeAnnounceOutcome({
+      status: "ok",
+      rawFindings: `Two of four files read.__ERR_ENV__:${JSON.stringify(env)}`,
+    });
+    expect(half.statusLabel).toMatch(/^cut before it finished/);
+    expect(half.findings).toMatch(/^Two of four files read\./);
+    const stopped = describeAnnounceOutcome({
+      status: "ok",
+      rawFindings: `Two.__ERR_ENV__:${JSON.stringify({ ...env, category: "interrupted" })}`,
+    });
+    expect(stopped.statusLabel).toBe("completed successfully");
+    // an answer that only quotes the marker is an answer
+    const quoted = describeAnnounceOutcome({
+      status: "ok",
+      rawFindings: "The log says __ERR_ENV__:{",
+    });
+    expect(quoted.statusLabel).toBe("completed successfully");
   });
 
   test("a real result keeps the existing success wording untouched", () => {

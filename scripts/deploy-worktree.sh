@@ -78,6 +78,7 @@ die() { local _rc="$1"; shift; say "FATAL(rc=${_rc}): $*"; exit "${_rc}"; }
 usage() { echo "usage: scripts/deploy-worktree.sh [--sha <SHA>] [--note <text>] [--keep-worktree] [--dry-run]"; }
 
 # ── args ────────────────────────────────────────────────────────────────────
+DEPLOY_ARGS=("$@")
 SHA_ARG=""
 NOTE=""
 KEEP_WT=0
@@ -92,6 +93,13 @@ while [ $# -gt 0 ]; do
     *)               usage; die 2 "unknown argument: $1" ;;
   esac
 done
+
+SCRATCH_HELPER="$HOME/.openclaw/workspace/scripts/jarvis-scratch.py"
+# Do not supervise the classic stop/swap/start phase: a free-space abort must
+# not interrupt gateway recovery. Dry-runs never touch the live gateway.
+if [ "$DRY_RUN" -eq 1 ] && [ -z "${JARVIS_SCRATCH:-}" ] && [ "$(hostname)" = raspberrypi ]; then
+  exec /usr/bin/python3 -I "$SCRATCH_HELPER" run -- bash "$SCRIPT_DIR/deploy-worktree.sh" "${DEPLOY_ARGS[@]}"
+fi
 
 for tool in git node pnpm; do
   command -v "$tool" >/dev/null 2>&1 || die 3 "required tool not on PATH: $tool"
@@ -109,6 +117,24 @@ SHORT_SHA="$(git -C "$REPO" rev-parse --short "$SHA")"
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
 WT="${HOME}/src/.tclaw-deploy-${STAMP}"
+# --keep-worktree is a handoff to the staging hook, not disposable scratch.
+if [ "$DRY_RUN" -eq 1 ] && [ "$KEEP_WT" -eq 0 ] && [ -n "${JARVIS_SCRATCH:-}" ]; then
+  WT="$JARVIS_SCRATCH/deploy-$$"
+fi
+# A kept worktree is handed off only after a dry run PASSED (the trap is disarmed there). A
+# stopped or failed keep-mode build used to stay in ~/src for good (2026-12-24: 17 of them).
+# This run created the folder, so it is removed with --force: every build rewrites tracked
+# files such as a2ui.bundle.js, and a plain remove refuses (plain dry runs kept theirs too).
+if [ "$DRY_RUN" -eq 1 ]; then
+  cleanup_worktree() {
+    [ -f "$WT/.git" ] || return 0
+    git -C "$REPO" worktree remove --force "$WT" || say "preserved $WT: Git refused removal"
+  }
+  trap cleanup_worktree EXIT
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
+  trap 'exit 129' HUP
+fi
 
 # ── phase 1: build in a clean detached worktree (NEVER the shared tree) ─────
 DIRTY_COUNT="$(git -C "$REPO" status --porcelain | wc -l | tr -d ' ')"
@@ -132,18 +158,22 @@ git -C "$REPO" worktree add --detach "$WT" "$SHA"
 # sharing cache hits (not measured). Not exported script-wide: without the systemd
 # unit, phase 4 starts the gateway from this shell, and it would inherit the switch.
 # Revisit if deploys ever build at a reused path, where the cache can hit.
+BUILD_RUN=()
+if [ -z "${JARVIS_SCRATCH:-}" ] && [ "$(hostname)" = raspberrypi ]; then
+  BUILD_RUN=(/usr/bin/python3 -I "$SCRATCH_HELPER" run --)
+fi
 T_PHASE=$SECONDS
-( cd "$WT" && TSX_DISABLE_CACHE=1 pnpm install --frozen-lockfile )
+( cd "$WT" && TSX_DISABLE_CACHE=1 "${BUILD_RUN[@]}" pnpm install --frozen-lockfile )
 if [ $? -ne 0 ]; then
-  say "worktree left at $WT for inspection (remove: git -C $REPO worktree remove --force $WT)"
+  say "worktree left at $WT for inspection (inspect before removing with git -C $REPO worktree remove $WT)"
   die 11 "pnpm install failed — NOT building on top of a failed install"
 fi
 say "pnpm install: $((SECONDS - T_PHASE))s"
 
 T_PHASE=$SECONDS
-( cd "$WT" && TSX_DISABLE_CACHE=1 pnpm build )
+( cd "$WT" && TSX_DISABLE_CACHE=1 "${BUILD_RUN[@]}" pnpm build )
 if [ $? -ne 0 ]; then
-  say "worktree left at $WT for inspection (remove: git -C $REPO worktree remove --force $WT)"
+  say "worktree left at $WT for inspection (inspect before removing with git -C $REPO worktree remove $WT)"
   die 12 "pnpm build failed"
 fi
 say "pnpm build: $((SECONDS - T_PHASE))s"
@@ -188,12 +218,10 @@ esac
 if [ "$DRY_RUN" -eq 1 ]; then
   say "── dry-run: build + gates PASSED; stopping before touching the live tree ──"
   if [ "$KEEP_WT" -eq 1 ]; then
+    trap - EXIT  # the handoff: the staging hook owns this worktree from here
     say "keeping worktree at $WT (--keep-worktree)"
-  else
-    git -C "$REPO" worktree remove --force "$WT"
-    say "worktree remove rc=$?"
   fi
-  exit 0
+  exit 0  # disposable worktrees are handled by the EXIT trap
 fi
 
 # ── phase 3: swap, with the gateway STOPPED ─────────────────────────────────
@@ -212,7 +240,7 @@ if [ "$STOPPED_STATE" = "active" ]; then
   # Never move dist out from under a RUNNING gateway — that is the exact
   # crash this script exists to prevent. Aborting here is safe: the live
   # tree is untouched and the old build keeps serving.
-  say "worktree left at $WT (remove: git -C $REPO worktree remove --force $WT)"
+  say "worktree left at $WT (inspect before removing with git -C $REPO worktree remove $WT)"
   die 26 "gateway is still active after stop — swap aborted, live tree untouched"
 fi
 

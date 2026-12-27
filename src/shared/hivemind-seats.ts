@@ -36,7 +36,33 @@ export const TINKER_SEAT_HEADER = "x-tinker-seat";
 export const TINKER_GATEWAY_COOKIE = "tinker_gateway";
 /** Readable (not HttpOnly): the page copies it into sessionStorage so every tab knows its seat. */
 export const TINKER_SEAT_COOKIE = "tinker_seat";
-export const HIVE_OWNER_OPERATOR_ID = "oscar";
+/** Operator id of the hive's owner when none is set on this host. */
+export const HIVE_OWNER_DEFAULT_ID = "owner";
+const OWNER_ID_RE = /^[A-Za-z0-9._-]{1,80}$/;
+let ownerIdFromFile: string | undefined;
+
+/**
+ * Operator id of the hive's owner, who sees untagged sessions: env TINKERCLAW_OWNER_ID, else the first line of
+ * ~/.config/tinkerclaw/owner-id (outside the repo, so each host keeps its own), else "owner". The file is read
+ * once per process, on first use (2026-12-26: the owner's name was hardcoded here).
+ */
+export function hiveOwnerOperatorId(): string {
+  const env = process.env.TINKERCLAW_OWNER_ID?.trim();
+  if (env && OWNER_ID_RE.test(env)) return env;
+  if (ownerIdFromFile === undefined) {
+    let id = "";
+    try {
+      id = fs
+        .readFileSync(path.join(os.homedir(), ".config", "tinkerclaw", "owner-id"), "utf8")
+        .split("\n")[0]
+        .trim();
+    } catch {
+      id = "";
+    }
+    ownerIdFromFile = OWNER_ID_RE.test(id) ? id : HIVE_OWNER_DEFAULT_ID;
+  }
+  return ownerIdFromFile;
+}
 
 /** Banner: `GOKU (Alice)`. Empty conductor leaves the agent name alone. */
 export function formatAgentBanner(agentName: string, conductor?: string | null): string {
@@ -147,7 +173,7 @@ export function sessionVisibleToOperator(
   if (includeHive || !operatorId) return true;
   const tagged = meta?.operatorId?.trim() || null;
   if (!tagged) {
-    return operatorId === HIVE_OWNER_OPERATOR_ID;
+    return operatorId === hiveOwnerOperatorId();
   }
   return tagged === operatorId;
 }

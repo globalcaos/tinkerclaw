@@ -37,11 +37,16 @@ export type GGroup = {
   spanDays?: number;
   /** Header marker for lines that stopped or were ended (see healthMarker). */
   marker?: GMarker;
+  /** A logarithmic Y axis with a tick per power of ten; a zero sits on the bottom line. */
+  logY?: boolean;
 };
 
-/** Per-line health as served by pulsepanel.list `health` (store/health.ts in the pulse panel). */
+/**
+ * Per-line health as served by pulsepanel.list `health` (store/health.ts in the pulse panel). `unread` is the page's
+ * own: the points of this line could not be loaded, so nothing is known about them.
+ */
 export type SeriesHealth = {
-  state: "ok" | "stale" | "ended" | "unwatched";
+  state: "ok" | "stale" | "ended" | "unwatched" | "unread";
   newestTs: number | null;
   retiredAt: number | null;
   reason: string | null;
@@ -69,7 +74,7 @@ const ICONS: Record<string, string> = {
   // GitHub TinkerClaw → real GitHub invertocat (white variant, bundled from
   // githubassets favicon-dark.png so it reads on the dark woody card).
   github: `<img src="${ASSET_BASE}github.png" width="14" height="14" style="vertical-align:-2px"/>`,
-  // Git commit marker (circle on a line) — the architect's own push activity.
+  // Git commit marker (circle on a line) — the owner's own push activity.
   activity: `<svg width="14" height="14" viewBox="0 0 24 24" style="vertical-align:-2px"><path fill="none" stroke="#8ECAE6" stroke-width="2" d="M12 3v6.2M12 14.8V21"/><circle cx="12" cy="12" r="3.1" fill="#8ECAE6"/></svg>`,
   stars: "⭐",
   moltbook: "🦞",
@@ -439,40 +444,56 @@ function bracketed(points: GPoint[], t0: number, t1: number): GPoint[] {
   return out;
 }
 
-function domainOf(
-  g: GGroup,
-  side: "left" | "right",
-  t0: number,
-  t1: number,
-): { lo: number; hi: number; ticks: number[] } | null {
+type YDomain = { lo: number; hi: number; ticks: number[]; log?: boolean };
+
+/** Where a value sits on the plot, from the top (0) to the bottom (1). */
+function yFrac(D: YDomain | null, v: number): number {
+  if (D?.log) {
+    const a = Math.log10(D.lo),
+      b = Math.log10(D.hi);
+    return 1 - (Math.log10(Math.max(v, D.lo)) - a) / Math.max(1e-9, b - a);
+  }
+  const lo = D?.lo ?? 0,
+    hi = D?.hi ?? 1;
+  return 1 - (v - lo) / Math.max(1e-9, hi - lo);
+}
+
+/** A tick per power of ten from below the smallest value above zero to above the largest. */
+function logDomain(min: number, max: number): YDomain {
+  if (!(max > 0)) return { lo: 1, hi: 10, ticks: [1, 10], log: true };
+  const a = Math.floor(Math.log10(min > 0 && isFinite(min) ? min : max)),
+    b = Math.max(a + 1, Math.ceil(Math.log10(max)));
+  const step = Math.ceil((b - a) / 6);
+  const ticks: number[] = [];
+  for (let e = a; e <= b; e += step) ticks.push(Math.pow(10, e));
+  if (ticks[ticks.length - 1] < Math.pow(10, b)) ticks.push(Math.pow(10, b));
+  return { lo: ticks[0], hi: ticks[ticks.length - 1], ticks, log: true };
+}
+
+function domainOf(g: GGroup, side: "left" | "right", t0: number, t1: number): YDomain | null {
   const ser = g.series.filter((s) => (s.axis === "right" ? "right" : "left") === side);
   if (!ser.length) return null;
   let min = Infinity,
-    max = -Infinity;
+    max = -Infinity,
+    minPos = Infinity;
+  const see = (v: number) => {
+    if (v < min) min = v;
+    if (v > max) max = v;
+    if (v > 0 && v < minPos) minPos = v;
+  };
   for (const s of ser) {
     const P = bracketed(seriesPoints(s), t0, t1);
     if (!P.length) continue;
     // in-window vertices
-    for (const p of P)
-      if (p.ts >= t0 && p.ts <= t1) {
-        if (p.value < min) min = p.value;
-        if (p.value > max) max = p.value;
-      }
+    for (const p of P) if (p.ts >= t0 && p.ts <= t1) see(p.value);
     // window-edge crossings: when the line spans across an edge, the value it actually shows at
     // that edge is the interpolation — include it so a line passing THROUGH the window scales right.
     const lo = P[0].ts,
       hi = P[P.length - 1].ts;
-    if (lo <= t0 && hi >= t0) {
-      const y = yAtTime(P, t0)!;
-      if (y < min) min = y;
-      if (y > max) max = y;
-    }
-    if (lo <= t1 && hi >= t1) {
-      const y = yAtTime(P, t1)!;
-      if (y < min) min = y;
-      if (y > max) max = y;
-    }
+    if (lo <= t0 && hi >= t0) see(yAtTime(P, t0)!);
+    if (lo <= t1 && hi >= t1) see(yAtTime(P, t1)!);
   }
+  if (g.logY) return logDomain(minPos, max);
   if (!isFinite(min)) {
     min = 0;
     max = 1;
@@ -504,10 +525,8 @@ function renderSvg(g: GGroup): string {
     g.series.find((s) => s.axis === "right")?.color ??
     (R ? colorAt(colorIdx.get(g.series.find((s) => s.axis === "right")!.id)!) : "#8a8f98");
   const xPix = (ts: number) => ML + ((ts - t0) / Math.max(1, t1 - t0)) * PW;
-  const yPixL = (v: number) =>
-    MT + (1 - (v - (L?.lo ?? 0)) / Math.max(1e-9, (L?.hi ?? 1) - (L?.lo ?? 0))) * PH;
-  const yPixR = (v: number) =>
-    MT + (1 - (v - (R?.lo ?? 0)) / Math.max(1e-9, (R?.hi ?? 1) - (R?.lo ?? 0))) * PH;
+  const yPixL = (v: number) => MT + yFrac(L, v) * PH;
+  const yPixR = (v: number) => MT + yFrac(R, v) * PH;
 
   // Clip the data lines to the plot rect so bracketing segments (drawn from points that lie
   // outside the zoomed window — see bracketed()) never overflow onto the axes/labels.
@@ -564,16 +583,27 @@ function shortReason(r: string | null): string {
 /**
  * FORK 2026-11-21 — the header marker for one graph. A graph whose lines have
  * all stopped reads "⚠ no data since 19 Sep: <reason>"; when only some have,
- * "⚠ 4 of 44 lines: no data since …". Lines ended on purpose read "ended
- * <date>" and never warn. The full per-line list goes in the tooltip. Null when
- * every line is fine.
+ * "⚠ 4 of 44 lines: no data since …". Lines whose points the page could not load
+ * come first ("⚠ not loaded: <reason>", 2026-12-22). Lines ended on purpose read
+ * "ended <date>" and never warn. The full per-line list goes in the tooltip. Null
+ * when every line is fine.
  */
 export function healthMarker(
   lines: Array<{ label: string; health?: SeriesHealth }>,
   now = Date.now(),
 ): GMarker | null {
+  const unread = lines.filter((l) => l.health?.state === "unread");
   const stale = lines.filter((l) => l.health?.state === "stale");
   const ended = lines.filter((l) => l.health?.state === "ended");
+  if (unread.length) {
+    const count =
+      unread.length === lines.length ? "" : `${unread.length} of ${lines.length} lines: `;
+    return {
+      kind: "stale",
+      text: `⚠ ${count}not loaded${shortReason(unread[0].health?.reason ?? null)}`,
+      title: unread.map((l) => `${l.label}: not loaded: ${l.health?.reason ?? "?"}`).join("\n"),
+    };
+  }
   if (stale.length) {
     const oldest = stale.reduce<{ label: string; health?: SeriesHealth } | null>((a, l) => {
       const t = l.health?.newestTs ?? -Infinity;
@@ -755,7 +785,7 @@ export function attachPresenceGraphs(container: HTMLElement): void {
     container.addEventListener("pointerup", finish);
     container.addEventListener("pointercancel", finish);
 
-    // FORK 2026-10-20 (the architect, phone): press and hold anywhere on a chart picks it up; drag and drop
+    // FORK 2026-10-20 (phone): press and hold anywhere on a chart picks it up; drag and drop
     // it among the others. A slide before the hold is a scroll or a pan, not a pick-up; a second
     // finger is a pinch. Once picked up, touchmove is cancelled so the panel does not scroll away.
     const LP_MS = 450;
@@ -906,7 +936,7 @@ export function attachPresenceGraphs(container: HTMLElement): void {
     //   • one finger: after 10 px the axis is locked. Vertical = the panel's scroll (the browser's,
     //     touch-action: pan-y), the chart ignores it; horizontal = pan;
     //   • two fingers: pinch on the real 2-D finger distance; no pan again until every finger is up.
-    // FORK 2026-10-20 (the architect): a tap shows the numbers at that spot (the hover tooltip); a touch that
+    // FORK 2026-10-20: a tap shows the numbers at that spot (the hover tooltip); a touch that
     // starts within DOT_GRAB px of that dot drags it along the graph instead of panning.
     const DOT_GRAB = 28;
     let dotX: number | null = null;
@@ -1045,7 +1075,7 @@ export function attachPresenceGraphs(container: HTMLElement): void {
       if (ev.pointerType === "touch") return; // touch shows the numbers on a tap / dot drag (above)
       hoverAt(ev);
     });
-    // FORK 2026-10-20 (the architect, phone): the hover body as a function, so a tap and a dot drag reuse it.
+    // FORK 2026-10-20 (phone): the hover body as a function, so a tap and a dot drag reuse it.
     function hoverAt(ev: { clientX: number; clientY: number }): void {
       if (dragX != null) return;
       const g = DATA.get(key);
@@ -1060,12 +1090,8 @@ export function attachPresenceGraphs(container: HTMLElement): void {
         ts = v.t0 + frac * (v.t1 - v.t0);
       const L = domainOf(g, "left", v.t0, v.t1),
         R = domainOf(g, "right", v.t0, v.t1);
-      const yOf = (val: number, axis?: "left" | "right") => {
-        const D = axis === "right" ? R : L,
-          lo = D?.lo ?? 0,
-          hi2 = D?.hi ?? 1;
-        return MT + (1 - (val - lo) / Math.max(1e-9, hi2 - lo)) * PH;
-      };
+      const yOf = (val: number, axis?: "left" | "right") =>
+        MT + yFrac(axis === "right" ? R : L, val) * PH;
       const cyView = ((ev.clientY - r.top) / r.height) * H;
       // nearest series = smallest vertical pixel gap at the cursor's x
       let hi: number | null = null,

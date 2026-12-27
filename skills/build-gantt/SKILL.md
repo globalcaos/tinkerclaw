@@ -184,7 +184,7 @@ The master owns it.
   `auto_tasks`: `build B3 recorder` and `review B3 recorder` become lane `B3 recorder` with
   two segments, at their real times. An agent that started, never returned a result and has
   been quiet for 10 minutes is marked cut. Lanes you write by hand stay in `tasks`.
-- `worker_prompt_has` (top level) lists strings every worker prompt carries (OrbisVision 2.0:
+- `worker_prompt_has` (top level) lists strings every worker prompt carries (a 2.0 build:
   `"You are the WORKER"` and `"sv2-build/charter.md"`). A workflow the plan does not list, newer
   than the newest one it does, whose Claude Code session opened with a prompt holding all of them,
   joins the phase marked `"status": "next"` (or `"next": true`). `live` adds it in memory, `derive`
@@ -192,7 +192,7 @@ The master owns it.
 - A planned phase (`"status": "planned"`) gets bars from `est_hours`. Its tasks run in
   parallel from the phase start unless `after` names a task in the same phase. Planned
   phases follow one another after the last real work. A phase with `"with": "<id>"` starts when that phase starts
-  (run it beside it); a task with `"after_phase": "<id>"` starts when that whole phase ends. Start a
+  (run it beside it), or now if that one has started already; a task with `"after_phase": "<id>"` starts when that whole phase ends. Start a
   phase as soon as its inputs exist: on 2026-10-01 this took the plan from 21 h to 15 h on the clock for
   the same 41 h of unit work. `waits` adds a ⏸ and a tooltip line.
 - Times without a zone are local.
@@ -231,28 +231,30 @@ or any channel that cannot draw HTML, send the PNG instead of the block.
 ## Delivery check — inspect the reply, not only the chart
 
 This applies when the chart is owed in a reply: no Gantt tab (another channel, a chat with no
-board), or the principal asks to see it in the chat. Before sending, the actual reply must contain the generated `html-render` chart block, or a native markdown image at `/tinker/diagrams/<file>-chat.png` linked to the full PNG. For PNG delivery, follow `/home/user/.openclaw/workspace/memory/knowledge/tinker-inline-diagrams.md`: copy to both public and dist, check HTTP 200, and LOOK at the served image. Never substitute `[embed ref=...]`, a hosted page reference, or a status card for the inline chart. A screenshot of the standalone page proves the chart exists; it does not prove the reply includes a renderable chart. Replay this check against the final reply text; an embed-only reply fails even when its referenced file exists. After a repeated missing-chart report, do not keep repeating markdown syntax checks: emit a direct `<img>` in `html-render`, then verify that the latest Tinker snapshot's `#messages` contains that image element. HTTP 200 and matching reply syntax alone do not establish delivery.
+board), or the principal asks to see it in the chat. Before sending, the actual reply must contain the generated `html-render` chart block, or a native markdown image at `/tinker/diagrams/<file>-chat.png` linked to the full PNG. For PNG delivery, follow `~/.openclaw/workspace/memory/knowledge/tinker-inline-diagrams.md`: copy to both public and dist, check HTTP 200, and LOOK at the served image. Never substitute `[embed ref=...]`, a hosted page reference, or a status card for the inline chart. A screenshot of the standalone page proves the chart exists; it does not prove the reply includes a renderable chart. Replay this check against the final reply text; an embed-only reply fails even when its referenced file exists. After a repeated missing-chart report, do not keep repeating markdown syntax checks: emit a direct `<img>` in `html-render`, then verify that the latest Tinker snapshot's `#messages` contains that image element. HTTP 200 and matching reply syntax alone do not establish delivery.
 
 ## How to read it (say this once to a new reader)
 
 - Bar length is working time. Idle stretches longer than `gap_minutes` are folded into a
   hatched band with the gap's length under it.
 - Real work and the plan have separate scales. The plan (dashed bars, `+N h` ticks) gets at
-  most `future_share` of the width, so a long estimate never squeezes the work that happened.
+  most `future_share` of the width, so a long estimate never squeezes the work that happened. While
+  nothing has run yet, it has the whole width.
 - Bars side by side in time are work that ran in parallel; a lane's green part is its build,
   the amber part its review.
 - "Estimated left" is clock time (overlapping bars count once); the unit work summed over lanes
   is in brackets. The gap between the two is the parallelism.
-- The top row is the whole programme, one block per phase. "About N % done" counts real
-  working time against real plus estimated time, so it moves when the estimates move.
+- The top row is the whole programme, one block per phase. "About N % of the estimated
+  time done" counts real working time against real plus estimated time, both on the clock, so it moves
+  when the estimates move.
 
 ## Failures Overcome
 
 - **2026-11-14 — the SV2 Gantt tab did not show after the move to the Pi; two causes, found one at
-  a time.** (1) The plan stayed under the laptop's `~/Documents/ORBIS/OrbisVision/sv2-build/`, and
+  a time.** (1) The plan stayed under the laptop's build folder, and
   the page server dropped a board whose plan file was missing. Since `e3c14b87dc7e` such a tab draws
   greyed and its chart names the path; fetch the file from the laptop
-  (`ssh -i ~/.ssh/id_ed25519_build user@100.64.0.20`), never guess other mounts. (2) With
+  (over SSH), never guess other mounts. (2) With
   the plan back, the saved chain (`loop:chains` in `~/.openclaw/data/tinker-ui-state.json`) still
   named closed tab ids, so no master was open; the page heals that by session key since
   `f0e7360852e2`. A reply said the tab "should already be back" between the two, and it was not.

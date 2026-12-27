@@ -172,7 +172,7 @@ This subsystem cost five debugging rounds to learn one evidence rule. Apply it b
 ls -la ~/.openclaw/cron/reports/$(date +%F)/
 ```
 
-A report under `~/.openclaw/cron/reports/<YYYY-MM-DD>/<jobId>.md` whose content could only have been produced by this run is the evidence (shape: `~/.openclaw/workspace/CRON-REPORT-CONTRACT.md`). Nothing upstream of the artifact — not the status, not the duration, not the run-log line — survives contact with L5. **No file for today = the job did not do its work, whatever the status says.**
+A report under `~/.openclaw/cron/reports/<YYYY-MM-DD>/<jobId>.md` (for a job that ships with the repository, whose id is random: `<short name>.md`, such as `wind-down.md`) whose content could only have been produced by this run is the evidence (shape: `~/.openclaw/workspace/CRON-REPORT-CONTRACT.md`). Nothing upstream of the artifact — not the status, not the duration, not the run-log line — survives contact with L5. **No file for today = the job did not do its work, whatever the status says.**
 
 **Verify on an IDLE SCHEDULED fire, never a manual run.** Two independent reasons:
 
@@ -202,9 +202,13 @@ verify:
     cmd: python3 -c 'import glob,os; assert glob.glob(os.path.expanduser("~/src/tinkerclaw/src/cron/jobs/engram-consolidate.ts"))'
   - name: U4 strategy-switch read RPC (what this cron produces into) is live
     cmd: python3 -c 'import subprocess; r=subprocess.run(["openclaw","gateway","call","fork.strategy.switch.list"],capture_output=True,text=True); assert "\"ok\"" in r.stdout, r.stdout[-400:]'
+  - name: the nightly pass reads only the bytes after the last processed line (bug engram-consolidate-blocks-loop)
+    cmd: grep -q "tailRead: true" ~/src/tinkerclaw/src/cron/jobs/engram-consolidate.ts && grep -q "readUnprocessedEvents" ~/src/tinkerclaw/src/memory/engram/sleep-consolidation.ts
 ```
 
 **The 12-upgrade procedural-evolution lane runner.** Added on `develop` 06f8647fdc (Sleep Consolidation paper, Upgrades 1/4/6/8). One nightly pass over every per-session ENGRAM event store that runs `runSleepConsolidation` (`src/memory/engram/sleep-consolidation.ts`) with four evolution lanes injected. Source: `src/cron/jobs/engram-consolidate.ts` (descriptor `engramConsolidateJob`, entry `runEngramConsolidate`).
+
+**How it reads (2026-12-26, bug id `engram-consolidate-blocks-loop`).** A session whose event file was last written more than 60 s before its `lastConsolidatedAt` is not opened. An open session is read from the byte after its `lastConsolidatedMarker` when the marker still holds (same inode, file not shorter, that line still holds the stored id); otherwise by a full search that parses only lines containing the id's text and then the events after it. Reads are async, through one file handle, with a turn for the event loop every 50 ms. With `ENGRAM_RECONCILE` on, the pass keeps the old `readAll()`, because reconciliation counts every event.
 
 ### Registration model (IMPORTANT — not a jobs.json row)
 
@@ -217,15 +221,15 @@ This is why the registry table marks it **code-only**: the source + on-demand RP
 The deps are built once and shared across all sessions (so a strategy/skill/recipe recurring in multiple sessions accrues a single global history):
 
 - **U4 strategy switches** — one shared `FailureStateMap` (loaded by `loadFailureStateMap`, mutated in place by the failure-count→strategy-switch loop, persisted by `saveFailureStateMap`). Gated switch _proposals_ are appended to the daily evolution manifest. Read surface: `fork.strategy.switch.list/apply/review`.
-- **U6 extracted skills** — a never-delete `SkillLibrary` (`createSkillLibrary`, same store `fork.skill.search` reads) plus a deterministic no-LLM `defaultSkillExtractor`. The strict `isSkillWorthy` gate (completed, tool-using episode with ≥1 keyDecision) means today's `detectEpisodes` (emits `keyDecisions:[]`) extracts **zero** skills — byte-identical to pre-wiring — but the lane is live. An embed fn for semantic search is resolved exactly like `fork.prefrontal.embed`; absent provider → keyword fallback.
+- **U6 extracted skills** — a never-delete `SkillLibrary` (`createSkillLibrary`, same store `fork.skill.search` reads) plus a deterministic no-LLM `defaultSkillExtractor`. The strict `isSkillWorthy` gate (completed, tool-using episode with ≥1 keyDecision) declines trivial one-shots; `detectEpisodes` derives `keyDecisions` from the tool-call trace of a multi-step procedure, so an episode worth keeping does extract a skill. An embed fn for semantic search is resolved exactly like `fork.prefrontal.embed`; absent provider → keyword fallback.
 - **U1 recipe mutations** — a `RecipeArchive` (`createRecipeArchive`) so recipe-tagged episodes accrue Laplace-smoothed fitness + gated mutation _proposals_ into the daily manifest. (`RECIPE_AUTOAPPLY_ENABLED` is already true; see config-shape.md.)
 - **U8 reconciliation decisions** — **dark-launched OFF**: only constructed when `ENGRAM_RECONCILE === "true"` (default unset → today's behavior). Even when on, the default `createAlwaysAddReconciler()` ADDs every event (nothing reconciled away), backed by a persisted ledger at `<engram>/reconciliation-ledger.json`. Result counts `reconciliationDecisions.{updated,deleted}` stay 0 with the default reconciler.
 
-**Safe-default invariant:** absence of a backend (no embed provider, `ENGRAM_RECONCILE` unset, declining extractor) leaves consolidation output exactly as it was before this wiring — every lane is opt-in / no-op-by-default.
+**Safe-default invariant:** a missing backend breaks nothing: without an embed provider the skill search falls back to keywords, and with `ENGRAM_RECONCILE` unset U8 is not constructed. U4, U6 and U1 run in every pass; only U8 is opt-in.
 
 ### Outputs on disk
 
-- **Daily evolution manifest** (gated proposals, human-in-the-loop): `<engram>/recipe-mutations/<YYYY-MM-DD>.jsonl` — JSONL with a `type` discriminator (`recipe_mutation` | `strategy_switch`); written by `evolution-manifest.ts`. This is the single audit surface (paper §7.1); proposals are NOT auto-applied.
+- **Daily evolution manifest** (gated proposals): `<engram>/recipe-mutations/<YYYY-MM-DD>.jsonl` — JSONL with a `type` discriminator (`recipe_mutation` | `strategy_switch`); written by `evolution-manifest.ts`. This is the single audit surface (paper §7.1). With `RECIPE_AUTOAPPLY_ENABLED=true` the pass also applies the `autoPromotable` recipe mutations through `prefrontal.recipe.applyProposal` (`sleep-consolidation.ts`); the others wait for a review.
 - **Cursors persisted atomically** at run end: `<engram>/consolidation-state.json` (per-session consolidation state) and the failure-state map.
 - **Skill library** + **reconciliation ledger** as above.
 
@@ -278,7 +282,7 @@ The gate is not yet wired. Until it is, `daily-fork-sync` stays disabled; merges
 - **Heartbeat OFF must never kill crons.** The heartbeat is off permanently by architect decision. Cron delivery goes out on `lane: "cron"`; never re-gate a cron wake on `areHeartbeatsEnabled()` or on any per-agent/interval heartbeat setting. A kill-switch must be scoped to the concern it kills.
 - **`timer.ts` must not import `requestCronWake` / `runCronWakeOnce`.** Injected deps only (`state.deps.*`), because the gateway dep is what routes through `resolveCronWakeTarget`. This is the exact 2026-08-03 re-break; FIRE-2 asserts the absence.
 - **Never collapse distinct skip/refusal reasons into one literal.** `wake-refused:*`, `no-agents`, `unknown-agent`, `agent-heartbeat-off`, `no-interval` must stay separate strings — the run log is the only thing that can tell you which layer you are standing on.
-- **`status: ok` and duration never prove delivery.** Proof is `~/.openclaw/cron/reports/<date>/<jobId>.md` from an IDLE SCHEDULED fire — never a manual `openclaw cron run`.
+- **`status: ok` and duration never prove delivery.** Proof is `~/.openclaw/cron/reports/<date>/<jobId>.md` (`<short name>.md` for a job that ships with the repository) from an IDLE SCHEDULED fire — never a manual `openclaw cron run`.
 - **Keep the phantom-run guard.** `resolveCronWakeOutcome` + `isCronPayloadStillQueued` must keep rewriting a `ran`-with-payload-still-queued into `failed`; without it an undelivered cron logs green again.
 
 ## Verify

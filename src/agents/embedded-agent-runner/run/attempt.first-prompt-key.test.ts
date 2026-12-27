@@ -22,6 +22,7 @@ import {
 const hoisted = getHoisted();
 type SessionManagerWithEntries = typeof hoisted.sessionManager & {
   getEntries?: () => unknown[];
+  getBranch?: () => unknown[];
 };
 
 describe("runEmbeddedAttempt prompt-key marker for the turn's prompt", () => {
@@ -41,6 +42,7 @@ describe("runEmbeddedAttempt prompt-key marker for the turn's prompt", () => {
 
   afterEach(async () => {
     delete (hoisted.sessionManager as SessionManagerWithEntries).getEntries;
+    delete (hoisted.sessionManager as SessionManagerWithEntries).getBranch;
     await cleanupTempPaths(tempPaths);
     vi.restoreAllMocks();
   });
@@ -96,6 +98,32 @@ describe("runEmbeddedAttempt prompt-key marker for the turn's prompt", () => {
 
     expect(promptKeyAppends()).toEqual([]);
   });
+
+  // FORK 2026-12-23 (bug-log `waiting-prompt-taken-for-answered`): the row that follows is this run's, not that prompt's.
+  it.each([
+    { what: "its key again", promptKeys: ["key-first"], written: "key-first" },
+    { what: "its run id when it answers no prompt", promptKeys: undefined, written: "run-1" },
+  ])(
+    "behind the marker of a prompt that waits it writes $what",
+    async ({ promptKeys, written }) => {
+      for (const idempotencyKey of ["key-first", "key-waiting"]) {
+        const data = buildPromptKeyMarker({ idempotencyKey, sessionKey, ts: 1 });
+        entries.push({ type: "custom", customType: PROMPT_KEY_CUSTOM_TYPE, data });
+      }
+      (hoisted.sessionManager as SessionManagerWithEntries).getBranch = () => entries;
+      await createContextEngineAttemptRunner({
+        contextEngine: createContextEngineBootstrapAndAssemble(),
+        sessionKey,
+        tempPaths,
+        attemptOverrides: { promptKeys, runId: "run-1" },
+        sessionPrompt: answer,
+      });
+
+      expect(promptKeyAppends().map(({ data }) => data)).toEqual([
+        expect.objectContaining({ idempotencyKey: written, sessionKey }),
+      ]);
+    },
+  );
 
   it("writes nothing for a run with no prompt keys", async () => {
     await createContextEngineAttemptRunner({

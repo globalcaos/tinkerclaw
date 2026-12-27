@@ -15,8 +15,12 @@
 //   3. PATH ALLOWLIST. The resolved, symlink-followed real path must sit
 //      inside one of `hooks.allowedRoots` (default `~/.openclaw/hooks`). A
 //      symlink pointing out of an allowed root is rejected, not followed.
-//   4. NOT WORLD/GROUP-WRITABLE. A permission gate that anyone on the box can
-//      rewrite is not a permission gate.
+//   4. NOT IN FOREIGN HANDS. A permission gate that anyone on the box can
+//      rewrite is not a permission gate. The script and every folder above it
+//      must belong to root or to the gateway's user, and nobody else may write
+//      to them. Two folders are fine: one with the sticky bit, like /tmp, and one
+//      that is open only to the private group of its owner.
+//      Rules 2-4 are checked at the start, for the log, and before every run.
 //   5. LEAST PRIVILEGE ENV. Hooks get PATH/HOME/LANG and nothing else. They do
 //      NOT inherit the gateway's environment, which holds the gateway auth
 //      token and provider API keys.
@@ -71,6 +75,35 @@ function expandHome(p: string): string {
 function isInside(root: string, child: string): boolean {
   const rel = path.relative(root, child);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+/**
+ * Rule 4: how another user of this machine could change what runs, or undefined. Looks at the script,
+ * at every folder above it, and at the folders of the configured path when that one is a link.
+ */
+function foreignHands(configured: string, realPath: string): string | undefined {
+  const self = process.getuid?.(); // not on Windows
+  const parts = new Set<string>();
+  for (const start of [realPath, path.dirname(configured)]) {
+    for (let p = start; !parts.has(p); p = path.dirname(p)) {
+      parts.add(p);
+    }
+  }
+  for (const part of parts) {
+    const { uid, gid, mode } = fs.statSync(part);
+    if (self !== undefined && uid !== self && uid !== 0) {
+      return `${part} belongs to user ${uid}, not to root or the user the gateway runs as`;
+    }
+    // In a folder with the sticky bit only the owner of an entry can replace it. A group with the number
+    // of its user is the private group most Linux systems make; they also create folders open to it.
+    const isFolder = part !== realPath;
+    const sticky = isFolder && (mode & 0o1000) !== 0;
+    const forbidden = isFolder && gid === uid ? 0o002 : 0o022; // other-write | group-write
+    if ((mode & forbidden) !== 0 && !sticky) {
+      return `${part} is group- or world-writable (mode ${(mode & 0o777).toString(8)}) — chmod go-w it`;
+    }
+  }
+  return undefined;
 }
 
 type ValidatedHook =
@@ -130,13 +163,14 @@ function validateHook(hook: HookDef, allowedRoots: string[]): ValidatedHook {
     };
   }
 
-  // 0o022 = group-write | other-write.
-  if ((stat.mode & 0o022) !== 0) {
-    return {
-      tool,
-      ok: false,
-      reason: `hook script ${realPath} is group- or world-writable (mode ${(stat.mode & 0o777).toString(8)}) — chmod go-w it`,
-    };
+  let exposed: string | undefined;
+  try {
+    exposed = foreignHands(candidate, realPath);
+  } catch (err) {
+    exposed = `cannot check who may change ${realPath}: ${(err as Error).message}`;
+  }
+  if (exposed) {
+    return { tool, ok: false, reason: `hook script can be replaced by others: ${exposed}` };
   }
 
   return {
@@ -187,8 +221,8 @@ export function createPermissionHooks(
       ? options.allowedRoots
       : [DEFAULT_HOOK_ROOT];
 
-  const validated = hooks.map((h) => validateHook(h, allowedRoots));
-  for (const v of validated) {
+  for (const h of hooks) {
+    const v = validateHook(h, allowedRoots);
     if (!v.ok) {
       log.warn(
         `[prefrontal] permission hook for tool "${v.tool}" is invalid and will DENY that tool: ${v.reason}`,
@@ -198,12 +232,13 @@ export function createPermissionHooks(
 
   return {
     async check(toolName: string, context: Record<string, unknown>): Promise<HookResult> {
-      const matching = validated.filter((h) => h.tool === toolName || h.tool === "*");
+      const matching = hooks.filter((h) => h.tool === toolName || h.tool === "*");
       if (matching.length === 0) {
         return { decision: "approve" };
       }
 
-      for (const hook of matching) {
+      for (const def of matching) {
+        const hook = validateHook(def, allowedRoots); // the file may have changed since the last run
         // Rule 6: a hook we could not validate cannot vouch for this call.
         if (!hook.ok) {
           return {
@@ -230,6 +265,7 @@ export function createPermissionHooks(
           stdinFd = fs.openSync(stdinPath, "r");
           output = execFileSync(hook.scriptPath, hook.args, {
             timeout: hook.timeout,
+            killSignal: "SIGKILL",
             encoding: "utf-8",
             stdio: [stdinFd, "pipe", "pipe"],
             maxBuffer: MAX_OUTPUT_BYTES,

@@ -3,8 +3,15 @@
  * (when he pushed, and how much). The GraphQL fetch is mocked at the seam;
  * these specs pin the grouping / gap-fill that the Pulse graph actually plots.
  */
-import { describe, expect, it } from "vitest";
-import { bucketCommits, dayNoonUtc, fillDayGaps, parseActivityArgs } from "./github-activity.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { configurePollerCredentials } from "./credentials.js";
+import {
+  bucketCommits,
+  dayNoonUtc,
+  fillDayGaps,
+  githubActivityDaily,
+  parseActivityArgs,
+} from "./github-activity.js";
 
 const DAY = 86_400_000;
 
@@ -21,6 +28,65 @@ describe("parseActivityArgs", () => {
     expect(() => parseActivityArgs("commits:globalcaos/tinkerclaw/extra")).toThrow(
       /github.activity needs/,
     );
+  });
+  it("rejects a repository without its owner instead of asking for another one", () => {
+    expect(() => parseActivityArgs("commits:monorepo")).toThrow(/github.activity needs/);
+  });
+});
+
+describe("githubActivityDaily", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    configurePollerCredentials({});
+  });
+
+  it("asks GitHub once for the three metrics of one repository", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2026, 5, 15, 10) });
+    configurePollerCredentials({ githubToken: "test-token" });
+    const asked: string[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init: { body: string }) => {
+      const { query } = JSON.parse(init.body) as { query: string };
+      asked.push(query.includes("viewer") ? "viewer" : "history");
+      const history = {
+        pageInfo: { hasNextPage: false },
+        nodes: [{ committedDate: "2026-06-15T08:00:00Z", additions: 7, deletions: 2 }],
+      };
+      const data = query.includes("viewer")
+        ? { viewer: { id: "u1" } }
+        : { repository: { defaultBranchRef: { target: { history } } } };
+      return Response.json({ data });
+    });
+    const values: number[] = [];
+    for (const metric of ["commits", "additions", "deletions"]) {
+      values.push(await githubActivityDaily(`${metric}:owner/repo`));
+      vi.setSystemTime(Date.now() + 5); // the pollers run one after another
+    }
+    expect(values).toEqual([1, 7, 2]);
+    expect(asked).toEqual(["viewer", "history"]);
+  });
+
+  it("counts the commits of the new account after the token was changed", async () => {
+    const authors: unknown[] = [];
+    vi.stubGlobal(
+      "fetch",
+      async (_url: string, init: { body: string; headers: { Authorization: string } }) => {
+        const { query, variables } = JSON.parse(init.body) as {
+          query: string;
+          variables: { authorId?: string };
+        };
+        if (query.includes("viewer")) {
+          return Response.json({ data: { viewer: { id: `id of ${init.headers.Authorization}` } } });
+        }
+        authors.push(variables.authorId);
+        return Response.json({ data: { repository: null } });
+      },
+    );
+    for (const githubToken of ["token-a", "token-b"]) {
+      configurePollerCredentials({ githubToken });
+      await githubActivityDaily(`commits:owner/repo-${githubToken}`);
+    }
+    expect(authors).toEqual(["id of Bearer token-a", "id of Bearer token-b"]);
   });
 });
 

@@ -11,6 +11,9 @@ import json
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import marked_copy  # noqa: E402  the -marques-<tag>-N rule
+
 try:  # PyMuPDF; the Pi's system Python has none, the reader's .venv does (2026-10-21)
     import pymupdf as fitz
 except ImportError:
@@ -78,14 +81,13 @@ def comments(path):
 
 
 def open_edit(pdf):
-    """The Edit paragraph box left open on this PDF (or on the file a -marques-oscar-N copy came from), if any."""
-    import re
+    """The Edit paragraph box left open on this PDF (or on the file a -marques-<tag>-N copy came from), if any."""
     try:
         drafts = json.loads((Path(__file__).resolve().parent / "state" / "edit-drafts.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     p = Path(pdf).resolve()
-    origin = p.with_name(re.sub(r"-marques-oscar-\d+$", "", p.stem) + ".pdf")
+    origin = p.with_name(marked_copy.origin_stem(p.stem) + ".pdf")
     return drafts.get(str(p)) or drafts.get(str(origin))
 
 
@@ -107,7 +109,7 @@ def main():
     if "--json" in sys.argv:
         print(json.dumps(found, ensure_ascii=False, indent=2))
         return
-    # A highlight with no note is one he could not delete: ignore it, never ask about it (the architect, 2026-11-14 21:00:
+    # A highlight with no note is one he could not delete: ignore it, never ask about it (2026-11-14 21:00:
     # "do not think anything of them from here on, just ignore them"). Ink marks with no text are still listed.
     bare = [c for c in found if c["kind"] in ("Highlight", "Underline", "StrikeOut", "Squiggly") and not c["note"]]
     found = [c for c in found if c not in bare]

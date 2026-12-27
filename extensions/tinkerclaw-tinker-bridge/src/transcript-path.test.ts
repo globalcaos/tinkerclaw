@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -35,6 +36,20 @@ describe("resolveTranscriptPath", () => {
   it("builds ~/.claude/projects/<encoded-cwd>/<sessionId>.jsonl", () => {
     const p = resolveTranscriptPath("/work/dir", "abc-123");
     expect(p).toBe(path.join(tmpHome, ".claude", "projects", "-work-dir", "abc-123.jsonl"));
+  });
+
+  // FORK 2026-12-22: claude-cli names the folder after the directory it finds itself in, and getcwd() never answers
+  // with a symlink. Under the symlink's name no transcript was ever found, so every cold start began a new session.
+  it("looks under the real directory when the cwd is a symlink to it", () => {
+    const real = path.join(tmpHome, "work");
+    fs.mkdirSync(real);
+    const link = path.join(tmpHome, "current");
+    fs.symlinkSync(real, link);
+    const seenByChild = spawnSync(process.execPath, ["-p", "process.cwd()"], { cwd: link });
+    const cwdOfChild = seenByChild.stdout.toString().trim();
+    expect(resolveTranscriptPath(link, "s1")).toBe(
+      path.join(tmpHome, ".claude", "projects", encodeProjectDir(cwdOfChild), "s1.jsonl"),
+    );
   });
 
   it("resolves a relative cwd to absolute before encoding", () => {
@@ -101,5 +116,25 @@ describe("transcriptExists (dead-resume guard)", () => {
     const d = path.join(tmpDir, "weird.jsonl");
     fs.mkdirSync(d);
     expect(transcriptExists(d)).toBe(false);
+  });
+
+  it("returns false when a parent of the path is a file", () => {
+    const f = path.join(tmpDir, "file");
+    fs.writeFileSync(f, "");
+    expect(transcriptExists(path.join(f, "inside.jsonl"))).toBe(false);
+  });
+
+  // FORK 2026-12-22: "could not look" is not "gone". The caller drops every binding of a missing transcript.
+  it.each(["EIO", "EACCES", "ESTALE", "EMFILE"])("does not call it missing on %s", (code) => {
+    const f = path.join(tmpDir, "live.jsonl");
+    fs.writeFileSync(f, "{}\n");
+    const stat = vi.spyOn(fs, "statSync").mockImplementation(() => {
+      throw Object.assign(new Error(`${code}: stat '${f}'`), { code });
+    });
+    try {
+      expect(transcriptExists(f)).toBe(true);
+    } finally {
+      stat.mockRestore();
+    }
   });
 });

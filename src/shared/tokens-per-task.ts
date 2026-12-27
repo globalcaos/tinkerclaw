@@ -1,7 +1,7 @@
 // src/shared/tokens-per-task.ts
 // MOVED 2026-09-03 from tinker-ui/src/panels/smart-cost-chart.ts (the "LATER UNIT"
 // thalamus-candidates.ts asked for): the gateway router and the chart now read ONE
-// tokens-per-task table, because the architect's envelope is built on €/TASK, not €/token —
+// tokens-per-task table, because the owner's envelope is built on €/TASK, not €/token —
 // "make sure to use the graph in €/task to make the envelope, not the €/token"
 // (2026-09-02). A rung's task cost = €/Mtok at that effort x tokenRatio(model, effort).
 // The chart re-exports these under its historical sc* names.
@@ -50,7 +50,7 @@ export const TOKENS_PER_TASK_RULES: { match: RegExp; base: number }[] = [
 const TOKENS_PER_TASK_DEFAULT = 8000;
 
 /**
- * The normalization anchor the architect chose: Opus 5 at its HIGHEST REAL effort.
+ * The normalization anchor the owner chose: Opus 5 at its HIGHEST REAL effort.
  *
  * Kept at `high` — Anthropic's documented DEFAULT for Opus 5 (effort.md,
  * 2026-08-27), not the top of the ladder. `max` is real on this model now; it is

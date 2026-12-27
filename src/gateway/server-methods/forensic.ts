@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { STATE_DIR } from "../../config/paths.js";
+import { dumpBaseName, isDumpFilename, readDumpByName } from "../../forensic/dump-file.js";
 import {
   getLatestDump,
   getLatestResponses,
@@ -135,7 +136,7 @@ function safeDumpFilename(filename: unknown): string | null {
   if (typeof filename !== "string") {
     return null;
   }
-  if (filename.includes("/") || filename.includes("..") || !filename.endsWith(".json")) {
+  if (filename.includes("/") || filename.includes("..") || !isDumpFilename(filename)) {
     return null;
   }
   return filename;
@@ -475,15 +476,26 @@ export const forensicHandlers: GatewayRequestHandlers = {
         respond(true, { dumps: [] });
         return;
       }
+      // Plain `.json` or packed `.json.zst` (2026-12-24); while an old file is being packed both forms of one name
+      // exist for a moment, so a name is listed once.
+      const seen = new Set<string>();
       const files = fs
         .readdirSync(DUMP_DIR)
-        .filter((f) => f.endsWith(".json"))
+        .filter(isDumpFilename)
         .toSorted()
         .toReversed()
+        .filter((f) => {
+          const base = dumpBaseName(f);
+          if (seen.has(base)) {
+            return false;
+          }
+          seen.add(base);
+          return true;
+        })
         .slice(0, 20);
 
       const dumps = files.map((f) => {
-        const base = f.replace(/\.json$/, "");
+        const base = dumpBaseName(f);
         const parts = base.split("_");
         const timestamp = parts[0] ?? "";
         const known = new Set(["anthropic", "google", "openai", "ollama"]);
@@ -513,7 +525,7 @@ export const forensicHandlers: GatewayRequestHandlers = {
       return;
     }
     try {
-      const raw = fs.readFileSync(path.join(DUMP_DIR, filename), "utf-8");
+      const raw = await readDumpByName(DUMP_DIR, filename);
       const dump = JSON.parse(raw);
       respond(true, toSlim(dump));
     } catch (e: any) {
@@ -528,7 +540,7 @@ export const forensicHandlers: GatewayRequestHandlers = {
       return;
     }
     try {
-      const raw = fs.readFileSync(path.join(DUMP_DIR, filename), "utf-8");
+      const raw = await readDumpByName(DUMP_DIR, filename);
       const dump = JSON.parse(raw);
       extractDetail(dump, params?.component as string, params?.key as string | undefined, respond);
     } catch (e: any) {

@@ -498,8 +498,8 @@ if (LANE === "left") {
   await settle(page);
   let card = await box("#settings-menu");
   check(
-    near(card.left, nav.right + 8) && near(card.bottom, gear.bottom),
-    "the settings card opens right of the column, its bottom level with the ⚙",
+    near(card.left, nav.right + 8) && near(card.top, Math.max(8, gear.bottom - card.h)),
+    "the card opens beside the column, aligned to the gear until it reaches the top margin",
     `card ${Math.round(card.left)},${Math.round(card.top)}..${Math.round(card.bottom)}; column right ${nav.right}; ⚙ bottom ${gear.bottom}`,
   );
   check(
@@ -615,18 +615,18 @@ if (LANE === "left") {
   // the drawer left open.
   {
     const { ctx: pctx, page: ppage } = await openPage(
-      { viewport: { width: 412, height: 900 } },
+      { viewport: { width: 411, height: 922 }, hasTouch: true },
       muteEndpoint,
     );
     check(
       await ppage.evaluate(() => document.body.classList.contains("phone")),
-      "phone mode is on at 412px",
+      "phone mode is on at 411px",
     );
     // The header's ☰ is hidden on the phone (a swipe opens the drawer); its click is the same path.
     await ppage.evaluate(() => document.getElementById("phone-menu-btn").click());
     await ppage.waitForTimeout(500);
     check(!(await ppage.isVisible("#nav-fortune")), "phone: no 🥠 in the drawer");
-    await ppage.click("#nav-settings");
+    await ppage.tap("#nav-settings");
     await ppage.waitForTimeout(400);
     check(
       await ppage.evaluate(() => document.body.classList.contains("phone-left-open")),
@@ -634,16 +634,20 @@ if (LANE === "left") {
     );
     const at = await ppage.evaluate(() => {
       const r = (sel) => document.querySelector(sel).getBoundingClientRect();
+      const card = r("#settings-menu");
+      const menu = document.getElementById("settings-menu");
       return {
-        card: r("#settings-menu").bottom,
-        gear: r("#nav-settings").bottom,
-        top: r("#settings-menu").top,
-        vh: innerHeight,
+        inside:
+          card.left >= 0 && card.right <= innerWidth && card.top >= 0 && card.bottom <= innerHeight,
+        width: card.width,
+        drawer: r("nav.sidebar").width,
+        viewport: innerWidth,
+        overflow: menu.scrollWidth - menu.clientWidth,
       };
     });
     check(
-      Math.abs(at.card - at.gear) <= 1 || at.top <= 8,
-      "phone: the ⚙ opens its card, bottom level with the ⚙ (or pinned to the top when taller)",
+      at.inside && at.width > at.drawer && at.width >= at.viewport - 16 && !at.overflow,
+      "phone: Settings fits the screen and is wider than the drawer",
       JSON.stringify(at),
     );
     check(
@@ -651,6 +655,9 @@ if (LANE === "left") {
       "phone: no tooltip over the open card",
     );
     await ppage.screenshot({ path: join(OUT, `${LANE}-phone-drawer.png`) });
+    await ppage.$eval("#settings-menu", (menu) => (menu.scrollTop = menu.scrollHeight));
+    await ppage.tap("#settings-menu .settings-close");
+    check(!(await ppage.$("#settings-menu")), "phone: one tap closes Settings from the last row");
     await pctx.close();
   }
 }

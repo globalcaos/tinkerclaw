@@ -19,6 +19,10 @@ verify:
     cmd: python3 -c 'import json,os; p=json.load(open(os.path.expanduser("~/src/tinkerclaw/package.json"))); a=p["scripts"]["check:architecture"]; assert "lint:no-broken-relative-imports" in a, f"guard exists but nothing runs it — check:architecture is {a!r}"'
   - name: every scripts/**/*.test.* file is run by some optic's `node --test` verify line — no vitest project collects top-level scripts/, so an un-gated one never runs (paths resolve against BIBLE_DIR's checkout, else the shared one)
     cmd: python3 -c 'import glob,os; bd=os.path.abspath(os.environ.get("BIBLE_DIR") or os.path.expanduser("~/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE")); os.chdir(os.path.dirname(bd)); tests=sorted(p for p in glob.glob("scripts/**/*.test.*", recursive=True) if "node_modules" not in p); fm="".join(t.split("\n---\n")[0] for t in (open(f).read() for f in glob.glob(os.path.join(bd, "*.md"))) if t.startswith("---\n")); miss=[t for t in tests if "node --test "+t not in fm]; assert tests, "no scripts/**/*.test.* file found -- the layout moved, re-derive this gate"; assert not miss, "scripts test(s) that no bible gate runs -> %s (add a node --test verify line in the owning optic)" % miss'
+  - name: the nightly backup sender limits transfers and propagates partial-transfer status on Linux with rsync and ionice
+    cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && if command -v rsync >/dev/null && command -v ionice >/dev/null; then bash scripts/backup/check-pull-rsync.sh; fi
+  - name: the quick pass of a merge reads this bible, runs no check for an empty diff, and has its tests (2026-12-24)
+    cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && test -f test/scripts/touched-checks.test.ts && node scripts/bible/touched-checks.mjs </dev/null 2>&1 | grep -qF '] 0 checks run, 0 red'
 ---
 
 # Unit tests — fork-side strategy
@@ -175,9 +179,12 @@ This is the unit-test analogue of the bible:invariants merge gate. The wiring is
 | Layer                  | What it tests                           | Speed      | When it runs           |
 | ---------------------- | --------------------------------------- | ---------- | ---------------------- |
 | Unit tests (vitest)    | individual fork-owned functions         | ms         | pre-commit, pre-merge  |
-| bible:invariants       | observable behavior via running gateway | seconds    | pre-merge, nightly     |
+| touched checks         | the design checks a diff can turn red   | seconds    | every merge to develop |
+| bible:invariants       | observable behavior via running gateway | minutes    | pre-push, or by hand   |
 | Manual smoke           | user types `/new`, sends a WA, watches  | minutes    | post-merge before push |
 | Production observation | journal + tinker-ui snapshot            | continuous | always                 |
+
+**The quick pass of a merge (2026-12-24).** Many design checks look for an exact line of code. A commit that rewords the line turns the check red, and the full gate, which would say so, takes minutes on a small machine and is no part of a merge into develop: 23 such checks stood red unseen (bug-log `design-checks-red-unseen`). `scripts/bible/touched-checks.mjs` reads the branch's diff and runs the few checks it can turn; of a check that also runs tests, only the steps that read files. The merge tool of the agent workspace (`merge-to-develop.sh`) runs it before and after the merge and shows what that merge turned red. It reports and never refuses: a reworded line needs the new words in the page, a broken one needs the code fixed. `--all` does that for every check.
 
 Each layer catches what the layer above missed. Unit tests catch logic bugs; bible:invariants catches integration regressions; manual smoke catches UX regressions; production observation catches the long-tail surprises.
 
@@ -190,15 +197,10 @@ Each layer catches what the layer above missed. Unit tests catch logic bugs; bib
 
 ## Pending coverage (priority order)
 
-1. `plugin-provider-config-overlay.ts` — small, well-bounded, catches the dead-code regression class. Start here.
-2. `main-session-restart-recovery.ts` — `pushRestartWarningEnvelope`, `resumeMainSession`, `recoverStore`. Each takes a fake session-store + a mock callGateway and asserts the envelope payload and resume invocation order.
-3. `extensions/tinkerclaw-tinker-bridge/src/session-map.ts` — the openclawSessionId fallback path is small and recently broke.
-4. `extensions/tinkerclaw-tinker-bridge/src/worker-pool.ts` — the lookup-priority rule. Tests the openclawSessionId-first ordering.
-5. `src/gateway/server-methods/files-resolve-bare.ts` — pure file-system search, easy to mock.
-6. `src/gateway/server-methods/briefing.ts` — fallback chain.
-7. `src/fork/error-envelope.ts` — error classification table; one test per category.
+1. `extensions/tinkerclaw-tinker-bridge/src/worker-pool.ts` — the lookup order for a respawn (by openclawSessionId first, then by key) and, in `session-map.ts`, the newest of several rows. No test tells the two lookups apart.
+2. `src/gateway/server-methods/files-resolve-bare.ts` — pure file-system search, easy to mock.
 
-That ordering minimizes setup cost (small files first) while addressing the bugs that bit hardest in May.
+Covered since this list was written, so read those tests before adding one: `plugin-provider-config-overlay.ts`, `main-session-restart-recovery.ts`, `briefing.ts` and `src/fork/error-envelope.ts` by the test beside each; the rest of the bridge's `worker-pool.ts` by `worker-pool.test.ts`; its lookup by openclawSessionId by `worker.dead-resume.test.ts` and `rewind-seam.test.ts`.
 
 ## How to add a test
 

@@ -1,10 +1,12 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeEach, describe, expect, test } from "vitest";
+import Database from "better-sqlite3";
+import { afterAll, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   closeAnatomyDb,
   insertAnatomyEvent,
+  openAnatomyDb,
   querySessionEvents,
   querySessionTree,
   setAnatomyDbPathForTests,
@@ -146,6 +148,59 @@ describe("querySessionTree — subagent family expansion", () => {
     expect(tree.filter((e) => e.sessionKey?.includes(":subagent:")).length).toBe(10);
     const ts = tree.map((e) => e.timestampMs);
     expect(ts).toEqual([...ts].toSorted((a, b) => a - b));
+  });
+
+  // FORK 2026-12-21: LIKE cannot use idx_session_key, so the subagent half walked every row of the span (180,414 on
+  // the live file, 16-20 s of the gateway's loop per page load).
+  test("both halves of the tree read seek through the session index", () => {
+    const tab = "agent:main:tinker:plan1";
+    insert(tab);
+    insert("agent:main:subagent:plan1");
+    const spy = vi.spyOn(Database.prototype, "prepare");
+    let sources: string[] = [];
+    try {
+      querySessionTree(tab, 500);
+      sources = spy.mock.calls.map(([s]) => s).filter((s) => s.includes("anatomy_events"));
+    } finally {
+      spy.mockRestore();
+    }
+    expect(sources).toHaveLength(2);
+    for (const sql of sources) {
+      const args = Array.from({ length: sql.split("?").length - 1 }, () => 1);
+      const plan = (
+        openAnatomyDb()
+          .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+          .all(...args) as Array<{ detail: string }>
+      )
+        .map((r) => r.detail)
+        .join(" | ");
+      expect(plan).toContain("USING INDEX idx_session_key");
+    }
+  });
+
+  test("the EEG read returns the same rows, and the fields the EEG draws, as the full read", () => {
+    const tab = "agent:main:tinker:eeg1";
+    insert(tab, 5_000);
+    insert("agent:main:subagent:eeg1", 7_000);
+    const pick = (rows: ReturnType<typeof querySessionTree>) =>
+      rows.map((r) => ({
+        turn: r.turn,
+        timestampMs: r.timestampMs,
+        model: r.model,
+        provider: r.provider,
+        sessionKey: r.sessionKey,
+        runId: r.runId,
+        durationMs: r.durationMs,
+        effort: r.effort,
+        responseTokens: r.responseTokens,
+        cacheReadTokens: r.cacheReadTokens,
+        cacheCreationTokens: r.cacheCreationTokens,
+        contextSent: r.contextSent,
+        userMessage: r.userMessage,
+      }));
+    const full = querySessionTree(tab, 500);
+    expect(full).toHaveLength(2);
+    expect(pick(querySessionTree(tab, 500, { fields: "eeg" }))).toEqual(pick(full));
   });
 
   test("a session with no row of its own gets no subagent rows", () => {

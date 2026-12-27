@@ -22,6 +22,7 @@
 import { readdirSync } from "node:fs";
 import fs from "node:fs/promises";
 import { join } from "node:path";
+import { normalizeRecipeText, splitFrontmatter } from "./recipe-text.js";
 
 /** Canonical first, legacy second — the dual-read of the 2026-06-02 rename. */
 export const RECIPE_FILENAMES = ["recipe.md", "kit.md"] as const;
@@ -39,44 +40,56 @@ export interface RecipeFileTarget {
   candidates: string[];
 }
 
-/**
- * Walk a recipe library and return every place a recipe could live, in scan
- * order (parents before children, so a top-level `<slug>/recipe.md` is seen
- * before a same-slug file nested in a category — first-slug-wins callers keep
- * the curated kit). Missing / unreadable dirs contribute nothing; never throws.
- */
-export async function collectRecipeTargets(dir: string): Promise<RecipeFileTarget[]> {
+/** The targets of one directory's entries, and the directories one level down that may hold more. */
+function targetsOf(base: string, entries: string[], depth: number) {
   const targets: RecipeFileTarget[] = [];
-  let entries: string[];
-  try {
-    entries = await fs.readdir(dir);
-  } catch {
-    return targets; // dir absent (e.g. no bridged imports yet) — not an error
-  }
-  const collect = async (base: string, entry: string, depth: number): Promise<void> => {
+  const below: string[] = [];
+  for (const entry of entries) {
     const entryPath = join(base, entry);
     if (entry.endsWith(".md")) {
-      if (depth === 1 && NON_RECIPE_MD.has(entry)) return;
-      if ((RECIPE_FILENAMES as readonly string[]).includes(entry)) return; // covered by the dir target
+      if (depth === 1 && NON_RECIPE_MD.has(entry)) {
+        continue;
+      }
+      if ((RECIPE_FILENAMES as readonly string[]).includes(entry)) {
+        continue; // covered by the dir target
+      }
       targets.push({
         slug: entry.replace(/\.recipe\.md$/, "").replace(/\.md$/, ""),
         candidates: [entryPath],
       });
-      return;
+      continue;
     }
-    if (entry.startsWith(".")) return;
+    if (entry.startsWith(".")) {
+      continue;
+    }
     targets.push({ slug: entry, candidates: RECIPE_FILENAMES.map((f) => join(entryPath, f)) });
-    if (depth >= SCAN_MAX_DEPTH) return;
-    let nested: string[] = [];
-    try {
-      nested = await fs.readdir(entryPath);
-    } catch {
-      return; // a plain file, not a directory — its candidates above still apply
+    if (depth < SCAN_MAX_DEPTH) {
+      below.push(entryPath);
     }
-    for (const child of nested) await collect(entryPath, child, depth + 1);
-  };
-  for (const entry of entries) await collect(dir, entry, 1);
-  return targets;
+  }
+  return { targets, below };
+}
+
+/**
+ * Walk a recipe library and return every place a recipe could live, in scan
+ * order: level by level, so a top-level `<slug>/recipe.md` is seen before a
+ * same-slug file nested in any category (first-slug-wins callers keep the
+ * curated kit). Missing / unreadable dirs contribute nothing; never throws.
+ */
+export async function collectRecipeTargets(dir: string): Promise<RecipeFileTarget[]> {
+  const out: RecipeFileTarget[] = [];
+  let level = [dir];
+  for (let depth = 1; level.length > 0; depth++) {
+    const next: string[] = [];
+    for (const base of level) {
+      // An unreadable entry is an absent library, or a plain file whose candidates above still apply.
+      const { targets, below } = targetsOf(base, await fs.readdir(base).catch(() => []), depth);
+      out.push(...targets);
+      next.push(...below);
+    }
+    level = next;
+  }
+  return out;
 }
 
 /**
@@ -85,58 +98,42 @@ export async function collectRecipeTargets(dir: string): Promise<RecipeFileTarge
  * Spark for a 308-recipe library with nothing changed). Same walk, same order: a test holds the two to each other.
  */
 export function collectRecipeTargetsSync(dir: string): RecipeFileTarget[] {
-  const targets: RecipeFileTarget[] = [];
-  let entries: string[];
-  try {
-    entries = readdirSync(dir);
-  } catch {
-    return targets;
-  }
-  const collect = (base: string, entry: string, depth: number): void => {
-    const entryPath = join(base, entry);
-    if (entry.endsWith(".md")) {
-      if (depth === 1 && NON_RECIPE_MD.has(entry)) {
-        return;
-      }
-      if ((RECIPE_FILENAMES as readonly string[]).includes(entry)) {
-        return;
-      }
-      targets.push({
-        slug: entry.replace(/\.recipe\.md$/, "").replace(/\.md$/, ""),
-        candidates: [entryPath],
-      });
-      return;
-    }
-    if (entry.startsWith(".")) {
-      return;
-    }
-    targets.push({ slug: entry, candidates: RECIPE_FILENAMES.map((f) => join(entryPath, f)) });
-    if (depth >= SCAN_MAX_DEPTH) {
-      return;
-    }
-    let nested: string[] = [];
+  const list = (base: string): string[] => {
     try {
-      nested = readdirSync(entryPath);
+      return readdirSync(base);
     } catch {
-      return;
-    }
-    for (const child of nested) {
-      collect(entryPath, child, depth + 1);
+      return [];
     }
   };
-  for (const entry of entries) {
-    collect(dir, entry, 1);
+  const out: RecipeFileTarget[] = [];
+  let level = [dir];
+  for (let depth = 1; level.length > 0; depth++) {
+    const next: string[] = [];
+    for (const base of level) {
+      const { targets, below } = targetsOf(base, list(base), depth);
+      out.push(...targets);
+      next.push(...below);
+    }
+    level = next;
   }
-  return targets;
+  return out;
+}
+
+export interface RecipeFile {
+  path: string;
+  text: string;
+}
+
+/** The text of a recipe file. Whoever parses a recipe looks for "\n"; an editor on Windows saves "\r\n". */
+export async function readRecipeText(file: string): Promise<string> {
+  return normalizeRecipeText(await fs.readFile(file, "utf8"));
 }
 
 /** The first readable candidate of a target, with its text — or null. */
-export async function readFirstCandidate(
-  target: RecipeFileTarget,
-): Promise<{ path: string; text: string } | null> {
+export async function readFirstCandidate(target: RecipeFileTarget): Promise<RecipeFile | null> {
   for (const candidate of target.candidates) {
     try {
-      return { path: candidate, text: await fs.readFile(candidate, "utf8") };
+      return { path: candidate, text: await readRecipeText(candidate) };
     } catch {
       // try next filename
     }
@@ -144,33 +141,116 @@ export async function readFirstCandidate(
   return null;
 }
 
-const FM_SLUG_RE = /^---\n([\s\S]+?)\n---/;
+/**
+ * FORK 2026-12-22: the recipes installed under `root`, each in the folder its reference names: `<owner>/<slug>/recipe.md`
+ * or `kit.md`. The other files of such a folder belong to that recipe and are no recipes of their own.
+ */
+export function collectInstalledTargetsSync(
+  root: string,
+): Array<RecipeFileTarget & { owner: string }> {
+  const folders = (base: string): string[] => {
+    try {
+      return readdirSync(base).filter((name) => !name.startsWith("."));
+    } catch {
+      return [];
+    }
+  };
+  return folders(root).flatMap((owner) =>
+    folders(join(root, owner)).map((slug) => ({
+      owner,
+      slug,
+      candidates: RECIPE_FILENAMES.map((name) => join(root, owner, slug, name)),
+    })),
+  );
+}
 
-/** Frontmatter `slug:` or `id:` (either quoting style), or undefined. */
+/** Frontmatter `slug:`, else `id:` (either quoting style), or undefined. The catalog and the loader both ask here. */
 export function declaredSlug(text: string): string | undefined {
-  const fm = FM_SLUG_RE.exec(text);
-  if (!fm) return undefined;
-  const m = /^(?:slug|id):\s*["']?([a-z0-9][a-z0-9-]*)["']?\s*$/im.exec(fm[1]);
-  return m ? m[1] : undefined;
+  const { yaml } = splitFrontmatter(text);
+  if (yaml === null) {
+    return undefined;
+  }
+  for (const key of ["slug", "id"]) {
+    const value = `(["']?)([a-z0-9][\\w.-]*)\\1`;
+    const m = new RegExp(`^${key}:[ \\t]*${value}[ \\t]*(?:[ \\t]#.*)?$`, "im").exec(yaml);
+    if (m) {
+      return m[2];
+    }
+  }
+  return undefined;
 }
 
 /**
  * Find the recipe file for `slug` anywhere in the library layout, or null.
- * Matches on the path-derived slug first (no file reads), then on a declared
- * frontmatter `slug:`/`id:` (one read per candidate file) — so a recipe whose
- * file is named differently from its declared slug is still found.
+ * The file is the one the catalog lists under that slug: the first in scan order
+ * whose declared `slug:`/`id:` is it, or whose name is it when it declares none.
+ * A file that declares another slug, or has no frontmatter and so is not in the catalog, is found by its name only if
+ * nothing else has it.
  */
 export async function findRecipeFile(dir: string, slug: string): Promise<string | null> {
-  const targets = await collectRecipeTargets(dir);
-  for (const t of targets) {
-    if (t.slug !== slug) continue;
+  return (await findRecipe(dir, slug))?.path ?? null;
+}
+
+/** `findRecipeFile` with the text of the file. */
+export async function findRecipe(dir: string, slug: string): Promise<RecipeFile | null> {
+  let byName: RecipeFile | null = null;
+  for (const t of await collectRecipeTargets(dir)) {
     const hit = await readFirstCandidate(t);
-    if (hit) return hit.path;
+    if (!hit) {
+      continue;
+    }
+    const listed = splitFrontmatter(hit.text).yaml !== null; // the catalog skips the others
+    if (listed && (declaredSlug(hit.text) ?? t.slug) === slug) {
+      return hit;
+    }
+    if (t.slug === slug) {
+      byName ??= hit;
+    }
   }
-  for (const t of targets) {
-    if (t.slug === slug) continue; // already tried above
-    const hit = await readFirstCandidate(t);
-    if (hit && declaredSlug(hit.text) === slug) return hit.path;
-  }
-  return null;
+  return byName;
+}
+
+/** The owner of the overlay and of the shipped recipes; a bare slug means a recipe of this owner. */
+export const LOCAL_OWNER = "globalcaos";
+
+/** Frontmatter `owner:` (either quoting style), or undefined. */
+function declaredOwner(text: string): string | undefined {
+  const { yaml } = splitFrontmatter(text);
+  return yaml === null ? undefined : /^owner:\s*["']?([\w-]+)["']?\s*$/m.exec(yaml)?.[1];
+}
+
+export interface RecipeRoots {
+  /** Edited copies; one of them wins over the shipped recipe of its slug. */
+  overlay: string;
+  shipped: string;
+  /** `<owner>/<slug>/` for every download and every imported skill; left out, only the library is asked. */
+  installed?: string;
+}
+
+/**
+ * FORK 2026-12-22: the recipe a reference stands for, for the runner and for `recipe.read` alike. Another owner's recipe
+ * is the installed one, or a copy in the library that names that owner; a shipped recipe never answers in its place.
+ */
+export async function locateRecipe(ref: string, roots: RecipeRoots): Promise<RecipeFile | null> {
+  const [owner, slug] = ref.includes("/") ? ref.split("/") : [LOCAL_OWNER, ref];
+  const local = async (): Promise<RecipeFile | null> => {
+    for (const dir of [roots.overlay, roots.shipped]) {
+      const hit = await findRecipe(dir, slug);
+      if (hit && (owner === LOCAL_OWNER || declaredOwner(hit.text) === owner)) {
+        return hit;
+      }
+    }
+    return null;
+  };
+  const { installed: root } = roots;
+  const installed = async (): Promise<RecipeFile | null> =>
+    root === undefined
+      ? null
+      : readFirstCandidate({
+          slug,
+          candidates: RECIPE_FILENAMES.map((name) => join(root, owner, slug, name)),
+        });
+  return owner === LOCAL_OWNER
+    ? ((await local()) ?? (await installed()))
+    : ((await installed()) ?? (await local()));
 }

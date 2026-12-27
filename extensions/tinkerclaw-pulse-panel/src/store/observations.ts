@@ -119,10 +119,10 @@ export function queryObservations(
     where.push(`ts <= @to_ts`);
     qp.to_ts = params.to_ts;
   }
-  const limit = params.limit ?? 1000;
+  // SQLite reads a negative LIMIT as "all rows" and refuses a fraction.
+  const asked = params.limit ?? 1000;
+  qp.limit = Number.isFinite(asked) ? Math.max(0, Math.trunc(asked)) : 1000;
   return db
-    .prepare(
-      `SELECT * FROM observation WHERE ${where.join(" AND ")} ORDER BY ts DESC LIMIT ${Number(limit)}`,
-    )
+    .prepare(`SELECT * FROM observation WHERE ${where.join(" AND ")} ORDER BY ts DESC LIMIT @limit`)
     .all(qp) as ObservationRow[];
 }

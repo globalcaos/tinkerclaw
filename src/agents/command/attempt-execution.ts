@@ -359,6 +359,7 @@ export function runAgentAttempt(params: {
         sessionKey: params.sessionKey,
         agentId: params.sessionAgentId,
         trigger: "user",
+        inputProvenance: params.opts.inputProvenance,
         sessionFile: params.sessionFile,
         workspaceDir: params.workspaceDir,
         config: params.cfg,
@@ -575,12 +576,14 @@ export function emitAcpLifecycleStart(params: { runId: string; startedAt: number
   });
 }
 
-export function emitAcpLifecycleEnd(params: { runId: string }) {
+export function emitAcpLifecycleEnd(params: { runId: string; answered: boolean }) {
   emitAgentEvent({
     runId: params.runId,
     stream: "lifecycle",
     data: {
       phase: "end",
+      // FORK 2026-12-23: a gateway that is on its way out stores every end without this as cut.
+      ...(params.answered ? { answered: true } : {}),
       endedAt: Date.now(),
     },
   });

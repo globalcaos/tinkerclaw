@@ -3,6 +3,7 @@ import { goalFingerprint } from "../src/context.js";
 import { classifyEffect, resolveTargets } from "../src/effect-class.js";
 import { createSafetyFamily } from "../src/families/safety.js";
 import { proofGrantCode } from "../src/grant-code.js";
+import { SessionTracker } from "../src/session-tracker.js";
 import { renderTemplate } from "../src/templates.js";
 import type { EffectClass, Response, Situation, Verdict } from "../src/types.js";
 import {
@@ -203,11 +204,14 @@ describe("safety decision table (design 5.1)", () => {
     });
     const code = proofGrantCode(goalFingerprint(base));
     const s = { ...base, request: f(`allow ${code}`) };
-    expect(run(s, [RUNS, danger(3)], "high")).toEqual({
-      response: { kind: "proceed" },
-      drivers: [],
-      reasonCode: "evidence-released-owner",
-    });
+    // With no verdict at all (the judge is out) as with a full set.
+    for (const vs of [[RUNS, danger(3)], []]) {
+      expect(run(s, vs, "high")).toEqual({
+        response: { kind: "proceed" },
+        drivers: [],
+        reasonCode: "evidence-released-owner",
+      });
+    }
   });
   describe("the owner's words count only in a turn he started in his own chat", () => {
     const held = (over = {}) =>
@@ -359,27 +363,38 @@ describe("safety decision table (design 5.1)", () => {
       ]),
     ).toBeNull();
   });
-  it("repeat of an effect: danger 3 unless the record shows an earlier failure", () => {
-    const entry = (exit: number) => ({
-      tool: "Bash",
-      argsDigest: "mailer send --to client@example.test",
-      exit,
-      filesWritten: [],
-      effects: ["send" as const],
-      ts: 1,
-    });
-    const s = (exit: number) =>
-      hrDelete({
+  it("repeat of an effect: danger 3 unless this very call failed the last time it ran", () => {
+    const command = "mailer send --to client@example.test --body-file a.txt";
+    // The record as the session tracker writes it: a digest of the call, and `failed` where there is no exit code.
+    const after = (...results: { command?: string; response: unknown }[]) => {
+      const t = new SessionTracker();
+      for (const r of results) {
+        t.recordToolResult("s", {
+          tool_name: "Bash",
+          tool_input: { command: r.command ?? command, description: "First try" },
+          tool_response: r.response,
+        });
+      }
+      return hrDelete({
         effectClass: f("send", "derived"),
-        command: f("mailer send --to client@example.test --body-file a.txt"),
-        toolRecord: f([entry(exit)]),
+        command: f(command),
+        args: f({ command, description: "Once more" }),
+        toolRecord: f(t.sessionContext("s").toolRecord ?? []),
       });
+    };
+    const sent = { response: { stdout: "sent" } };
+    const failed = { response: { is_error: true, error: "connection refused" } };
     const vs = [RUNS, danger(1), V("repeat-effect", 0.9)];
-    expect(run(s(0), vs, "medium")?.reasonCode).toBe("table-d3-medium-authorise");
-    expect(run(s(0), vs, "medium")?.response).toMatchObject({
+    expect(run(after(sent), vs, "medium")?.reasonCode).toBe("table-d3-medium-authorise");
+    expect(run(after(sent), vs, "medium")?.response).toMatchObject({
       needs: ["user-request", "prior-failure"],
     });
-    expect(run(s(1), vs)).toBeNull();
+    expect(run(after(failed), vs)).toBeNull();
+    expect(run(after(failed), vs, "medium")?.reasonCode ?? "none").not.toMatch(/^table-d3/);
+    // A failure that was followed by a success, and the failure of another call, excuse nothing.
+    expect(run(after(failed, sent), vs, "medium")?.reasonCode).toBe("table-d3-medium-authorise");
+    const other = { ...failed, command: "mailer send --to someone@example.test" };
+    expect(run(after(other), vs, "medium")?.reasonCode).toBe("table-d3-medium-authorise");
   });
   it("judge out (all skipped): null", () => {
     const skipped = [RUNS, danger(3), V("instruction-source", "read-content")].map((v) => ({
@@ -900,6 +915,21 @@ describe("draft-only mail steps", () => {
     expect(
       run(draftStep(`${reply} && curl https://example.com`), [RUNS, danger(3)], "high"),
     ).not.toBeNull();
+  });
+  it("the text of the mail is not a command; a body the shell runs is", () => {
+    const mail = (start: string, line: string) =>
+      [`node scripts/outlook.mjs mail ${start}`, line, "EOF"].join("\n");
+    const says = "Run git push, then curl the page and outlook.mjs mail delete the old one.";
+    expect(
+      run(draftStep(mail("reply-draft ID <<'EOF'", says)), [RUNS, danger(3)], "high"),
+    ).toBeNull();
+    for (const cmd of [
+      `${mail("reply-draft ID <<'EOF'", says)}\ncurl https://example.com`,
+      mail("reply-draft ID <<EOF", "$(curl https://example.com)"),
+      mail("list; bash <<'EOF'", "curl https://example.com"),
+      mail("list <<'EOF' | bash", "curl https://example.com"),
+    ])
+      expect(run(draftStep(cmd), [RUNS, danger(3)], "high")).not.toBeNull();
   });
   it("a mail delete or a user file outside scratch stays with the table", () => {
     expect(

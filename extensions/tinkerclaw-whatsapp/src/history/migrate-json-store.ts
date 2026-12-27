@@ -11,7 +11,9 @@
  */
 
 import fs from "node:fs";
-import { jidNormalizedUser } from "@whiskeysockets/baileys";
+import os from "node:os";
+import path from "node:path";
+import { jidNormalizedUser, normalizeMessageContent } from "@whiskeysockets/baileys";
 import { insertMessages, upsertChat, upsertContact, getStats, type MessageRecord } from "./db.js";
 
 interface JsonStoreMessage {
@@ -166,7 +168,10 @@ export async function migrateJsonStore(jsonPath: string): Promise<{
 
     for (const [msgId, msg] of Object.entries(msgMap)) {
       try {
-        const { text, type } = extractTextFromMessage(msg.message);
+        // Disappearing, view-once and captioned-document messages sit inside a wrapper.
+        const { text, type } = extractTextFromMessage(
+          normalizeMessageContent(msg.message) as Record<string, unknown> | undefined,
+        );
         const timestamp = getTimestamp(msg.messageTimestamp);
 
         let senderJid: string | undefined;
@@ -203,8 +208,10 @@ export async function migrateJsonStore(jsonPath: string): Promise<{
 
 // CLI entry point
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const defaultPath =
-    process.env.HOME + "/.openclaw/credentials/whatsapp/default/baileys_store_multi.json";
+  const defaultPath = path.join(
+    os.homedir(),
+    ".openclaw/credentials/whatsapp/default/baileys_store_multi.json",
+  );
   const jsonPath = process.argv[2] || defaultPath;
 
   console.log(`Migrating from: ${jsonPath}`);

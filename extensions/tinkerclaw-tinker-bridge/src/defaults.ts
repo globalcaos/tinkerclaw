@@ -5,7 +5,7 @@
  * binary path, cwd, disallowed-tools list, model catalog. Keeping these
  * isolated so empirical tweaks don't sprawl.
  */
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -136,6 +136,89 @@ export const DEFAULT_PLUGIN_DIRS = [
   path.join(homedir(), ".openclaw", "jarvis-plugins", "jarvis-skills"),
 ];
 
+/**
+ * FORK 2026-12-19: drop a plugin dir whose `skills` folder is the same folder as
+ * `${cwd}/.claude/skills`. Claude Code now loads project skills from the cwd too, so
+ * the jarvis-skills wrapper listed every workspace skill a second time (plain name +
+ * `jarvis-skills:` name). With ~230 skills twice the listing overflowed its budget
+ * and Claude Code dropped most descriptions. The plain copy stays: docs and recipes
+ * call skills by plain name, and `skillOverrides` only reaches project skills. A
+ * worker started in any other folder keeps the plugin, so it still sees its skills.
+ */
+const defaultRealpath = (p: string): string | null => {
+  try {
+    return realpathSync(p);
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * FORK 2026-12-19: the same wrapper also arrives through `env.CLAUDE_CODE_PLUGIN_DIRS`
+ * in the user's Claude Code settings (bible tool-loop.md, 2026-10-09), so dropping the
+ * `--plugin-dir` alone left the duplicate (measured: 580 skills in the worker cwd, 350
+ * elsewhere). Returns that value without the entries whose `skills` folder is the cwd's
+ * `.claude/skills`, or null when nothing would change.
+ */
+/** Only the jarvis-skills wrapper is ever dropped: another plugin may also bring hooks or agents. */
+function mirrorsCwdSkills(
+  dir: string,
+  project: string,
+  realpath: (p: string) => string | null,
+): boolean {
+  const d = dir.trim().replace(/[\\/]+$/, "");
+  return path.basename(d) === "jarvis-skills" && realpath(path.join(d, "skills")) === project;
+}
+
+export function trimmedPluginEnv(
+  value: unknown,
+  cwd: string,
+  realpath: (p: string) => string | null = defaultRealpath,
+): string | null {
+  if (typeof value !== "string" || !value) return null;
+  const project = realpath(path.join(cwd, ".claude", "skills"));
+  if (!project) return null;
+  const parts = value.split(path.delimiter).filter((d) => d.trim());
+  const kept = parts.filter((d) => !mirrorsCwdSkills(d, project, realpath));
+  return kept.length === parts.length ? null : kept.join(path.delimiter);
+}
+
+/**
+ * Claude Code keeps only the LAST `--settings` (measured 2026-12-19: a marker in the first
+ * of two was lost), so the plugin env patch is folded into the one settings document the
+ * guard already passes. Unreadable guard file: the guard wins and the patch is skipped.
+ */
+export function withSettingsEnv(
+  args: string[],
+  pluginEnv: string | null,
+  readFile: (p: string) => string,
+): string[] {
+  if (pluginEnv === null) return args;
+  const patch = { CLAUDE_CODE_PLUGIN_DIRS: pluginEnv };
+  const i = args.indexOf("--settings");
+  if (i < 0) return [...args, "--settings", JSON.stringify({ env: patch })];
+  try {
+    const doc = JSON.parse(readFile(args[i + 1])) as { env?: Record<string, string> };
+    const merged = { ...doc, env: { ...doc.env, ...patch } };
+    return [...args.slice(0, i), "--settings", JSON.stringify(merged), ...args.slice(i + 2)];
+  } catch {
+    return args;
+  }
+}
+
+export function pluginDirsForCwd(
+  dirs: readonly string[],
+  cwd: string,
+  realpath: (p: string) => string | null = defaultRealpath,
+): string[] {
+  const project = realpath(path.join(cwd, ".claude", "skills"));
+  return dirs.filter((dir) => {
+    const trimmed = dir?.trim();
+    if (!trimmed) return false;
+    return !project || !mirrorsCwdSkills(trimmed, project, realpath);
+  });
+}
+
 // FORK (2026-04-21): per-model contextWindow. Previously catalog.ts hardcoded
 // 200_000 for every model, which made pi-agent-core think Opus 4.7 had the
 // old 200k window and triggered preemptive compaction on turn 0 the moment
@@ -198,6 +281,13 @@ export const DEFAULT_MODELS = [
     reasoning: true,
     contextWindow: 1_000_000,
     maxOutputTokens: 32_000,
+  },
+  {
+    id: "claude-opus-5-6",
+    name: "Claude Opus 5.6",
+    reasoning: true,
+    contextWindow: 1_000_000,
+    maxOutputTokens: 128_000,
   },
   {
     id: "claude-sonnet-5-5",
@@ -277,10 +367,11 @@ export const MODEL_ALIASES: Record<string, string> = {
   haiku: "claude-haiku-5-5",
 };
 
-/** Output-token ceiling for a model id (resolves aliases). Falls back to a
- *  safe 32k when the model is unknown/unset. */
+/** Output-token ceiling for a model id (resolves aliases, ignores a context suffix such as `[1m]`).
+ *  Falls back to a safe 32k when the model is unknown/unset. */
 export function maxOutputTokensFor(modelId: string | undefined): number {
   if (!modelId) return 32_000;
-  const id = MODEL_ALIASES[modelId] ?? modelId;
+  const bare = modelId.replace(/\[[^\]]*\]$/, "");
+  const id = MODEL_ALIASES[bare] ?? bare;
   return DEFAULT_MODELS.find((m) => m.id === id)?.maxOutputTokens ?? 32_000;
 }

@@ -62,7 +62,7 @@ export const FRACTAL_GATE_MAX_TEXT = 4000;
  */
 export const LONG_TURN_TOOL_CALLS = 25;
 /** A Jev `noul` at or above this is a trigger. */
-// FORK 2026-10-10 (the architect: a LOW bar, more false alarms accepted so fewer reflections are missed): 0.4 / 0.25, worth from small.
+// FORK 2026-10-10 (the owner: a LOW bar, more false alarms accepted so fewer reflections are missed): 0.4 / 0.25, worth from small.
 export const JEV_TRIGGER_PROB = 0.4;
 /** A trigger only weak words found ("again", one tool error) fires when Jev agrees this much. */
 export const JEV_WEAK_CONFIRM_PROB = 0.25;

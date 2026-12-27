@@ -129,6 +129,56 @@ describe("the shadow router: it computes and records, and changes nothing", () =
     expect(t.shadow.stats().decisions).toBe(0);
   });
 
+  it("asks for a missing board again at the next call instead of keeping the miss", () => {
+    let ready = false;
+    const reads = vi.fn(() => (ready ? board() : undefined));
+    const t = setup({ board: reads });
+    t.shadow.router.observe(call());
+    ready = true;
+    t.shadow.router.observe(call({ callIndex: 1 }));
+    t.shadow.router.observe(call({ callIndex: 2 }));
+    expect(t.shadow.stats()).toMatchObject({ calls: 3, noBoard: 1, decisions: 2 });
+    // A board that is there is still kept for its thirty seconds.
+    expect(reads).toHaveBeenCalledTimes(2);
+  });
+
+  it("tells the cache feed and the run states about a run even while there is no board", () => {
+    const runs = createRunStates();
+    const t = setup({ board: () => undefined, runs });
+    t.shadow.router.observe(call());
+    expect(t.feed.runCount()).toBe(1);
+    expect(runs.get("run-1")?.sessionKey).toBe("agent:main:tinker:abc");
+  });
+
+  it("reads the task of a later turn from its own request, not from the conversation's first one", () => {
+    const runs = createRunStates();
+    const t = setup({ runs });
+    t.shadow.router.observe(
+      call({
+        meta: meta({ runId: "run-2" }),
+        context: {
+          systemPrompt: "You are helpful.",
+          messages: [
+            { role: "user", content: "Compare my translation with the source text." },
+            { role: "assistant", content: "They match." },
+            { role: "user", content: "Debug the parser and fix the bug in src/parse.ts." },
+          ],
+        } as never,
+      }),
+    );
+    const asked = localTaskRead({
+      id: "x",
+      ts: NOW,
+      sessionKey: "s",
+      text: "Debug the parser and fix the bug in src/parse.ts.",
+      trigger: "user",
+      private: false,
+    });
+    expect(runs.get("run-2")?.aim).toBe("Debug the parser and fix the bug in src/parse.ts.");
+    expect(runs.get("run-2")?.base?.task.kind.value).toBe(asked.kind.value);
+    expect(asked.kind.value).toBe("code");
+  });
+
   it("counts a missing board and does not throw", () => {
     const t = setup({ board: () => undefined });
     expect(() => t.shadow.router.observe(call())).not.toThrow();
@@ -209,6 +259,28 @@ describe("the shadow router: what it decides", () => {
     expect(d.switchReason).toBe("hand-picked");
     expect(d.wouldChange).toBe(false);
     expect((d.ladder as { handPicked: boolean }).handPicked).toBe(true);
+  });
+
+  it("keeps two agents apart whose chats share one key, as they do with one global session", () => {
+    const t = setup({ handPicked: (_key, agentId) => agentId === "second" });
+    const of = (runId: string, agentId: string) =>
+      call({ meta: meta({ runId, agentId, sessionKey: "global" }) });
+    t.shadow.router.observe(of("run-1", "main"));
+    t.shadow.router.observe(of("run-2", "second"));
+    t.flush();
+    expect(t.store.getDecision("run-1:0")?.switchReason).not.toBe("hand-picked");
+    expect(t.store.getDecision("run-2:0")?.switchReason).toBe("hand-picked");
+  });
+
+  it("keeps the hand-picked answer per agent, also for calls with no chat of their own", () => {
+    const t = setup({ handPicked: (_key, agent) => agent === "designer" });
+    for (const agentId of ["designer", "main"])
+      t.shadow.router.observe(
+        call({ meta: { ...meta(), runId: agentId, agentId, sessionKey: undefined } }),
+      );
+    t.flush();
+    expect(t.store.getDecision("designer:0")!.switchReason).toBe("hand-picked");
+    expect(t.store.getDecision("main:0")!.switchReason).not.toBe("hand-picked");
   });
 
   it("records the ladder it would use by reason", () => {
@@ -575,7 +647,7 @@ describe("what the ledger taught the shadow router (phase F)", () => {
   });
 });
 
-// the architect, 2026-10-02 (full deploy): the per-call router reads the same suggestion and the same cooling store as the per-turn one.
+// The owner, 2026-10-02 (full deploy): the per-call router reads the same suggestion and the same cooling store as the per-turn one.
 describe("the shadow router: the suggestion, the cooling store and midThread", () => {
   it("passes the board's suggestion to routeCall and puts what became of it on the call event", () => {
     const t = setup({

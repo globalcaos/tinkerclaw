@@ -6,12 +6,13 @@
 // Pages already ask for the visible chat before the list on a reconnect (the catch-up path in
 // app.ts); this adds the two missing pieces: a random delay per page for everything after the
 // visible chat, so N pages do not arrive in the same second, and one shared answer for a read that
-// is asked again while the first request is still out (a panel refresh racing a reconnect, the
-// background hydrate meeting a tab switch).
+// is asked again while the first request is still out (a panel refresh racing a reconnect, a
+// task poll meeting a deferred reflection).
 
 /** Read-only methods whose answer two callers may share. Never a method that changes state. */
 export const JOINABLE_READ_METHODS: ReadonlySet<string> = new Set([
   "chat.history",
+  "ccBridge.backgroundTasks",
   "sessions.list",
   "sessions.usage",
   "usage.cost",
@@ -37,7 +38,10 @@ function stableJson(value: unknown): string {
   if (Array.isArray(value)) {
     return `[${value.map(stableJson).join(",")}]`;
   }
-  const keys = Object.keys(value as Record<string, unknown>).toSorted();
+  // Like JSON.stringify on the wire, omit absent optional fields.
+  const keys = Object.keys(value)
+    .filter((k) => (value as Record<string, unknown>)[k] !== undefined)
+    .toSorted();
   return `{${keys
     .map((k) => `${JSON.stringify(k)}:${stableJson((value as Record<string, unknown>)[k])}`)
     .join(",")}}`;
@@ -45,14 +49,16 @@ function stableJson(value: unknown): string {
 
 export type InflightJoin = {
   /** Send through `send`, unless an equal joinable read is in flight: then share its answer. */
-  run<T>(method: string, params: unknown, send: () => Promise<T>): Promise<T>;
+  run<T>(method: string, params: unknown, send: () => Promise<T>, isolate?: boolean): Promise<T>;
+  /** A replacement socket cannot answer a request sent on its predecessor. */
+  reset(): void;
   /** Requests answered by another one's run, since the page loaded. */
   joined(): number;
 };
 
 export function createInflightJoin(opts?: {
   methods?: ReadonlySet<string>;
-  /** Each joiner gets its own copy: page code may mutate what it is handed. */
+  /** For consumers that edit the response in place, copy only on a join. */
   copy?: <T>(value: T) => T;
 }): InflightJoin {
   const methods = opts?.methods ?? JOINABLE_READ_METHODS;
@@ -60,7 +66,7 @@ export function createInflightJoin(opts?: {
   const inflight = new Map<string, Promise<unknown>>();
   let joinedCount = 0;
   return {
-    run<T>(method: string, params: unknown, send: () => Promise<T>): Promise<T> {
+    run<T>(method: string, params: unknown, send: () => Promise<T>, isolate?: boolean): Promise<T> {
       if (!methods.has(method)) {
         return send();
       }
@@ -68,7 +74,7 @@ export function createInflightJoin(opts?: {
       const running = inflight.get(key) as Promise<T> | undefined;
       if (running) {
         joinedCount += 1;
-        return running.then((value) => copy(value));
+        return isolate ? running.then((value) => copy(value)) : running;
       }
       const p = send();
       inflight.set(key, p);
@@ -80,6 +86,7 @@ export function createInflightJoin(opts?: {
       p.then(clear, clear);
       return p;
     },
+    reset: () => inflight.clear(),
     joined: () => joinedCount,
   };
 }
@@ -119,4 +126,45 @@ export function afterForeground(
     const settled = () => timers.setTimeout(open, spreadMs);
     foreground.then(settled, settled);
   });
+}
+
+/**
+ * backgroundTasks takes one key. Keep the viewed row on the normal beat. Renew known workers
+ * well inside the 45 s activity window. Look for new ones one at a time, oldest attempt first,
+ * including failed probes so an unavailable session cannot starve the rest.
+ */
+export function createTaskPoller() {
+  const attempted = new Map<string, number>();
+  return function plan(opts: {
+    keys: readonly string[];
+    viewed: string;
+    running: (key: string) => boolean;
+    sweep: boolean;
+    hidden: boolean;
+    now: number;
+  }): string[] {
+    const { keys, viewed, running, sweep, hidden, now } = opts;
+    const eligible = new Set(keys);
+    for (const key of attempted.keys()) {
+      if (!eligible.has(key)) attempted.delete(key);
+    }
+    const selected: string[] = [];
+    if (eligible.delete(viewed)) selected.push(viewed);
+    if (sweep) {
+      let oldest = Infinity;
+      let probe: string | undefined;
+      for (const key of eligible) {
+        const last = attempted.get(key) ?? -Infinity;
+        if (running(key)) {
+          if (now - last >= 16_000) selected.push(key);
+        } else if (!hidden && now - last >= 60_000 && last < oldest) {
+          oldest = last;
+          probe = key;
+        }
+      }
+      if (probe) selected.push(probe);
+    }
+    for (const key of selected) attempted.set(key, now);
+    return selected;
+  };
 }

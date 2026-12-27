@@ -33,11 +33,21 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { collectBringUps, fromTaskCard } from "./bring-up-sources.mjs";
 import { acknowledge, BRING_UP_DEFAULTS, isMeaningful, selectBringUp } from "./bring-up.mjs";
 import { rootedAreas } from "./megachat-reminder.mjs";
-import { openItems, pendingDirFor } from "./pending-decisions.mjs";
+import { openItems, pendingDirFor, readArea } from "./pending-decisions.mjs";
 import { bookAreas, createLiveness } from "./task-cards-api.mjs";
 import { areasOf, boardFeed, taskCardsDirFor } from "./task-cards.mjs";
+import {
+  nativeNoticeRef,
+  noticeSelectionLedger,
+  noticeStopped,
+  readNoticeLedger,
+  setChatQuiet,
+  sharedQuiet,
+  stepNotice,
+} from "./zen-notice.mjs";
 
 export const BRING_UP_ROUTE = "/api/bring-up";
 export const BRING_UP_LIMITS = Object.freeze({
@@ -149,6 +159,11 @@ function stillValid(candidates, lease, now) {
   if (Number.isFinite(newest.expiresAt) && newest.expiresAt <= now) return false;
   const live = (c) =>
     c.revision === lease.revision &&
+    c.noticeRef?.key === lease.noticeRef?.key &&
+    c.noticeRef?.evidence === lease.noticeRef?.evidence &&
+    (!lease.noticeRef || (c.source === lease.source && c.sourceId === lease.sourceId)) &&
+    c.taskStepId === lease.taskStepId &&
+    c.taskRevision === lease.taskRevision &&
     !c.answered &&
     !c.muted &&
     isMeaningful(c) &&
@@ -157,12 +172,25 @@ function stillValid(candidates, lease, now) {
   return mine.some(live);
 }
 
+// Exact aliases share selection marks, but neither a sibling blocker nor another decision
+// on the same card should inherit the numeric marks of this decision.
+function noticeCandidate(c, ref) {
+  return {
+    ...c,
+    objective: `panel-line:${c.area}:${ref.id}`,
+    revision: ref.revision,
+    noticeRef: ref,
+  };
+}
+
 /** The ledger after the line of `held` was seen at `t`: glimpse marks, the open line, and a spent last reminder. */
 function withGlimpse(doc, held, t) {
   const objectives = isObj(doc?.objectives) ? { ...doc.objectives } : {};
   const e = { ...(isObj(objectives[held.objective]) ? objectives[held.objective] : {}) };
   e.latest = Math.max(Number.isFinite(e.latest) ? e.latest : -Infinity, held.revision);
   Object.assign(e, { glimpsed: held.revision, glimpsedAt: t, glimpsedIn: held.sessionKey, at: t });
+  if (held.noticeRef) e.decisionEvidence = held.noticeRef;
+  else delete e.decisionEvidence;
   if (held.reminder)
     e.reminded = Math.max(Number.isFinite(e.reminded) ? e.reminded : -Infinity, held.revision);
   objectives[held.objective] = e;
@@ -177,7 +205,7 @@ function withGlimpse(doc, held, t) {
 export function createBringUpApi({
   deskFile,
   isOwner,
-  collect,
+  collect = collectBringUps,
   zenDbPath = process.env.ZEN_MAIL_DATA
     ? path.join(process.env.ZEN_MAIL_DATA, "zen.db")
     : path.join(os.homedir(), ".local", "share", "zen-mail", "zen.db"),
@@ -200,14 +228,6 @@ export function createBringUpApi({
   };
 
   const liveness = createLiveness();
-  let collectFn = collect;
-  async function collector() {
-    if (!collectFn) {
-      ({ collectBringUps: collectFn } = await import("./bring-up-sources.mjs"));
-    }
-    return collectFn;
-  }
-
   const ledgerFile = (desk) => path.join(path.dirname(desk), "bring-up", "ledger.json");
 
   /** Board cards and open decisions (with their area) of the owner's desk. */
@@ -231,15 +251,54 @@ export function createBringUpApi({
     return { cards, decisions };
   }
 
-  async function sourcesFor(desk, t) {
+  async function sourcesFor(desk, t, area, root) {
     const { cards = [], decisions = [] } = (await (gather ?? defaultGather)(desk, t)) ?? {};
-    const out = await (await collector())({ cards, decisions, now: t, zenDbPath, zenArea, log });
+    const out = await collect({ cards, decisions, now: t, zenDbPath, zenArea, log });
     const onBoard = new Set();
-    for (const card of Array.isArray(cards) ? cards : [])
-      if (typeof card?.id === "string") onBoard.add(card.id);
-    return { candidates: Array.isArray(out) ? out : [], onBoard };
+    const areaCards = new Map();
+    for (const card of Array.isArray(cards) ? cards : []) {
+      if (typeof card?.id !== "string") continue;
+      onBoard.add(card.id);
+      if (card.area === area) areaCards.set(card.id, card);
+    }
+    const ledger = readNoticeLedger(desk);
+    let currentPanel;
+    const panel = () => (currentPanel ??= readArea(pendingDirFor(desk), area).items);
+    const candidates = (Array.isArray(out) ? out : []).flatMap((c) => {
+      if (c?.source === "task" && c.kind === "blocker" && c.area === area) {
+        const card = areaCards.get(c.sourceId);
+        const blockers = Array.isArray(card?.steps)
+          ? card.steps.filter((s) => s?.state === "needs-you")
+          : [];
+        if (!blockers.length) return [c];
+        for (const step of blockers) {
+          const match = stepNotice(panel(), area, step.need);
+          if (match && noticeStopped(ledger, match.ref, t, root)) continue;
+          const consequence =
+            step === blockers[0]
+              ? c.consequence
+              : fromTaskCard({ ...card, steps: [step] }, { now: t }).consequence;
+          const blocker = { ...c, consequence, taskStepId: step.id, taskRevision: c.revision };
+          return [
+            match ? noticeCandidate({ ...blocker, before: match.ref.before }, match.ref) : blocker,
+          ];
+        }
+        return [];
+      }
+      if (c?.source !== "decision") return [c];
+      if (c.area !== area) return [];
+      const ref = nativeNoticeRef(decisions, c);
+      // Only real, current panel rows participate in shared quiet. The gather seam can supply
+      // synthetic legacy candidates. Do not copy a panel decision into a different area's chat.
+      if (!ref) return gather ? [c] : [];
+      const current = nativeNoticeRef(panel(), c);
+      if (current?.evidence !== ref.evidence || noticeStopped(ledger, ref, t, root)) return [];
+      return [noticeCandidate(c, ref)];
+    });
+    return { candidates, onBoard };
   }
-  const candidatesFor = async (desk, t) => (await sourcesFor(desk, t)).candidates;
+  const candidatesFor = async (desk, t, held) =>
+    (await sourcesFor(desk, t, held.area, held.sessionKey)).candidates;
 
   async function offer(desk, sessionKey) {
     const t = now();
@@ -248,7 +307,7 @@ export function createBringUpApi({
     const doc = readJson(desk) ?? {};
     const area = areaOfSession(doc, sessionKey);
     if (!area) return { item: null };
-    const { candidates: all, onBoard } = await sourcesFor(desk, t);
+    const { candidates: all, onBoard } = await sourcesFor(desk, t, area.id, area.rootKey);
     // The global home (main) is not an area root. Unlinked Zen alerts would otherwise
     // never reach any private root. Do not send a native id or account across areas.
     const globalZen = (c) =>
@@ -258,7 +317,7 @@ export function createBringUpApi({
         (c?.area === area.id || globalZen(c)) &&
         (!isMeaningful(c) || openTarget(c, onBoard) !== ""),
     );
-    const before = readJson(ledgerFile(desk));
+    const before = noticeSelectionLedger(readJson(ledgerFile(desk)), candidates);
     const r = selectBringUp({
       candidates,
       ledger: before,
@@ -273,9 +332,17 @@ export function createBringUpApi({
     const same = candidates.filter(
       (x) => x.objective === r.say.objective && x.revision === r.say.revision,
     );
-    const c = same.find((x) => isMeaningful(x) && openTarget(x, onBoard)) ?? null;
+    // With grouped candidates, the same revision can belong to a task and a decision. Match
+    // selector's order (first eligible in input order at that revision), including its time gate.
+    const c =
+      same.find(
+        (x) =>
+          isMeaningful(x) &&
+          openTarget(x, onBoard) &&
+          !(Number.isFinite(x.expiresAt) && x.expiresAt <= t),
+      ) ?? null;
     if (!c) return { item: null }; // nothing the page can show and open
-    const { source } = sourceOf(c);
+    const { source, sourceId } = sourceOf(c);
     const was = before?.objectives?.[r.say.objective]?.reminded;
     const reminder =
       r.ledger.objectives[r.say.objective]?.reminded === r.say.revision && was !== r.say.revision;
@@ -285,6 +352,12 @@ export function createBringUpApi({
       objective: r.say.objective,
       revision: r.say.revision,
       sessionKey: canon(sessionKey),
+      area: area.id,
+      noticeRef: c.noticeRef,
+      source,
+      sourceId,
+      taskStepId: c.taskStepId,
+      taskRevision: c.taskRevision,
       reminder,
       until: t + L.leaseMs,
     };
@@ -309,9 +382,12 @@ export function createBringUpApi({
     if (lease.sessionKey !== canon(sessionKey)) return [409, { ok: false, why: "other-chat" }];
     const held = lease;
     lease = null;
-    if (!stillValid(await candidatesFor(desk, t), held, t))
+    if (!stillValid(await candidatesFor(desk, t, held), held, t))
       return [409, { ok: false, why: "stale" }];
-    writeJson(ledgerFile(desk), withGlimpse(readJson(ledgerFile(desk)), held, t));
+    const before = held.noticeRef ? readNoticeLedger(desk) : readJson(ledgerFile(desk));
+    if (held.noticeRef && (!before || sharedQuiet(before, held.noticeRef, t)))
+      return [409, { ok: false, why: "stale" }];
+    writeJson(ledgerFile(desk), withGlimpse(noticeSelectionLedger(before, [held]), held, t));
     shown.set(token, { ...held, until: t + L.shownMs });
     return [200, { ok: true }];
   }
@@ -330,17 +406,21 @@ export function createBringUpApi({
     if (s.sessionKey !== key) return [409, { ok: false, why: "other-chat" }];
     if (early) lease = null;
     else shown.delete(token);
-    if (!stillValid(await candidatesFor(desk, t), s, t)) return [409, { ok: false, why: "stale" }];
+    if (!stillValid(await candidatesFor(desk, t, s), s, t))
+      return [409, { ok: false, why: "stale" }];
     const file = ledgerFile(desk);
-    const before = readJson(file);
+    const current = s.noticeRef ? readNoticeLedger(desk) : readJson(file);
+    if (s.noticeRef && (!current || sharedQuiet(current, s.noticeRef, t)))
+      return [409, { ok: false, why: "stale" }];
+    const before = noticeSelectionLedger(current, [s]);
     const prev = before?.objectives?.[s.objective]?.acked;
     const prevOpen = isObj(before?.open) ? before.open : null;
     const seen = early ? withGlimpse(before, s, t) : before;
-    writeJson(file, acknowledge(seen, s.objective, s.revision, t));
+    const next = acknowledge(seen, s.objective, s.revision, t);
+    setChatQuiet(next, s.noticeRef, t, token);
+    writeJson(file, next);
     acked.set(token, {
-      objective: s.objective,
-      revision: s.revision,
-      sessionKey: s.sessionKey,
+      ...s,
       prev,
       open: early ? { objective: s.objective, at: t } : prevOpen,
       until: t + L.undoMs,
@@ -357,13 +437,30 @@ export function createBringUpApi({
     const file = ledgerFile(desk);
     const doc = readJson(file);
     const e = doc?.objectives?.[a.objective];
-    if (!isObj(e) || e.acked !== a.revision || e.latest !== a.revision)
+    const ref = a.noticeRef;
+    const current =
+      ref && stepNotice(readArea(pendingDirFor(desk), a.area).items, a.area, ref.id)?.ref;
+    if (
+      !isObj(e) ||
+      e.acked !== a.revision ||
+      e.latest !== a.revision ||
+      (ref &&
+        (e.decisionEvidence?.key !== ref.key ||
+          e.decisionEvidence.evidence !== ref.evidence ||
+          current?.evidence !== ref.evidence))
+    )
       return [409, { ok: false, why: "stale" }];
     if (Number.isFinite(a.prev)) e.acked = a.prev;
     else delete e.acked;
     e.at = t;
     // the line is unacknowledged again: it holds back other lines as before the ack
-    if (!isObj(doc.open) && a.open?.objective === a.objective) doc.open = { ...a.open };
+    setChatQuiet(doc, a.noticeRef, t, token, true);
+    if (
+      !isObj(doc.open) &&
+      a.open?.objective === a.objective &&
+      (!a.noticeRef || !sharedQuiet(doc, a.noticeRef, t))
+    )
+      doc.open = { ...a.open };
     writeJson(file, doc);
     shown.set(token, { ...a, until: t + L.shownMs });
     return [200, { ok: true }];

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { subjectLooksOf } from "./subject-groups.js";
 import { NO_PLAN_TO_CHART, SLEEP_HINT } from "./ticket-head.js";
 import {
   CARD_CLOSE_HINT,
@@ -18,6 +19,12 @@ import {
   railHeadHtml,
   railListHtml,
   railPlacement,
+  splitBusyAsleep,
+  swarmWords,
+  tablessKeyOf,
+  tablessPollKeys,
+  tablessTabId,
+  TABLESS_POLL_MAX,
   type TicketChat,
   ticketHtml,
   ticketOf,
@@ -27,6 +34,10 @@ import {
   ticketUsageOf,
   tokenWords,
   type TicketPins,
+  type RailSubjects,
+  WORKER_SUBJECTS_MAX,
+  workerSubjects,
+  workerSubjectsHtml,
 } from "./tickets-rail.js";
 
 const esc = (s: string) =>
@@ -215,7 +226,7 @@ describe("the head, the badge and the asleep chips", () => {
       { area: { id: "work", name: "Work" }, groups: g, asleepShown: 3 },
       esc,
     );
-    expect(head).toContain("Tickets · Work");
+    expect(head).toContain("Workers · Work");
     expect(head).toContain('data-tk-new="work" aria-label="New chat in this area"');
   });
 
@@ -267,14 +278,27 @@ describe("the head, the badge and the asleep chips", () => {
       { area: { id: "work", name: "Work" }, groups: g, asleepShown: 3 },
       esc,
     );
-    expect(html).toContain('<div class="tk-empty">No open tickets</div>');
+    expect(html).toContain('<div class="tk-empty">No open workers</div>');
     expect(html).not.toContain("Needs you");
     expect(html).toContain("Asleep · click to wake");
     const none = railListHtml(
       { area: { id: "g", name: "Garden" }, groups: railGroups([], [], match), asleepShown: 0 },
       esc,
     );
-    expect(none).toBe('<div class="tk-empty">No open tickets</div>');
+    expect(none).toBe('<div class="tk-empty">No open workers</div>');
+    // Phone app with no door: the empty list is unknown, not empty.
+    const offline = railListHtml(
+      {
+        area: { id: "g", name: "Garden" },
+        groups: railGroups([], [], match),
+        asleepShown: 0,
+        offline: true,
+      },
+      esc,
+    );
+    expect(offline).toBe(
+      '<div class="tk-empty">📴 Offline: the workers list comes from the Pi</div>',
+    );
   });
 
   it("draws only the groups that hold a card", () => {
@@ -664,7 +688,7 @@ describe("the card's four controls (§5.8BI)", () => {
 
   it("turns the chain and the chart into two switches", () => {
     expect(ticketControlsOf({ chain: null, gantt: { available: false, open: false } })).toEqual({
-      slave: { on: false, hint: "Pick a slave for this chat from the other tickets of its area." },
+      slave: { on: false, hint: "Pick a slave for this chat from the other workers of its area." },
       gantt: { available: false, open: false, hint: CARD_NO_PLAN },
     });
     const master = ticketControlsOf({
@@ -1038,5 +1062,314 @@ describe("ticket controls", () => {
       seatWeek: null,
     });
     expect(noSeat.get("x")).toMatchObject({ week: 0, share: null, seat: null });
+  });
+});
+
+// ─── subjects weave (tinker-ui/SUBJECTS-WEAVE.md §4-5): a worker wears the subjects it served ───
+
+describe("subjects on a worker's card", () => {
+  // A step's key is canonical (agent:main:…), a tab's may be bare: the page matches them as sessionKeyMatches does.
+  const keyMatch = (a: string, b: string) => a === b || a.endsWith(`:${b}`) || b.endsWith(`:${a}`);
+  const step = (key: string | null, askedAt: number) => ({
+    ticket: key ? { key } : null,
+    askedAt,
+  });
+  const board = [
+    {
+      id: "t-shelf",
+      title: "Shelf labels",
+      icon: "🏷️",
+      color: "#3a7d44",
+      createdAt: 1,
+      steps: [step("agent:main:k:a", 10), step(null, 11)],
+    },
+    {
+      id: "t-parts",
+      title: "Parts list",
+      icon: "🔩",
+      color: "#3a7d44",
+      createdAt: 2,
+      steps: [step("agent:main:k:a", 40)],
+    },
+    {
+      id: "t-beds",
+      title: "Beds",
+      icon: "🛏️",
+      color: "#8a4fbf",
+      createdAt: 3,
+      steps: [step("agent:main:k:a", 30), step("agent:main:k:b", 5)],
+    },
+    {
+      id: "t-roof",
+      title: "Roof",
+      icon: "🏠",
+      color: "#8a4fbf",
+      createdAt: 4,
+      steps: [step("agent:main:k:a", 20)],
+    },
+    {
+      id: "t-door",
+      title: "Door",
+      icon: "🚪",
+      color: "#c15f3c",
+      createdAt: 5,
+      steps: [step("agent:main:k:a", 1)],
+    },
+    {
+      id: "t-slv",
+      title: "Slave work",
+      icon: "⛓️",
+      color: "#c15f3c",
+      createdAt: 6,
+      steps: [step("agent:main:k:s", 50)],
+    },
+  ];
+  const subjects = (focus: string | null = null): RailSubjects => ({
+    cards: board,
+    looks: subjectLooksOf(board),
+    focus,
+    match: keyMatch,
+  });
+
+  it("joins a worker to the subjects whose steps it worked on, newest task first, bare key against canonical", () => {
+    expect(workerSubjects(subjects(), ["k:a"])).toEqual([
+      "t-parts",
+      "t-beds",
+      "t-roof",
+      "t-shelf",
+      "t-door",
+    ]);
+    expect(workerSubjects(subjects(), ["k:b"])).toEqual(["t-beds"]);
+    expect(workerSubjects(subjects(), ["k:none"])).toEqual([]);
+    expect(workerSubjects(subjects(), [""])).toEqual([]);
+  });
+
+  it("counts a driven slave's subjects on its master's card (the slave has no card)", () => {
+    expect(workerSubjects(subjects(), ["k:b", "k:s"])).toEqual(["t-slv", "t-beds"]);
+    const master = ticketOf(
+      chat("b", {
+        chain: {
+          role: "master",
+          slaveWords: "idle",
+          slaveHolds: [],
+          color: "#999",
+          slaveKey: "k:s",
+        },
+      }),
+    );
+    const html = ticketHtml(master, esc, subjects());
+    expect(html).toContain('data-subject-focus="t-slv"');
+    expect(html).toContain('data-subject-focus="t-beds"');
+  });
+
+  it("shows at most three badges under the title, then +N naming the rest on hover", () => {
+    expect(WORKER_SUBJECTS_MAX).toBe(3);
+    const html = ticketHtml(ticketOf(chat("a")), esc, subjects());
+    const badges = html.match(/data-subject-focus="([^"]+)"/g) ?? [];
+    expect(badges).toEqual([
+      'data-subject-focus="t-parts"',
+      'data-subject-focus="t-beds"',
+      'data-subject-focus="t-roof"',
+    ]);
+    expect(html).toContain('<span class="tk-subj-more" data-hint="Shelf labels · Door">+2</span>');
+    // The badges sit under the title line, before the task line.
+    expect(html.indexOf('class="tk-subj"')).toBeGreaterThan(html.indexOf('class="tk-top"'));
+    expect(html.indexOf('class="tk-subj"')).toBeLessThan(html.indexOf('class="tk-task"'));
+    // Each is the shared badge: swatch with the subject's colour and texture, icon, name.
+    expect(html).toContain('class="subject-swatch"');
+    expect(html).toContain("Parts list");
+    expect(html).toContain('data-texture="dots"'); // Parts list: the second subject of its colour
+  });
+
+  it("draws nothing for a worker that served no subject, and nothing at all without the board", () => {
+    const none = ticketHtml(ticketOf(chat("z")), esc, subjects());
+    expect(none).not.toContain("tk-subj");
+    const plain = ticketHtml(ticketOf(chat("a")), esc);
+    expect(plain).not.toContain("tk-subj");
+    expect(plain).not.toContain("data-subject-focus");
+    expect(workerSubjectsHtml([], subjects(), esc)).toBe("");
+  });
+
+  it("with a subject in focus: its workers are lit with the badge pressed, every other card dims", () => {
+    const lit = ticketHtml(ticketOf(chat("b")), esc, subjects("t-beds"));
+    expect(lit).toContain("tk-subj-lit");
+    expect(lit).not.toContain("tk-subj-dim");
+    expect(lit).toMatch(
+      /class="subject-badge is-focus"[^>]*data-subject-focus="t-beds" aria-pressed="true"/,
+    );
+    const dim = ticketHtml(ticketOf(chat("z")), esc, subjects("t-beds"));
+    expect(dim).toContain("tk-subj-dim");
+    const free = ticketHtml(ticketOf(chat("b")), esc, subjects());
+    expect(free).not.toMatch(/tk-subj-(lit|dim)/);
+  });
+
+  it("keeps the subject in focus among the badges shown even when it is older than the first three", () => {
+    const html = ticketHtml(ticketOf(chat("a")), esc, subjects("t-door"));
+    const badges = (html.match(/data-subject-focus="([^"]+)"/g) ?? []).map((b) => b.slice(20, -1));
+    expect(badges).toEqual(["t-parts", "t-beds", "t-door"]);
+    expect(html).toContain('data-hint="Roof · Shelf labels">+2</span>');
+  });
+
+  it("helpers (job cards) wear no badges and dim while a subject is in focus; the rail passes the subjects through", () => {
+    const g = railGroups([chat("a"), chat("z")], [], match);
+    const view = {
+      area: { id: "w", name: "W" },
+      groups: g,
+      asleepShown: 0,
+      subjects: subjects("t-roof"),
+    };
+    const html = railListHtml(view, esc);
+    expect(html).toMatch(/class="tk-w tk-st-done tk-subj-lit"[^>]*data-tk-tab="tab-a"/);
+    expect(html).toMatch(/class="tk-w tk-st-done tk-subj-dim"[^>]*data-tk-tab="tab-z"/);
+    const helper = jobTicketHtml(jobTicketOf(job("h1"), NOW), esc, subjects("t-roof"));
+    expect(helper).toContain("tk-subj-dim");
+    expect(helper).not.toContain("data-subject-focus");
+    expect(jobTicketHtml(jobTicketOf(job("h1"), NOW), esc)).not.toContain("tk-subj");
+  });
+});
+
+// ─── helpers inside their worker (2026-12-18) ───
+
+describe("helpers inside their worker", () => {
+  const view = (g: ReturnType<typeof railGroups>, open: string[] = []) =>
+    railListHtml(
+      { area: { id: "w", name: "W" }, groups: g, asleepShown: 0, swarmOpen: new Set(open) },
+      esc,
+    );
+  const swarm = () =>
+    railGroups([chat("b", { run: { color: "#c15f3c" } }), chat("c")], [], match, {
+      now: NOW,
+      jobs: [
+        job("h1", { parentKey: "k:b" }),
+        job("h2", { parentKey: "k:b", status: "done", endedAt: NOW - MIN }),
+        job("h3", { parentKey: "k:b", status: "failed", endedAt: NOW - 2 * MIN }),
+        job("solo", { parentKey: "k:c", kind: "process", label: "Rebuild" }),
+        job("orphan", { parentKey: "k:asleep" }),
+      ],
+    });
+
+  it("nests a worker's jobs in its card, display only: the badge and the job groups keep counting them", () => {
+    const g = swarm();
+    expect(g.helpers?.get("tab-b")?.map((t) => t.job.id)).toEqual(["h1", "h3", "h2"]);
+    expect(g.helpers?.get("tab-c")?.map((t) => t.job.id)).toEqual(["solo"]);
+    expect(g.helpers?.has("tab-asleep")).toBe(false);
+    expect(jobIds(g.jobNeeds)).toEqual(["h3"]);
+    expect(railBadge(g)).toEqual({ n: 1, hold: false });
+  });
+
+  it("draws a swarm as one folded line with its count, never as its own worker card", () => {
+    const html = view(swarm());
+    expect(html).toContain('data-tk-swarm="tab-b" aria-expanded="false"');
+    expect(html).toContain("3 helpers · 1 running · 1 done · 1 failed");
+    expect(html).not.toContain('data-tk-job="h1"');
+    // No helper is drawn as a worker-like card, not even one whose worker has no card here.
+    expect(html).not.toContain('class="tk-w tk-job');
+    // The one helper of tab-c is one mini row in its card; the orphan is a mini row under its own "↳" line.
+    expect(html).toContain('data-tk-job="solo"');
+    expect(html).toMatch(
+      /class="tk-loose"><div class="tk-helpers tk-helpers--loose"><div class="tk-h [^"]*" [^>]*data-tk-job="orphan"/,
+    );
+    const cardB = html.slice(
+      html.indexOf('data-tk-tab="tab-b"'),
+      html.indexOf('data-tk-tab="tab-c"'),
+    );
+    expect(cardB).toContain("tk-swarm");
+    // The failed helper no longer stands in Needs you on its own.
+    expect(html).not.toContain(">Needs you<");
+  });
+
+  it("unfolds the swarm into openable rows, running first, ended ones with ×", () => {
+    const html = view(swarm(), ["tab-b"]);
+    expect(html).toContain('aria-expanded="true"');
+    const rows = ["h1", "h3", "h2"].map((id) => html.indexOf(`data-tk-job="${id}"`));
+    expect(rows.every((i) => i > 0)).toBe(true);
+    expect(rows).toEqual([...rows].toSorted((a, b) => a - b));
+    expect(html).toContain('data-tk-rm="h2"');
+    expect(html).not.toContain('data-tk-rm="h1"');
+  });
+
+  it("names a swarm's states and leaves out the ones with none", () => {
+    const g = railGroups([chat("b")], [], match, {
+      now: NOW,
+      jobs: [job("a", { parentKey: "k:b" }), job("b", { parentKey: "k:b" })],
+    });
+    expect(swarmWords(g.helpers?.get("tab-b") ?? [])).toBe("2 helpers · 2 running");
+  });
+
+  it("puts a hidden slave's helpers in its master's card", () => {
+    const g = railGroups(
+      [
+        chat("m"),
+        chat("s", { chain: { role: "slave", masterKey: "k:m", masterTitle: "M" } as never }),
+      ],
+      [],
+      match,
+      { now: NOW, jobs: [job("x", { parentKey: "k:s" })] },
+    );
+    expect(g.helpers?.get("tab-m")?.map((t) => t.job.id)).toEqual(["x"]);
+  });
+});
+
+describe("a busy worker with no tab (2026-12-19)", () => {
+  it("carries a tab id no real tab has, and gives its session key back", () => {
+    const id = tablessTabId("agent:main:tinker:mxt6ehyw");
+    expect(tablessKeyOf(id)).toBe("agent:main:tinker:mxt6ehyw");
+    expect(tablessKeyOf("tab-1")).toBeNull();
+    expect(tablessKeyOf(tablessTabId(""))).toBeNull();
+  });
+
+  it("takes the busy chats out of Asleep and keeps the others in their order", () => {
+    const asleep = [
+      { key: "a", title: "A" },
+      { key: "b", title: "B" },
+      { key: "c", title: "C" },
+    ];
+    const out = splitBusyAsleep(asleep, (k) => k === "b");
+    expect(out.busy.map((a) => a.key)).toEqual(["b"]);
+    expect(out.asleep.map((a) => a.key)).toEqual(["a", "c"]);
+  });
+
+  it("asks for the helpers of the recent tab-less chats only, newest first, a bounded number", () => {
+    const H = 60 * MIN;
+    const rows = [
+      { key: "old", updatedAt: NOW - 3 * H },
+      { key: "never", updatedAt: 0 },
+      { key: "mid", updatedAt: NOW - H },
+      { key: "new", updatedAt: NOW - MIN },
+    ];
+    expect(tablessPollKeys(rows, NOW)).toEqual(["new", "mid"]);
+    const many = Array.from({ length: 30 }, (_, i) => ({ key: `k${i}`, updatedAt: NOW - i * MIN }));
+    expect(tablessPollKeys(many, NOW)).toHaveLength(TABLESS_POLL_MAX);
+  });
+
+  it("draws its card in Working with its swarm folded; Stop stays, the tab's own controls do not", () => {
+    const key = "k:z";
+    const worker = chat("z", {
+      tabId: tablessTabId(key),
+      key,
+      closable: false,
+      controls: null,
+      run: { color: "#c15f3c" },
+    });
+    const g = railGroups([worker], [{ key: "k:y", title: "Sleeper" }], match, {
+      now: NOW,
+      jobs: [
+        job("s1", { parentKey: key, kind: "background" }),
+        job("s2", { parentKey: key, kind: "background" }),
+      ],
+    });
+    expect(g.working.map((t) => t.chat.tabId)).toEqual([tablessTabId(key)]);
+    expect(g.helpers?.get(tablessTabId(key))?.map((t) => t.job.id)).toEqual(["s1", "s2"]);
+    const html = railListHtml(
+      { area: { id: "w", name: "W" }, groups: g, asleepShown: 1, swarmOpen: new Set<string>() },
+      esc,
+    );
+    expect(html).toContain(`data-tk-tab="${tablessTabId(key)}"`);
+    expect(html).toContain(`data-tk-swarm="${tablessTabId(key)}" aria-expanded="false"`);
+    expect(html).toContain("2 helpers · 2 running");
+    expect(html).toContain(`data-tk-stop="${key}"`);
+    expect(html).not.toContain("data-tk-sleep=");
+    expect(html).not.toContain("data-tk-rename=");
+    expect(html).toContain('data-tk-wake="k:y"');
   });
 });

@@ -2,7 +2,7 @@
 // about the LAST API call: how much of the model's context window did it fill, and how much of
 // that was replayed from the provider's prompt cache instead of being billed as fresh input.
 //
-// FORK 2026-08-28 (the architect): renamed "CONTEXT WINDOW" in the UI, and the window bar is now drawn
+// FORK 2026-08-28: renamed "CONTEXT WINDOW" in the UI, and the window bar is now drawn
 // against a FIXED 1M-token ruler instead of against whichever model happened to answer. The
 // module ids stay `cache-*` on purpose — see the app.ts markup note.
 //

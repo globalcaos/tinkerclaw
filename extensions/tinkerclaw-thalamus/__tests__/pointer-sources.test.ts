@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -49,7 +49,7 @@ describe("the note folders", () => {
     const mem = join(root, "memory");
     const a = writeNote(mem, "topic_a", "Topic A");
     const b = writeNote(join(mem, "knowledge"), "topic_b", "Topic B");
-    writeNote(join(mem, "knowledge", "deeper"), "too_deep", "Too deep");
+    writeNote(join(mem, "projects", "deeper"), "too_deep", "Too deep");
     writeNote(join(mem, ".git"), "hidden", "Hidden");
     writeFileSync(join(mem, "MEMORY.md"), "# index");
     writeFileSync(join(mem, "2026-10-25.md"), "# daily log");
@@ -57,6 +57,15 @@ describe("the note folders", () => {
     symlinkSync(join(mem, "knowledge"), join(root, "bank"));
     const files = await listNoteFiles([mem, join(root, "bank"), join(root, "missing")]);
     expect(files.toSorted()).toEqual([a, b].toSorted());
+  });
+
+  it("reads a folder two levels deep also when its parent stands before it in the list", async () => {
+    const notes = join(root, "notes");
+    const top = writeNote(notes, "top", "Top");
+    const plan = writeNote(join(notes, "work"), "plan", "Plan");
+    const topic = writeNote(join(notes, "work", "deep"), "topic", "Topic");
+    const files = await listNoteFiles([notes, join(notes, "work")]);
+    expect(files.toSorted()).toEqual([top, plan, topic].toSorted());
   });
 });
 
@@ -190,6 +199,55 @@ describe("the pointer sources", () => {
     expect(reads).toBe(2);
     expect(src.stats()).toMatchObject({ chats: 1, chatBuilds: 2 });
   });
+
+  it("a catalogue that is locked for a moment is read at the next check, and the old index serves until then", async () => {
+    let clock = now;
+    let mtime = 1_000;
+    let locked = true;
+    const src = createPointerSources({
+      noteDirs: () => [],
+      chatCatalog: () => "/catalog.sqlite",
+      now: () => clock,
+      readCatalog: () =>
+        locked
+          ? undefined
+          : [
+              {
+                id: "c1",
+                title: "olive oil cooperative signup",
+                summary: null,
+                prompts: "olive oil cooperative signup form",
+                last_work_ts: "2026-03-10T10:00:00Z",
+              },
+            ],
+      catalogMtime: async () => mtime,
+    });
+    await src.warm();
+    expect(src.stats().chats).toBe(0);
+    locked = false;
+    clock += 11 * 60_000;
+    await src.warm(); // the file did not change, but it was never read
+    expect(src.stats().chats).toBe(1);
+    locked = true;
+    mtime = 2_000;
+    clock += 11 * 60_000;
+    await src.warm();
+    expect(src.stats().chats).toBe(1);
+  });
+
+  it.skipIf(process.getuid?.() === 0)(
+    "a note that could not be read is tried again at the next refresh, though it did not change",
+    async () => {
+      const file = writeNote(root, "reference_olive_press", "How the olive press is cleaned");
+      chmodSync(file, 0o000);
+      const first = await readNoteDocs([root]);
+      expect(first.docs).toEqual([]);
+      chmodSync(file, 0o600);
+      const second = await readNoteDocs([root], first.sig);
+      expect(second.docs).toHaveLength(1);
+      expect((await readNoteDocs([root], second.sig)).docs).toBeUndefined();
+    },
+  );
 
   it("with no folder and no catalogue there is nothing to point at", async () => {
     const src = createPointerSources({ noteDirs: () => [], chatCatalog: () => "", now: () => now });

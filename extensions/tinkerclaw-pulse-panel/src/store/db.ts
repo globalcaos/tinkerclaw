@@ -30,7 +30,20 @@ export function getDb(cfg: ControlPanelResolvedConfig): Database.Database {
     fs.mkdirSync(cfg.dataDir, { recursive: true });
   }
 
-  db = new Database(cfg.dbPath);
+  // Kept only when it is complete: a store whose start failed (a lock, a damaged file) is built by the next call.
+  const opened = new Database(cfg.dbPath);
+  try {
+    bootstrap(opened, cfg);
+  } catch (err) {
+    opened.close();
+    throw err;
+  }
+  initializedAt = Date.now();
+  db = opened;
+  return db;
+}
+
+function bootstrap(db: Database.Database, cfg: ControlPanelResolvedConfig): void {
   db.pragma("journal_mode = WAL");
   db.pragma("foreign_keys = ON");
 
@@ -46,9 +59,6 @@ export function getDb(cfg: ControlPanelResolvedConfig): Database.Database {
     db.exec(TASK_PANEL_SCHEMA_SQL);
     migrateTaskSchema(db);
   }
-
-  initializedAt = Date.now();
-  return db;
 }
 
 /**
@@ -136,6 +146,12 @@ function migrateWidenStatusCheck(db: Database.Database): void {
   if (!row.sql.includes("status IN ('open','in_progress','resolved','dropped','dismissed')")) {
     return; // schema doesn't match the expected old shape — leave alone
   }
+  // Foreign keys off, as in migrateRemoveAxisCheck: with them on, the DROP deletes every task_event, or fails on a
+  // recurring task (FORK 2026-12-22).
+  const fkOn = (db.pragma("foreign_keys", { simple: true }) as number) === 1;
+  if (fkOn) {
+    db.pragma("foreign_keys = OFF");
+  }
   db.exec("BEGIN");
   try {
     db.exec(`
@@ -181,6 +197,10 @@ function migrateWidenStatusCheck(db: Database.Database): void {
   } catch (err) {
     db.exec("ROLLBACK");
     throw err;
+  } finally {
+    if (fkOn) {
+      db.pragma("foreign_keys = ON");
+    }
   }
 }
 
@@ -232,6 +252,9 @@ export function stripTodoistMetadata(db: Database.Database): void {
       parsed = JSON.parse(row.metadata_json) as Record<string, unknown>;
     } catch {
       continue; // malformed JSON — leave alone
+    }
+    if (parsed === null) {
+      continue; // "null" is valid JSON, and addTask stores it for `metadata: null`
     }
     let changed = false;
     for (const key of Object.keys(parsed)) {

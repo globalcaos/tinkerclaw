@@ -175,7 +175,7 @@ const SUBSCRIPTIONS = {
 const CATALOG_URL = "https://openrouter.ai/api/v1/models";
 const FEE_URL = "https://openrouter.ai/docs/faq.md";
 
-// ── SELLERS YOU CAN PAY WITHOUT OPENROUTER (the architect, 2026-10-02) ───────────────────
+// ── SELLERS YOU CAN PAY WITHOUT OPENROUTER (2026-10-02) ───────────────────
 // Need: find direct online sellers of Chinese models that can be paid without OpenRouter,
 // and the cheapest among them. The host prices OpenRouter shows
 // are NOT always what the same host charges you directly: on 2026-10-02 Novita sold

@@ -6,6 +6,8 @@ import {
   normalizeWhatsAppMessagingTarget,
   normalizeWhatsAppTarget,
 } from "./normalize-target.js";
+import { resolveWhatsAppOutboundTarget } from "./resolve-outbound-target.js";
+import { toWhatsappJid } from "./text-runtime.js";
 
 describe("normalizeWhatsAppTarget", () => {
   it("preserves group JIDs", () => {
@@ -26,9 +28,19 @@ describe("normalizeWhatsAppTarget", () => {
     expect(normalizeWhatsAppTarget("41796666864@s.whatsapp.net")).toBe("+41796666864");
   });
 
-  it("normalizes LID JIDs to E.164", () => {
-    expect(normalizeWhatsAppTarget("123456789@lid")).toBe("+123456789");
-    expect(normalizeWhatsAppTarget("123456789@LID")).toBe("+123456789");
+  it("keeps a LID as a LID, since its digits are not a phone number", () => {
+    expect(normalizeWhatsAppTarget("123456789@lid")).toBe("123456789@lid");
+    expect(normalizeWhatsAppTarget("whatsapp:123456789@LID")).toBe("123456789@lid");
+  });
+
+  it("addresses an outbound LID target to the LID itself", () => {
+    const target = resolveWhatsAppOutboundTarget({
+      to: "123456789@lid",
+      allowFrom: ["123456789@lid"],
+      mode: "implicit",
+    });
+    expect(target).toEqual({ ok: true, to: "123456789@lid" });
+    expect(toWhatsappJid("123456789@lid")).toBe("123456789@lid");
   });
 
   it("rejects invalid targets", () => {

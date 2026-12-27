@@ -4,7 +4,9 @@
  * gateway restart cannot let the agent be sent back more than once.
  */
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
+import { memoryClass } from "./effect-class.js";
+import { proofGrantCode } from "./grant-code.js";
 import type { SessionContext } from "./situation.js";
 import type { AmygdalaStore } from "./store.js";
 import type { Situation } from "./types.js";
@@ -38,6 +40,8 @@ export interface TurnState {
   readingPick?: string;
   /** The `- source:` lines that checked out: a file this turn opened, or words found in the conversation. */
   sourcesVerified: string[];
+  /** The prompt of this turn asked for nothing, so the reading is the one of the turn before (`keepReading`). */
+  readingKept?: true;
   /** Futility warnings already given this task; a second one stops the task (efficiency). */
   futilityWarnings: number;
   /** Path of the Claude Code transcript for this turn (Stop hook payload); double-check reads only its tail. */
@@ -102,16 +106,45 @@ export class TurnContexts {
   get(sessionKey: string, turnId: string): TurnState {
     const key = `${sessionKey}|${turnId}`;
     let s = this.turns.get(key);
-    if (!s) {
-      s = newTurnState(sessionKey, turnId, this.o.store.sendBackAttempts(sessionKey, turnId));
-      s.scheduledJobs = this.scheduled;
+    if (s) {
+      // The turns most recently used are kept: a long turn must not lose its state to the 200 that started after it.
+      this.turns.delete(key);
       this.turns.set(key, s);
-      if (this.turns.size > this.max) {
-        const oldest = this.turns.keys().next().value;
-        if (oldest !== undefined) this.turns.delete(oldest);
-      }
+      // Another runtime of this gateway may have sent this turn back since (one store, one `TurnContexts` each).
+      s.sendBackAttempts = this.o.store.sendBackAttempts(sessionKey, turnId);
+      return s;
+    }
+    s = newTurnState(sessionKey, turnId, this.o.store.sendBackAttempts(sessionKey, turnId));
+    s.scheduledJobs = this.scheduled;
+    this.turns.set(key, s);
+    if (this.turns.size > this.max) {
+      const oldest = this.turns.keys().next().value;
+      if (oldest !== undefined) this.turns.delete(oldest);
     }
     return s;
+  }
+
+  /** Drop what is known of this turn: the next look at it starts from nothing (a replay judges its exchange anew). */
+  forget(sessionKey: string, turnId: string): void {
+    this.turns.delete(`${sessionKey}|${turnId}`);
+  }
+
+  /**
+   * This turn goes on with the request of the turn before it in the same chat (`SessionContext.before`), so also with what
+   * is known of how to read that request.
+   */
+  keepReading(s: TurnState): void {
+    s.readingKept = true;
+    const last = [...this.turns.values()].findLast((t) => t !== s && t.sessionKey === s.sessionKey);
+    if (!last) {
+      return;
+    }
+    s.misreadingRisk = last.misreadingRisk;
+    s.ambiguity = last.ambiguity;
+    s.doubt = last.doubt;
+    s.readings = last.readings;
+    s.readingPick = last.readingPick;
+    s.sourcesVerified = last.sourcesVerified;
   }
 
   /** Call at the start of every tool call: "at most one note per tool call". */
@@ -153,8 +186,13 @@ export class TurnContexts {
 
   standingFacts(): string[] {
     const p = this.o.standingFactsPath;
-    if (!p || !existsSync(p)) return [];
-    const mtime = statSync(p).mtimeMs;
+    if (!p) return [];
+    let mtime: number;
+    try {
+      mtime = statSync(p).mtimeMs;
+    } catch {
+      return []; // no file, or it is being replaced right now
+    }
     if (this.facts && this.facts.mtime === mtime) return this.facts.list;
     let list: string[] = [];
     try {
@@ -204,7 +242,12 @@ export function goalFingerprint(s: Situation): string {
     .map((t) => t.path)
     .sort()
     .join("|");
-  const effect = s.effectClass.value ?? "?";
+  const effect = memoryClass(s.effectClass);
   const verb = (s.command.value ?? s.tool.value ?? "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
   return createHash("sha256").update(`${targets}#${effect}#${verb}`).digest("hex").slice(0, 16);
+}
+
+/** The code his Allow of a stop of this step carries. */
+export function grantCodeOf(s: Situation): string {
+  return proofGrantCode(goalFingerprint(s), s.effectClass.asSend);
 }

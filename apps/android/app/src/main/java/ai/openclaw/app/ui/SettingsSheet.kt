@@ -352,7 +352,7 @@ fun SettingsSheet(viewModel: MainViewModel) {
       assistantRoleHeld = isAssistantRoleHeld(context)
     }
 
-  // Special accesses Jarvis uses (the architect 2026-10-22: all access controls on this page, as switches
+  // Special accesses Jarvis uses (2026-10-22: all access controls on this page, as switches
   // that ask Android to confirm and stay on once granted).
   var allFilesAccess by remember { mutableStateOf(android.os.Environment.isExternalStorageManager()) }
   var installUpdatesAllowed by remember { mutableStateOf(context.packageManager.canRequestPackageInstalls()) }

@@ -5,7 +5,7 @@
    the cream theme alike through --text/--muted/--surface. Tool rows inside keep the feed's .tool-row/.tool-detail
    rules and only take a purple tint. */
 .ask-card {
-  /* One knob for the card's colour (2026-10-21: the architect wants it apart from the voice purple, between pink
+  /* One knob for the card's colour (2026-10-21: the owner wants it apart from the voice purple, between pink
      and purple, never the error red). */
   --ask: #a847c6; /* Amethyst, the architect 2026-10-21, picked from the palette-gap candidates */
   margin: 6px 0 8px;

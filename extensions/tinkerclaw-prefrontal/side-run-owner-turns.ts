@@ -10,6 +10,8 @@
  *   - `llm_input` / `model_call_started` end it (the model is called), and `agent_end` ends it in every case;
  *   - `agent_end` of an owner turn also opens the governor's owner-reading window (the owner reads the reply and
  *     usually types the next prompt within a minute).
+ * The owner may send the next message while a turn still runs. Its mark is not that turn's to end, so the end of the
+ * older turn sets it again.
  * A mark that nothing ends expires on its own (`ownerTurnMaxMs`). Side runs and automated sessions are never marked.
  */
 import {
@@ -32,15 +34,35 @@ type HookApi = {
 const WEBCHAT = "webchat";
 
 export function registerSideRunOwnerTurns(api: HookApi): void {
+  /** The run each session works on. */
+  const currentRun = new Map<string, string>();
+  /** A newer turn marked while `run` was the current one, until that newer turn reaches its model. */
+  const newerTurn = new Map<string, { run: string; source: string }>();
+
   const mark = (source: string) => (_event: unknown, ctx: Ctx) => {
-    if (ctx?.sessionKey && isOwnerTurn(ctx)) {
-      noteOwnerTurnPreparing(ctx.sessionKey, source);
+    if (!ctx?.sessionKey || !isOwnerTurn(ctx)) {
+      return;
+    }
+    noteOwnerTurnPreparing(ctx.sessionKey, source);
+    const run = currentRun.get(ctx.sessionKey);
+    if (run && run !== ctx.runId) {
+      newerTurn.set(ctx.sessionKey, { run, source });
+    }
+    if (ctx.runId) {
+      currentRun.set(ctx.sessionKey, ctx.runId);
     }
   };
   const clear = (_event: unknown, ctx: Ctx) => {
     // A side run in the owner's session (an announce) must not end the owner's mark.
-    if (ctx?.sessionKey && !sideRunKindOfRunId(ctx.runId)) {
-      noteOwnerTurnReady(ctx.sessionKey);
+    if (!ctx?.sessionKey || sideRunKindOfRunId(ctx.runId)) {
+      return;
+    }
+    noteOwnerTurnReady(ctx.sessionKey);
+    if (ctx.runId) {
+      currentRun.set(ctx.sessionKey, ctx.runId);
+    }
+    if (newerTurn.get(ctx.sessionKey)?.run !== ctx.runId) {
+      newerTurn.delete(ctx.sessionKey);
     }
   };
   api.on("message_received", (event, ctx) => {
@@ -60,6 +82,14 @@ export function registerSideRunOwnerTurns(api: HookApi): void {
       noteOwnerTurnEnded(ctx.sessionKey);
     } else {
       noteOwnerTurnReady(ctx.sessionKey);
+    }
+    if (currentRun.get(ctx.sessionKey) === ctx.runId) {
+      currentRun.delete(ctx.sessionKey);
+    }
+    const newer = newerTurn.get(ctx.sessionKey);
+    if (newer && newer.run === ctx.runId) {
+      newerTurn.delete(ctx.sessionKey);
+      noteOwnerTurnPreparing(ctx.sessionKey, newer.source);
     }
   });
 }

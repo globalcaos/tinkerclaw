@@ -7,6 +7,7 @@
  * tool outputs (>1 KB by default).
  */
 
+import { isFailureReply } from "../../fork/error-envelope.js";
 import {
   APPENDED_PROMPT_BLOCKS,
   splitRecallPack,
@@ -35,6 +36,8 @@ export interface IngestableMessage {
   toolName?: string;
   /** Present on toolResult messages. */
   isError?: boolean;
+  /** Present on the reply of a turn that failed (src/fork/turn-outcome.ts). */
+  outcome?: unknown;
 }
 
 /** Extract plain text from a message content field. */
@@ -349,7 +352,8 @@ export function createIngestionPipeline(config: IngestionPipelineConfig): Ingest
           }
         } else if (msg.role === "assistant") {
           const text = extractText(msg.content);
-          if (text) {
+          // FORK 2026-12-22 (bug id error-card-on-a-channel): a failure said in words is not recalled, as its card is not.
+          if (text && !(msg.outcome && isFailureReply(msg, text))) {
             this.ingestAssistantMessage(text, turnCounter);
           }
           // Also ingest any tool calls embedded in the assistant message.

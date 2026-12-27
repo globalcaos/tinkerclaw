@@ -6,6 +6,8 @@ read_when:
 title: "Quick start"
 ---
 
+> **Looking for TinkerClaw?** [Clone the repository first](https://github.com/globalcaos/tinkerclaw#quick-start) so your agent can change it and send us a pull request with your approval. The instructions below are for upstream OpenClaw.
+
 <Info>
 Quick start is now part of [Getting Started](/start/getting-started).
 </Info>

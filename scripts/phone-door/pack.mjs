@@ -2,7 +2,7 @@
 /**
  * Jarvis content pack: build, sign and publish the zip the phone app loads with no APK install.
  *
- * WHAT IT IS FOR (plan 2026-10-23 "phone app self-update", layer 2; the architect 17:45 "Build it"): voice
+ * WHAT IT IS FOR (plan 2026-10-23 "phone app self-update", layer 2; approved by the owner): voice
  * numbers, small scripts and other content change on the phone the way the page does, with no
  * Play Protect prompt. The pack source is the factory pack the APK carries
  * (apps/android/app/src/thirdParty/assets/pack); publish zips it, stamps manifest.json with a version,

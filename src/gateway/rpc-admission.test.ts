@@ -31,6 +31,7 @@ function harness(opts?: { warm?: boolean; maxWaitMs?: number }) {
       sessions: { normal: 2, warm: 1 },
       usage: { normal: 1, warm: 1 },
       budget: { normal: 1, warm: 1 },
+      "budget-forced": { normal: 1, warm: 1 },
       scan: { normal: 2, warm: 1 },
     },
     warmWindowMs: 90_000,
@@ -205,15 +206,20 @@ describe("rpc admission", () => {
       startedAtMs: t - 10 * 60_000,
       setTimer: () => undefined,
     });
-    const admitReal = (method: string) =>
+    const admitReal = (method: string, params = {}) =>
       admission.admit({
         method,
-        params: {},
+        params,
         client: operator,
         isWebchatConnect: true,
         respond: vi.fn(),
       });
     expect(await started(admitReal("sessions.usage"))).toBe(true);
+    // FORK 2026-12-22: nor behind forced reads, which take up to 10 s. After an account's limit each chat that ran
+    // on it sends one at each check.
+    for (let chat = 0; chat < 3; chat++) {
+      admitReal("budget.usage", { forceRefresh: true });
+    }
     expect(await started(admitReal("budget.usage"))).toBe(true);
     // usage.cost still shares sessions.usage's class.
     expect(await started(admitReal("usage.cost"))).toBe(false);

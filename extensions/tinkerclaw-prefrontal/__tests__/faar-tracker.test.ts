@@ -42,6 +42,14 @@ describe("classifyTask", () => {
     expect(classifyTask("what time is it?")).toBe("conversation");
   });
 
+  it("reads the start of a word, not letters inside another one", () => {
+    expect(classifyTask("Ship the release")).toBe("unknown");
+    expect(classifyTask("history of the project")).toBe("unknown");
+    expect(classifyTask("rename the css prefix")).toBe("unknown");
+    expect(classifyTask("fixes for the export errors")).toBe("debugging");
+    expect(classifyTask("hi there")).toBe("conversation");
+  });
+
   it("returns unknown for unclassifiable", () => {
     expect(classifyTask("asdfghjkl")).toBe("unknown");
   });
@@ -91,6 +99,15 @@ describe("createFaarTracker", () => {
     expect(metrics.byModel.sonnet.faar).toBe(0.0);
   });
 
+  it("counts a model or category whose name every object inherits", () => {
+    const tracker = createFaarTracker();
+    tracker.record(outcome({ model: "constructor", firstAttemptSuccess: true }));
+    tracker.record(outcome({ model: "constructor", firstAttemptSuccess: false }));
+    const metrics = tracker.getMetrics();
+    expect(Object.keys(metrics.byModel)).toEqual(["constructor"]);
+    expect(metrics.byModel.constructor).toEqual({ total: 2, successes: 1, faar: 0.5 });
+  });
+
   it("filters by timestamp", () => {
     const tracker = createFaarTracker();
     tracker.record(outcome({ timestamp: 1000 }));
@@ -98,6 +115,17 @@ describe("createFaarTracker", () => {
     tracker.record(outcome({ timestamp: 3000 }));
     const metrics = tracker.getMetrics(2000);
     expect(metrics.totalTasks).toBe(2);
+  });
+
+  it("lets the oldest outcome go when it is full", () => {
+    const tracker = createFaarTracker();
+    for (let i = 0; i < 6_000; i++) {
+      tracker.record(outcome({ timestamp: i }));
+    }
+    const kept = tracker.getOutcomes();
+    expect(kept).toHaveLength(5_000);
+    expect(kept[0].timestamp).toBe(1_000);
+    expect(kept.at(-1)?.timestamp).toBe(5_999);
   });
 
   it("handles empty tracker", () => {

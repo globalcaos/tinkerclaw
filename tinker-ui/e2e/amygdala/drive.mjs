@@ -271,11 +271,11 @@ check(
 
 // ── 3 ask: which reading ─────────────────────────────────────────────────────────────────────────────────────────────
 await scenario({
-  history: basicChat("Send the quote to Sam."),
+  history: basicChat("Send the quote to Alex."),
   feed: {
     decisionEvents: [
       dec("d1", 1, {
-        stepLabel: "Send the quote to Sam",
+        stepLabel: "Send the quote to Alex",
         seam: "prompt",
         questionId: "which-reading",
         questionName: "Which reading",
@@ -286,24 +286,24 @@ await scenario({
     ],
     interventions: [
       iv("iv1", "d1", "ask", {
-        title: "Which Sam?",
+        title: "Which Alex?",
         chips: [],
         options: [
-          { id: "sam-a", label: "Sam Puig (supplier)", hint: "wrote to you last week" },
-          { id: "sam-b", label: "Sam Doe (family)" },
+          { id: "alex-a", label: "Alex Puig (supplier)", hint: "wrote to you last week" },
+          { id: "alex-b", label: "Alex Vidal (family)" },
         ],
       }),
     ],
   },
 });
 await shot("03-ask", "#messages");
-await click("[data-amy-act=ask-select][data-option=sam-b]");
+await click("[data-amy-act=ask-select][data-option=alex-b]");
 await click("[data-amy-act=ask-confirm]");
 check(
   (await amyCalls()).some(
-    (c) => c.method === "amygdala2.answer" && c.params?.answer === "option:sam-b",
+    (c) => c.method === "amygdala2.answer" && c.params?.answer === "option:alex-b",
   ),
-  "3 ask: select + confirm sends option:sam-b",
+  "3 ask: select + confirm sends option:alex-b",
 );
 
 // ── 4 sent back ──────────────────────────────────────────────────────────────────────────────────────────────────────

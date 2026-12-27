@@ -27,6 +27,21 @@ const allRowsMatching = (id: string) => REL_COST_TABLE.filter((row) => row.model
 const r4 = (n: number): number => Number(n.toFixed(4));
 
 describe("shared/rel-cost-table", () => {
+  it("uses the seller named by the route for direct and market prices", () => {
+    expect(allRowsMatching("deepinfra/inclusionAI/Ling-3.3-flash").map((r) => r.relCost)).toEqual([
+      0.9,
+    ]);
+    expect(allRowsMatching("openrouter/moonshotai/kimi-k3.2-flash").map((r) => r.relCost)).toEqual([
+      1.2, 7.5,
+    ]);
+    expect(relCostFor("deepinfra/tencent/Hy4-flash")).toBe(0.281);
+    expect(relCostFor("openrouter/tencent/hy4-flash")).toBe(0.1405);
+    expect(relCostFor("deepinfra/deepseek-ai/DeepSeek-V4.1-Flash")).toBe(0.42);
+    expect(relCostFor("openrouter/deepseek/deepseek-v4.1-flash")).toBe(0.2);
+    expect(relCostFor("openai/gpt-5.4")).toBe(15);
+    expect(relCostFor("openai-codex/gpt-5.4")).toBe(seatRelCost("openai", 15));
+  });
+
   describe("order preservation — first match wins", () => {
     // Real pair, and the row comment records the bug it already caused once:
     // `/nex-n2/i` also claims `nex-n2-mini`, drawing it 10x too thick.
@@ -34,7 +49,7 @@ describe("shared/rel-cost-table", () => {
       const claimants = allRowsMatching("nex-n2-mini");
       // THREE rows genuinely claim this id (its own, /nex-n2/, and the \bmini\b
       // catch-all) — order, not exclusivity, is what decides the price.
-      expect(claimants.map((r) => r4(r.relCost))).toEqual([0.1, 1.0, 0.1903]);
+      expect(claimants.map((r) => r4(r.relCost))).toEqual([0.1, 1.0, 0.1947]);
       expect(relCostFor("nex-n2-mini")).toBe(0.1);
       expect(indexOfRowMatching("nex-n2-mini")).toBeLessThan(indexOfRowMatching("nex-n2-pro"));
     });
@@ -49,10 +64,10 @@ describe("shared/rel-cost-table", () => {
     });
 
     // FORK 2026-09-09: the ChatGPT seat now serves Astra, so openai-codex/ takes the
-    // MEASURED ChatGPT Plus seat (2.1148 since the measured Pro 500 week, 2026-12-11; 3.4212 from 2026-09-23) and the generic /gpt-6-astra/ row stays at the $50 list
+    // MEASURED ChatGPT Plus seat (2.1628 since the measured Pro 500 week, 2026-12-26; 3.4212 from 2026-09-23) and the generic /gpt-6-astra/ row stays at the $50 list
     // for any metered twin. Two rows is the point — a seat pin must not inherit cash.
     it("prices openai-codex Astra as the ChatGPT seat, metered twin as cash", () => {
-      expect(r4(relCostFor("openai-codex/gpt-6-astra"))).toBe(2.1148);
+      expect(r4(relCostFor("openai-codex/gpt-6-astra"))).toBe(2.1628);
       expect(relCostFor("openai/gpt-6-astra")).toBe(50.0);
     });
 
@@ -65,19 +80,19 @@ describe("shared/rel-cost-table", () => {
   });
 
   describe("gemini 4 argon (2026-10-02)", () => {
-    it("prices Gemini 4 Argon from its own row at the $10 introductory output price", () => {
+    it("prices Gemini 4 Argon from its own row at $20 output, the price since the intro ended on 2026-12-01", () => {
       // Only its own row may claim it: a generic gemini row would price a frontier
       // model at Flash or 3.1-Pro rates, and the default would put it nowhere.
-      expect(allRowsMatching("google/gemini-4-argon").map((r) => r4(r.relCost))).toEqual([10.0]);
-      expect(relCostFor("google/gemini-4-argon")).toBe(10.0);
+      expect(allRowsMatching("google/gemini-4-argon").map((r) => r4(r.relCost))).toEqual([20.0]);
+      expect(relCostFor("google/gemini-4-argon")).toBe(20.0);
     });
   });
 
   describe("gemini 4 carbon (2026-11-11)", () => {
-    it("prices Gemini 4 Carbon from its own row at the $10 introductory output price", () => {
-      expect(allRowsMatching("google/gemini-4-carbon").map((r) => r4(r.relCost))).toEqual([10.0]);
-      expect(relCostFor("google/gemini-4-carbon")).toBe(10.0);
-      expect(relCostFor("openrouter/google/gemini-4-carbon")).toBe(10.0);
+    it("prices Gemini 4 Carbon from its own row at $20 output, the price since the intro ended on 2026-12-01", () => {
+      expect(allRowsMatching("google/gemini-4-carbon").map((r) => r4(r.relCost))).toEqual([20.0]);
+      expect(relCostFor("google/gemini-4-carbon")).toBe(20.0);
+      expect(relCostFor("openrouter/google/gemini-4-carbon")).toBe(20.0);
     });
   });
 
@@ -129,8 +144,8 @@ describe("shared/rel-cost-table", () => {
       ["xai/grok-4.6", 0.1173],
       ["claude-code/claude-opus-5", 0.4886],
       ["claude-code/claude-opus-5-5", 0.3909],
-      ["openai-codex/gpt-5.6-sol", 0.8459],
-      ["openai/gpt-5.6-luna", 0.0508],
+      ["openai-codex/gpt-5.6-sol", 0.8651],
+      ["openai/gpt-5.6-luna", 0.0519],
     ];
 
     it.each(FIXTURE)("prices %s at %f", (id, expected) => {
@@ -146,8 +161,8 @@ describe("shared/rel-cost-table", () => {
       expect(claims("xai/grok-4.6")).toEqual([0.1173]);
       expect(claims("claude-code/claude-opus-5")).toEqual([0.4886]);
       expect(claims("claude-code/claude-opus-5-5")).toEqual([0.3909, 0.4886]);
-      expect(claims("openai-codex/gpt-5.6-sol")).toEqual([0.8459, 0.423]);
-      expect(claims("openai/gpt-5.6-luna")).toEqual([0.0508, 0.423]);
+      expect(claims("openai-codex/gpt-5.6-sol")).toEqual([0.8651, 0.4326]);
+      expect(claims("openai/gpt-5.6-luna")).toEqual([0.0519, 0.4326]);
     });
 
     // The deepest stack in the table and its best single canary for a reorder:
@@ -155,14 +170,14 @@ describe("shared/rel-cost-table", () => {
     // catch-all, the native gpt-5.5 row and the native gpt-5 row.
     it("prices M365 Copilot Think Deeper on its own seat row, never a github-copilot row", () => {
       expect(allRowsMatching("copilot/copilot-think-deeper").map((row) => r4(row.relCost))).toEqual(
-        [0.8459],
+        [0.8651],
       );
-      expect(r4(relCostFor("copilot/copilot-think-deeper"))).toBe(0.8459);
+      expect(r4(relCostFor("copilot/copilot-think-deeper"))).toBe(0.8651);
     });
 
     it("resolves the four-deep github-copilot/gpt-5.5 stack to the Copilot row", () => {
       expect(allRowsMatching("github-copilot/gpt-5.5").map((row) => r4(row.relCost))).toEqual([
-        16.71, 6.69, 1.2689, 0.423,
+        16.71, 6.69, 1.2977, 0.4326,
       ]);
       expect(relCostFor("github-copilot/gpt-5.5")).toBe(16.71);
     });
@@ -189,7 +204,7 @@ describe("shared/rel-cost-table", () => {
         at100("Pro 5× €100"),
         at100("Pro 10× €200"),
         at100("Pro 25× €500"),
-      ]).toEqual([31.5, 25.2, 31.5, 31.5, 31.5]); // measured Pro 500 week 2026-12-11 (was 19.5 / 15.6 / 19.5 / 19.5 / 19.5)
+      ]).toEqual([30.8, 24.7, 30.8, 30.8, 30.8]); // measured Pro 500 week 2026-12-26 (was 19.5 / 15.6 / 19.5 / 19.5 / 19.5)
     });
 
     it("draws our own seat's circle at PLAN_UTIL of its 100% waypoint", () => {
@@ -229,7 +244,7 @@ describe("shared/rel-cost-table", () => {
 
     it("routes a copilot ref to the Copilot row and the bare name to the native row", () => {
       expect(relCostFor("gpt-5.5", "github-copilot")).toBe(16.71);
-      expect(r4(relCostFor("gpt-5.5"))).toBe(1.2689);
+      expect(r4(relCostFor("gpt-5.5"))).toBe(1.2977);
     });
 
     // The gateway's own failure shape: a config entry carrying no model string at

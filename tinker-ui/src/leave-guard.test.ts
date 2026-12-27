@@ -1,8 +1,10 @@
 import DOMPurify from "dompurify";
 import { describe, expect, it } from "vitest";
+import type { LeaveReport } from "./leave-guard";
 import {
   causeSignature,
   fixDue,
+  installLeaveGuard,
   leaveTrace,
   linkReplacesPage,
   markLinkForNewTab,
@@ -89,6 +91,36 @@ describe("navigationVerdict", () => {
     expect(navigationVerdict(shazam, HERE, "/tinker/")).toBe("stop");
     const sameSite = new URL(HERE).origin + "/pdf/viewer/web/viewer.html";
     expect(navigationVerdict(nav("push", sameSite), HERE, "/tinker/", true)).toBe("stop");
+  });
+  it("in the Jarvis app, a page of ours that a person tapped opens over the chat (2026-12-20)", () => {
+    const at = (path: string, more = {}) =>
+      navigationVerdict(
+        nav("push", path.startsWith("blob:") ? path : new URL(path, HERE).href, {
+          asked: true,
+          ...more,
+        }),
+        HERE,
+        "/tinker/",
+        true,
+      );
+    for (const page of ["/zen/", "/zen/?card=work:aa11", "/biz/", "/tinker/diagrams/x.png"])
+      expect(at(page)).toBe("over");
+    expect(at(`blob:${new URL(HERE).origin}/5b1c`)).toBe("over");
+    // nobody asked: stopped, as before
+    expect(at("/zen/", { asked: false })).toBe("stop");
+    // the app itself and its sign-in, another site, a download: as before
+    expect(at("/tinker/login")).toBe("planned");
+    expect(at("/tinker/?tab=x")).toBe("planned");
+    expect(at("https://example.com/")).toBe("stay");
+    expect(at("/zen/x.zip", { download: true })).toBe("stay");
+    // a browser with tabs never uses the layer
+    expect(
+      navigationVerdict(
+        nav("push", new URL("/zen/", HERE).href, { asked: true }),
+        HERE,
+        "/tinker/",
+      ),
+    ).toBe("stop");
   });
   it("the app's own pages and reloads are planned; downloads and same-page moves do not leave", () => {
     expect(
@@ -198,5 +230,37 @@ describe("leaveTrace", () => {
     const ua = "Mozilla/5.0 (Linux; Android 16) JarvisApp/452241";
     expect(leaveTrace({}, null, 1, undefined, false, ua).browser).toBe(ua);
     expect(leaveTrace({}, null, 1, undefined, false).browser).toBeNull();
+  });
+});
+
+describe("the report of a link click", () => {
+  it("keeps the link as written, before the guard marks it for a new tab", () => {
+    const reports: LeaveReport[] = [];
+    const link = document.createElement("a");
+    link.href = "https://example.com/files.pdf";
+    document.body.append(link);
+    const stop = installLeaveGuard({
+      win: window,
+      doc: document,
+      appBase: "/tinker/",
+      askOnLeave: () => false,
+      sessionKey: () => null,
+      report: (r) => {
+        reports.push(r);
+        return Promise.resolve("report.json");
+      },
+      notify: () => {},
+      askFix: () => Promise.resolve(),
+    } as Parameters<typeof installLeaveGuard>[0]);
+    try {
+      link.addEventListener("click", (e) => e.preventDefault()); // jsdom: do not try to load it
+      link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+      expect(reports).toHaveLength(1);
+      expect(reports[0].element).not.toContain("target=");
+      expect(link.target).toBe("_blank");
+    } finally {
+      stop();
+      link.remove();
+    }
   });
 });

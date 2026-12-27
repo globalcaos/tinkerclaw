@@ -1,6 +1,6 @@
 // src/shared/thalamus-cron-auto.ts
 //
-// CRON AUTO — the model a background run gets when its config says `auto` (the architect, 2026-12-13 11:53).
+// CRON AUTO — the model a background run gets when its config says `auto` (2026-12-13 11:53).
 //
 // WHAT IT IS FOR. A cron job used to name one fixed model. When that model's week ran out the run failed ("Not running
 // xai/grok-4.6: quota is exhausted", 09:26 and 09:38 that day) while ChatGPT and Claude sat at 17-19 % of theirs. The

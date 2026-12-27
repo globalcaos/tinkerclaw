@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BARE_SESSION_RESET_PROMPT } from "../../auto-reply/reply/session-reset-prompt.js";
+import { __testing as bridgeReattach, stopBridgeHeldTurn } from "../../infra/bridge-reattach.js";
 import {
   getDetachedTaskLifecycleRuntime,
   resetDetachedTaskLifecycleRuntimeForTests,
@@ -12,6 +13,7 @@ import {
   resetTaskRegistryForTests,
 } from "../../tasks/task-registry.js";
 import { withTempDir } from "../../test-helpers/temp-dir.js";
+import { PromptLedger, setPromptLedgerForTest } from "../prompt-ledger.js";
 import { agentHandlers } from "./agent.js";
 import { chatHandlers } from "./chat.js";
 import { expectSubagentFollowupReactivation } from "./subagent-followup.test-helpers.js";
@@ -26,6 +28,8 @@ const mocks = vi.hoisted(() => ({
   agentCommand: vi.fn(),
   registerAgentRunContext: vi.fn(),
   performGatewaySessionReset: vi.fn(),
+  emitGatewaySessionEndPluginHook: vi.fn(),
+  emitGatewaySessionStartPluginHook: vi.fn(),
   getLatestSubagentRunByChildSessionKey: vi.fn(),
   replaceSubagentRunAfterSteer: vi.fn(),
   resolveExplicitAgentSessionKey: vi.fn(),
@@ -118,6 +122,8 @@ vi.mock("../session-subagent-reactivation.runtime.js", () => ({
 vi.mock("../session-reset-service.js", () => ({
   performGatewaySessionReset: (...args: unknown[]) =>
     (mocks.performGatewaySessionReset as (...args: unknown[]) => unknown)(...args),
+  emitGatewaySessionEndPluginHook: mocks.emitGatewaySessionEndPluginHook,
+  emitGatewaySessionStartPluginHook: mocks.emitGatewaySessionStartPluginHook,
 }));
 
 vi.mock("../../infra/voicewake-routing.js", () => ({
@@ -617,6 +623,97 @@ describe("gateway agent handler", () => {
         senderIsOwner: false,
       }),
     );
+  });
+
+  // FORK 2026-12-25 (bug-log `resume-on-another-model`): recovery's run goes on with a cut turn on the model that turn ran on, read
+  // from the gateway's own store. A GPT turn came back on Opus because recovery sent the session's pin (Opus) instead.
+  describe("resumeOnRunModel", () => {
+    const writeScoped = {
+      connect: { scopes: ["operator.write"] },
+    } as AgentHandlerArgs["client"];
+
+    async function resume(extra: Record<string, unknown>, idem: string) {
+      const respond = vi.fn();
+      await invokeAgent(
+        {
+          message: "[System] The gateway restarted and interrupted your previous turn. Resume it.",
+          agentId: "main",
+          sessionKey: "agent:main:main",
+          idempotencyKey: idem,
+          inputProvenance: { kind: "internal_system", sourceTool: "restart-recovery" },
+          resumeOnRunModel: true,
+          ...extra,
+        } as AgentParams,
+        { reqId: idem, client: writeScoped, respond },
+      );
+      return respond;
+    }
+
+    it("runs a cut GPT turn on its own model, not on the session's Opus pin, for a caller without the override right", async () => {
+      primeMainAgentRun();
+      mockMainSessionEntry({
+        status: "running",
+        providerOverride: "claude-code",
+        modelOverride: "claude-opus-5-5",
+        runModel: { provider: "codex", model: "gpt-6.3-astra" },
+      });
+      mocks.agentCommand.mockClear();
+
+      const respond = await resume({}, "resume-gpt-turn");
+
+      await waitForAssertion(() => expect(mocks.agentCommand).toHaveBeenCalled());
+      expect(respond).not.toHaveBeenCalledWith(false, undefined, expect.anything());
+      const call = mocks.agentCommand.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+      expect(call.resumeModel).toEqual({ provider: "codex", model: "gpt-6.3-astra" });
+      // Not an override: the caller named no model, and the right to name one stays closed.
+      expect(call.provider).toBeUndefined();
+      expect(call.model).toBeUndefined();
+      expect(call.allowModelOverride).toBe(false);
+    });
+
+    it("still refuses provider/model from that caller, flag or not", async () => {
+      primeMainAgentRun();
+      mockMainSessionEntry({
+        status: "running",
+        runModel: { provider: "codex", model: "gpt-6.3-astra" },
+      });
+      mocks.agentCommand.mockClear();
+
+      const respond = await resume(
+        { provider: "anthropic", model: "claude-haiku-4-5" },
+        "resume-with-named-model",
+      );
+
+      expect(mocks.agentCommand).not.toHaveBeenCalled();
+      expect(respond).toHaveBeenCalledWith(
+        false,
+        undefined,
+        expect.objectContaining({
+          message: "provider/model overrides are not authorized for this caller.",
+        }),
+      );
+    });
+
+    it("names no model when no run is cut, when the cut run was pay-per-token, or without the flag", async () => {
+      const cases: Array<[Record<string, unknown>, Record<string, unknown>]> = [
+        [{ status: "done", runModel: { provider: "codex", model: "gpt-6.3-astra" } }, {}],
+        [{ status: "running", runModel: { provider: "deepinfra", model: "Qwen/example" } }, {}],
+        [{ status: "running" }, {}],
+        [
+          { status: "running", runModel: { provider: "codex", model: "gpt-6.3-astra" } },
+          { resumeOnRunModel: false },
+        ],
+      ];
+      for (const [i, [entry, extra]] of cases.entries()) {
+        primeMainAgentRun();
+        mockMainSessionEntry(entry);
+        mocks.agentCommand.mockClear();
+        await resume(extra, `resume-none-${i}`);
+        await waitForAssertion(() => expect(mocks.agentCommand).toHaveBeenCalled());
+        const call = mocks.agentCommand.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+        expect(call).not.toHaveProperty("resumeModel");
+      }
+    });
   });
 
   it("preserves cliSessionIds from existing session entry", async () => {
@@ -1271,6 +1368,64 @@ describe("gateway agent handler", () => {
     });
   });
 
+  it("an answered agent run settles the prompts steered into it (prompt ledger, 2026-12-20)", async () => {
+    await withTempDir({ prefix: "openclaw-gateway-agent-ledger-" }, async (root) => {
+      const ledger = new PromptLedger({ dir: root, log: { info: () => {}, warn: () => {} } });
+      setPromptLedgerForTest(ledger);
+      try {
+        ledger.accept({
+          key: "key-steer",
+          sessionKey: "agent:main:main",
+          agentId: "main",
+          params: { message: "and this one" },
+        });
+        ledger.markSteered("key-steer", undefined, "ledger-agent-run");
+        primeMainAgentRun();
+        await invokeAgent(
+          { message: "resume", sessionKey: "agent:main:main", idempotencyKey: "ledger-agent-run" },
+          { reqId: "ledger-agent-run" },
+        );
+        await waitForAssertion(() => expect(ledger.get("key-steer")).toBeUndefined());
+      } finally {
+        setPromptLedgerForTest(undefined);
+      }
+    });
+  });
+
+  it("a failed agent run leaves its steered prompts for the replay (prompt ledger, 2026-12-20)", async () => {
+    await withTempDir({ prefix: "openclaw-gateway-agent-ledger-fail-" }, async (root) => {
+      const ledger = new PromptLedger({ dir: root, log: { info: () => {}, warn: () => {} } });
+      setPromptLedgerForTest(ledger);
+      try {
+        ledger.accept({
+          key: "key-steer",
+          sessionKey: "agent:main:main",
+          agentId: "main",
+          params: { message: "and this one" },
+        });
+        ledger.markSteered("key-steer", undefined, "ledger-agent-run-fail");
+        primeMainAgentRun();
+        mocks.agentCommand.mockResolvedValue({
+          payloads: [{ text: "LLM request timed out", isError: true }],
+          meta: { durationMs: 100 },
+        });
+        const respond = vi.fn();
+        await invokeAgent(
+          {
+            message: "resume",
+            sessionKey: "agent:main:main",
+            idempotencyKey: "ledger-agent-run-fail",
+          },
+          { respond, reqId: "ledger-agent-run-fail" },
+        );
+        await waitForAssertion(() => expect(respond).toHaveBeenCalledTimes(2));
+        expect(ledger.get("key-steer")).toMatchObject({ state: "steered" });
+      } finally {
+        setPromptLedgerForTest(undefined);
+      }
+    });
+  });
+
   it("preserves aborted async gateway agent runs as timed out", async () => {
     await withTempDir({ prefix: "openclaw-gateway-agent-task-aborted-" }, async (root) => {
       process.env.OPENCLAW_STATE_DIR = root;
@@ -1558,6 +1713,91 @@ describe("gateway agent handler", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  // FORK 2026-12-22 (bug-log `daily-reset-counts-as-new`): a new session that nobody asked for.
+  describe("in a session older than its limit", () => {
+    beforeEach(() => bridgeReattach.reset()); // the Stops of other test files in this worker
+
+    const HOUR = 60 * 60_000;
+    const NOW = Date.parse("2026-04-25T12:30:00.000Z");
+    const IDLE = { mode: "idle", idleMinutes: 60 };
+    /** One prompt in a session of the given age; the default is the daily reset. */
+    async function promptIn(age: number, params: Record<string, unknown> = {}, reset?: object) {
+      vi.useFakeTimers({ toFake: ["Date"], now: NOW });
+      try {
+        mocks.emitGatewaySessionEndPluginHook.mockClear();
+        mocks.emitGatewaySessionStartPluginHook.mockClear();
+        mocks.agentCommand.mockClear();
+        mocks.resolveExplicitAgentSessionKey.mockReturnValue("agent:main:main");
+        mockMainSessionEntry(
+          {
+            sessionId: "before",
+            updatedAt: NOW,
+            sessionStartedAt: NOW - age,
+            lastInteractionAt: NOW - age,
+          },
+          reset ? { session: { reset } } : {},
+        );
+        mocks.updateSessionStore.mockImplementation(async (_path, updater) =>
+          updater({ "agent:main:main": { ...mocks.loadSessionEntry().entry } }),
+        );
+        mocks.agentCommand.mockResolvedValue({ payloads: [], meta: { durationMs: 1 } });
+        await invokeAgent(
+          {
+            message: "go on",
+            agentId: "main",
+            sessionKey: "agent:main:main",
+            idempotencyKey: `aged-${Math.random()}`,
+            ...params,
+          },
+          { reqId: "aged" },
+        );
+        await waitForAssertion(() => expect(mocks.agentCommand).toHaveBeenCalled());
+        return (mocks.agentCommand.mock.calls.at(-1)?.[0] as { sessionId?: string }).sessionId;
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+
+    it.each([
+      ["daily", 25 * HOUR, undefined],
+      ["idle", 2 * HOUR, IDLE],
+    ])(
+      "tells the plugins that the gateway itself began a new one: %s",
+      async (reason, age, reset) => {
+        const next = await promptIn(age, {}, reset);
+        expect(next).not.toBe("before");
+        expect(mocks.emitGatewaySessionEndPluginHook.mock.calls).toEqual([
+          [
+            expect.objectContaining({
+              sessionKey: "agent:main:main",
+              sessionId: "before",
+              nextSessionId: next,
+              reason,
+            }),
+          ],
+        ]);
+        expect(mocks.emitGatewaySessionStartPluginHook.mock.calls).toEqual([
+          [expect.objectContaining({ sessionId: next, resumedFrom: "before" })],
+        ]);
+      },
+    );
+
+    it.each([
+      ["daily", 25 * HOUR, undefined],
+      ["idle", 2 * HOUR, IDLE],
+    ])("goes on in it with the gateway's own prompt: %s", async (_reason, age, reset) => {
+      const own = { inputProvenance: { kind: "internal_system", sourceTool: "restart-recovery" } };
+      expect(await promptIn(age, own, reset)).toBe("before");
+      expect(mocks.emitGatewaySessionEndPluginHook).not.toHaveBeenCalled();
+    });
+
+    it("CONTROL: says nothing for a prompt in a young one", async () => {
+      expect(await promptIn(HOUR / 60)).toBe("before");
+      expect(mocks.emitGatewaySessionEndPluginHook).not.toHaveBeenCalled();
+      expect(mocks.emitGatewaySessionStartPluginHook).not.toHaveBeenCalled();
+    });
   });
 
   it("does not forward a non-main agent id with canonical global session keys", async () => {
@@ -2415,6 +2655,8 @@ describe("gateway agent handler", () => {
 });
 
 describe("gateway agent handler chat.abort integration", () => {
+  beforeEach(() => bridgeReattach.reset()); // the Stops of other test files in this worker
+
   afterEach(() => {
     mocks.agentCommand.mockReset();
     mocks.getLatestSubagentRunByChildSessionKey.mockReset();
@@ -2454,6 +2696,81 @@ describe("gateway agent handler chat.abort integration", () => {
     expect(entry?.ownerConnId).toBe("conn-1");
     expect(entry?.controller.signal.aborted).toBe(false);
     expect((entry?.expiresAtMs ?? 0) - (entry?.startedAtMs ?? 0)).toBeGreaterThan(24 * 60 * 60_000);
+    expect(entry?.goesOn).toBe(false);
+  });
+
+  // bug-log `stop-lost-at-restart`: a Stop that names the run from before the restart finds it by this (chat.abort).
+  it("marks the run by which recovery goes on with a cut turn", async () => {
+    prime();
+    mocks.agentCommand.mockReturnValueOnce(new Promise(() => {}));
+    const context = makeContext();
+    await invokeAgent(
+      {
+        message: "[System] go on",
+        sessionKey: "agent:main:main",
+        idempotencyKey: "idem-goes-on",
+        inputProvenance: { kind: "internal_system", sourceTool: "restart-recovery" },
+      },
+      { context, reqId: "idem-goes-on" },
+    );
+    expect(context.chatAbortControllers.get("idem-goes-on")?.goesOn).toBe(true);
+    expect(mocks.registerAgentRunContext).toHaveBeenCalledWith("idem-goes-on", {
+      sessionKey: "agent:main:main",
+      goesOn: true,
+    });
+  });
+
+  // The same Stop typed on a channel: it looks for a run at work, and this one still waits for its place or prepares itself.
+  it("ends the run of recovery when the user stops its chat before it is at work, and no other run", async () => {
+    prime();
+    mocks.agentCommand.mockReturnValue(new Promise(() => {}));
+    const context = makeContext();
+    const begin = async (runId: string, kind: "internal_system" | "inter_session") => {
+      await invokeAgent(
+        {
+          message: "[System] go on",
+          sessionKey: "agent:main:main",
+          idempotencyKey: runId,
+          inputProvenance: { kind, sourceTool: "restart-recovery" },
+        },
+        { context, reqId: runId },
+      );
+      return context.chatAbortControllers.get(runId)?.controller.signal;
+    };
+    const recovery = await begin("idem-goes-on", "internal_system");
+    const other = await begin("idem-other", "inter_session");
+    stopBridgeHeldTurn("agent:main:another-chat");
+    expect(recovery?.aborted).toBe(false);
+    stopBridgeHeldTurn("agent:main:main");
+    bridgeReattach.reset();
+    expect(recovery?.aborted).toBe(true);
+    expect(other?.aborted).toBe(false);
+    expect([...context.chatAbortedRuns.keys()]).toEqual(["idem-goes-on"]); // its end is no failure of the chat
+  });
+
+  // bug-log `stop-lost-at-restart`: the call waits for the session store, and the Stop finds no run yet.
+  it.each([
+    ["recovery's run does not begin", "restart-recovery", false],
+    ["another run begins", "another-tool", true],
+  ])("after a Stop while the call is on its way: %s", async (_name, sourceTool, begins) => {
+    prime();
+    mocks.updateSessionStore.mockImplementationOnce(async () => {
+      stopBridgeHeldTurn("agent:main:main");
+    });
+    mocks.agentCommand.mockReturnValue(new Promise(() => {}));
+    const context = makeContext();
+    const respond = await invokeAgent(
+      {
+        message: "[System] go on",
+        sessionKey: "agent:main:main",
+        idempotencyKey: "idem-stopped",
+        inputProvenance: { kind: "internal_system", sourceTool },
+      },
+      { context, reqId: "idem-stopped" },
+    );
+    bridgeReattach.reset();
+    expect(respond.mock.calls[0]?.[0]).toBe(begins);
+    expect(context.chatAbortControllers.has("idem-stopped")).toBe(begins);
   });
 
   it("uses the explicit no-timeout agent expiry instead of the chat 24h cap", async () => {

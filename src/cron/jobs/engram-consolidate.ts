@@ -45,6 +45,7 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -118,6 +119,8 @@ export interface EngramConsolidateOptions {
 
 export interface EngramConsolidateResult {
   sessionsProcessed: number;
+  /** Sessions whose event file has not changed since their last consolidation (not opened). */
+  sessionsSkipped: number;
   episodes: number;
   eventsProcessed: number;
   strategySwitchesProposed: number;
@@ -188,12 +191,30 @@ function defaultSkillExtractor(episode: Episode, episodeEvents: MemoryEvent[]): 
   };
 }
 
+/** Runs in flight, by ENGRAM root and session filter: the loop yields now, so a second call would interleave. */
+const inFlight = new Map<string, Promise<EngramConsolidateResult>>();
+
 /**
  * Run sleep consolidation across all session event stores, with the
- * strategy-switch loop wired to the durable failure-state map.
+ * strategy-switch loop wired to the durable failure-state map. A call made while a run over the
+ * same ENGRAM root is in flight gets that run's result instead of starting a second pass.
  */
 export async function runEngramConsolidate(
   opts: EngramConsolidateOptions = {},
+): Promise<EngramConsolidateResult> {
+  // Keyed by root AND filter: a filtered manual run must never stand in for the full nightly one.
+  const key = `${engramRoot(opts.baseDir)}\u0000${opts.sessionFilter ?? ""}`;
+  const running = inFlight.get(key);
+  if (running) {
+    return running;
+  }
+  const run = runEngramConsolidateOnce(opts).finally(() => inFlight.delete(key));
+  inFlight.set(key, run);
+  return run;
+}
+
+async function runEngramConsolidateOnce(
+  opts: EngramConsolidateOptions,
 ): Promise<EngramConsolidateResult> {
   const baseDir = engramRoot(opts.baseDir);
   const log = opts.log ?? (() => {});
@@ -202,6 +223,7 @@ export async function runEngramConsolidate(
 
   const result: EngramConsolidateResult = {
     sessionsProcessed: 0,
+    sessionsSkipped: 0,
     episodes: 0,
     eventsProcessed: 0,
     strategySwitchesProposed: 0,
@@ -263,12 +285,28 @@ export async function runEngramConsolidate(
         }
       : undefined);
 
+  let lastYield = Date.now();
   for (const sessionKey of sessions) {
-    const store = createEventStore({ baseDir, sessionKey });
-    if (store.count() === 0) {
+    // Give the gateway's event loop a turn: every step below can finish without a real wait, so
+    // a run over ~63k sessions held the loop for 53-73 s each night (2026-12-26, bug id
+    // engram-consolidate-blocks-loop). One session's pass is still one block.
+    if (Date.now() - lastYield >= CONSOLIDATE_YIELD_AFTER_MS) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      lastYield = Date.now();
+    }
+    const priorState = consolidationState[sessionKey];
+    if (isUnchangedSinceConsolidated(join(eventsDir, `${sessionKey}.jsonl`), priorState)) {
+      result.sessionsSkipped++;
       continue;
     }
-    const sessionState = consolidationState[sessionKey] ?? createInitialConsolidationState();
+    const store = createEventStore({ baseDir, sessionKey });
+    // FORK 2026-12-26: `store.count()` built the store's whole line index (every line parsed) only
+    // to see if it was empty: 31.6 s for the 407 MB store. With the tail read an empty or absent
+    // file is a size of 0; reconciliation still reads everything, so it keeps the count.
+    if (reconciliation ? store.count() === 0 : fileIsEmpty(store.filePath)) {
+      continue;
+    }
+    const sessionState = priorState ?? createInitialConsolidationState();
 
     const runResult: ConsolidationResult = await runSleepConsolidation(
       store,
@@ -280,7 +318,7 @@ export async function runEngramConsolidate(
         strategySwitch: { state: failureState },
         skillExtraction,
         recipeEvolution,
-        ...(reconciliation ? { reconciliation } : {}),
+        ...(reconciliation ? { reconciliation } : { tailRead: true }),
         // This job owns the cycle: one j.consolidation.run row below, not one per store.
         emitCycleRow: false,
       },
@@ -311,9 +349,49 @@ export async function runEngramConsolidate(
   });
 
   log(
-    `[engram-consolidate] sessions=${result.sessionsProcessed} episodes=${result.episodes} events=${result.eventsProcessed} switches=${result.strategySwitchesProposed} skills=${result.skillsExtracted} recipeMutations=${result.recipeMutationsProposed} reconcile=${result.reconciliationDecisions.updated}/${result.reconciliationDecisions.deleted}`,
+    `[engram-consolidate] sessions=${result.sessionsProcessed} skipped=${result.sessionsSkipped} episodes=${result.episodes} events=${result.eventsProcessed} switches=${result.strategySwitchesProposed} skills=${result.skillsExtracted} recipeMutations=${result.recipeMutationsProposed} reconcile=${result.reconciliationDecisions.updated}/${result.reconciliationDecisions.deleted}`,
   );
   return result;
+}
+
+/** Longest stretch, in ms, the session loop runs before it gives the event loop a turn. */
+const CONSOLIDATE_YIELD_AFTER_MS = 50;
+
+/**
+ * A file written up to this long before its session's last consolidation is still opened. The stamp
+ * is the pass start (sleep-consolidation.ts step 4), so this only covers mtime granularity and small
+ * clock steps.
+ */
+const UNCHANGED_MARGIN_MS = 60_000;
+
+/**
+ * True when the session's event file cannot hold an unprocessed event. A consolidation pass
+ * consumes every event it reads and stamps `lastConsolidatedAt` with the pass start
+ * (sleep-consolidation.ts, step 4), and appending an event changes the file's mtime. So a file last written well before
+ * that stamp has nothing new. Missing state, a missing stamp or a failed stat all mean "open it".
+ */
+export function isUnchangedSinceConsolidated(
+  filePath: string,
+  state: ConsolidationState | undefined,
+): boolean {
+  const stamp = state?.lastConsolidatedAt ? Date.parse(state.lastConsolidatedAt) : Number.NaN;
+  if (!Number.isFinite(stamp)) {
+    return false;
+  }
+  try {
+    return statSync(filePath).mtimeMs < stamp - UNCHANGED_MARGIN_MS;
+  } catch {
+    return false;
+  }
+}
+
+/** True when the event file is absent or holds no bytes (the store would hold no events). */
+function fileIsEmpty(filePath: string): boolean {
+  try {
+    return statSync(filePath).size === 0;
+  } catch {
+    return true;
+  }
 }
 
 /**

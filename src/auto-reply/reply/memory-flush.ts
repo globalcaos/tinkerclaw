@@ -46,6 +46,7 @@ function resolveMemoryFlushGateState<
   contextWindowTokens: number;
   reserveTokensFloor: number;
   softThresholdTokens: number;
+  sessionKey?: string;
 }): { entry: TEntry; totalTokens: number; threshold: number } | null {
   if (!params.entry) {
     return null;
@@ -79,6 +80,7 @@ function resolveMemoryFlushGateState<
     source:
       resolvePositiveTokenCount(params.tokenCount) != null ? "tokenCount" : "entry.totalTokens",
     fires: totalTokens >= threshold,
+    sessionKey: params.sessionKey,
   });
 
   return { entry: params.entry, totalTokens, threshold };
@@ -98,6 +100,7 @@ export function shouldRunMemoryFlush(params: {
   contextWindowTokens: number;
   reserveTokensFloor: number;
   softThresholdTokens: number;
+  sessionKey?: string;
 }): boolean {
   const state = resolveMemoryFlushGateState(params);
   if (!state || state.totalTokens < state.threshold) {
@@ -122,6 +125,7 @@ export function shouldRunPreflightCompaction(params: {
   contextWindowTokens: number;
   reserveTokensFloor: number;
   softThresholdTokens: number;
+  sessionKey?: string;
 }): boolean {
   const state = resolveMemoryFlushGateState(params);
   return Boolean(state && state.totalTokens >= state.threshold);

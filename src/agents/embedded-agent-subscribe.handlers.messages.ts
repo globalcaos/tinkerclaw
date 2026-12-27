@@ -28,6 +28,7 @@ import {
   normalizeTextForComparison,
 } from "./embedded-agent-helpers.js";
 import type { BlockReplyPayload } from "./embedded-agent-payloads.js";
+import { toolCallPurposes } from "./embedded-agent-runner/local-model-tool-labels.js";
 import type {
   EmbeddedPiSubscribeContext,
   EmbeddedPiSubscribeState,
@@ -788,9 +789,13 @@ export function handleMessageEnd(
   const suppressVisibleAssistantOutput = shouldSuppressAssistantVisibleOutput(assistantMessage);
   const suppressDeterministicApprovalOutput = shouldSuppressDeterministicApprovalOutput(ctx.state);
   ctx.noteLastAssistant(assistantMessage);
+  // The tools of this message start after this event: keep their titles for the start events.
+  for (const [toolCallId, purpose] of toolCallPurposes(assistantMessage)) {
+    (ctx.state.toolPurposeById ??= new Map()).set(toolCallId, purpose);
+  }
   ctx.recordAssistantUsage((assistantMessage as { usage?: unknown }).usage);
   ctx.commitAssistantUsage();
-  // FORK 2026-07-25 (the architect, cache-telemetry deep-layer feed): the EMBEDDED pipe's
+  // FORK 2026-07-25 (cache-telemetry deep-layer feed): the EMBEDDED pipe's
   // `stream:"cache"` producer — covers openai / google / xai / anthropic-api AND, since it is
   // a provider-runtime plugin rather than a cliBackend, `claude-code` (the cc-bridge).
   //

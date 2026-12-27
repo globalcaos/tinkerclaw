@@ -1,3 +1,4 @@
+import { classifyAssistantOutcome } from "../fork/turn-outcome.js";
 import { emitAgentEvent } from "../infra/agent-events.js";
 import { emitEffortTelemetry } from "../infra/effort-telemetry.js";
 import { createInlineCodeState } from "../markdown/code-spans.js";
@@ -40,7 +41,7 @@ export function handleAgentStart(ctx: EmbeddedPiSubscribeContext) {
     stream: "lifecycle",
     data: { phase: "start" },
   });
-  // FORK 2026-07-24 (the architect, EEG deep-layer feed): the embedded pipe's effort
+  // FORK 2026-07-24 (EEG deep-layer feed): the embedded pipe's effort
   // telemetry — see src/infra/effort-telemetry.ts for the layering doctrine.
   // Without this the EEG only ever saw the claude-CLI bridge's events and was
   // blind to every non-anthropic provider (bug [eeg-blind-to-non-anthropic-providers]).
@@ -57,6 +58,15 @@ export function handleAgentStart(ctx: EmbeddedPiSubscribeContext) {
 export function handleAgentEnd(ctx: EmbeddedPiSubscribeContext): void | Promise<void> {
   const lastAssistant = ctx.state.lastAssistant;
   const isError = isAssistantMessage(lastAssistant) && lastAssistant.stopReason === "error";
+  // FORK 2026-12-22 (bug-log `error-card-on-a-channel`): a turn that says its failure in words has the typed outcome beside them.
+  // The live chat sees only the text and the end event (gateway/server-chat.ts).
+  const outcome = (lastAssistant as { outcome?: unknown } | undefined)?.outcome;
+  // FORK 2026-12-23 (bug-log `pipe-turn-cut-at-the-signal`): the stop of the gateway has not cut a run that has given its
+  // answer, however late it ends (gateway/session-lifecycle-state.ts).
+  const answered =
+    isAssistantMessage(lastAssistant) &&
+    lastAssistant.stopReason === "stop" &&
+    !classifyAssistantOutcome(lastAssistant);
   let lifecycleErrorText: string | undefined;
   const hasAssistantVisibleText =
     Array.isArray(ctx.state.assistantTexts) &&
@@ -128,7 +138,7 @@ export function handleAgentEnd(ctx: EmbeddedPiSubscribeContext): void | Promise<
     ctx.log.debug(`embedded run agent end: runId=${ctx.params.runId} isError=${isError}`);
   }
 
-  // FORK 2026-07-24 (the architect, EEG deep-layer feed): final effort sample for the
+  // FORK 2026-07-24 (EEG deep-layer feed): final effort sample for the
   // embedded pipe — model/provider/usage from the run's own last assistant
   // message when present (truth of what executed), params as fallback. Errors
   // still emit (isError) so the EEG shows the attempt. Doctrine in
@@ -197,6 +207,8 @@ export function handleAgentEnd(ctx: EmbeddedPiSubscribeContext): void | Promise<
       data: {
         phase: "end",
         ...terminalMeta,
+        ...(outcome ? { outcome } : {}),
+        ...(answered ? { answered } : {}),
         ...(livenessState ? { livenessState } : {}),
         ...(replayInvalid ? { replayInvalid } : {}),
         endedAt: Date.now(),

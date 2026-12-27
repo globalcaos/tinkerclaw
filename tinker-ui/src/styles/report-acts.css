@@ -206,7 +206,573 @@ body.phone #messages .report-fold {
   #messages .report-acts:has(.report-full) .report-receipt-word {
     display: none;
   }
-  #messages .report-acts:has(.report-full) .report-receipt[data-receipt="unseen"] .report-receipt-icon {
+  #messages
+    .report-acts:has(.report-full)
+    .report-receipt[data-receipt="unseen"]
+    .report-receipt-icon {
     display: inline;
   }
+}
+/* FORK 2026-12-17 (mega-chat subjects, src/subject-groups.ts): a subject's chip on a tagged prompt and answer, the one
+   folded bar a final answer gathers its cycle into, and the faint line a dismissed cycle becomes. Each carries its
+   card's colour as --subject (a hex colour, set inline). Theme variables for the rest, so every look and the phone
+   carry it. */
+#messages .subject-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  max-width: min(100%, 420px);
+  margin: 6px 0 3px;
+  padding: 2px 10px 2px 7px;
+  border-left: 3px solid var(--subject);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--subject) 13%, transparent);
+  color: var(--text);
+  font-size: 0.78em;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+#messages .subject-chip--prompt {
+  margin-left: auto;
+}
+#messages :is(.subject-chip, .subject-bar, .subject-faint-line) .subject-icon {
+  flex: none;
+}
+#messages :is(.subject-chip, .subject-bar, .subject-faint-line) .subject-name {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+#messages .subject-group {
+  margin: 6px 0;
+}
+#messages .subject-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 40px;
+  padding: 0 12px;
+  border: 1px solid color-mix(in srgb, var(--subject) 35%, var(--border));
+  border-left: 4px solid var(--subject);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--subject) 9%, transparent);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.9em;
+  text-align: left;
+  cursor: pointer;
+}
+#messages .subject-bar:hover {
+  background: color-mix(in srgb, var(--subject) 16%, transparent);
+}
+#messages :is(.subject-bar, .subject-faint-line):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+#messages .subject-bar-caret {
+  flex: none;
+  color: var(--muted);
+}
+#messages .subject-bar .subject-name {
+  flex: 0 1 auto;
+  font-weight: 600;
+}
+#messages .subject-bar-count {
+  flex: none;
+  color: var(--muted);
+  white-space: nowrap;
+}
+/* Open, it lays its rows out as the feed does (flex column, gap 4px, as .turn-seg): his bubbles keep to the right. */
+#messages .subject-bar-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 4px 0 0 2px;
+  padding-left: 10px;
+  border-left: 2px solid color-mix(in srgb, var(--subject) 45%, transparent);
+}
+#messages .subject-bar-body[hidden] {
+  display: none;
+}
+/* The dismissed cycle: no box, low opacity, so the message above it reads as the last thing; still a 40 px target. */
+#messages .subject-faint {
+  margin: 2px 0;
+}
+#messages .subject-faint-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 40px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.85em;
+  text-align: left;
+  cursor: pointer;
+  opacity: 0.38;
+  transition: opacity 0.12s ease;
+}
+#messages .subject-faint-line:is(:hover, :focus-visible) {
+  opacity: 0.9;
+}
+#messages .subject-faint-line .subject-name {
+  flex: 0 1 auto;
+  max-width: 40%;
+  color: color-mix(in srgb, var(--subject) 55%, var(--text));
+}
+#messages .subject-faint-gist {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+#messages .subject-faint-gist::before {
+  content: "· ";
+}
+#messages .subject-faint-gist:empty {
+  display: none;
+}
+#messages .subject-faint-time {
+  flex: none;
+  font-size: 0.9em;
+}
+#messages .subject-faint-time:empty {
+  display: none;
+}
+/* FORK 2026-12-18 (subjects weave, chat lane): the chip is a button that shows only its subject (the shared filter),
+   an open subject's chip carries a fold caret, an unread row's chip a dot; the focus line sits on top while a subject is
+   in focus; every other unit is kept hidden (subject-groups.ts regroupSubjects). The chip keeps its look. */
+#messages .subject-chip-focus {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  line-height: inherit;
+  cursor: pointer;
+}
+#messages .subject-chip-focus:focus-visible,
+#messages .subject-chip-fold:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+#messages .subject-chip:hover {
+  background: color-mix(in srgb, var(--subject) 20%, transparent);
+}
+#messages .subject-chip.is-focus {
+  background: color-mix(in srgb, var(--subject) 24%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--subject) 60%, transparent);
+}
+#messages .subject-chip-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--subject);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--subject) 30%, transparent);
+}
+#messages .subject-chip-fold {
+  flex: none;
+  margin: 0 -4px 0 2px;
+  padding: 0 4px;
+  border: none;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
+}
+#messages .subject-chip-fold:hover {
+  color: var(--text);
+}
+#messages .subject-bar-unread {
+  flex: none;
+  color: color-mix(in srgb, var(--subject) 65%, var(--text));
+  font-weight: 600;
+  white-space: nowrap;
+}
+#messages .subject-out[hidden] {
+  display: none !important;
+}
+#messages .subject-focus-line {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  margin: 0 0 4px;
+  padding: 3px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--subject) 40%, var(--border));
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--subject) 10%, var(--bg));
+  color: var(--text);
+  font-size: 0.85em;
+}
+#messages .subject-focus-line .subject-badge {
+  min-width: 0;
+}
+#messages .subject-focus-only,
+#messages .subject-focus-unread,
+#messages .subject-focus-none {
+  flex: none;
+  color: var(--muted);
+  white-space: nowrap;
+}
+#messages .subject-focus-unread.has-unread {
+  color: color-mix(in srgb, var(--subject) 65%, var(--text));
+  font-weight: 600;
+}
+#messages .subject-focus-all {
+  flex: none;
+  margin-left: auto;
+  padding: 2px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+#messages .subject-focus-all:hover {
+  background: color-mix(in srgb, var(--subject) 14%, transparent);
+}
+
+/* The phone: clear of the rim tabs (as the folded report); the chip stays one line, its name cut. */
+body.phone #messages :is(.subject-group, .subject-faint, .subject-focus-line) {
+  margin-right: 20px;
+  margin-left: 20px;
+}
+@media (max-width: 480px) {
+  #messages .subject-chip {
+    max-width: 80%;
+  }
+  #messages .subject-faint-time {
+    display: none;
+  }
+  #messages .subject-faint-line .subject-name {
+    max-width: 35%;
+  }
+}
+
+/* ── FORK 2026-12-18 (subjects weave, tinker-ui/SUBJECTS-WEAVE.md): the subject's TEXTURE and BADGE.
+   Any element that carries data-texture and --subject (subject-groups.ts lookAttrs) gets --subject-texture and
+   --subject-texture-size; a view paints them with background-image / background-size over its colour. White
+   overlays, so the family hue stays the hue; no diagonal stripes (a running Gantt bar moves diagonal stripes). */
+[data-texture] {
+  --subject-texture: none;
+  --subject-texture-size: auto;
+}
+[data-texture="dots"] {
+  --subject-texture: radial-gradient(circle, rgb(255 255 255 / 0.62) 1.1px, transparent 1.5px);
+  --subject-texture-size: 5px 5px;
+}
+[data-texture="rows"] {
+  --subject-texture: repeating-linear-gradient(
+    0deg,
+    rgb(255 255 255 / 0.5) 0 1.5px,
+    transparent 1.5px 4.5px
+  );
+}
+[data-texture="cols"] {
+  --subject-texture: repeating-linear-gradient(
+    90deg,
+    rgb(255 255 255 / 0.5) 0 1.5px,
+    transparent 1.5px 4.5px
+  );
+}
+[data-texture="grid"] {
+  --subject-texture:
+    repeating-linear-gradient(0deg, rgb(255 255 255 / 0.45) 0 1px, transparent 1px 5px),
+    repeating-linear-gradient(90deg, rgb(255 255 255 / 0.45) 0 1px, transparent 1px 5px);
+}
+[data-texture="checks"] {
+  --subject-texture: conic-gradient(
+    rgb(255 255 255 / 0.42) 25%,
+    transparent 0 50%,
+    rgb(255 255 255 / 0.42) 0 75%,
+    transparent 0
+  );
+  --subject-texture-size: 6px 6px;
+}
+[data-texture="zigzag"] {
+  --subject-texture: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='6'%3E%3Cpath d='M0 5l2-4 2 4 2-4 2 4' fill='none' stroke='white' stroke-opacity='.65' stroke-width='1.2'/%3E%3C/svg%3E");
+  --subject-texture-size: 8px 6px;
+}
+
+.subject-swatch {
+  display: inline-block;
+  flex: none;
+  width: 0.85em;
+  height: 0.85em;
+  border-radius: 3px;
+  background-color: var(--subject);
+  background-image: var(--subject-texture);
+  background-size: var(--subject-texture-size);
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.18);
+  vertical-align: -0.1em;
+}
+
+.subject-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35em;
+  max-width: 100%;
+  padding: 0.12em 0.55em 0.12em 0.4em;
+  border: 1px solid color-mix(in srgb, var(--subject) 38%, var(--border, #c9b99a));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--subject) 11%, transparent);
+  color: inherit;
+  font: inherit;
+  font-size: 0.86em;
+  line-height: 1.35;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.subject-badge:hover {
+  background: color-mix(in srgb, var(--subject) 20%, transparent);
+}
+.subject-badge.is-focus {
+  border-color: var(--subject);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--subject) 35%, transparent);
+}
+.subject-badge .subject-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* FORK 2026-12-18 (subjects weave F2): in the Docket the badge is the entry's only title, so it wraps, never cuts. */
+.tc-subject .subject-badge {
+  white-space: normal;
+  text-align: start;
+  border-radius: 0.8em;
+}
+.tc-subject .subject-badge .subject-name {
+  overflow: visible;
+}
+.subject-badge-count {
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
+}
+.subject-badge-unread {
+  min-width: 1.4em;
+  padding: 0 0.35em;
+  border-radius: 999px;
+  background: var(--subject);
+  color: #fff;
+  font-size: 0.82em;
+  font-weight: 600;
+  text-align: center;
+}
+
+/* FORK 2026-12-18 (topic gather, owner 11:33): a gathered topic at the bottom of the chat. Its head line says which
+   topic and holds Dismiss topic and Put back; interim answers and wake lines sit in quiet "N interim messages" bars;
+   a dismissed topic is one faded line that a tap opens again. */
+#messages .subject-gather-head {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 14px 0 4px;
+  padding: 6px 10px;
+  border-top: 3px solid var(--subject);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--subject) 12%, var(--bg));
+  color: var(--text);
+  font-size: 0.88em;
+}
+#messages .subject-gather-head .subject-badge {
+  min-width: 0;
+}
+#messages .subject-gather-count {
+  flex: none;
+  color: var(--muted);
+  white-space: nowrap;
+}
+#messages .subject-gather-acts {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+}
+#messages :is(.subject-gather-dismiss, .subject-gather-back) {
+  min-height: 32px;
+  padding: 2px 12px;
+  border: 1px solid color-mix(in srgb, var(--subject) 40%, var(--border));
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+#messages :is(.subject-gather-dismiss, .subject-gather-back):hover {
+  background: color-mix(in srgb, var(--subject) 18%, var(--bg));
+}
+#messages .subject-group--interim .subject-bar {
+  border-style: dashed;
+  border-left-style: solid;
+  background: transparent;
+  font-size: 0.82em;
+  opacity: 0.8;
+}
+/* FORK 2026-12-25 (butler 22:13): the collapsed list is what he reads to see he caught up, so the name keeps the
+   skin's full text colour (the 60 % fade put it under 4.5:1 on the light skins). The line stays quieter by its clear
+   background and muted count; the count gives its room to the name first, and goes on the phone. */
+#messages .subject-group--dismissed .subject-bar {
+  background: transparent;
+}
+#messages .subject-group--dismissed .subject-bar:hover {
+  background: color-mix(in srgb, var(--subject) 9%, transparent);
+}
+#messages .subject-group--dismissed .subject-bar-count {
+  flex: 0 1000 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#messages .subject-group--dismissed .subject-name {
+  flex: 0 1 auto;
+}
+body.phone #messages .subject-group--dismissed .subject-bar-count {
+  display: none;
+}
+
+/* FORK 2026-12-18 (topic blocks, owner 17:01): "when seeing a topic, a transparent background of that color should
+   group the whole topic items." Every row of a topic block (and of a gathered topic) sits on one faint wash of its
+   colour; the rows close the chat's 4 px gap so the wash reads as one panel. The head names the topic; Dismiss is at
+   the foot, only when the topic is closed. */
+#messages .topic-row {
+  display: flow-root;
+  padding: 2px 10px;
+  border-left: 3px solid var(--subject);
+  background: color-mix(in srgb, var(--subject) 9%, transparent);
+}
+#messages .topic-row:not(.topic-row--first) {
+  margin-top: -4px;
+  padding-top: 6px;
+}
+#messages .topic-row--first {
+  margin-top: 12px;
+  border-top-right-radius: 10px;
+  padding-top: 6px;
+}
+#messages .topic-row--last {
+  border-bottom-right-radius: 10px;
+  padding-bottom: 8px;
+}
+#messages .topic-row .subject-gather-head {
+  margin: 0 0 4px;
+  border-top: 0;
+  background: transparent;
+}
+#messages .topic-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  color: var(--muted);
+  font-size: 0.88em;
+}
+#messages .topic-head .subject-badge {
+  min-width: 0;
+}
+#messages .topic-head-count {
+  white-space: nowrap;
+}
+#messages .topic-badge--plain {
+  cursor: default;
+}
+/* FORK 2026-12-25 (owner 21:36): where the topic's task stands, from its board card. Icon and word, never colour alone. */
+#messages .topic-mark {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: auto;
+  padding: 0 7px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 0.86em;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+/* The word keeps the skin's text colour (a fixed green or amber word fell to 3.6:1 on the dark skins); the icon and
+   the outline carry the hue. */
+#messages .topic-mark {
+  color: var(--text);
+}
+#messages .topic-mark--finished {
+  border-color: #3f9a62;
+}
+#messages .topic-mark--going {
+  border-color: #c7832a;
+}
+#messages .topic-mark-icon {
+  font-weight: 700;
+}
+#messages .topic-mark--finished .topic-mark-icon {
+  color: #3f9a62;
+}
+#messages .topic-mark--going .topic-mark-icon {
+  color: #c7832a;
+}
+#messages .topic-foot {
+  display: flex;
+  justify-content: flex-end;
+}
+#messages .topic-dismiss {
+  min-height: 32px;
+  padding: 2px 14px;
+  border: 1px solid color-mix(in srgb, var(--subject) 45%, var(--border));
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.88em;
+  cursor: pointer;
+}
+#messages .topic-dismiss:hover {
+  background: color-mix(in srgb, var(--subject) 18%, var(--bg));
+}
+
+/* The worker's full chat name, even on a narrow phone. */
+#messages .answer-workers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 10px;
+}
+#messages .answer-workers button {
+  min-width: 40px;
+  max-width: 100%;
+  min-height: 40px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.85em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+#messages .answer-workers button:is(:hover, :focus-visible) {
+  background: var(--surface2);
+  color: var(--text);
+  border-color: var(--accent);
 }

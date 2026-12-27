@@ -37,7 +37,7 @@ class NodeForegroundService : Service() {
       stopSelf()
       return
     }
-    // FORK 2026-10-21 (the architect: phone picture backup) — nightly/weekly upload to the Pi (PhotoBackup.kt).
+    // FORK 2026-10-21 (the owner: phone picture backup) — nightly/weekly upload to the Pi (PhotoBackup.kt).
     if (BuildConfig.JARVIS_APP) ai.openclaw.app.jarvis.PhotoBackup.start(applicationContext)
     // 2026-11-23 (side-key recorder): recordings the door did not take yet go up every 5 minutes.
     if (BuildConfig.JARVIS_APP) ai.openclaw.app.jarvis.JarvisSideRec.start(applicationContext)

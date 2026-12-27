@@ -1,4 +1,4 @@
-// FORK 2026-10-19 (the architect: phone app) — live tab re-sync, the adopt-or-not rule.
+// FORK 2026-10-19 (the owner: phone app) — live tab re-sync, the adopt-or-not rule.
 //
 // The phone and the laptop open the same desk file. A page re-reads the file on focus, on
 // becoming visible and every 20 s, and this module decides whether the list it read should

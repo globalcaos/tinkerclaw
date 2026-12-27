@@ -174,6 +174,33 @@ describe("append upsert handling (#20952)", () => {
     await listener.close();
   });
 
+  it("leaves a message it drops as stale unread on the phone", async () => {
+    const onMessage = vi.fn(async () => {});
+    const { listener, sock } = await startInboxMonitor(onMessage);
+
+    const upsert = (id: string, ageSeconds: number) => ({
+      type: "notify",
+      messages: [
+        {
+          key: { id, fromMe: false, remoteJid: "999@s.whatsapp.net" },
+          message: { conversation: "are you open tomorrow?" },
+          messageTimestamp: Math.floor(Date.now() / 1000) - ageSeconds,
+          pushName: "User",
+        },
+      ],
+    });
+    sock.ev.emit("messages.upsert", upsert("stale-unread", 13 * 3600));
+    sock.ev.emit("messages.upsert", upsert("fresh-read", 5));
+    await waitForMessageCalls(onMessage, 1);
+
+    const read = sock.readMessages.mock.calls.flatMap(([keys]: [Array<{ id: string }>]) =>
+      keys.map((key) => key.id),
+    );
+    expect(read).toEqual(["fresh-read"]);
+
+    await listener.close();
+  });
+
   // 2026-09-30: never reply before checking whether the conversation has moved
   // on. A reconnect also replays messages younger than the 12h
   // cap, and one the agent already answered must not be answered again.

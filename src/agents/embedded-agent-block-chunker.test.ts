@@ -160,4 +160,23 @@ describe("EmbeddedBlockChunker", () => {
       expect(chunk).not.toContain("``\n```");
     }
   });
+
+  it("cuts the answer before an error envelope as usual and keeps the envelope whole", () => {
+    const chunker = new EmbeddedBlockChunker({
+      minChars: 10,
+      maxChars: 40,
+      breakPreference: "sentence",
+    });
+    const envelope = `__ERR_ENV__:${JSON.stringify({
+      kind: "error",
+      headline: "Provider error",
+      explanation: "The provider returned an error. Try again later. Nothing was lost.",
+    })}`;
+
+    chunker.append(`First sentence of the answer. Second one.${envelope}`);
+
+    expect(drainChunks(chunker)).toEqual(["First sentence of the answer."]);
+    expect(drainChunks(chunker, true)).toEqual(["Second one.", envelope]);
+    expect(chunker.hasBuffered()).toBe(false);
+  });
 });

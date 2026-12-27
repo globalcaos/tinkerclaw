@@ -190,6 +190,23 @@ describe("createWmClient", () => {
     await expect(createWmClient({ storePath })).resolves.toBe(client);
   });
 
+  it("ends the Go child when init() fails, so it does not keep the store open", async () => {
+    vi.stubEnv("OPENCLAW_WHATSMEOW_BINARY", "");
+    const close = vi.fn();
+    const client = Object.assign(new EventEmitter(), {
+      _isStub: true,
+      close,
+      init: vi.fn(async () => {
+        throw new Error("store is locked");
+      }),
+    });
+    whatsmeowLibrary.createClient.mockReturnValueOnce(client);
+
+    const storePath = path.join(tmpRoot, "store-locked", "whatsmeow.db");
+    await expect(createWmClient({ storePath })).rejects.toThrow("store is locked");
+    expect(close).toHaveBeenCalledOnce();
+  });
+
   it("still initialises when the library internals are not where it expects them", async () => {
     vi.stubEnv("OPENCLAW_WHATSMEOW_BINARY", "");
     const init = vi.fn(async () => ({}));

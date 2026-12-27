@@ -21,4 +21,5 @@ export {
   setUsageSnapshot,
 } from "../infra/usage-snapshot-store.js";
 export { getRateLimitSnapshot } from "../agents/anthropic-ratelimit-store.js";
-export { thalamusBillingForKey } from "../infra/thalamus-billing.js";
+export { claudeCoolingApplies, thalamusBillingForKey } from "../infra/thalamus-billing.js";
+export { readThalamusCooling } from "../infra/thalamus-cooling.js";

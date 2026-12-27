@@ -183,9 +183,9 @@ const DEFAULT_BLEND_THRESHOLD = 3;
  *  - A semantic hit for a recipe NOT already in the lexical set is converted to
  *    a synthetic lexical-equivalent score so the rest of the pipeline
  *    (threshold filter, plan seeding) treats it uniformly. The mapping is
- *    `threshold + round(similarity * SEMANTIC_SCORE_SPAN)` clamped so a strong
- *    paraphrase (sim≈0.8) lands like a solid lexical match but never outranks a
- *    genuine lexical winner.
+ *    `threshold + round(similarity * SEMANTIC_SCORE_SPAN)`, held to the score of
+ *    the weakest lexical match: a strong paraphrase (sim≈0.8) lands like a solid
+ *    lexical match but never outranks a genuine one, nor pushes it out of the result.
  *  - A semantic hit for a recipe ALREADY matched lexically gives a small bonus
  *    (cross-lane agreement) without reordering above a stronger lexical hit.
  *  - Confidence is recomputed: a recovered semantic-only match is at most `low`
@@ -210,8 +210,8 @@ export function blendLexicalSemantic(
     bySlug.set(m.entry.slug, { entry: m.entry, score: m.score });
   }
 
-  let crossLaneAgreementOnLeader = false;
-  const lexicalTopSlug = lexical.matches[0]?.entry.slug;
+  const agreed = new Set<string>();
+  const weakestLexical = Math.min(...lexical.matches.map((m) => m.score)); // Infinity without any
 
   for (const s of semantic) {
     const existing = bySlug.get(s.entry.slug);
@@ -219,14 +219,15 @@ export function blendLexicalSemantic(
       // Cross-lane agreement: small bonus, never enough to leapfrog a clearly
       // stronger lexical competitor (bonus is +AGREEMENT_BONUS only).
       existing.score += AGREEMENT_BONUS;
-      if (s.entry.slug === lexicalTopSlug) crossLaneAgreementOnLeader = true;
+      agreed.add(s.entry.slug);
     } else {
       // Recovered paraphrase: synthesize a lexical-equivalent score.
       const synthetic = threshold + Math.round(Math.max(0, s.similarity) * SEMANTIC_SCORE_SPAN);
-      bySlug.set(s.entry.slug, { entry: s.entry, score: synthetic });
+      bySlug.set(s.entry.slug, { entry: s.entry, score: Math.min(synthetic, weakestLexical) });
     }
   }
 
+  // Lexical matches were added first and the sort is stable, so they also lead at the same score.
   const merged = [...bySlug.values()].sort((a, b) => b.score - a.score).slice(0, max);
 
   // Recompute confidence on the blended set.
@@ -240,7 +241,7 @@ export function blendLexicalSemantic(
     if (lexicalWasHigh) {
       // A lexical high stays high (we only get here if it wasn't, but be safe).
       confidence = "high";
-    } else if (crossLaneAgreementOnLeader && top >= threshold + 3 && top - second >= 2) {
+    } else if (agreed.has(merged[0].entry.slug) && top >= threshold + 3 && top - second >= 2) {
       // Both lanes agree on a clear leader → promote.
       confidence = "high";
     } else if (topIsSemanticOnly) {
@@ -271,7 +272,7 @@ export interface SmartMatchResult extends MatchResult {
   semanticInvoked: boolean;
   /** Set when the semantic lane was wanted but could not run. */
   semanticUnavailable?: string;
-  /** Slugs recovered ONLY by the semantic lane (not in the lexical set). */
+  /** Slugs in `matches` that ONLY the semantic lane found (not in the lexical set). */
   recoveredBySemantic: string[];
 }
 
@@ -306,12 +307,11 @@ export async function smartMatch(deps: SmartMatchDeps): Promise<SmartMatchResult
     };
   }
 
+  const blended = blendLexicalSemantic(lexical, lane.matches, deps.blendOpts);
   const lexicalSlugs = new Set(lexical.matches.map((m) => m.entry.slug));
-  const recoveredBySemantic = lane.matches
+  const recoveredBySemantic = blended.matches
     .map((m) => m.entry.slug)
     .filter((slug) => !lexicalSlugs.has(slug));
-
-  const blended = blendLexicalSemantic(lexical, lane.matches, deps.blendOpts);
   deps.log?.info?.(
     `[semantic-matcher] blended lexical(${lexical.matches.length},${lexical.confidence}) + ` +
       `semantic(${lane.matches.length}) → ${blended.matches.length} matches conf=${blended.confidence} ` +

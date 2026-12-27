@@ -39,7 +39,7 @@ _Not legal advice. Anthropic's terms may change — see anthropic.com/legal for 
 
 - Spawns a `claude` subprocess (the real Claude Code CLI) per gateway session and shims its NDJSON stream into OpenClaw's `StreamingEvent` interface.
 - Runs that subprocess as a transient systemd user unit (`tinkerclaw-worker-<id>`) for a clean lifecycle and stdio forwarding.
-- Where `systemd-run` is not on `PATH` (a Docker container, macOS), starts `claude` as a direct child of the gateway instead, always on pipes. The gateway log says once what that install does without: per-worker memory accounting, the OOM score, the lower CPU weight for one-shot workers, and workers that survive a gateway restart.
+- Where `systemd-run` is not on `PATH` or cannot reach a systemd of the user (a Docker container, macOS, a session with a message bus of its own), starts `claude` as a direct child of the gateway instead, always on pipes. The gateway log says once what that install does without: per-worker memory accounting, the OOM score, the lower CPU weight for one-shot workers, and workers that survive a gateway restart.
 - Lets your fork write the model-facing system prompt — your persona and identity, not the upstream default.
 
 ## What it does NOT do
@@ -75,7 +75,7 @@ Optional knobs in `openclaw.json` under `plugins.entries.tinkerclaw-tinker-bridg
 
 A Fractal reflection runs after each turn in its own session, `agent:<id>:fractal:<P>`, as a fork of the chat, with every tool. It fixes files, notes and code on its own, but a send, a delete, a publish, a spend or a restart comes back as a proposal. The bridge gives only that worker `TC_FRACTAL_GUARD=<mode>` (and `TC_FRACTAL_GUARD_SINCE`, when it started), and the tinkerclaw-core plugin's PreToolUse hook (`claude-plugins/tinkerclaw-core/scripts/fractal-guard.mjs`) acts on it:
 
-- `enforce` (default): the call is denied. The model is told to write the exact command on a `Proposed:` line of its 🌿 card, so you can run it.
+- `enforce` (default): the call is denied. The model is told to write the exact command on a `Proposed:` line of its 🌿 card, so you can run it. When the bridge cannot find the plugin that holds the hook, the reflection does not start: its turn ends with an error that names the plugin.
 - `watch`: every call runs, and what would have been denied is logged.
 - `off`: no guard.
 

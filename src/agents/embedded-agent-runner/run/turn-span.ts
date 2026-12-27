@@ -1,5 +1,10 @@
 import { emitAgentEvent, getAgentRunContext } from "../../../infra/agent-events.js";
 import { recordTurnSpan } from "../../../infra/events/turn-events.js";
+import {
+  beginMainThreadScope,
+  endMainThreadScope,
+  runSyncSection,
+} from "../../../infra/main-thread-scope.js";
 import { log } from "../logger.js";
 import { notePreflightSpanClose, notePreflightSpanOpen } from "./turn-preflight.js";
 
@@ -163,9 +168,14 @@ export async function turnSpan<T>(
 ): Promise<T> {
   const startedAt = Date.now();
   notePreflightSpanOpen(runId);
+  // FORK 2026-12-25 (s20): an async stage counts as in flight for the stall watchdog until it settles,
+  // and its first synchronous part is timed like a sync stage. A stall inside its continuations was
+  // read as "outside RPC/hook" before (42 open-then-stall pairs on 25 Dec, none named).
+  const scope = beginMainThreadScope("stage", stage);
   try {
-    return await fn();
+    return await runSyncSection("stage", stage, fn);
   } finally {
+    endMainThreadScope(scope);
     // `finally`, not a post-await line: a stage that THROWS or is aborted is exactly the
     // one worth timing, and recording only successes would bias the distribution toward
     // the cheap path.
@@ -196,7 +206,7 @@ export function turnSpanSync<T>(runId: string | undefined, stage: string, fn: ()
   const startedAt = Date.now();
   notePreflightSpanOpen(runId);
   try {
-    return fn();
+    return runSyncSection("stage", stage, fn);
   } finally {
     const endedAt = Date.now();
     const ms = endedAt - startedAt;

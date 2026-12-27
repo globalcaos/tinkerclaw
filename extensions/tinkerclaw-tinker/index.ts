@@ -12,6 +12,13 @@ import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
 import { resolveDefaultAgentId } from "openclaw/plugin-sdk/config-runtime";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/core";
+import { pickDiagramFile } from "../../scripts/lib/diagram-file.mjs";
+import {
+  isPlainObject,
+  mergeUiStatePost,
+  sanitize as sanitizeUiState,
+  uiStatePostError,
+} from "../../scripts/lib/ui-state-merge.mjs";
 import {
   TINKER_SEAT_COOKIE,
   TINKER_SEAT_HEADER,
@@ -28,6 +35,12 @@ import {
   uiStatePath,
   upsertOperator,
 } from "../../src/shared/hivemind-seats.ts";
+import {
+  applyPageCsp,
+  BASE_CSP,
+  createCspReportHandler,
+  CSP_REPORT_PATH,
+} from "./page-csp-api.mjs";
 import { handleProjects, type ProjectsConfig } from "./projects.js";
 
 const PREFIX = "/tinker";
@@ -310,11 +323,12 @@ function getAnatomyDb() {
           const to = Math.max(...own.map((r) => r.timestamp_ms)) + 60 * 60 * 1000;
           const subs = db
             .prepare(
+              // FORK 2026-12-21: as context-anatomy-db.ts querySessionTree, a key range that seeks idx_session_key.
               `SELECT * FROM anatomy_events
-               WHERE timestamp_ms BETWEEN ? AND ? AND session_key LIKE ?
+               WHERE session_key >= ? AND session_key < ? AND +timestamp_ms BETWEEN ? AND ?
                ORDER BY timestamp_ms DESC, id DESC LIMIT ?`,
             )
-            .all(from, to, `${root}:subagent:%`, limit) as any[];
+            .all(`${root}:subagent:`, `${root}:subagent;`, from, to, limit) as any[];
           return [...own, ...subs]
             .toSorted((a, b) => a.timestamp_ms - b.timestamp_ms || a.id - b.id)
             .map(parseRow);
@@ -387,6 +401,33 @@ function contentType(filePath: string): string {
   return CONTENT_TYPES[path.extname(filePath).toLowerCase()] ?? "application/octet-stream";
 }
 
+/** The parts of the look (tinker-ui/src/look-parts.ts), each on or off; the same in `look.parts` and in a preset. */
+const LOOK_PARTS_SCHEMA = {
+  type: "object" as const,
+  additionalProperties: false,
+  properties: {
+    quietTabs: { type: "boolean" as const },
+    noAreaBar: { type: "boolean" as const },
+    newTabNoName: { type: "boolean" as const },
+    projectTabs: { type: "boolean" as const },
+    topRight: { type: "boolean" as const },
+    noTimeline: { type: "boolean" as const },
+    barPages: { type: "boolean" as const },
+    projectEdit: { type: "boolean" as const },
+    assistantsPop: { type: "boolean" as const },
+    controlInSettings: { type: "boolean" as const },
+    quietRight: { type: "boolean" as const },
+    modelTable: { type: "boolean" as const },
+    modelList: { type: "boolean" as const },
+    activityLine: { type: "boolean" as const },
+    pdfViewer: { type: "boolean" as const },
+    noTicketRail: { type: "boolean" as const },
+    paperclip: { type: "boolean" as const },
+    hourGreeting: { type: "boolean" as const },
+    lineIcons: { type: "boolean" as const },
+  },
+};
+
 const plugin = {
   id: "tinkerclaw-tinker",
   name: "Tinker Command Center",
@@ -414,6 +455,47 @@ const plugin = {
           yesNo: { type: "boolean" as const, default: false },
           lang: { type: "string" as const, enum: ["en", "es"] },
           emblem: { type: "string" as const, enum: ["none", "eclipse"], default: "none" },
+          parts: LOOK_PARTS_SCHEMA,
+          presets: {
+            type: "array" as const,
+            maxItems: 6,
+            items: {
+              type: "object" as const,
+              additionalProperties: false,
+              required: ["id", "label", "choices"],
+              properties: {
+                id: { type: "string" as const, pattern: "^[A-Za-z0-9_-]{1,40}$" },
+                label: { type: "string" as const, minLength: 1, maxLength: 40 },
+                choices: {
+                  type: "object" as const,
+                  additionalProperties: false,
+                  properties: {
+                    theme: {
+                      type: "string" as const,
+                      enum: ["original", "linen", "sage", "mist", "night", "ink", "violet"],
+                    },
+                    bigText: { type: "boolean" as const },
+                    simple: { type: "boolean" as const },
+                    foldSteps: { type: "boolean" as const },
+                    yesNo: { type: "boolean" as const },
+                    detail: { type: "string" as const, enum: ["full", "projects"] },
+                    emblem: { type: "string" as const, enum: ["none", "eclipse"] },
+                    openAtLatest: { type: "boolean" as const },
+                    modelColors: { type: "string" as const, enum: ["brand", "price"] },
+                    lang: { type: "string" as const, enum: ["en", "es"] },
+                    parts: LOOK_PARTS_SCHEMA,
+                  },
+                },
+              },
+            },
+          },
+          // Lane E (2026-12-22): a name → a built-in line drawing (tinker-ui/src/look-part-line-icons.ts).
+          icons: {
+            type: "object" as const,
+            maxProperties: 200,
+            propertyNames: { maxLength: 80 },
+            additionalProperties: { type: "string" as const, maxLength: 24 },
+          },
           assistants: {
             type: "array" as const,
             maxItems: 20,
@@ -454,6 +536,7 @@ const plugin = {
         },
       },
       titleLanguage: { type: "string" as const, enum: ["model", "messages"], default: "model" },
+      csp: { type: "string" as const, enum: ["report", "enforce"], default: "report" },
       voice: {
         type: "object" as const,
         additionalProperties: false,
@@ -528,7 +611,8 @@ const plugin = {
     // after hasHouseToken(req) passed, so writing the presented token back into the page tells
     // the requester nothing it did not already send — and it lets a new tab, carrying just the
     // HttpOnly login cookie, open the WebSocket without a second trip through the door.
-    function getIndexHtml(presentedToken: string): string {
+    // FORK 2026-12-23: the page's policy goes on `res` here, with the nonce that only this copy of the page carries.
+    function getIndexHtml(presentedToken: string, res: ServerResponse): string {
       const indexPath = path.join(TINKER_DIST, "index.html");
       const mtimeMs = fs.statSync(indexPath).mtimeMs;
       if (!indexHtmlCache || indexHtmlCache.mtimeMs !== mtimeMs) {
@@ -541,7 +625,11 @@ const plugin = {
         // The live config: a change under `ui` does not restart the plugins.
         ...pageSettings(api.pluginConfig, api.runtime?.config.current() ?? api.config),
       }).replace(/</g, "\\u003c");
-      return raw.replace("</head>", `<script>window.__TINKER_CONFIG=${config}</script>\n</head>`);
+      const nonce = applyPageCsp(res, (api.pluginConfig as { csp?: unknown } | undefined)?.csp);
+      return raw.replace(
+        "</head>",
+        `<script nonce="${nonce}">window.__TINKER_CONFIG=${config}</script>\n</head>`,
+      );
     }
 
     function presentedToken(req: IncomingMessage): string | null {
@@ -570,6 +658,8 @@ const plugin = {
         api.logger.warn(message);
       }
     };
+
+    const handleCspReport = createCspReportHandler((line) => api.logger.info(line));
 
     async function readJsonBody(req: IncomingMessage, max = 64 * 1024): Promise<unknown> {
       const chunks: Buffer[] = [];
@@ -609,6 +699,8 @@ const plugin = {
       handler: async (req: IncomingMessage, res: ServerResponse) => {
         const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
         let pathname = url.pathname;
+        // FORK 2026-12-23: every answer here carries what is safe to enforce; the page itself gets more (getIndexHtml).
+        res.setHeader("Content-Security-Policy", BASE_CSP);
 
         // FORK 2026-09-10 hivemind door. Login is public even when the rest of
         // /tinker is auth:"plugin" because dangerouslyDisableDeviceAuth is on.
@@ -674,6 +766,11 @@ const plugin = {
           res.statusCode = 401;
           res.setHeader("Content-Type", "application/json");
           res.end(JSON.stringify({ error: "unauthorized" }));
+          return true;
+        }
+
+        if (pathname === CSP_REPORT_PATH) {
+          await handleCspReport(req, res);
           return true;
         }
 
@@ -749,9 +846,51 @@ const plugin = {
           if (req.method === "POST") {
             try {
               const body = await readJsonBody(req, 256 * 1024);
+              // FORK 2026-12-19 (Zen: closed tabs flashed back in the tab strip) — this handler wrote the body as it
+              // came, so the desk file of a hosted install (no tinker-prod-ui) lost its `tabs` key whenever a page
+              // posted without them, kept only the last page's tombstones, and took an older area book over a newer
+              // one. The same write rules as tinker-prod-ui now apply (scripts/lib/ui-state-merge.mjs).
+              const postError = uiStatePostError(body);
+              if (postError) {
+                res.statusCode = 400;
+                res.setHeader("Content-Type", "application/json");
+                res.end(JSON.stringify({ error: postError }));
+                return true;
+              }
+              let stored: Record<string, unknown> = {};
+              try {
+                const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+                if (isPlainObject(parsed)) stored = parsed;
+              } catch (err: any) {
+                // Absent or not JSON: start from nothing, as tinker-prod-ui does. Unreadable: never overwrite it.
+                if (err?.code && err.code !== "ENOENT") {
+                  res.statusCode = 500;
+                  res.setHeader("Content-Type", "application/json");
+                  res.end(
+                    JSON.stringify({
+                      error: `Refusing to overwrite unreadable store: ${err.message}`,
+                    }),
+                  );
+                  return true;
+                }
+              }
+              const { snapshot, keptBook, keptChats } = mergeUiStatePost(
+                sanitizeUiState(stored),
+                body as Record<string, unknown>,
+              );
+              if (keptBook) {
+                console.info(
+                  `[ui-state] area book: kept ${keptBook.fields.join(", ")} that build=${String(req.headers["x-tinker-build"] ?? "?")} does not write`,
+                );
+              }
+              if (keptChats) {
+                console.info(
+                  `[ui-state] area book: kept ${keptChats.keys.length} chat area(s) build=${String(req.headers["x-tinker-build"] ?? "?")} did not know: ${keptChats.keys.join(" ")}`,
+                );
+              }
               fs.mkdirSync(path.dirname(file), { recursive: true });
               const tmp = `${file}.${process.pid}.tmp`;
-              fs.writeFileSync(tmp, JSON.stringify(body));
+              fs.writeFileSync(tmp, JSON.stringify(snapshot));
               fs.renameSync(tmp, file);
               res.statusCode = 200;
               res.setHeader("Content-Type", "application/json");
@@ -802,8 +941,82 @@ const plugin = {
           }
         }
 
+        // --- The living butler (FORK 2026-12-22) ---
+        // The page's ⚙ switch `{ on }` (default on), the script the background job prepared
+        // (scripts/butler-mind.mjs writes script.json), and per area when the owner last saw one played.
+        if (pathname === `${PREFIX}/api/butler`) {
+          const dir = path.join(process.env.HOME ?? "/home/user", ".openclaw/data/butler-mind");
+          const readJson = (f: string): any => {
+            try {
+              return JSON.parse(fs.readFileSync(path.join(dir, f), "utf-8"));
+            } catch {
+              return null;
+            }
+          };
+          const writeJson = (f: string, value: unknown) => {
+            fs.mkdirSync(dir, { recursive: true });
+            const tmp = path.join(dir, `.${f}.${process.pid}`);
+            fs.writeFileSync(tmp, JSON.stringify(value));
+            fs.renameSync(tmp, path.join(dir, f));
+          };
+          const jsonHeaders = { "Content-Type": "application/json", "Cache-Control": "no-store" };
+          if (req.method === "GET") {
+            const sw = readJson("switch.json");
+            const on = sw?.on !== false;
+            // The figure's looks (2026-12-22) ride with the switch, so the phone and the computer show one figure.
+            const looks = sw?.looks && typeof sw.looks === "object" ? sw.looks : {};
+            res.writeHead(200, jsonHeaders);
+            res.end(JSON.stringify({ on, looks, script: on ? readJson("script.json") : null }));
+            return true;
+          }
+          if (req.method === "POST") {
+            const chunks: Buffer[] = [];
+            for await (const chunk of req) {
+              chunks.push(chunk as Buffer);
+            }
+            let body: { on?: unknown; seen?: unknown; looks?: unknown } = {};
+            try {
+              body = JSON.parse(Buffer.concat(chunks).toString() || "{}");
+            } catch {
+              res.writeHead(400, jsonHeaders);
+              res.end(JSON.stringify({ error: "bad json" }));
+              return true;
+            }
+            if (typeof body.on === "boolean") {
+              writeJson("switch.json", { ...readJson("switch.json"), on: body.on, at: Date.now() });
+            }
+            // Only the changes from today's look are sent; the page checks each field again when it reads them.
+            if (body.looks && typeof body.looks === "object" && !Array.isArray(body.looks)) {
+              const looks = Object.fromEntries(
+                Object.entries(body.looks as Record<string, unknown>)
+                  .filter(
+                    ([k, v]) =>
+                      /^[a-zA-Z]{1,20}$/.test(k) &&
+                      (typeof v === "boolean" ||
+                        (typeof v === "number" && Number.isFinite(v)) ||
+                        (typeof v === "string" && v.length <= 40)),
+                  )
+                  .slice(0, 16),
+              );
+              writeJson("switch.json", { ...readJson("switch.json"), looks, at: Date.now() });
+            }
+            if (typeof body.seen === "string" && /^[a-z0-9-]{1,40}$/.test(body.seen)) {
+              const seen = readJson("seen.json") ?? {};
+              // Seen up to the played script's own time (never later than now): changes made after it stay news.
+              const made = (body as { made?: unknown }).made;
+              const at =
+                typeof made === "number" && made > 0 && made <= Date.now() ? made : Date.now();
+              seen.areas = { ...(seen.areas ?? {}), [body.seen]: at };
+              writeJson("seen.json", seen);
+            }
+            res.writeHead(200, jsonHeaders);
+            res.end(JSON.stringify({ on: readJson("switch.json")?.on !== false }));
+            return true;
+          }
+        }
+
         // --- Jarvis voice for a remote page (FORK 2026-10-15) ---
-        // When the gateway runs on another machine (the Pi), its speaker is not where the architect is.
+        // When the gateway runs on another machine (the Pi), its speaker is not where the owner is.
         // `jarvis` drops every spoken line into ~/.openclaw/data/jarvis-voice/<epoch-ms>.wav;
         // a page opened from elsewhere polls `latest` and plays new lines.
         if (pathname.startsWith(`${PREFIX}/api/jarvis-voice/`)) {
@@ -893,20 +1106,32 @@ const plugin = {
             } catch {
               heard = new Set();
             }
-            const lines: { id: string; session: string; text: string; heard: boolean }[] = [];
+            const lines: {
+              id: string;
+              session: string;
+              text: string;
+              caption?: string;
+              heard: boolean;
+            }[] = [];
             try {
               for (const raw of fs
                 .readFileSync(path.join(voiceDir, "lines.jsonl"), "utf8")
                 .split("\n")) {
                 if (!raw.trim()) continue;
                 try {
-                  const l = JSON.parse(raw) as { id?: unknown; session?: unknown; text?: unknown };
+                  const l = JSON.parse(raw) as {
+                    id?: unknown;
+                    session?: unknown;
+                    text?: unknown;
+                    said?: unknown;
+                  };
                   if (typeof l.id !== "string" || !/^\d+\.wav$/.test(l.id)) continue;
                   if (!fs.existsSync(path.join(voiceDir, l.id))) continue;
                   lines.push({
                     id: l.id,
                     session: typeof l.session === "string" ? l.session : "",
                     text: typeof l.text === "string" ? l.text : "",
+                    ...(typeof l.said === "string" && !l.text ? { caption: l.said } : {}),
                     heard: heard.has(l.id),
                   });
                 } catch {
@@ -1027,14 +1252,14 @@ const plugin = {
             // FORK 2026-07-16 (EEG fan-out visibility): ?tree=1 pulls the viewed
             // session + every subagent under its agent root, so the seismograph can
             // paint fan-out branches reload-proof (single-session gap fix).
+            const eegOnly = url.searchParams.get("fields") === "eeg";
             const queried =
               wantTree && anatomyDb.querySessionTree
-                ? anatomyDb.querySessionTree(sessionKey, limit)
+                ? anatomyDb.querySessionTree(sessionKey, limit, eegOnly ? { fields: "eeg" } : {})
                 : anatomyDb.querySessionEvents(sessionKey, limit);
             // FORK 2026-10-05 — `fields=eeg`: only what the EEG backfill reads (app.ts
             // backfillEegFromAnatomy), so a tab's whole history is one light read.
-            const events =
-              url.searchParams.get("fields") === "eeg" ? queried.map(eegFields) : queried;
+            const events = eegOnly ? queried.map(eegFields) : queried;
             api.logger.info(
               `context-anatomy session="${sessionKey}" tree=${wantTree} limit=${limit} → ${events.length} events`,
             );
@@ -1164,6 +1389,144 @@ const plugin = {
             res.setHeader("Content-Type", "application/json");
             res.end(JSON.stringify({ error: err.message ?? "File not found" }));
           }
+          return true;
+        }
+
+        // ── FORK 2026-12-20: dictation word confidence ──
+        // POST /tinker/api/dictation/transcribe?lang=ca-ES, body = the take's recorded audio.
+        // Forwards it to the Whisper service named in ~/.openclaw/data/dictation-asr.json
+        // ({url, token}; dictation-asr/dictation_asr.py) and returns its words, each with a
+        // probability and the competing beam readings. Nothing is stored. Without the file the
+        // page keeps the browser's own words, uncoloured.
+        if (pathname === `${PREFIX}/api/dictation/transcribe` && req.method === "POST") {
+          const reply = (code: number, body: unknown) => {
+            res.statusCode = code;
+            res.setHeader("Content-Type", "application/json");
+            res.setHeader("Cache-Control", "no-store");
+            res.end(JSON.stringify(body));
+          };
+          // Optional `fallback: {url, token, afterMs}`: asked only when the first has not answered
+          // within afterMs; the first good answer wins and the other request is cancelled.
+          type Asr = { url?: unknown; token?: unknown; afterMs?: unknown; fallback?: Asr };
+          let asr: Asr;
+          try {
+            asr = JSON.parse(
+              fs.readFileSync(
+                path.join(process.env.HOME ?? "", ".openclaw/data/dictation-asr.json"),
+                "utf8",
+              ),
+            );
+          } catch {
+            reply(503, { error: "no word-confidence recognizer is configured" });
+            return true;
+          }
+          if (typeof asr.url !== "string" || typeof asr.token !== "string") {
+            reply(503, { error: "the recognizer configuration is incomplete" });
+            return true;
+          }
+          const chunks: Buffer[] = [];
+          let size = 0;
+          for await (const chunk of req) {
+            size += (chunk as Buffer).length;
+            if (size > 12 * 1024 * 1024) {
+              reply(413, { error: "the recording is too long" });
+              return true;
+            }
+            chunks.push(chunk as Buffer);
+          }
+          const lang = (url.searchParams.get("lang") ?? "en").split("-")[0].toLowerCase();
+          const audio = Buffer.concat(chunks);
+          const contentType = String(req.headers["content-type"] ?? "application/octet-stream");
+          const stops: AbortController[] = [];
+          const ask = async (server: Asr): Promise<{ status: number; body: unknown }> => {
+            const stop = new AbortController();
+            stops.push(stop);
+            const target = new URL("/transcribe", String(server.url));
+            target.searchParams.set("lang", lang);
+            target.searchParams.set("beam", "4");
+            const upstream = await fetch(target, {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${String(server.token)}`,
+                "Content-Type": contentType,
+              },
+              body: audio,
+              signal: AbortSignal.any([stop.signal, AbortSignal.timeout(60_000)]),
+            });
+            const body = await upstream.json();
+            if (!upstream.ok)
+              throw Object.assign(new Error(`recognizer ${upstream.status}`), { body });
+            return { status: upstream.status, body };
+          };
+          const fallback =
+            asr.fallback &&
+            typeof asr.fallback.url === "string" &&
+            typeof asr.fallback.token === "string"
+              ? asr.fallback
+              : null;
+          const attempts = [ask(asr)];
+          if (fallback) {
+            const wait = typeof asr.afterMs === "number" ? asr.afterMs : 3000;
+            attempts.push(
+              new Promise<void>((resolve) => setTimeout(resolve, wait)).then(() =>
+                stops[0]?.signal.aborted ? Promise.reject(new Error("answered")) : ask(fallback),
+              ),
+            );
+          }
+          try {
+            const first = await Promise.any(attempts);
+            for (const stop of stops) stop.abort();
+            reply(first.status, first.body);
+          } catch (err) {
+            console.error("[tinker] dictation transcribe failed", err);
+            reply(502, { error: "the recognizer did not answer" });
+          }
+          return true;
+        }
+
+        // POST /tinker/api/dictation/feedback {lang, engine, rows: [{p, dis, kept}]}: at Send, which
+        // scored words reached the prompt unchanged. Numbers only, one line per send, read by
+        // dictation-asr/calibrate.py to fit the red/orange thresholds on the owner's own speech.
+        if (pathname === `${PREFIX}/api/dictation/feedback` && req.method === "POST") {
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) chunks.push(chunk as Buffer);
+          let body: { lang?: unknown; engine?: unknown; rows?: unknown };
+          try {
+            body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          } catch {
+            res.statusCode = 400;
+            res.end();
+            return true;
+          }
+          const rows = Array.isArray(body.rows) ? body.rows.slice(0, 5000) : [];
+          const clean = rows.flatMap((r: { p?: unknown; dis?: unknown; kept?: unknown }) =>
+            typeof r?.p === "number" && r.p >= 0 && r.p <= 1
+              ? [
+                  {
+                    p: Math.round(r.p * 10_000) / 10_000,
+                    dis: r.dis === true,
+                    kept: r.kept === true,
+                  },
+                ]
+              : [],
+          );
+          if (typeof body.lang !== "string" || clean.length === 0) {
+            res.statusCode = 400;
+            res.end();
+            return true;
+          }
+          fs.appendFileSync(
+            path.join(process.env.HOME ?? "", ".openclaw/data/dictation-calibration.jsonl"),
+            `${JSON.stringify({
+              ts: Date.now(),
+              lang: body.lang.slice(0, 16),
+              engine: typeof body.engine === "string" ? body.engine.slice(0, 64) : "",
+              rows: clean,
+            })}\n`,
+            { mode: 0o600 },
+          );
+          res.statusCode = 204;
+          res.end();
           return true;
         }
 
@@ -1337,7 +1700,7 @@ const plugin = {
             return true;
           }
           try {
-            const html = getIndexHtml(presentedToken(req) ?? "");
+            const html = getIndexHtml(presentedToken(req) ?? "", res);
             res.statusCode = 200;
             res.setHeader("Content-Type", "text/html; charset=utf-8");
             res.setHeader("Cache-Control", "no-cache");
@@ -1350,11 +1713,13 @@ const plugin = {
           return true;
         }
 
-        // Serve static files
+        // Serve static files. A top-level picture may also sit in ~/.openclaw/tinker/diagrams; the newest copy
+        // wins (scripts/lib/diagram-file.mjs, FORK 2026-12-26).
         try {
-          const stat = fs.statSync(filePath);
+          const picked = pickDiagramFile(rel, TINKER_DIST);
+          const stat = picked?.stat ?? fs.statSync(filePath);
           if (stat.isFile()) {
-            const data = fs.readFileSync(filePath);
+            const data = fs.readFileSync(picked?.file ?? filePath);
             res.statusCode = 200;
             res.setHeader("Content-Type", contentType(filePath));
             // Hashed assets get long cache; everything else no-cache
@@ -1378,7 +1743,7 @@ const plugin = {
             return true;
           }
           try {
-            const html = getIndexHtml(presentedToken(req) ?? "");
+            const html = getIndexHtml(presentedToken(req) ?? "", res);
             res.statusCode = 200;
             res.setHeader("Content-Type", "text/html; charset=utf-8");
             res.setHeader("Cache-Control", "no-cache");

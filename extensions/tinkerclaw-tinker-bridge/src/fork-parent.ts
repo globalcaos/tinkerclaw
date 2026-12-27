@@ -16,27 +16,63 @@
  * The index is in memory and bounded. A gateway restart between P's end and the Fractal's start
  * (the page waits 1.5 s) loses it; the run then starts fresh and its prompt names the parent chat, so
  * the model can still read it with sessions_history.
+ *
+ * FORK 2026-12-17 (mega-chat subjects) — NOT for a mega-chat root. Its CLI conversation carries every subject, and a
+ * fork copies it as it is when the side-run slot is granted (slots waited 20-30 min on 2026-12-17, so a reflection on
+ * the 21:28 turn saw three later subjects). The page sends a root's reflection with the subject's arc in its prompt and
+ * FRACTAL_ARC_MARKER in its first line (tinker-ui fractal-arc.ts); such a run starts FRESH, the arc is its context.
  */
 
 export const FRACTAL_RUN_PREFIX = "fractal-";
 
+/** Must equal `FRACTAL_ARC_MARKER` in tinker-ui/src/fractal-run-id.ts. */
+export const FRACTAL_ARC_MARKER = "⟦fractal-arc⟧";
+
+/**
+ * The prompt of a mega-chat root's reflection: the marker sits on the line of its `⟦AGENT:🌿 Fractal…⟧` tag. Any line,
+ * not only the first: a hook may put context or a timestamp before the page's text.
+ */
+export function carriesSubjectArc(prompt: string | undefined): boolean {
+  if (typeof prompt !== "string" || !prompt.includes(FRACTAL_ARC_MARKER)) {
+    return false;
+  }
+  return prompt
+    .split("\n")
+    .some((line) => line.includes("⟦AGENT:") && line.includes(FRACTAL_ARC_MARKER));
+}
+
 /** Runs remembered. One Tinker owner sends a few hundred prompts a day at most. */
 export const RUN_INDEX_CAP = 512;
 
-const workerKeyByRun = new Map<string, string>();
+const servedRuns = new Map<string, { workerKey: string; claudeSession?: string }>();
 
 /** Record that run `runId` was served by the pool worker `workerKey`. */
 export function noteRunWorker(runId: string | undefined, workerKey: string): void {
   if (!runId || !workerKey) {
     return;
   }
-  workerKeyByRun.delete(runId);
-  workerKeyByRun.set(runId, workerKey);
-  if (workerKeyByRun.size > RUN_INDEX_CAP) {
-    const oldest = workerKeyByRun.keys().next().value;
+  servedRuns.delete(runId);
+  servedRuns.set(runId, { workerKey });
+  if (servedRuns.size > RUN_INDEX_CAP) {
+    const oldest = servedRuns.keys().next().value;
     if (oldest !== undefined) {
-      workerKeyByRun.delete(oldest);
+      servedRuns.delete(oldest);
     }
+  }
+}
+
+/**
+ * Record the CLI session run `runId` ended in. FORK 2026-12-22 (bug id `fork-of-a-rewound-chat`): Rewind and `/clear`
+ * bind the chat to a conversation without this run, and a Fractal that started after that got a copy of it. Call it at
+ * the run's end: before that the CLI may still start a session of its own.
+ */
+export function noteRunSession(
+  runId: string | undefined,
+  claudeSession: string | null | undefined,
+): void {
+  const run = runId ? servedRuns.get(runId) : undefined;
+  if (run && claudeSession) {
+    run.claudeSession = claudeSession;
   }
 }
 
@@ -56,26 +92,29 @@ export type ForkSource = { parentRunId: string; parentWorkerKey: string; resumeS
  *
  * Null unless the run is a Fractal run AND its session has no conversation of its own: a Fractal
  * turn sent into the chat's own session (a page still on the 2026-10-08 bundle) keeps resuming
- * that session, exactly as before.
+ * that session, exactly as before. Null too for a mega-chat root's reflection (`subjectArc`): it
+ * starts fresh on the arc its prompt carries.
  */
 export function forkSourceFor(params: {
   runId: string | undefined;
   hasOwnConversation: boolean;
+  subjectArc?: boolean;
   claudeSessionOf: (workerKey: string) => string | undefined;
 }): ForkSource | null {
   const parentRunId = forkParentRunId(params.runId);
-  if (!parentRunId || params.hasOwnConversation) {
+  if (!parentRunId || params.hasOwnConversation || params.subjectArc) {
     return null;
   }
-  const parentWorkerKey = workerKeyByRun.get(parentRunId);
-  if (!parentWorkerKey) {
+  const parent = servedRuns.get(parentRunId);
+  if (!parent) {
     return null;
   }
-  const resumeSessionId = params.claudeSessionOf(parentWorkerKey);
+  const parentWorkerKey = parent.workerKey;
+  const resumeSessionId = parent.claudeSession ?? params.claudeSessionOf(parentWorkerKey);
   return resumeSessionId ? { parentRunId, parentWorkerKey, resumeSessionId } : null;
 }
 
 /** Test seam: forget every run. */
 export function clearRunWorkerIndex(): void {
-  workerKeyByRun.clear();
+  servedRuns.clear();
 }

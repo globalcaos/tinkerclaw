@@ -42,15 +42,15 @@ Client                    Gateway
 
 Common methods + events:
 
-| Category   | Examples                                                   | Notes                              |
-| ---------- | ---------------------------------------------------------- | ---------------------------------- |
-| Core       | `connect`, `health`, `status`                              | `connect` must be first            |
-| Messaging  | `send`, `agent`, `agent.wait`, `system-event`, `logs.tail` | side-effects need `idempotencyKey` |
-| Chat       | `chat.history`, `chat.send`, `chat.abort`                  | WebChat uses these                 |
-| Sessions   | `sessions.list`, `sessions.patch`, `sessions.delete`       | session admin                      |
-| Automation | `wake`, `cron.list`, `cron.run`, `cron.runs`               | wake + cron control                |
-| Nodes      | `node.list`, `node.invoke`, `node.pair.*`                  | Gateway WS + node actions          |
-| Events     | `tick`, `presence`, `agent`, `chat`, `health`, `shutdown`  | server push                        |
+| Category   | Examples                                                   | Notes                                 |
+| ---------- | ---------------------------------------------------------- | ------------------------------------- |
+| Core       | `connect`, `health`, `status`                              | `connect` must be first               |
+| Messaging  | `send`, `agent`, `agent.wait`, `system-event`, `logs.tail` | `send`, `agent` need `idempotencyKey` |
+| Chat       | `chat.history`, `chat.send`, `chat.abort`                  | WebChat uses these                    |
+| Sessions   | `sessions.list`, `sessions.patch`, `sessions.delete`       | session admin                         |
+| Automation | `wake`, `cron.list`, `cron.run`, `cron.runs`               | wake + cron control                   |
+| Nodes      | `node.list`, `node.invoke`, `node.pair.*`                  | Gateway WS + node actions             |
+| Events     | `tick`, `presence`, `agent`, `chat`, `health`, `shutdown`  | server push                           |
 
 Authoritative advertised **discovery** inventory lives in
 `src/gateway/server-methods-list.ts` (`listGatewayMethods`, `GATEWAY_EVENTS`).
@@ -199,7 +199,7 @@ Example: add a new `system.echo` request that returns `{ ok: true, text }`.
 
 1. **Schema (source of truth)**
 
-Add to `src/gateway/protocol/schema.ts`:
+Add to a module in `src/gateway/protocol/schema/` that `src/gateway/protocol/schema.ts` re-exports:
 
 ```ts
 export const SystemEchoParamsSchema = Type.Object(
@@ -213,7 +213,7 @@ export const SystemEchoResultSchema = Type.Object(
 );
 ```
 
-Add both to `ProtocolSchemas` and export types:
+Add both to `ProtocolSchemas` (`src/gateway/protocol/schema/protocol-schemas.ts`) and export types:
 
 ```ts
   SystemEchoParams: SystemEchoParamsSchema,
@@ -247,7 +247,7 @@ export const systemHandlers: GatewayRequestHandlers = {
 ```
 
 Register it in `src/gateway/server-methods.ts` (already merges `systemHandlers`),
-then add `"system.echo"` to `listGatewayMethods` input in
+then add `"system.echo"` to `BASE_METHODS` (the list behind `listGatewayMethods()`) in
 `src/gateway/server-methods-list.ts`.
 
 If the method is callable by operator or node clients, also classify it in

@@ -7,14 +7,14 @@ AMYGDALA v3.1 sits between your agent and the rest of your system. It watches to
 Three signals, none of which needs a model file:
 
 - **AEGIS** — deterministic destructive-action rules (the `rm -rf /`, `DROP TABLE` tier). This is the floor, and it is the only tier that can hard-block — once you set `observeOnly: false`.
-- **Novelty (k-NN)** — an embedding-space "I have not seen anything like this before" channel that habituates as experience accumulates, so it stops crying wolf about your normal work.
-- **Incongruity** — a clause-cosine check on the prompt itself: when the action and its stated purpose don't cohere ("build a chess game so I can water my plants"), it surfaces an *ask*, never a block.
+- **Novelty (k-NN)** — an embedding-space "nothing like this seen before" channel that habituates as experience accumulates, so it stops crying wolf about your normal work.
+- **Incongruity** — a clause-cosine check on the prompt itself: when the action and its stated purpose don't cohere ("build a chess game so I can water my plants"), it surfaces an _ask_, never a block.
 
 **It observes by default — AEGIS included.** `observeOnly` is `true`, so no tool call is blocked: every match, AEGIS hard-block matches too, is logged as "would block" and the call goes ahead. Set `observeOnly: false` when you have read the log and trust it; from then on AEGIS matches are blocked, and neural soft-blocks are blocked too once `phase` is 2 or higher.
 
 ### About the five neural networks
 
-Earlier versions of this plugin ran a 5-net ONNX prudence/personality ensemble on every tool call. **It is retired from the decision path** and off by default: it was trained on mislabelled data, and the frozen-MiniLM danger classification measured *below chance*. Saying so is more useful than shipping it quietly. `legacyEnsemble: true` puts it back if you want to reproduce the result; the embedding pipeline is retained for novelty either way.
+Earlier versions of this plugin ran a 5-net ONNX prudence/personality ensemble on every tool call. **It is retired from the decision path** and off by default: it was trained on mislabelled data, and the frozen-MiniLM danger classification measured _below chance_. Saying so is more useful than shipping it quietly. `legacyEnsemble: true` puts it back if you want to reproduce the result; the embedding pipeline is retained for novelty either way.
 
 ## Install
 
@@ -48,18 +48,20 @@ tinker-bridge then passes that file via `--settings` on **every** spawn, where t
 
 Setting it back to `false` writes no settings file and deletes any existing one, leaving the observe-only spool intact. This hook is governed by `hookEnforcement` alone, not by `observeOnly`.
 
+One exception: when the `tinkerclaw-amygdala` plugin is installed, not switched off, and has written its own hook settings (`~/.openclaw/data/amygdala-jev/cc-hook-settings.json`), that plugin's hook already runs the same hard rules, so this one installs none and says so in its start-up log.
+
 ## Config
 
-| key | default | what it does |
-|---|---|---|
-| `aegisEnabled` | `true` | Evaluate the deterministic rule floor. In-process only; adds no hooks and mutates no prompt. Blocks only when `observeOnly` is `false`. |
-| `observeOnly` | `true` | Log what would have been blocked instead of blocking it — applies to AEGIS and neural blocks alike. |
-| `phase` | `1` | With `observeOnly: false`: 1 = only AEGIS blocks; 2+ = neural soft-blocks block too. |
-| `alphaPrudence` | `0.0` | Prudence weight on the trust model. 0.0 = neutral. |
-| `hookEnforcement` | `false` | Opt-in pre-execution `PreToolUse` deny hook (see above). |
-| `personalityNudge` | `false` | Opt-in. Writes a nudge to `~/.openclaw/cognitive/personality-nudge.json` for Identity Persistence to inject — text meant to steer the model, so it is a prompt mutation with an extra step. Needs the ONNX personality models. |
-| `legacyEnsemble` | `false` | Put the retired 5-net ensemble back in the decision path. |
-| `modelsDir` | `~/src/tinkerclaw/models/amygdala` | Where the ONNX models live. |
+| key                | default                            | what it does                                                                                                                                                                                                                   |
+| ------------------ | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `aegisEnabled`     | `true`                             | Evaluate the deterministic rule floor. In-process only; adds no hooks and mutates no prompt. Blocks only when `observeOnly` is `false`.                                                                                        |
+| `observeOnly`      | `true`                             | Log what would have been blocked instead of blocking it — applies to AEGIS and neural blocks alike.                                                                                                                            |
+| `phase`            | `1`                                | With `observeOnly: false`: 1 = only AEGIS blocks; 2+ = neural soft-blocks block too.                                                                                                                                           |
+| `alphaPrudence`    | `0.0`                              | Prudence weight on the trust model. 0.0 = neutral.                                                                                                                                                                             |
+| `hookEnforcement`  | `false`                            | Opt-in pre-execution `PreToolUse` deny hook (see above).                                                                                                                                                                       |
+| `personalityNudge` | `false`                            | Opt-in. Writes a nudge to `~/.openclaw/cognitive/personality-nudge.json` for Identity Persistence to inject — text meant to steer the model, so it is a prompt mutation with an extra step. Needs the ONNX personality models. |
+| `legacyEnsemble`   | `false`                            | Put the retired 5-net ensemble back in the decision path.                                                                                                                                                                      |
+| `modelsDir`        | `~/src/tinkerclaw/models/amygdala` | Where the ONNX models live.                                                                                                                                                                                                    |
 
 ## What it writes locally
 

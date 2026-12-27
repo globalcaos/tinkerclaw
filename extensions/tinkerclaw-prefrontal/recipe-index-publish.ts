@@ -23,6 +23,7 @@
  */
 import fs from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { KeyedAsyncQueue } from "openclaw/plugin-sdk/keyed-async-queue";
 import { resolveStateDir } from "openclaw/plugin-sdk/state-paths";
 import type { RecipeIndexEntry } from "./recipe-matcher.js";
 
@@ -99,16 +100,29 @@ async function readPublishedRecipes(file: string): Promise<string | null> {
   }
 }
 
+const publications = new KeyedAsyncQueue();
+
 /**
  * Publish `entries` to the contract file. Skips the write when the recipes array on
  * disk is already identical (compared without generatedAt). Never throws: a failure
  * is one warn line and the catalog keeps being served from memory.
+ *
+ * The matcher does not wait for a publication, so a second one can start before the
+ * first is done. They take turns per file; the last one asked for is the one that stays.
  */
 export async function publishRecipeIndex(
   entries: RecipeIndexEntry[],
   opts: { stateDir?: string; log?: RecipeIndexPublishLog } = {},
 ): Promise<void> {
   const file = recipeIndexPath(opts.stateDir);
+  return publications.enqueue(file, () => writeIndex(file, entries, opts.log));
+}
+
+async function writeIndex(
+  file: string,
+  entries: RecipeIndexEntry[],
+  log?: RecipeIndexPublishLog,
+): Promise<void> {
   const tmp = `${file}.tmp-${process.pid}`;
   try {
     const recipes = toPublishedRecipes(entries);
@@ -123,10 +137,10 @@ export async function publishRecipeIndex(
     await fs.mkdir(dirname(file), { recursive: true });
     await fs.writeFile(tmp, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
     await fs.rename(tmp, file);
-    opts.log?.info?.(`[recipe-index] published ${recipes.length} recipes → ${file}`);
+    log?.info?.(`[recipe-index] published ${recipes.length} recipes → ${file}`);
   } catch (err) {
     await fs.rm(tmp, { force: true }).catch(() => {});
-    opts.log?.warn?.(
+    log?.warn?.(
       `[recipe-index] publish to ${file} failed (catalog still served from memory): ${
         err instanceof Error ? err.message : String(err)
       }`,

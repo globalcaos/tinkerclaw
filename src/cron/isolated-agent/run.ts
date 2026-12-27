@@ -6,10 +6,15 @@ import type { ThinkLevel } from "../../auto-reply/thinking.js";
 import type { CliDeps } from "../../cli/outbound-send-deps.js";
 import type { AgentDefaultsConfig } from "../../config/types.agent-defaults.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { gatewayNumber } from "../../gateway/gateway-shutdown-state.js";
+import { wasRunStopped } from "../../infra/bridge-reattach.js";
 import { noteCronAutoPick } from "../../infra/cron-auto-picks.js";
 import { stringifyRouteThreadId } from "../../plugin-sdk/channel-route.js";
+import { isCronSessionKey } from "../../sessions/session-key-utils.js";
 import { normalizeOptionalString } from "../../shared/string-coerce.js";
 import { resolveCronDeliveryPlan, type CronDeliveryPlan } from "../delivery-plan.js";
+import { isGatewayGoingDown } from "../going-down.js";
+import { resolveCronDeliverySessionKey } from "../session-target.js";
 import type {
   CronDeliveryTrace,
   CronDeliveryTraceMessageTarget,
@@ -376,7 +381,7 @@ async function resolveCronDeliveryContext(params: {
     to: deliveryPlan.to,
     threadId: deliveryPlan.threadId,
     accountId: deliveryPlan.accountId,
-    sessionKey: params.job.sessionKey,
+    sessionKey: resolveCronDeliverySessionKey(params.job),
   });
   return {
     deliveryPlan,
@@ -585,6 +590,7 @@ async function prepareCronRunContext(params: {
       key: `${provider}/${model}`,
       effort: cronAuto.effort,
       reason: cronAuto.reason,
+      ...(cronAuto.kind ? { kind: cronAuto.kind } : {}),
     });
   }
 
@@ -791,11 +797,15 @@ async function prepareCronRunContext(params: {
   };
 }
 
+/** The next gateway writes the same about a job that it finds at work (service/ops.ts). */
+const CUT_BY_RESTART = "cron: job interrupted by gateway restart";
+
 async function finalizeCronRun(params: {
   prepared: PreparedCronRunContext;
   execution: CronExecutionResult;
   abortReason: () => string;
   isAborted: () => boolean;
+  failedInRestart: () => boolean;
 }): Promise<RunCronAgentTurnResult> {
   const { prepared, execution } = params;
   const finalRunResult = execution.runResult;
@@ -907,6 +917,13 @@ async function finalizeCronRun(params: {
       await resolveCronChannelOutputPolicy(prepared.resolvedDelivery.channel)
     ).preferFinalAssistantVisibleText,
   });
+  // Here, before the delivery: a run that has answered is done, also when its answer cannot be delivered or tells of a refusal.
+  const endsInFailure =
+    finalRunResult.meta?.error !== undefined || payloads.at(-1)?.isError === true;
+  if (hasFatalErrorPayload && endsInFailure && params.failedInRestart()) {
+    const error = embeddedRunError ?? CUT_BY_RESTART;
+    return prepared.withRunSession({ status: "error", error, cutByRestart: true, ...telemetry });
+  }
   const resolveRunOutcome = (result?: {
     delivered?: boolean;
     deliveryAttempted?: boolean;
@@ -1048,6 +1065,20 @@ export async function runCronIsolatedAgentTurn(params: {
     return prepared.result;
   }
 
+  // FORK 2026-12-23 (bug-log `cut-job-filed-as-done`): the run of a job that a restart ends comes back without an error, or with
+  // one, and was filed as done or as failed. Nothing ran the job again until its next time. Not cut: what the user has stopped, and
+  // a job in a chat of its own choice, with which recovery goes on.
+  const startedAt = Date.now();
+  const gateway = gatewayNumber();
+  const { agentSessionKey, runSessionKey, withRunSession } = prepared.context;
+  const isCut = () =>
+    (isGatewayGoingDown() || gatewayNumber() !== gateway) &&
+    isCronSessionKey(runSessionKey) &&
+    !wasRunStopped(agentSessionKey, startedAt) &&
+    !wasRunStopped(runSessionKey, startedAt);
+  // A one-shot is not repeated when it was cut, but its failure may be worth another try (applyJobResult).
+  const failedInRestart = () => params.job.schedule.kind !== "at" && isCut();
+
   try {
     const { executeCronRun } = await loadCronExecutorRuntime();
     const execution = await executeCronRun({
@@ -1083,15 +1114,23 @@ export async function runCronIsolatedAgentTurn(params: {
       suppressExecNotifyOnExit: prepared.context.suppressExecNotifyOnExit,
     });
     if (isAborted()) {
-      return prepared.context.withRunSession({ status: "error", error: abortReason() });
+      return withRunSession({ status: "error", error: abortReason() });
+    }
+    const { aborted, finalOutcome: end } = execution.runResult.meta ?? {};
+    // A claude that the stop has killed ends its turn like an answer: with a card, or in words on a chat channel.
+    const died = end?.source === "envelope" && (end.kind === "error" || end.kind === "aborted");
+    if ((aborted || died) && isCut()) {
+      return withRunSession({ status: "error", error: CUT_BY_RESTART, cutByRestart: true });
     }
     return await finalizeCronRun({
       prepared: prepared.context,
       execution,
       abortReason,
       isAborted,
+      failedInRestart,
     });
   } catch (err) {
-    return prepared.context.withRunSession({ status: "error", error: String(err) });
+    const cutByRestart = failedInRestart() || undefined;
+    return withRunSession({ status: "error", error: String(err), cutByRestart });
   }
 }

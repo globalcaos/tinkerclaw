@@ -16,7 +16,7 @@ import { upstreamHeaders } from "./phone-door/door.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const EVIL = "https://evil.example";
-let tmp, child, port, gw, gwSeen, zen, zenSeen;
+let tmp, child, port, gw, gwSeen, zen, zenSeen, ownDiagrams, distDiagrams;
 let out = ""; // everything the server printed: the journal lines the tracing tests read
 
 const listen = (server) =>
@@ -61,6 +61,9 @@ function send(method, urlPath, headers = {}, body = "") {
 const own = () => `http://127.0.0.1:${port}`;
 const plain = { "content-type": "text/plain" };
 const saveBody = '{"path":"skills/build-gantt/scripts/gantt.py","content":"print(1)"}';
+// What the page server passed on to the gateway. Its own connection, opened at start for the effort level of the
+// workers (2026-12-22), arrives as `GET /` and is no request of a page.
+const passedOn = () => gwSeen.filter(({ url }) => url !== "/");
 
 before(async () => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), "prod-ui-origin-"));
@@ -70,7 +73,16 @@ before(async () => {
     path.join(HERE, "tinker-prod-ui.mjs"),
     path.join(root, "scripts", "tinker-prod-ui.mjs"),
   );
-  for (const lib of ["checkout-drift.mjs", "longjob-trail.mjs"]) {
+  const policy = "../extensions/tinkerclaw-tinker/page-csp-api.mjs";
+  fs.mkdirSync(path.join(root, "extensions/tinkerclaw-tinker"), { recursive: true });
+  fs.copyFileSync(path.join(HERE, policy), path.join(root, "scripts", policy));
+  for (const lib of [
+    "checkout-drift.mjs",
+    "longjob-trail.mjs",
+    "ui-state-merge.mjs",
+    "diagram-file.mjs",
+    "worker-effort-store.mjs",
+  ]) {
     fs.copyFileSync(path.join(HERE, "lib", lib), path.join(root, "scripts", "lib", lib));
   }
   fs.mkdirSync(path.join(root, "tinker-ui", "dist"), { recursive: true });
@@ -79,6 +91,10 @@ before(async () => {
     "<html><head></head><body></body></html>",
   );
   const home = path.join(tmp, "home");
+  ownDiagrams = path.join(home, ".openclaw", "tinker", "diagrams");
+  distDiagrams = path.join(root, "tinker-ui", "dist", "diagrams");
+  fs.mkdirSync(ownDiagrams, { recursive: true });
+  fs.mkdirSync(path.join(distDiagrams, "page"), { recursive: true });
   fs.mkdirSync(path.join(home, ".openclaw"), { recursive: true });
   fs.writeFileSync(
     path.join(home, ".openclaw", "openclaw.json"),
@@ -121,32 +137,68 @@ after(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
+// FORK 2026-12-26: chat pictures saved straight into ~/.openclaw/tinker/diagrams opened as 404 on the PC and the phone.
+describe("/tinker/diagrams/: a top-level picture opens from either folder, newest first", () => {
+  const get = (p) =>
+    new Promise((resolve, reject) => {
+      http
+        .get({ host: "127.0.0.1", port, path: p }, (res) => {
+          const parts = [];
+          res.on("data", (d) => parts.push(d));
+          res.on("end", () =>
+            resolve({ status: res.statusCode, body: Buffer.concat(parts).toString() }),
+          );
+        })
+        .on("error", reject);
+    });
+  const put = (file, text, ageS) => {
+    fs.writeFileSync(file, text);
+    const t0 = Date.now() / 1000 - ageS;
+    fs.utimesSync(file, t0, t0);
+  };
+  it("a picture that failed once opens after it is saved in the own folder", async () => {
+    assert.equal((await get("/tinker/diagrams/late-chat.jpg")).status, 404);
+    put(path.join(ownDiagrams, "late-chat.jpg"), "late", 0);
+    assert.deepEqual(await get("/tinker/diagrams/late-chat.jpg"), { status: 200, body: "late" });
+  });
+  it("the newer copy wins over an older one in dist", async () => {
+    put(path.join(distDiagrams, "both-chat.jpg"), "old", 120);
+    put(path.join(ownDiagrams, "both-chat.jpg"), "new", 0);
+    assert.equal((await get("/tinker/diagrams/both-chat.jpg")).body, "new");
+  });
+  it("a page folder is still served from dist only", async () => {
+    fs.mkdirSync(path.join(ownDiagrams, "page"), { recursive: true });
+    put(path.join(ownDiagrams, "page", "draft.jpg"), "draft", 0);
+    assert.equal((await get("/tinker/diagrams/page/draft.jpg")).status, 404);
+  });
+});
+
 describe("routes that write files or run a script refuse another site's page", () => {
   for (const p of ["/api/save-file", "/tinker/api/save-file"]) {
     it(`${p}: a foreign Origin is refused and never reaches the gateway`, async () => {
-      const before = gwSeen.length;
+      const before = passedOn().length;
       assert.equal(await send("POST", p, { ...plain, origin: EVIL }, saveBody), 403);
-      assert.equal(gwSeen.length, before);
+      assert.equal(passedOn().length, before);
     });
     it(`${p}: Origin null (a local file, a sandboxed frame) is refused`, async () => {
-      const before = gwSeen.length;
+      const before = passedOn().length;
       assert.equal(await send("POST", p, { ...plain, origin: "null" }, saveBody), 403);
-      assert.equal(gwSeen.length, before);
+      assert.equal(passedOn().length, before);
     });
     it(`${p}: a domain-name Host (DNS rebinding) is refused`, async () => {
-      const before = gwSeen.length;
+      const before = passedOn().length;
       const host = `attacker.example:${port}`;
       assert.equal(
         await send("POST", p, { ...plain, host, origin: `http://${host}` }, saveBody),
         403,
       );
-      assert.equal(gwSeen.length, before);
+      assert.equal(passedOn().length, before);
     });
   }
   it("/api/kit-content (the other Bearer alias) refuses a foreign Origin", async () => {
-    const before = gwSeen.length;
+    const before = passedOn().length;
     assert.equal(await send("GET", "/api/kit-content?path=x", { origin: EVIL }), 403);
-    assert.equal(gwSeen.length, before);
+    assert.equal(passedOn().length, before);
   });
   it("/api/gantt/agent (runs gantt.py) refuses a foreign Origin", async () => {
     assert.equal(await send("GET", "/api/gantt/agent?wf=wf_a&agent=a", { origin: EVIL }), 403);
@@ -175,7 +227,7 @@ describe("the owner's own page and local tools keep working", () => {
       await send("POST", "/tinker/api/save-file", { ...plain, origin: own() }, saveBody),
       200,
     );
-    assert.deepEqual(gwSeen.at(-1), {
+    assert.deepEqual(passedOn().at(-1), {
       method: "POST",
       url: "/tinker/api/save-file",
       origin: own(),
@@ -184,7 +236,7 @@ describe("the owner's own page and local tools keep working", () => {
   });
   it("a local script with no Origin is forwarded", async () => {
     assert.equal(await send("POST", "/api/save-file", plain, saveBody), 200);
-    assert.equal(gwSeen.at(-1).url, "/tinker/api/save-file");
+    assert.equal(passedOn().at(-1).url, "/tinker/api/save-file");
   });
   it("localhost as the Host passes", async () => {
     const host = `localhost:${port}`;
@@ -467,7 +519,8 @@ describe("the page is told the install's settings", () => {
           (res) => {
             let body = "";
             res.on("data", (c) => (body += c));
-            res.on("end", () => resolve(body));
+            // The nonce of the config script is new at every load; the rest of the page is compared as it is.
+            res.on("end", () => resolve(body.replace(/ nonce="[^"]+"/, "")));
           },
         )
         .on("error", reject);

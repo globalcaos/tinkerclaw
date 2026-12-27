@@ -71,7 +71,8 @@ export function buildParallelQuestions(
       version: 1,
       type: "noul" as const,
       criteria: { true: "yes", false: "no" },
-      instructions: t.instructions.replace("{item}", item.slice(0, 240)),
+      // A function, not the text itself: `replace` gives `$$` and `$&` in a replacement text a meaning of their own.
+      instructions: t.instructions.replace("{item}", () => item.slice(0, 240)),
       fields: ["request"],
     })),
   };

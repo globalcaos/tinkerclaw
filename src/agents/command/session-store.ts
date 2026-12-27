@@ -183,7 +183,11 @@ export async function updateSessionStoreAfterAgentRun(params: {
     next.compactionCount = (entry.compactionCount ?? 0) + compactionsThisRun;
   }
   const persisted = await updateSessionStore(storePath, (store) => {
-    const merged = mergeSessionEntry(store[sessionKey], withoutRunLifecycleFields(next));
+    const merged = mergeSessionEntry(
+      store[sessionKey],
+      // No stored entry yet: the snapshot is all there is, so its pick is kept.
+      withoutRunLifecycleFields(store[sessionKey] ? withoutModelPickFields(next) : next),
+    );
     store[sessionKey] = merged;
     return merged;
   });
@@ -209,7 +213,35 @@ const RUN_LIFECYCLE_FIELDS = [
   "runtimeMs",
   "lastResumeAt",
   "restartResumeToolCallId",
+  "runAnswerTo",
+  // FORK 2026-12-25 (bug-log `resume-on-another-model`, review N1): a stale snapshot must not name the model a later cut turn ran on.
+  "runModel",
 ] as const;
+
+/**
+ * FORK 2026-12-20: the model pick belongs to whoever sets it (the picker, /model, sessions.patch), never to the
+ * end of a run. Measured: a run resumed at 14:54 on a Qwen4 pin ended at 15:07, after the pin was cleared at
+ * 15:04, and its snapshot wrote the pin back; the chat stayed on Qwen4 until the owner chose Auto at 18:59.
+ */
+const MODEL_PICK_FIELDS = [
+  "providerOverride",
+  "modelOverride",
+  "modelOverrideSource",
+  "modelOverrideBy",
+  "approvedPaidModel",
+  "authProfileOverride",
+  "authProfileOverrideSource",
+  "authProfileOverrideCompactionCount",
+  "liveModelSwitchPending",
+] as const;
+
+function withoutModelPickFields<T extends Partial<SessionEntry>>(entry: T): T {
+  const next = { ...entry };
+  for (const field of MODEL_PICK_FIELDS) {
+    delete (next as Record<string, unknown>)[field];
+  }
+  return next;
+}
 
 export function withoutRunLifecycleFields<T extends Partial<SessionEntry>>(entry: T): T {
   const next = { ...entry };
@@ -236,7 +268,10 @@ export async function clearCliSessionInStore(params: {
   next.updatedAt = Date.now();
 
   const persisted = await updateSessionStore(storePath, (store) => {
-    const merged = mergeSessionEntry(store[sessionKey], next);
+    const merged = mergeSessionEntry(
+      store[sessionKey],
+      store[sessionKey] ? withoutModelPickFields(next) : next,
+    );
     store[sessionKey] = merged;
     return merged;
   });
@@ -262,7 +297,10 @@ export async function recordCliCompactionInStore(params: {
   next.updatedAt = Date.now();
 
   const persisted = await updateSessionStore(storePath, (store) => {
-    const merged = mergeSessionEntry(store[sessionKey], next);
+    const merged = mergeSessionEntry(
+      store[sessionKey],
+      store[sessionKey] ? withoutModelPickFields(next) : next,
+    );
     store[sessionKey] = merged;
     return merged;
   });

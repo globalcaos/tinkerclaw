@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import {
   billingRoute,
   classifyAccountRoute,
+  PAID_OVERFLOW_FULL_PERCENT,
   seatAvailability,
   type SeatAvailability,
   type SeatEvidence,
@@ -43,6 +44,9 @@ export interface UsageSnapshot {
    * usage data" and BLOCKS every metered model, so a poll that refreshed only a non-Anthropic
    * provider must never bump it — that would report dead Anthropic auth as fresh and open the
    * gate. Freshness of `windows` is carried separately by `windowsUpdatedAt`.
+   *
+   * FORK 2026-12-22: a report without a week counts too (the provider names none until somebody uses
+   * the account again): then `providers.anthropic` is absent, and only a Claude primary is told so.
    */
   lastSuccessfulFetch: number;
   /**
@@ -74,6 +78,7 @@ export interface UsageSnapshot {
    */
   windowsUpdatedAt?: number;
   providers: {
+    /** Absent when nobody knows the week of any account, or read it over an hour ago (2026-12-22). */
     anthropic?: {
       sevenDayUtilization: number; // 0-100, MAX across accounts (kept for UI/billing-gate back-compat)
       fiveHourUtilization: number; // 0-100, MAX across accounts
@@ -164,6 +169,8 @@ export type BillingRouteView = {
   kind: BillingKind;
   availability: SeatAvailability;
   headroom?: number;
+  /** Set only when the seat has NO subscription room and would run on paid extra usage: the last resort. */
+  extraUsageUntilMs?: number;
 };
 
 // Incident override: do not infer a reset from this clock. Only a fresh,
@@ -225,9 +232,34 @@ export function getBillingRouteView(
           provider === "claude-code" ? CLAUDE_SEAT_MAX_AGE_MS : 11 * 60_000,
         )
       : "unverified";
+  const evidence = binding.evidence;
+  const freshClaudeExtra =
+    provider === "claude-code" &&
+    kind === "subscription" &&
+    evidence &&
+    !evidence.error &&
+    Number.isFinite(evidence.fetchedAtMs) &&
+    evidence.fetchedAtMs <= nowMs &&
+    nowMs - evidence.fetchedAtMs < CLAUDE_SEAT_MAX_AGE_MS;
   return {
     kind,
-    availability,
+    availability:
+      freshClaudeExtra && evidence.extraUsage === "exhausted" && availability !== "available"
+        ? "exhausted"
+        : availability,
+    ...(freshClaudeExtra &&
+    evidence.extraUsage === "available" &&
+    availability !== "available" &&
+    (evidence.limitReached ||
+      evidence.windows.some(
+        (w) =>
+          w.usedPercent >= PAID_OVERFLOW_FULL_PERCENT &&
+          w.usedPercent <= 100 &&
+          w.resetAtMs !== undefined &&
+          w.resetAtMs > nowMs,
+      ))
+      ? { extraUsageUntilMs: evidence.fetchedAtMs + CLAUDE_SEAT_MAX_AGE_MS }
+      : {}),
     ...(availability === "available" && binding.evidence
       ? {
           headroom: 1 - Math.max(...binding.evidence.windows.map((w) => w.usedPercent)) / 100,

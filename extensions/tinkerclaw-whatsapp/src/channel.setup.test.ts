@@ -25,7 +25,6 @@ import {
 
 const hoisted = vi.hoisted(() => ({
   loginWeb: vi.fn(async () => {}),
-  pathExists: vi.fn(async () => false),
   readWebAuthState: vi.fn(async (): Promise<"linked" | "not-linked" | "unstable"> => "not-linked"),
   readWebAuthExistsForDecision: vi.fn(
     async (): Promise<{ outcome: "stable"; exists: boolean } | { outcome: "unstable" }> => ({
@@ -62,7 +61,6 @@ vi.mock("openclaw/plugin-sdk/setup", async () => {
       ...new Set(entries.map((entry) => (entry === "*" ? "*" : normalize(entry))).filter(Boolean)),
     ],
     normalizeE164,
-    pathExists: hoisted.pathExists,
     splitSetupEntries: (raw: string) =>
       raw
         .split(",")
@@ -132,7 +130,7 @@ function createSeparatePhoneHarness(params: { selectValues: string[]; textValues
 }
 
 async function runSeparatePhoneFlow(params: { selectValues: string[]; textValues?: string[] }) {
-  hoisted.pathExists.mockResolvedValue(true);
+  hoisted.readWebAuthState.mockResolvedValue("linked");
   const harness = createSeparatePhoneHarness({
     selectValues: params.selectValues,
     textValues: params.textValues,
@@ -146,8 +144,6 @@ async function runSeparatePhoneFlow(params: { selectValues: string[]; textValues
 describe("whatsapp setup wizard", () => {
   beforeEach(() => {
     hoisted.loginWeb.mockReset();
-    hoisted.pathExists.mockReset();
-    hoisted.pathExists.mockResolvedValue(false);
     hoisted.readWebAuthState.mockReset();
     hoisted.readWebAuthState.mockResolvedValue("not-linked");
     hoisted.readWebAuthExistsForDecision.mockReset();
@@ -200,7 +196,7 @@ describe("whatsapp setup wizard", () => {
   });
 
   it("enables allowlist self-chat mode for personal-phone setup", async () => {
-    hoisted.pathExists.mockResolvedValue(true);
+    hoisted.readWebAuthState.mockResolvedValue("linked");
     const harness = createWhatsAppPersonalPhoneHarness(createQueuedWizardPrompter);
 
     const result = await runConfigureWithHarness({
@@ -211,7 +207,7 @@ describe("whatsapp setup wizard", () => {
   });
 
   it("throws a user-facing error instead of crashing when personal-phone input is undefined", async () => {
-    hoisted.pathExists.mockResolvedValue(true);
+    hoisted.readWebAuthState.mockResolvedValue("linked");
     const harness = createWhatsAppPersonalPhoneHarness(createQueuedWizardPrompter);
     harness.text.mockResolvedValueOnce(undefined as never);
 
@@ -223,7 +219,7 @@ describe("whatsapp setup wizard", () => {
   });
 
   it("forces wildcard allowFrom for open policy without allowFrom follow-up prompts", async () => {
-    hoisted.pathExists.mockResolvedValue(true);
+    hoisted.readWebAuthState.mockResolvedValue("linked");
     const harness = createSeparatePhoneHarness({
       selectValues: ["separate", "open"],
     });
@@ -301,7 +297,7 @@ describe("whatsapp setup wizard", () => {
   });
 
   it("writes default-account DM config into accounts.default for multi-account setups", async () => {
-    hoisted.pathExists.mockResolvedValue(true);
+    hoisted.readWebAuthState.mockResolvedValue("linked");
     const harness = createSeparatePhoneHarness({
       selectValues: ["separate", "open"],
     });
@@ -329,7 +325,7 @@ describe("whatsapp setup wizard", () => {
   });
 
   it("updates an existing mixed-case default-account key during setup", async () => {
-    hoisted.pathExists.mockResolvedValue(true);
+    hoisted.readWebAuthState.mockResolvedValue("linked");
     const harness = createSeparatePhoneHarness({
       selectValues: ["separate", "open"],
     });
@@ -359,7 +355,7 @@ describe("whatsapp setup wizard", () => {
   });
 
   it("runs WhatsApp login when not linked and user confirms linking", async () => {
-    hoisted.pathExists.mockResolvedValue(false);
+    hoisted.readWebAuthState.mockResolvedValue("not-linked");
     const harness = createWhatsAppLinkingHarness(createQueuedWizardPrompter);
     const runtime = createRuntime();
 
@@ -372,7 +368,7 @@ describe("whatsapp setup wizard", () => {
   });
 
   it("skips relink note when already linked and relink is declined", async () => {
-    hoisted.pathExists.mockResolvedValue(true);
+    hoisted.readWebAuthState.mockResolvedValue("linked");
     const harness = createSeparatePhoneHarness({
       selectValues: ["separate", "disabled"],
     });
@@ -386,7 +382,7 @@ describe("whatsapp setup wizard", () => {
   });
 
   it("shows follow-up login command note when not linked and linking is skipped", async () => {
-    hoisted.pathExists.mockResolvedValue(false);
+    hoisted.readWebAuthState.mockResolvedValue("not-linked");
     const harness = createSeparatePhoneHarness({
       selectValues: ["separate", "disabled"],
     });

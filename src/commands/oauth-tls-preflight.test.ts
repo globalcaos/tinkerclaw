@@ -63,4 +63,23 @@ describe("formatOpenAIOAuthTlsPreflightFix", () => {
     expect(text).toContain("brew postinstall ca-certificates");
     expect(text).toContain("brew postinstall openssl@3");
   });
+
+  it("gives Windows advice, not Homebrew, on Windows", () => {
+    const failure = {
+      ok: false as const,
+      kind: "tls-cert" as const,
+      code: "SELF_SIGNED_CERT_IN_CHAIN",
+      message: "self-signed certificate in certificate chain",
+    };
+    const win = formatOpenAIOAuthTlsPreflightFix(failure, "win32");
+    expect(win).toContain("Fix (Windows):");
+    expect(win).toContain("Trusted Root Certification Authorities");
+    expect(win).toContain("NODE_EXTRA_CA_CERTS");
+    expect(win).not.toContain("brew");
+    for (const platform of ["darwin", "linux"] as const) {
+      expect(formatOpenAIOAuthTlsPreflightFix(failure, platform)).toContain(
+        "brew postinstall ca-certificates",
+      );
+    }
+  });
 });

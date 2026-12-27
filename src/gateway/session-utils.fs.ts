@@ -18,10 +18,10 @@ import {
   type TurnOutcome,
 } from "../fork/turn-outcome.js";
 import {
-  attributeSubagentUsage,
   attributeToolUsage,
   getUsageRegistry,
   mergeUsageMarks,
+  readSubagentUsage,
   subagentTranscriptDir,
   type UsageMark,
   type UsageRegistry,
@@ -34,6 +34,7 @@ import { extractAssistantVisibleText } from "../shared/chat-message-content.js";
 import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
 import { stripInlineDirectiveTagsForDisplay } from "../utils/directive-tags.js";
 import { extractToolCallNames, hasToolCall } from "../utils/transcript-tools.js";
+import { isShownHistoryUserRow } from "./chat-display-projection.js";
 import { stripEnvelope } from "./chat-sanitize.js";
 import {
   attachPromptKeysToUserRows,
@@ -42,6 +43,7 @@ import {
   type PromptKeyMarkerRef,
   readPromptKeyMarkerRef,
   spliceStrandedPromptRows,
+  type StrandedPromptRow,
 } from "./prompt-key-marker.js";
 import {
   buildRestartNoticeRow,
@@ -55,14 +57,19 @@ import {
   cleanupArchivedSessionTranscripts,
 } from "./session-transcript-files.fs.js";
 import type { SessionPreviewItem } from "./session-utils.types.js";
+import { strandedPromptsOf } from "./stranded-prompts.js";
 import { releaseTranscriptRows } from "./transcript-index-release.js";
 import {
   __resetTranscriptIndexRegistryForTest,
   type BranchView,
+  type TranscriptIndex,
+  TRANSCRIPT_INDEX_PREWARM_MIN_BYTES,
   demoteTranscriptIndex,
   getTranscriptIndex,
   prewarmTranscriptIndex,
+  type IndexedEntry,
   type IndexFidelity,
+  type TranscriptRowsDropReason,
   noteLegacyLoaderFallback,
   noteTranscriptParentCycle,
   onTranscriptIndexRelease,
@@ -272,6 +279,8 @@ type CachedTranscriptRead = {
   protected: boolean;
   /** FORK 2026-12-09: Date.now() of the last read (hit or miss); the idle clock. */
   lastReadAt: number;
+  /** FORK 2026-12-23: where the read after an append takes the walk of the branch up again. */
+  walk?: BranchWalk;
 };
 
 /**
@@ -293,7 +302,11 @@ const transcriptReadCacheStats = { hits: 0, misses: 0, evictions: 0 };
  * above are told (transcript-index-release.ts). It was 16 entries with 17 open tabs, so each poll
  * round of the tabs missed on every one of them.
  */
-function dropTranscriptRead(filePath: string, demoteIndex: boolean): void {
+function dropTranscriptRead(
+  filePath: string,
+  demoteIndex: boolean,
+  reason: TranscriptRowsDropReason = "read cache",
+): void {
   const cached = transcriptReadCache.get(filePath);
   if (!cached) {
     return;
@@ -301,12 +314,23 @@ function dropTranscriptRead(filePath: string, demoteIndex: boolean): void {
   transcriptReadCache.delete(filePath);
   transcriptReadCacheStats.evictions++;
   if (demoteIndex) {
-    demoteTranscriptIndex(filePath);
+    demoteTranscriptIndex(filePath, reason);
   }
   releaseTranscriptRows(cached.messages);
 }
 
-onTranscriptIndexRelease((filePath) => dropTranscriptRead(filePath, false));
+/**
+ * FORK 2026-12-23 (review of hist-tail-1223, F1): the standing of a full read that a tail read dropped
+ * because the file grew. The next full read of that file takes it back, so an active session does not
+ * re-enter the cache unprotected after every tail poll. One small entry per file, cleared on use and on
+ * index release.
+ */
+const tailDroppedStanding = new Map<string, { admittedAt: number; protected: boolean }>();
+
+onTranscriptIndexRelease((filePath) => {
+  tailDroppedStanding.delete(filePath);
+  dropTranscriptRead(filePath, false);
+});
 
 /**
  * FORK 2026-11-29 (secret keeper turn 20): the scrubber rewrote `filePath` in place. Drop what this process parsed
@@ -351,7 +375,7 @@ function enforceTranscriptReadCacheLimits(keep: string): void {
       continue;
     }
     bytes -= cached.size;
-    dropTranscriptRead(key, true);
+    dropTranscriptRead(key, true, "read cache budget");
   }
 }
 
@@ -377,7 +401,7 @@ function dropIdleTranscriptReads(keep: string, nowMs: number): void {
   for (const [key, cached] of [...transcriptReadCache]) {
     if (key !== keep && nowMs - cached.lastReadAt >= idleDemoteMs) {
       freed += cached.size;
-      dropTranscriptRead(key, true);
+      dropTranscriptRead(key, true, "read cache idle");
       dropped++;
     }
   }
@@ -391,11 +415,17 @@ function dropIdleTranscriptReads(keep: string, nowMs: number): void {
   }
 }
 
+/** Test-only: whether the cached full read of `filePath` is protected; undefined when none is cached. */
+export function __transcriptReadProtectedForTest(filePath: string): boolean | undefined {
+  return transcriptReadCache.get(filePath)?.protected;
+}
+
 /** Test-only reset: the result cache AND the TranscriptIndex registry beneath it. */
 export function __resetTranscriptReadCacheForTest(): void {
   lastIdleReadSweepMs = 0;
   idleReadDropsTotal = 0;
   transcriptReadCache.clear();
+  tailDroppedStanding.clear();
   transcriptReadCacheStats.hits = 0;
   transcriptReadCacheStats.misses = 0;
   transcriptReadCacheStats.evictions = 0;
@@ -432,6 +462,150 @@ registerCache("gateway.transcript-read-cache", () => {
  * identity.
  */
 export type SessionMessagesRead = { epoch: string | null; messages: unknown[] };
+
+// The file has no absolute seq or shown-user count. Retain only numbers, owned by the
+// existing index, so dropping the parsed rows need not mean parsing them all again.
+// Each point is just AFTER a message that settled the preceding prompt/error state.
+type HistoryPoint = { entries: number; rows: number; seq: number; users: number };
+type HistoryPositions = { epoch: string; rows: number; points: HistoryPoint[] };
+const historyPositions = new WeakMap<TranscriptIndex, HistoryPositions>();
+// Keep at least 512 local rows' worth of positions, allowing for filtered rows
+// beyond the largest eligible request. No message bodies survive here.
+const HISTORY_POINT_STRIDE = 8;
+const HISTORY_POINT_LIMIT = 64;
+
+type SessionHistoryTail = {
+  epoch: string;
+  messages: unknown[];
+  prefixRows: number;
+  prefixUsers: number;
+  isCurrent: () => boolean;
+};
+
+export type PreparedSessionHistoryTail = (
+  sessionId: string,
+  storePath: string,
+  sessionFile?: string,
+) => SessionHistoryTail | undefined;
+
+/**
+ * Only plain tails can use this. The merge, pages, wake proof and model context need the
+ * complete tree. Return more than the limit AFTER display filtering so the cursor always
+ * sees the cut. When hidden rows exhaust a suffix, back up to an earlier point.
+ */
+export function readSessionHistoryTail(
+  sessionId: string,
+  storePath: string,
+  sessionFile: string | undefined,
+  limit: number,
+  enough: (messages: unknown[]) => boolean,
+): PreparedSessionHistoryTail | undefined {
+  const file = resolveSessionTranscriptReadPath(sessionId, storePath, sessionFile);
+  if (!file) {
+    return;
+  }
+  const tail = readIndexedTail(file, limit, enough);
+  if (!tail) {
+    return;
+  }
+  // An append can land between the prewarm and the handler. Retry the new suffix once
+  // before making a demoted index restore the entire file in the synchronous handler.
+  return (id, store, override) => {
+    try {
+      if (id !== sessionId || file !== resolveSessionTranscriptReadPath(id, store, override)) {
+        return;
+      }
+      if (tail.isCurrent()) {
+        return tail;
+      }
+      const updated = readIndexedTail(file, limit, enough);
+      return updated?.isCurrent() ? updated : undefined;
+    } catch {
+      return; // the regular read owns errors and missing files
+    }
+  };
+}
+
+function readIndexedTail(
+  file: string,
+  limit: number,
+  enough: (messages: unknown[]) => boolean,
+): SessionHistoryTail | undefined {
+  const stat = fs.statSync(file);
+  if (stat.size < TRANSCRIPT_INDEX_PREWARM_MIN_BYTES) {
+    return;
+  }
+  const index = getTranscriptIndex(file);
+  const positions = historyPositions.get(index);
+  if (!positions) {
+    return;
+  }
+  const isCurrent = () => {
+    const now = fs.statSync(file);
+    return (
+      now.ino === stat.ino &&
+      now.size === stat.size &&
+      now.mtimeMs === stat.mtimeMs &&
+      getTranscriptIndex(file) === index
+    );
+  };
+  const cached = transcriptReadCache.get(file);
+  for (let want = limit + 1; want <= positions.rows; want *= 2) {
+    const prefix = positions.points.findLast((p) => p.rows <= positions.rows - want);
+    if (!prefix) {
+      return;
+    }
+    let messages: unknown[];
+    if (
+      cached &&
+      cached.epoch === positions.epoch &&
+      cached.ino === stat.ino &&
+      cached.size === stat.size &&
+      cached.mtimeMs === stat.mtimeMs
+    ) {
+      messages = cached.messages.slice(prefix.rows);
+      touchTranscriptRead(file, cached);
+    } else {
+      // The old complete projection no longer accounts for this growing index. Release
+      // its row references without demoting the index or caching the partial result.
+      if (cached) {
+        tailDroppedStanding.set(file, {
+          admittedAt: cached.admittedAt,
+          protected: cached.protected,
+        });
+        dropTranscriptRead(file, false);
+      }
+      const entries = index.readLinearTail(positions.epoch, prefix.entries) as
+        | SessionEntry[]
+        | null;
+      if (!entries) {
+        return;
+      }
+      messages = projectTreeTranscript({
+        index,
+        epoch: positions.epoch,
+        branchLength: entries.length,
+        branchEntry: (at) => entries[at],
+        linear: true,
+        strandedPrompts: () => [],
+        memo: index.projectionMemo,
+        prefix,
+      }).messages;
+      if (!historyPositions.has(index)) {
+        return;
+      }
+    }
+    if (enough(messages)) {
+      return {
+        epoch: positions.epoch,
+        messages,
+        prefixRows: prefix.rows,
+        prefixUsers: prefix.users,
+        isCurrent,
+      };
+    }
+  }
+}
 
 export function readSessionMessages(
   sessionId: string,
@@ -470,18 +644,7 @@ export function readSessionMessagesWithCursor(
     cached.size === stat.size &&
     cached.mtimeMs === stat.mtimeMs
   ) {
-    // LRU touch: delete+re-insert so this key becomes the most-recently-used for eviction order.
-    transcriptReadCache.delete(filePath);
-    transcriptReadCache.set(filePath, cached);
-    transcriptReadCacheStats.hits++;
-    cached.lastReadAt = Date.now();
-    if (
-      !cached.protected &&
-      cached.lastReadAt - cached.admittedAt >= TRANSCRIPT_CACHE_PROTECT_AFTER_MS
-    ) {
-      cached.protected = true;
-    }
-    dropIdleTranscriptReads(filePath, cached.lastReadAt);
+    touchTranscriptRead(filePath, cached);
     // The cached array is frozen (shared across hits); each caller gets its OWN fresh array so
     // it can never mutate what the next cache hit hands out. Message objects inside are shared —
     // callers must treat them as read-only (see Step 4 in the M20 plan: the chat.history
@@ -489,11 +652,34 @@ export function readSessionMessagesWithCursor(
     return { epoch: cached.epoch, messages: cached.messages.slice() };
   }
 
-  const read = readTranscriptFileMessages(filePath);
+  return cacheTranscriptRead(filePath, stat, readTranscriptFile(filePath, "auto", cached?.walk));
+}
+
+function touchTranscriptRead(filePath: string, cached: CachedTranscriptRead) {
+  // LRU touch: delete+re-insert so this key becomes the most-recently-used for eviction order.
+  transcriptReadCache.delete(filePath);
+  transcriptReadCache.set(filePath, cached);
+  transcriptReadCacheStats.hits++;
+  cached.lastReadAt = Date.now();
+  if (
+    !cached.protected &&
+    cached.lastReadAt - cached.admittedAt >= TRANSCRIPT_CACHE_PROTECT_AFTER_MS
+  ) {
+    cached.protected = true;
+  }
+  dropIdleTranscriptReads(filePath, cached.lastReadAt);
+}
+
+function cacheTranscriptRead(
+  filePath: string,
+  stat: fs.Stats,
+  read: SessionMessagesRead & { walk?: BranchWalk },
+): SessionMessagesRead {
   transcriptReadCacheStats.misses++;
   // A file that changed is the same tab: it keeps its place (an active session would otherwise
   // re-enter unprotected on every append and be the first one dropped).
-  const previous = transcriptReadCache.get(filePath);
+  const previous = transcriptReadCache.get(filePath) ?? tailDroppedStanding.get(filePath);
+  tailDroppedStanding.delete(filePath);
   const now = Date.now();
   transcriptReadCache.delete(filePath);
   transcriptReadCache.set(filePath, {
@@ -507,11 +693,115 @@ export function readSessionMessagesWithCursor(
       previous !== undefined &&
       (previous.protected || now - previous.admittedAt >= TRANSCRIPT_CACHE_PROTECT_AFTER_MS),
     lastReadAt: now,
+    ...(read.walk ? { walk: read.walk } : {}),
   });
   // A replaced entry (the file changed) is not released: the read that replaced it is the one
   // chat.history merges and projects next, and each memo replaces its own entry for that session.
   enforceTranscriptReadCacheLimits(filePath);
-  return read;
+  return { epoch: read.epoch, messages: read.messages };
+}
+
+/**
+ * Replay proof only. Display history hides runtime-only prompts and inserts
+ * stranded rows from other branches. Neither can establish who received an
+ * answer. Keep even invisible turn boundaries and never expose these rows to
+ * chat.history. An unavailable or ambiguous index gives no proof.
+ */
+export function readBackgroundWakeRows(
+  sessionId: string,
+  storePath: string | undefined,
+  sessionFile?: string,
+): unknown[] | null {
+  const file = resolveSessionTranscriptReadPath(sessionId, storePath, sessionFile);
+  const tree = file && loadTreeTranscriptFromIndex(file);
+  if (!tree || tree === "missing") {
+    return null;
+  }
+  const rows: unknown[] = [];
+  const markers: PromptKeyMarkerRef[] = [];
+  for (let at = 0; at < tree.branchLength; at++) {
+    const entry = tree.branchEntry(at);
+    if (entry.type === "message") {
+      rows.push(entry.message);
+    } else if (entry.type === "custom" && entry.customType === PROMPT_KEY_CUSTOM_TYPE) {
+      const marker = readPromptKeyMarkerRef(entry.data, rows.length);
+      if (marker) {
+        markers.push(marker);
+      }
+    }
+  }
+  return attachPromptKeysToUserRows(rows, markers);
+}
+
+/**
+ * 2026-12-23 (prompt ledger, ticket mxxo8hld): every raw entry of a tree transcript and its active
+ * branch, for the replay's steered-prompt proof (prompt-ledger-replay.ts isSteeredAnsweredInTree).
+ * Only this caller needs both arrays of raw entries. Null if the index cannot serve the tree.
+ */
+export function readTranscriptTree(
+  sessionId: string,
+  storePath: string | undefined,
+  sessionFile?: string,
+): { entries: readonly SessionEntry[]; branch: readonly SessionEntry[] } | null {
+  const file = resolveSessionTranscriptReadPath(sessionId, storePath, sessionFile);
+  const tree = file && loadTreeTranscriptFromIndex(file);
+  if (!tree || tree === "missing") {
+    return null;
+  }
+  const branch = Array.from({ length: tree.branchLength }, (_, at) => tree.branchEntry(at));
+  return {
+    entries: tree.linear
+      ? branch
+      : tree.index.allEntries().map((entry) => entry.raw as SessionEntry),
+    branch,
+  };
+}
+
+/**
+ * FORK 2026-12-21 (bug compaction-gate-counts-everything) — the messages the next turn is built
+ * from: the last compaction's summary, what it kept (from `firstKeptEntryId`), and everything after
+ * it, the same cut as pi's `buildSessionContext`. `readSessionMessages` serves every message ever
+ * written, for the reader's scroll back, so its size never falls after a compaction and says nothing
+ * about the context. No compaction on the branch = the whole branch. A flat (pre-tree) transcript is
+ * returned whole, as before.
+ */
+export function readSessionContextMessages(
+  sessionId: string,
+  storePath: string | undefined,
+  sessionFile?: string,
+): unknown[] {
+  const filePath = resolveSessionTranscriptReadPath(sessionId, storePath, sessionFile);
+  if (!filePath) {
+    return [];
+  }
+  let tree: TreeTranscriptEntries | "missing" | null = loadTreeTranscriptFromIndex(filePath);
+  if (tree === "missing") {
+    return [];
+  }
+  if (!tree) {
+    tree = loadTreeTranscriptLegacy(filePath, fs.readFileSync(filePath, "utf-8").split(/\r?\n/));
+  }
+  if (!tree) {
+    return readSessionMessages(sessionId, storePath, sessionFile);
+  }
+  const { branchLength, branchEntry } = tree;
+  const branch = Array.from({ length: branchLength }, (_, index) => branchEntry(index));
+  const at = branch.findLastIndex((entry) => entry.type === "compaction");
+  const marker = branch[at];
+  const messages: unknown[] = [];
+  let start = 0;
+  if (marker?.type === "compaction") {
+    messages.push({ role: "compactionSummary", summary: marker.summary ?? "" });
+    const firstKept = branch.findIndex((entry) => entry.id === marker.firstKeptEntryId);
+    start = firstKept >= 0 && firstKept < at ? firstKept : at;
+  }
+  for (let i = start; i < branch.length; i++) {
+    const entry = branch[i];
+    if (entry?.type === "message") {
+      messages.push(entry.message);
+    }
+  }
+  return messages;
 }
 
 /**
@@ -578,6 +868,69 @@ export async function prewarmSessionTranscriptRead(
   await prewarmTranscriptIndex(filePath, opts);
 }
 
+// Like the index build, one cold projection per file can satisfy several concurrent polls.
+const projectionsInFlight = new Map<string, Promise<void>>();
+
+/** Project a large indexed branch in pieces before the synchronous CLI merge needs all of it.
+ * A yield can let an append, a rewrite, a demotion or another reader get here first. Never publish
+ * rows from an overtaken walk under a newer file stamp or into a replacement index.
+ */
+export async function prewarmSessionMessageProjection(
+  sessionId: string,
+  storePath: string,
+  sessionFile: string | undefined,
+  runSlice: <T>(fn: () => T) => T,
+): Promise<void> {
+  const file = resolveSessionTranscriptReadPath(sessionId, storePath, sessionFile);
+  if (!file) {
+    return;
+  }
+  const running = projectionsInFlight.get(file);
+  if (running) {
+    return await running;
+  }
+  const work = projectSessionFileInSlices(file, runSlice);
+  projectionsInFlight.set(file, work);
+  try {
+    await work;
+  } finally {
+    projectionsInFlight.delete(file);
+  }
+}
+
+async function projectSessionFileInSlices(file: string, runSlice: <T>(fn: () => T) => T) {
+  const stat = fs.statSync(file);
+  const cached = transcriptReadCache.get(file);
+  const matches = (other: Pick<fs.Stats, "ino" | "mtimeMs" | "size">) =>
+    stat.ino === other.ino && stat.size === other.size && stat.mtimeMs === other.mtimeMs;
+  if (stat.size < TRANSCRIPT_INDEX_PREWARM_MIN_BYTES || (cached && matches(cached))) {
+    return;
+  }
+  const tree = runSlice(() => loadTreeTranscriptFromIndex(file));
+  if (!tree || tree === "missing") {
+    return;
+  }
+  const steps = projectTreeTranscriptSteps(tree, cached?.walk);
+  while (
+    tree.index.isMaterialized &&
+    tree.index.hasEpoch(tree.epoch) &&
+    transcriptReadCache.get(file) === cached
+  ) {
+    const part = runSlice(() => steps.next());
+    if (part.done) {
+      if (
+        transcriptReadCache.get(file) === cached &&
+        matches(fs.statSync(file)) &&
+        getTranscriptIndex(file) === tree.index
+      ) {
+        cacheTranscriptRead(file, stat, { epoch: tree.epoch, ...part.value });
+      }
+      return;
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
 /**
  * `readSessionMessages` without the result cache above (the TranscriptIndex beneath still
  * applies). `resolvedFilePath`, when passed, is used verbatim instead of re-resolving — see
@@ -610,20 +963,29 @@ export function readTranscriptFileMessages(
   filePath: string,
   treeLoader: "auto" | "legacy" = "auto",
 ): SessionMessagesRead {
+  const { epoch, messages } = readTranscriptFile(filePath, treeLoader);
+  return { epoch, messages };
+}
+
+function readTranscriptFile(
+  filePath: string,
+  treeLoader: "auto" | "legacy",
+  resume?: BranchWalk,
+): SessionMessagesRead & { walk?: BranchWalk } {
   if (treeLoader === "auto") {
     const indexed = loadTreeTranscriptFromIndex(filePath);
     if (indexed === "missing") {
       return { epoch: null, messages: [] };
     }
     if (indexed) {
-      return { epoch: indexed.epoch, messages: projectTreeTranscript(indexed) };
+      return { epoch: indexed.epoch, ...projectTreeTranscript(indexed, resume) };
     }
   }
   const lines = fs.readFileSync(filePath, "utf-8").split(/\r?\n/);
   const tree = loadTreeTranscriptLegacy(filePath, lines);
   return {
     epoch: null,
-    messages: tree ? projectTreeTranscript(tree) : projectFlatTranscript(lines),
+    messages: tree ? projectTreeTranscript(tree).messages : projectFlatTranscript(lines),
   };
 }
 
@@ -634,12 +996,48 @@ export function readTranscriptFileMessages(
  * incremental loader be proven row-for-row identical to this one instead of re-implementing it.
  */
 type TreeTranscriptEntries = {
+  index?: TranscriptIndex;
+  epoch?: string;
+  prefix?: HistoryPoint;
+  /** File order is exactly branch order. Only these reads can seed an indexed tail. */
+  linear?: boolean;
   /** The served branch, root → leaf (what pi's `getBranch()` returns, walked cycle-safely). */
-  branchEntries: readonly SessionEntry[];
-  /** Every entry in file order (pi `getEntries()`), for stranded-row detection. */
-  allEntries: readonly SessionEntry[];
+  branchLength: number;
+  branchEntry: (at: number) => SessionEntry;
+  /** The prompts a concurrent append forked off it (prompt-key-marker.ts findStrandedPromptRows). */
+  strandedPrompts: () => StrandedPromptRow[];
   /** FORK 2026-12-09: the file's id-keyed memo (TranscriptIndex.projectionMemo); index reads only. */
   memo?: Map<string, unknown>;
+  /** FORK 2026-12-23: the index's own entry there; absent where a later read cannot take up a walk. */
+  indexedEntry?: (at: number) => IndexedEntry | undefined;
+};
+
+/**
+ * FORK 2026-12-23 (bug-log `chat-history-costs-whole-chat`) — where the next read of a transcript that
+ * grew takes the walk of its branch up again: the last prompt served with only settled turns before
+ * it. Appended rows change nothing there. The runs are over (a prompt error is hidden only by a later
+ * row of its own run), and the usage marks are final: no agent a turn launched was at work of late
+ * (SUBAGENT_QUIET_MS). Two things are not: `counting`, and the marks once `registry` is rebuilt (at
+ * most every 60 s), when the branch is walked whole. And an entry keeps its parents (a duplicated id
+ * goes to the legacy loader), so the branch up to the prompt is what it was while the prompt's entry
+ * has the same place on it.
+ */
+type BranchWalk = {
+  /** The prompt's place on the branch, and its entry there. */
+  at: number;
+  entry: IndexedEntry;
+  /** What the walk had when it reached the prompt. */
+  rows: readonly unknown[];
+  markers: readonly PromptKeyMarkerRef[];
+  /** A resumed projection must keep absolute counts, or stay ineligible after an import. */
+  users?: number;
+  markerPending: boolean;
+  seq: number;
+  /** The failures among `rows` that may count down to a retry: made again for every read. */
+  counting: ReadonlyArray<{ row: number; entry: PromptErrorEntryLike; seq: number }>;
+  /** The registry the marks of `rows` were taken from; undefined: no call there needed it. */
+  registry: UsageRegistry | undefined;
+  generation: number;
 };
 
 /**
@@ -674,7 +1072,11 @@ function loadTreeTranscriptLegacy(
     if (walked.cycleAt !== null) {
       noteTranscriptParentCycle(filePath, walked.cycleAt, "legacy");
     }
-    return { branchEntries: walked.branch, allEntries: sm.getEntries() };
+    return {
+      branchLength: walked.branch.length,
+      branchEntry: (at) => walked.branch[at],
+      strandedPrompts: () => findStrandedPromptRows(sm.getEntries(), walked.branch),
+    };
   } catch {
     return null;
   }
@@ -717,7 +1119,7 @@ export function readSessionBranchCycleSafe(sm: Pick<SessionManager, "getLeafId" 
  */
 function loadTreeTranscriptFromIndex(
   filePath: string,
-): (TreeTranscriptEntries & { epoch: string }) | "missing" | null {
+): (TreeTranscriptEntries & { epoch: string; index: TranscriptIndex }) | "missing" | null {
   const index = getTranscriptIndex(filePath);
   let view: BranchView;
   try {
@@ -741,11 +1143,28 @@ function loadTreeTranscriptFromIndex(
   if (cycleAt !== null) {
     noteTranscriptParentCycle(filePath, cycleAt, "index");
   }
+  const branch = view.entries;
+  const linear = index.isLinearBranch;
   return {
+    index,
+    linear,
     epoch: view.epoch,
-    branchEntries: view.entries.map((entry) => entry.raw as SessionEntry),
-    allEntries: indexed.map((entry) => entry.raw as SessionEntry),
+    branchLength: branch.length,
+    branchEntry: (at) => branch[at].raw as SessionEntry,
     memo: index.projectionMemo,
+    // On a loop an id names two entries, so neither the index's lookups nor a resumed walk hold.
+    ...(cycleAt === null
+      ? {
+          strandedPrompts: () => (linear ? [] : strandedPromptsOf(index, indexed, branch)),
+          indexedEntry: (at) => branch[at],
+        }
+      : {
+          strandedPrompts: () =>
+            findStrandedPromptRows(
+              indexed.map((entry) => entry.raw as SessionEntry),
+              branch.map((entry) => entry.raw as SessionEntry),
+            ),
+        }),
   };
 }
 
@@ -920,17 +1339,20 @@ const SKILL_PATH_HINT = /\/skills\//;
 
 /**
  * Test seam: attribute history against `registry` instead of the real roots; undefined restores.
- * `keepMemo` swaps the registry the way the 60 s rebuild does, keeping the per-call memo.
+ * `keepMemo` swaps the registry the way the 60 s rebuild does, keeping the per-call memo, and
+ * `keepReads` keeps the read cache as well, as that rebuild does.
  */
 export function __setHistoryUsageRegistryForTest(
   registry: UsageRegistry | undefined,
-  opts?: { keepMemo?: boolean },
+  opts?: { keepMemo?: boolean; keepReads?: boolean },
 ): void {
   historyUsageRegistryForTest = registry;
   if (!opts?.keepMemo) {
     historyUsageMemoGeneration++;
   }
-  transcriptReadCache.clear();
+  if (!opts?.keepReads) {
+    transcriptReadCache.clear();
+  }
 }
 
 function ambientPathMayCarryUsage(): boolean {
@@ -963,22 +1385,35 @@ type HistoryUsageCollector = {
    * plus the block index for an assistant message), undefined when the read has no memo.
    */
   addCall(name: string, args: unknown, toolCallId: string | undefined, memoKey?: string): void;
-  /** FORK 2026-10-21: a subagent transcript folder a tool result of the open turn names. */
-  addSubagentDir(dir: string): void;
+  /**
+   * FORK 2026-10-21: a subagent transcript folder a tool result of the open turn names. FORK
+   * 2026-12-23: `namedAt`, the time of that result, for a folder that holds nothing yet.
+   */
+  addSubagentDir(dir: string, namedAt: number | undefined): void;
+  /** False once a turn's agents were at work of late: its marks may still grow. */
+  settled(): boolean;
   /** Stamp the open turn's marks onto its user row. */
   finish(): void;
+  /** The registry asked so far; undefined while no call needed one. */
+  registry(): UsageRegistry | undefined;
 };
+
+const currentUsageRegistry = (): UsageRegistry => historyUsageRegistryForTest ?? getUsageRegistry();
+
+/** Agents that wrote nothing for this long are taken to be done (until the registry is rebuilt). */
+const SUBAGENT_QUIET_MS = 10 * 60 * 1000;
 
 function createHistoryUsageCollector(
   messages: unknown[],
   memoStore?: Map<string, unknown>,
+  /** The registry of the walk this one takes up. */
+  registry?: UsageRegistry,
 ): HistoryUsageCollector {
-  let registry: UsageRegistry | undefined;
   let gateArguments: boolean | undefined;
   let userIndex = -1;
   let found: UsageMark[] = [];
-  const resolveRegistry = (): UsageRegistry =>
-    (registry ??= historyUsageRegistryForTest ?? getUsageRegistry());
+  let settled = true;
+  const resolveRegistry = (): UsageRegistry => (registry ??= currentUsageRegistry());
   const attribute = (name: string, args: unknown, toolCallId: string | undefined) =>
     attributeToolUsage({ name, args, ...(toolCallId ? { toolCallId } : {}) }, resolveRegistry());
   const flush = () => {
@@ -1046,20 +1481,25 @@ function createHistoryUsageCollector(
         // attribution must never cost the history its rows
       }
     },
-    addSubagentDir(dir) {
+    addSubagentDir(dir, namedAt) {
       if (userIndex < 0) {
         return;
       }
       try {
-        found.push(...attributeSubagentUsage(dir, resolveRegistry()));
+        const { marks, writtenAt } = readSubagentUsage(dir, resolveRegistry());
+        found.push(...marks);
+        const last = Math.max(writtenAt ?? 0, namedAt ?? 0);
+        settled &&= Date.now() - last >= SUBAGENT_QUIET_MS;
       } catch {
         // attribution must never cost the history its rows
       }
     },
+    settled: () => settled,
     finish() {
       flush();
       userIndex = -1;
     },
+    registry: () => registry,
   };
 }
 
@@ -1077,10 +1517,26 @@ function argumentsNameSkillPath(args: unknown): boolean {
   });
 }
 
+/** Each prompt row with its turn's marks as last attached: the same object while they are the same. */
+const rowsWithUsage = new WeakMap<object, { marks: string; row: unknown }>();
+
 function attachTurnUsage(row: unknown, marks: readonly UsageMark[]): unknown {
-  const prior = (row as { __openclaw?: { usage?: unknown } } | null)?.__openclaw?.usage;
+  if (!row || typeof row !== "object") {
+    return row;
+  }
+  const prior = (row as { __openclaw?: { usage?: unknown } }).__openclaw?.usage;
   const usage = mergeUsageMarks(Array.isArray(prior) ? (prior as UsageMark[]) : [], marks);
-  return usage.length > 0 ? attachOpenClawTranscriptMeta(row, { usage }) : row;
+  if (usage.length === 0) {
+    return row;
+  }
+  const key = JSON.stringify(usage);
+  const held = rowsWithUsage.get(row);
+  if (held?.marks === key) {
+    return held.row;
+  }
+  const made = attachOpenClawTranscriptMeta(row, { usage });
+  rowsWithUsage.set(row, { marks: key, row: made });
+  return made;
 }
 
 /** Every tool call an assistant message carries, whichever block spelling persisted it. */
@@ -1121,7 +1577,7 @@ function collectAssistantToolCalls(
 }
 
 function collectBridgeToolCall(
-  entry: { customType?: unknown; data?: unknown; id?: unknown },
+  entry: { customType?: unknown; data?: unknown; id?: unknown; timestamp?: unknown },
   usage: HistoryUsageCollector,
 ): void {
   if (typeof entry.customType !== "string" || !BRIDGE_TOOL_CUSTOM_TYPES.has(entry.customType)) {
@@ -1143,7 +1599,7 @@ function collectBridgeToolCall(
     // this turn's work too (usage-attribution.ts, "Subagents").
     const dir = subagentTranscriptDir(record.result);
     if (dir) {
-      usage.addSubagentDir(dir);
+      usage.addSubagentDir(dir, entryTimestampMs(entry.timestamp));
     }
     return;
   }
@@ -1209,16 +1665,18 @@ function servablePromptErrorOutcome(
 }
 
 /**
- * Walk positions of the prompt errors that END their run: no assistant row and no later prompt error
- * follows them before the next prompt. Only computed once a walk meets a prompt error.
+ * Walk positions, from `first` on, of the prompt errors that END their run: no assistant row and no
+ * later prompt error follows them before the next prompt. Only computed once a walk meets a prompt
+ * error.
  */
 function findRunEndingPromptErrors(
   count: number,
   entryAt: (index: number) => unknown,
+  first = 0,
 ): ReadonlySet<number> {
   const ending = new Set<number>();
   let runGoesOn = false;
-  for (let index = count - 1; index >= 0; index -= 1) {
+  for (let index = count - 1; index >= first; index -= 1) {
     const entry = entryAt(index);
     if (isPromptErrorEntry(entry)) {
       if (!runGoesOn) {
@@ -1308,30 +1766,186 @@ export function __resetServedRowMemoForTest(): void {
   servedRowMemo = new WeakMap();
 }
 
-function projectTreeTranscript({
-  branchEntries,
-  allEntries,
-  memo,
-}: TreeTranscriptEntries): unknown[] {
-  const messages: unknown[] = [];
+/**
+ * FORK 2026-12-23 (bug-log `chat-history-costs-whole-chat`): a row made from an entry that holds no
+ * message (a compaction, a notice, a prompt error), the same object while its seq is the same: the
+ * merge and the projection remember what they made of a row by the row itself. `retryAfter` is the
+ * one thing in such a row that does not come from the entry alone.
+ */
+const entryRows = new WeakMap<
+  object,
+  { seq: number; retryAfter: number | undefined; row: Record<string, unknown> }
+>();
+
+function entryRow(
+  entry: object,
+  seq: number,
+  make: () => Record<string, unknown>,
+  retryAfter?: number,
+): Record<string, unknown> {
+  const held = entryRows.get(entry);
+  if (held?.seq === seq && held.retryAfter === retryAfter) {
+    return held.row;
+  }
+  const row = make();
+  entryRows.set(entry, { seq, retryAfter, row });
+  return row;
+}
+
+/** The row of a prompt error that ended its run; its outcome is as of now. */
+function promptErrorRow(
+  entry: PromptErrorEntryLike,
+  outcome: TurnOutcome,
+  seq: number,
+): Record<string, unknown> {
+  return entryRow(entry, seq, () => buildPromptErrorRow(entry, outcome, seq), outcome.retryAfter);
+}
+
+/** Each stranded prompt's message with the row it is served as (null: nothing of it is visible). */
+const strandedRows = new WeakMap<
+  object,
+  { id: string; key: string; row: Record<string, unknown> | null }
+>();
+
+function strandedRow(prompt: StrandedPromptRow): Record<string, unknown> | null {
+  const { message, entryId: id, idempotencyKey: key } = prompt;
+  const held = strandedRows.get(message as object);
+  if (held?.id === id && held.key === key) {
+    return held.row;
+  }
+  const visible = stripRuntimeContextFromMessage(message);
+  const row = visible
+    ? {
+        ...(attachOpenClawTranscriptMeta(visible, { id, stranded: true }) as object),
+        idempotencyKey: key,
+      }
+    : null;
+  strandedRows.set(message as object, { id, key, row });
+  return row;
+}
+
+function buildCompactionRow(
+  entry: Extract<SessionEntry, { type: "compaction" }>,
+  seq: number,
+): Record<string, unknown> {
+  const ts = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;
+  const timestamp = Number.isFinite(ts) ? ts : Date.now();
+  const summary = typeof entry.summary === "string" ? entry.summary : undefined;
+  const tokensBefore =
+    typeof entry.tokensBefore === "number" && Number.isFinite(entry.tokensBefore)
+      ? entry.tokensBefore
+      : undefined;
+  const { tokensAfter: after } = entry as { tokensAfter?: unknown };
+  const tokensAfter = typeof after === "number" && Number.isFinite(after) ? after : undefined;
+  const evictedTokens = readEvictedTokens(entry);
+  return {
+    role: "system",
+    content: [{ type: "text", text: summary?.trim() || "Compaction" }],
+    timestamp,
+    __openclaw: {
+      kind: "compaction",
+      id: typeof entry.id === "string" ? entry.id : undefined,
+      seq,
+      ...(summary?.trim() ? { summary: summary.trim() } : {}),
+      ...(typeof tokensBefore === "number" ? { tokensBefore } : {}),
+      ...(typeof tokensAfter === "number" ? { tokensAfter } : {}),
+      ...(typeof evictedTokens === "number" ? { evictedTokens } : {}),
+    },
+  };
+}
+
+/** Whether what `walk` holds is still what a walk of `tree` from its first entry would hold there. */
+function canTakeUp(walk: BranchWalk, tree: TreeTranscriptEntries): boolean {
+  if (
+    walk.generation !== historyUsageMemoGeneration ||
+    tree.indexedEntry?.(walk.at) !== walk.entry
+  ) {
+    return false;
+  }
+  if (walk.registry === undefined) {
+    return true;
+  }
+  try {
+    return walk.registry === currentUsageRegistry();
+  } catch {
+    return false; // the marks of the whole branch are asked again, or go without
+  }
+}
+
+type TreeProjection = { messages: unknown[]; walk?: BranchWalk };
+
+function projectTreeTranscript(tree: TreeTranscriptEntries, resume?: BranchWalk): TreeProjection {
+  const steps = projectTreeTranscriptSteps(tree, resume);
+  let part = steps.next();
+  while (!part.done) {
+    part = steps.next();
+  }
+  return part.value;
+}
+
+// One walk for both synchronous readers and cooperative prewarm. Markers, usage and run state
+// must cross yields intact, including a prompt error superseded by a later assistant.
+function* projectTreeTranscriptSteps(
+  tree: TreeTranscriptEntries,
+  resume?: BranchWalk,
+): Generator<void, TreeProjection> {
+  const { index: source, epoch, prefix, branchLength, branchEntry, memo } = tree;
+  const walked = resume && canTakeUp(resume, tree) ? resume : undefined;
+  const firstIndex = walked?.at ?? 0;
+  const messages: unknown[] = walked ? walked.rows.slice() : [];
+  const counting: Array<BranchWalk["counting"][number]> = walked ? walked.counting.slice() : [];
+  for (const { row, entry, seq } of counting) {
+    const outcome = servablePromptErrorOutcome(entry, undefined);
+    if (outcome) {
+      messages[row] = promptErrorRow(entry, outcome, seq);
+    }
+  }
   // FORK 2026-09-08 (durable prompt key): chat.send's acceptance markers, collected at their
   // position in the walk and never rendered — no seq, nothing pushed. The marker PRECEDES the
   // user row pi persists (chat.send writes it before dispatch), so attachPromptKeysToUserRows
   // stamps the key forward onto that row; that key is what lets the client's outbox PROVE a
   // prompt was delivered (tinker-ui reconcileWithHistory) instead of replaying it into a second
   // run. See src/gateway/prompt-key-marker.ts.
-  const promptKeyMarkers: PromptKeyMarkerRef[] = [];
-  let messageSeq = 0;
+  const promptKeyMarkers: PromptKeyMarkerRef[] = walked ? walked.markers.slice() : [];
+  let messageSeq = walked?.seq ?? prefix?.seq ?? 0;
+  let users = walked?.users ?? prefix?.users ?? 0;
+  let markerPending = walked?.markerPending ?? false;
+  let points: HistoryPoint[] | undefined;
+  if (source && epoch && tree.linear && (!walked || walked.users !== undefined)) {
+    const previous = historyPositions.get(source);
+    // Discard checkpoints in the turn being re-walked. A suffix starts after its checkpoint.
+    const start = prefix?.entries ?? firstIndex;
+    points =
+      start && previous?.epoch === epoch ? previous.points.filter((p) => p.entries <= start) : [];
+  }
   // FORK 2026-09-29 (U7): usage marks per turn, and the prompt errors that ended their run (fork
   // note above PROMPT_ERROR_CUSTOM_TYPE).
-  const usage = createHistoryUsageCollector(messages, memo);
+  const usage = createHistoryUsageCollector(messages, memo, walked?.registry);
   let lastAssistantStop: unknown;
   let runEnding: ReadonlySet<number> | undefined;
-  for (const [index, entry] of branchEntries.entries()) {
+  /** The last served prompt after settled turns only: what the walk had when it reached it. */
+  let atPrompt:
+    | {
+        at: number;
+        rows: number;
+        markers: number;
+        counting: number;
+        seq: number;
+        users?: number;
+        markerPending: boolean;
+        registry?: UsageRegistry;
+      }
+    | undefined;
+  for (let index = firstIndex; index < branchLength; index += 1) {
+    if (index > firstIndex && (index - firstIndex) % 512 === 0) {
+      yield;
+    }
+    const entry = branchEntry(index);
     if (entry.type === "custom" && entry.customType === PROMPT_KEY_CUSTOM_TYPE) {
       const marker = readPromptKeyMarkerRef(entry.data, messages.length);
       if (marker) {
         promptKeyMarkers.push(marker);
+        markerPending = true;
       }
       continue;
     }
@@ -1341,23 +1955,31 @@ function projectTreeTranscript({
         if (outcome) {
           messageSeq += 1; // spent even when not served (fork note: SEQ)
           const ending = (runEnding ??= findRunEndingPromptErrors(
-            branchEntries.length,
-            (i) => branchEntries[i],
+            branchLength,
+            branchEntry,
+            firstIndex,
           ));
           if (ending.has(index)) {
-            messages.push(buildPromptErrorRow(entry, outcome, messageSeq));
+            messages.push(promptErrorRow(entry, outcome, messageSeq));
+            if (outcome.recoverable) {
+              counting.push({ row: messages.length - 1, entry, seq: messageSeq });
+            }
           }
         }
       } else if (entry.customType === RESTART_NOTICE_CUSTOM_TYPE) {
         // FORK 2026-09-29 (L4b): the restart notice is display-only — served here, never a message.
-        if (isRestartNoticeData(entry.data)) {
+        const data = entry.data;
+        if (isRestartNoticeData(data)) {
           messageSeq += 1;
+          const seq = messageSeq;
           messages.push(
-            buildRestartNoticeRow(entry.data, {
-              ...(typeof entry.id === "string" ? { id: entry.id } : {}),
-              seq: messageSeq,
-              timestamp: entryTimestampMs(entry.timestamp),
-            }),
+            entryRow(entry, seq, () =>
+              buildRestartNoticeRow(data, {
+                ...(typeof entry.id === "string" ? { id: entry.id } : {}),
+                seq,
+                timestamp: entryTimestampMs(entry.timestamp),
+              }),
+            ),
           );
         }
       } else {
@@ -1375,80 +1997,137 @@ function projectTreeTranscript({
       }
       // Strip BEFORE the seq bump: a message that is nothing but runtime context was never on
       // screen live, so it must not consume a sequence number here either.
-      const memo = servedRowMemoFor(entry.message);
-      const visible = memo ? memo.visible : stripRuntimeContextFromMessage(entry.message);
+      const servedMemo = servedRowMemoFor(entry.message);
+      const visible = servedMemo
+        ? servedMemo.visible
+        : stripRuntimeContextFromMessage(entry.message);
       if (!visible) {
         continue;
       }
+      if (opensRun && usage.settled()) {
+        atPrompt = {
+          at: index,
+          rows: messages.length,
+          markers: promptKeyMarkers.length,
+          counting: counting.length,
+          seq: messageSeq,
+          users: points ? users : undefined,
+          markerPending,
+          registry: usage.registry(),
+        };
+      }
       messageSeq += 1;
       const id = typeof entry.id === "string" ? entry.id : undefined;
-      if (memo && memo.row !== undefined && memo.seq === messageSeq && memo.id === id) {
-        messages.push(memo.row);
+      if (
+        servedMemo &&
+        servedMemo.row !== undefined &&
+        servedMemo.seq === messageSeq &&
+        servedMemo.id === id
+      ) {
+        messages.push(servedMemo.row);
       } else {
         const row = attachOpenClawTranscriptMeta(visible, {
           ...(id !== undefined ? { id } : {}),
           seq: messageSeq,
         });
-        if (memo) {
-          memo.row = row;
-          memo.seq = messageSeq;
-          memo.id = id;
+        if (servedMemo) {
+          servedMemo.row = row;
+          servedMemo.seq = messageSeq;
+          servedMemo.id = id;
         }
         messages.push(row);
       }
       if (opensRun) {
         usage.openTurn(messages.length - 1);
       }
+      if (points) {
+        const row = messages.at(-1) as {
+          role?: unknown;
+          __openclaw?: { kind?: unknown; importedFrom?: unknown };
+        };
+        if (row.__openclaw?.importedFrom != null) {
+          points = undefined; // imported-row arbitration requires the whole window
+          continue;
+        }
+        if (isShownHistoryUserRow(row)) {
+          users++;
+        }
+        // A visible prompt claims all pending markers, including orphaned keys. An
+        // assistant settles earlier prompt errors. Never resume past an outstanding
+        // marker, or while the previous assistant's stop can suppress a prompt error.
+        if (opensRun && row.__openclaw?.kind == null) {
+          markerPending = false;
+        }
+        const rows = (prefix?.rows ?? 0) + messages.length;
+        if (
+          (opensRun || row.role === "assistant") &&
+          !markerPending &&
+          lastAssistantStop !== "error" &&
+          lastAssistantStop !== "aborted" &&
+          rows - (points.at(-1)?.rows ?? 0) >= HISTORY_POINT_STRIDE
+        ) {
+          points.push({
+            entries: (prefix?.entries ?? 0) + index + 1,
+            rows,
+            seq: messageSeq,
+            users,
+          });
+        }
+      }
       continue;
     }
 
     if (entry.type === "compaction") {
-      const ts = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;
-      const timestamp = Number.isFinite(ts) ? ts : Date.now();
       messageSeq += 1;
-      const summary = typeof entry.summary === "string" ? entry.summary : undefined;
-      const tokensBefore =
-        typeof entry.tokensBefore === "number" && Number.isFinite(entry.tokensBefore)
-          ? entry.tokensBefore
-          : undefined;
-      const tokensAfter =
-        typeof entry.tokensAfter === "number" && Number.isFinite(entry.tokensAfter)
-          ? entry.tokensAfter
-          : undefined;
-      const evictedTokens = readEvictedTokens(entry);
-      messages.push({
-        role: "system",
-        content: [{ type: "text", text: summary?.trim() || "Compaction" }],
-        timestamp,
-        __openclaw: {
-          kind: "compaction",
-          id: typeof entry.id === "string" ? entry.id : undefined,
-          seq: messageSeq,
-          ...(summary?.trim() ? { summary: summary.trim() } : {}),
-          ...(typeof tokensBefore === "number" ? { tokensBefore } : {}),
-          ...(typeof tokensAfter === "number" ? { tokensAfter } : {}),
-          ...(typeof evictedTokens === "number" ? { evictedTokens } : {}),
-        },
-      });
+      const seq = messageSeq;
+      messages.push(entryRow(entry, seq, () => buildCompactionRow(entry, seq)));
     }
   }
   usage.finish();
+  if (source && epoch) {
+    if (points) {
+      historyPositions.set(source, {
+        epoch,
+        rows: (prefix?.rows ?? 0) + messages.length,
+        points: points.slice(-HISTORY_POINT_LIMIT),
+      });
+    } else {
+      historyPositions.delete(source);
+    }
+  }
+  const promptEntry = atPrompt && tree.indexedEntry?.(atPrompt.at);
+  const walk: BranchWalk | undefined =
+    atPrompt && promptEntry
+      ? {
+          at: atPrompt.at,
+          entry: promptEntry,
+          rows: messages.slice(0, atPrompt.rows),
+          markers: promptKeyMarkers.slice(0, atPrompt.markers),
+          counting: counting.slice(0, atPrompt.counting),
+          seq: atPrompt.seq,
+          users: atPrompt.users,
+          markerPending: atPrompt.markerPending,
+          registry: atPrompt.registry,
+          generation: historyUsageMemoGeneration,
+        }
+      : undefined;
   // FORK 2026-09-23 — prompts a concurrent append forked off this branch (sent while a turn was
   // running). Served keyed, at their place in time, so the outbox can retire them and the prompt
   // is on screen. See findStrandedPromptRows in prompt-key-marker.ts.
   const stranded: Array<{ row: Record<string, unknown>; ts: number }> = [];
-  for (const s of findStrandedPromptRows(allEntries, branchEntries)) {
-    const visible = stripRuntimeContextFromMessage(s.message);
-    if (!visible) {
-      continue;
+  for (const prompt of tree.strandedPrompts()) {
+    const row = strandedRow(prompt);
+    if (row) {
+      stranded.push({ row, ts: prompt.ts });
     }
-    const row = attachOpenClawTranscriptMeta(visible, {
-      id: s.entryId,
-      stranded: true,
-    }) as Record<string, unknown>;
-    stranded.push({ row: { ...row, idempotencyKey: s.idempotencyKey }, ts: s.ts });
   }
-  return spliceStrandedPromptRows(attachPromptKeysToUserRows(messages, promptKeyMarkers), stranded);
+  return {
+    messages: spliceStrandedPromptRows(
+      attachPromptKeysToUserRows(messages, promptKeyMarkers),
+      stranded,
+    ),
+    ...(walk ? { walk } : {}),
+  };
 }
 
 function projectFlatTranscript(lines: readonly string[]): unknown[] {
@@ -1873,14 +2552,16 @@ export {
   resolveSessionTranscriptCandidates,
 } from "./session-transcript-files.fs.js";
 
+/** `bytes` is the size of the kept items as one JSON array; `sizeOf` measures one item. */
 export function capArrayByJsonBytes<T>(
   items: T[],
   maxBytes: number,
+  sizeOf: (item: T) => number = jsonUtf8Bytes,
 ): { items: T[]; bytes: number } {
   if (items.length === 0) {
     return { items, bytes: 2 };
   }
-  const parts = items.map((item) => jsonUtf8Bytes(item));
+  const parts = items.map((item) => sizeOf(item));
   let bytes = 2 + parts.reduce((a, b) => a + b, 0) + (items.length - 1);
   let start = 0;
   while (bytes > maxBytes && start < items.length - 1) {

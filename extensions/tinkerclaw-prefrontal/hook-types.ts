@@ -9,6 +9,7 @@ export type PluginHookSubagentSpawnedEvent = {
   childSessionKey: string;
   label?: string;
   agentId: string;
+  mode: "run" | "session";
   [key: string]: unknown;
 };
 

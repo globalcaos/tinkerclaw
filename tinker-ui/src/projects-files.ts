@@ -2,6 +2,8 @@
 // files it made, in a new tab. projects.ts draws it with the list, so it is there after every redraw. Without the setting
 // there is no row.
 
+import { openInNewTab } from "./own-page.js";
+
 export type FilesSetting = {
   /** The row's words; null for the page's own "My files". */
   label: string | null;
@@ -74,7 +76,7 @@ export function filesRow(
   name.textContent = setting.label ?? text("My files");
   open.append(icon, name);
   open.addEventListener("click", () => {
-    window.open(setting.url, "_blank", "noopener");
+    openInNewTab(setting.url);
     opened();
   });
   el.append(open);

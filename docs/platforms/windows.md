@@ -7,6 +7,8 @@ read_when:
 title: "Windows"
 ---
 
+> **Looking for TinkerClaw?** [Clone the repository first](https://github.com/globalcaos/tinkerclaw#quick-start) so your agent can change it and send us a pull request with your approval. The instructions below are for upstream OpenClaw.
+
 OpenClaw supports both **native Windows** and **WSL2**. WSL2 is the more
 stable path and recommended for the full experience — the CLI, Gateway, and
 tooling run inside Linux with full compatibility. Native Windows works for

@@ -407,7 +407,7 @@ describe("routeCall: bar, ties and money basis", () => {
   });
 });
 
-// the architect, 2026-10-02 (full deploy): the per-call router reads the same suggestion rule as the per-turn router.
+// The owner, 2026-10-02 (full deploy): the per-call router reads the same suggestion rule as the per-turn router.
 describe("routeCall: the architect's suggestion", () => {
   const codeTask = taskRead({ kind: answered("code" as const) });
   const strengths: Record<string, number> = {

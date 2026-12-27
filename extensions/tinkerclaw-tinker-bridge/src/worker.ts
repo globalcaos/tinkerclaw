@@ -20,7 +20,13 @@ import { createSubsystemLogger } from "openclaw/plugin-sdk/runtime-env";
 import { amygdalaSettingsArgs } from "./amygdala-settings.js";
 import { bgTasksLogLine, type LiveBackgroundTask } from "./background-tasks.js";
 import { type ChildStreamsLike, guardChildStreams } from "./child-stream-guards.js";
-import { PRIMARY_SEAT, noteSeatLine, seatToken } from "./claude-seats.js";
+import {
+  type ClaudeAccount,
+  liveLoginId,
+  noteSeatLine,
+  PRIMARY_SEAT,
+  seatToken,
+} from "./claude-seats.js";
 import { extractCliCommand } from "./cli-command.js";
 import {
   AMYGDALA_CC_HOOK_SETTINGS_PATH,
@@ -30,6 +36,9 @@ import {
   DEFAULT_DISALLOWED_TOOLS,
   DEFAULT_PERMISSION_MODE,
   DEFAULT_PLUGIN_DIRS,
+  pluginDirsForCwd,
+  trimmedPluginEnv,
+  withSettingsEnv,
   RESUME_MAX_TRANSCRIPT_BYTES,
   maxOutputTokensFor,
 } from "./defaults.js";
@@ -46,6 +55,7 @@ import {
   unchangedEffortRecord,
 } from "./effort-handshake.js";
 import { type FractalGuardMode, fractalGuardEnv } from "./fractal-guard.js";
+import { withFractalOverlays } from "./fractal-overlay.js";
 import type { FreshStartWhy } from "./fresh-start-recap.js";
 import {
   readMaterializedMoralCode,
@@ -80,6 +90,8 @@ import {
 } from "./transcript-path.js";
 import {
   newUnpromptedTurnId,
+  noteSilentBackgroundResult,
+  noteUnpromptedTurnAnswered,
   parseUnpromptedWakeMarker,
   requestUnpromptedWake,
   type TaskNotice,
@@ -91,17 +103,24 @@ import {
   type WorkerMcpMode,
   type WorkerMcpSpawn,
 } from "./worker-mcp.js";
+import { thisOwner } from "./worker-owner.js";
 import {
   FileChannel,
   getBridgeTransport,
+  makeWorkerDir,
   ownedUnits,
+  readTurnOutput,
+  PIPE_WORKER_SHELL,
   prepareWorkerDir,
   removeWorkerDir,
+  signalPipeUnit,
   systemctlUser,
   type UnitCommand,
+  WORKER_SECRET_ENV_KEYS,
   WORKER_SHELL,
   type WorkerMeta,
   workerOutSize,
+  type WorkerOwnTurnMeta,
   type WorkerTurnMeta,
   writeWorkerMeta,
   writeWorkerSecretFiles,
@@ -138,6 +157,8 @@ const TURN_ACTIVITY_TYPES = new Set(["assistant", "user", "stream_event"]);
  */
 export const UNPROMPTED_KEEP_MS = 30 * 60_000;
 const NOTICE_CAP = 10;
+/** FORK 2026-12-22: how many turns the CLI started on its own may wait for a run; past it the oldest is let go. */
+const OWN_TURN_CAP = 10;
 const TASK_DESCRIPTION_CAP = 64;
 
 /** An empty `result` printed before the CLI did anything: no turns, no error, no text. */
@@ -152,6 +173,9 @@ export function isEarlyEmptyResult(r: CcStreamStdoutResult): boolean {
  * asynchronously. A turn never fails on it.
  */
 export const EFFORT_CONTROL_TIMEOUT_MS = 5_000;
+
+/** A claude that is told to go is gone after some seconds. One that is still there after this time hangs. */
+const GOES_WITHIN_MS = 10_000;
 
 /**
  * What effort this process runs, as far as this gateway knows: the settings the CLI confirmed;
@@ -301,13 +325,11 @@ export function stripNulBytesFromArgv(argv: string[]): { argv: string[]; strippe
  */
 export function writeSystemPromptFile(sessionKey: string, prompt: string): string | null {
   try {
-    const dir = path.join(os.tmpdir(), "tinkerclaw-sysprompt");
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // FORK 2026-12-22: a new folder each time. One with a known name in a shared temp folder belongs to whoever makes it
+    // first, and that user could replace the prompt.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tinkerclaw-sysprompt-"));
     const safeKey = sessionKey.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
-    const file = path.join(
-      dir,
-      `${safeKey}-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.md`,
-    );
+    const file = path.join(dir, `${safeKey}.md`);
     // NUL is harmless in a file but meaningless in a prompt; drop it here too so
     // both delivery routes carry identical text.
     fs.writeFileSync(file, prompt.split("\u0000").join(""), { encoding: "utf8", mode: 0o600 });
@@ -318,14 +340,15 @@ export function writeSystemPromptFile(sessionKey: string, prompt: string): strin
   }
 }
 
-function removeSystemPromptFile(file: string | null): void {
+export function removeSystemPromptFile(file: string | null): void {
   if (!file) {
     return;
   }
   try {
     fs.unlinkSync(file);
+    fs.rmdirSync(path.dirname(file));
   } catch {
-    // already gone — nothing to do
+    // already gone, or a worker of an older gateway, whose folder holds the files of others too
   }
 }
 
@@ -627,6 +650,10 @@ function buildOrchestrationDispositionBlock(): string {
     workspaceFile: false, // generic kit-class → kit mapping; no workspace override
     substitutions: {
       ORCHESTRATE_BIN: orchestrateBin || "<not-installed>",
+      // FORK 2026-12-18: the sparring helper (scripts/openclaw-astra-spar.mjs).
+      ASTRA_SPAR_BIN:
+        resolveForkScript("openclaw-astra-spar.mjs", "OPENCLAW_ASTRA_SPAR_BIN") ||
+        "<not-installed>",
       LEAF_MODEL_OWNER: leafModelOwnerText(),
     },
   });
@@ -635,7 +662,9 @@ function buildOrchestrationDispositionBlock(): string {
 function buildAppendedPromptRules(): string {
   const blocks: string[] = [];
   for (const entry of PROMPT_FILES) {
-    const body = readPromptFile(entry.paths);
+    const raw = readPromptFile(entry.paths);
+    // FORK 2026-12-26: the install's own sections of the doctrine (fractal-overlay.ts); none = the neutral text.
+    const body = raw && entry.label === "fractal" ? withFractalOverlays(raw) : raw;
     if (!body) {
       log.warn(`prompt rule file missing for "${entry.label}" — tried ${entry.paths.join(", ")}`);
       continue;
@@ -721,6 +750,11 @@ export type WorkerTurnParams = {
   userText: string;
   signal?: AbortSignal;
   /**
+   * FORK 2026-12-22: called when this turn opens, before its first line. Until then the worker may still print the turn of
+   * another run, which `stream_line` hands to every listener.
+   */
+  onOpen?: () => void;
+  /**
    * FORK 2026-10-01 (TINKER_UI_DESIGN_BIBLE/bug-log.md [chat-divergence], cause 4): the gateway
    * run this turn belongs to. On the file transport it is recorded in meta.json beside the turn's
    * start, so that after a restart the run that takes the turn can name it (frozenTurn).
@@ -764,6 +798,14 @@ export type WorkerTurnParams = {
  * finds that turn's prompt on its page. Optional: a meta written before the field reads as unknown.
  */
 export type WorkerTurnMetaWithRun = WorkerTurnMeta & { runId?: string };
+
+/** A turn the CLI started on its own, kept for the run that takes it. */
+type OwnTurn = WorkerOwnTurnMeta & {
+  completedWake?: ReturnType<typeof requestUnpromptedWake>;
+  lines: CcStreamStdoutLine[];
+  result: CcStreamStdoutResult | null;
+  finishedAt: number;
+};
 
 export type WorkerEvent =
   | { type: "stream_line"; line: CcStreamStdoutLine }
@@ -813,6 +855,16 @@ function formatKillCause(raw: unknown): string {
     .slice(0, 200);
 }
 
+/**
+ * FORK 2026-12-22: a Stop that came before the prompt was written. No child died, but the message has
+ * the shape of onExit's, so src/fork/error-envelope.ts names the same cause as for a running turn.
+ */
+function stoppedBeforePrompt(signal: AbortSignal): Error {
+  return new Error(
+    `claude subprocess exited (code=143 signal=SIGTERM reason=[${formatKillCause(signal.reason)}])`,
+  );
+}
+
 export class ClaudeCodeWorker extends EventEmitter {
   readonly sessionKey: string;
   /**
@@ -828,9 +880,11 @@ export class ClaudeCodeWorker extends EventEmitter {
   readonly thinkLevel?: string;
   /** FORK 2026-12-05: started with no tools at all (WorkerSpawnParams.toolsOff); the pool never hands it to a chat. */
   readonly toolsOff: boolean;
-  private readonly params: WorkerSpawnParams;
-  /** The seat this process really runs on, set in start(); its rate-limit lines are filed under it. */
-  private seat: string = PRIMARY_SEAT;
+  private params: WorkerSpawnParams;
+  /** The account this process really runs on (runsOn), set in start(); its rate-limit lines are filed under its seat. */
+  private account: ClaudeAccount | null = null;
+  /** The gateway endpoint this process got for its tools and plan calls (toolsEndpoint); null on the stdio helper. */
+  private endpointId: string | null = null;
   /**
    * FORK 2026-10-09 (effort per turn): the model this child runs takes Claude Code's adaptive
    * effort (isAdaptiveEffortModel), so its effort is applied per turn over stdin instead of a
@@ -865,6 +919,8 @@ export class ClaudeCodeWorker extends EventEmitter {
   private stdoutBuf = "";
   private stderrBuf = "";
   private running = false;
+  /** FORK 2026-12-22: start() is under way: alive for the pool, or a second prompt gets a second child. */
+  private starting = false;
   /** Per-spawn system-prompt file (see writeSystemPromptFile); removed on exit. */
   private systemPromptFile: string | null = null;
   /** Moral code owed to a resumed conversation that predates tinkerclaw-core (sent once). */
@@ -883,6 +939,8 @@ export class ClaudeCodeWorker extends EventEmitter {
     active?: boolean;
     /** An early empty `result` held back, see EARLY_EMPTY_RESULT_HOLD_MS. */
     heldEmpty?: { line: CcStreamStdoutResult; timer: ReturnType<typeof setTimeout> };
+    /** FORK 2026-12-22 (bug id own-turn-answers-prompt): its prompt is not written yet, so nothing the CLI prints is about it. */
+    waiting?: boolean;
   } | null = null;
   private turnQueue: Array<() => Promise<void>> = [];
   private draining = false;
@@ -895,6 +953,15 @@ export class ClaudeCodeWorker extends EventEmitter {
    * against the next turn the user stopped by hand.
    */
   private lastKillCause: string | null = null;
+  /** FORK 2026-12-22 (bug id prompt-to-stopped-process): the signal kill() has sent to the process, whose exit has not come. */
+  private toldToGo: NodeJS.Signals | null = null;
+  /** FORK 2026-12-23: the unit of a worker on pipes, where the process this one started is only `systemd-run` (signalPipeUnit). */
+  private pipeUnit: string | null = null;
+  /** FORK 2026-12-23: systemd has refused to freeze its unit; before 246 it cannot. */
+  private wouldNotFreeze = false;
+  /** An adopted worker that no run of this gateway has had yet (learnFrom). */
+  private knowsOnlyItsMeta = false;
+  private goesOnIn: string | undefined;
   /**
    * FORK 2026-09-25 (TINKER_UI_DESIGN_BIBLE/logging.md §4.9): the systemd unit of the CURRENT child
    * (`tinkerclaw-worker-…`, also its worker_id), the unit whose exit was last reported, and the
@@ -917,25 +984,29 @@ export class ClaudeCodeWorker extends EventEmitter {
   private callOpen = false;
   private boundaryWaiters: Array<() => void> = [];
   private pendingTurn: WorkerTurnMetaWithRun | null = null;
+  /** FORK 2026-12-21: a cut turn waits for a renewed login before it goes on here (login-renewal.ts). */
+  private loginHolds = 0;
   /**
    * FORK 2026-10-01 (bug-log [monitor-notify-idle-session-lost], unprompted-turn.ts): what the CLI
    * does between the bridge's turns. `bgTasks` are its live background tasks (Bash in the
    * background, Workflow, Monitor), from `background_tasks_changed`; `notices` the tasks it said
-   * ended while no turn was open; `unprompted` a turn it started on its own, kept line by line
-   * until a run takes it (takeUnpromptedTurn) or a prompt joins it (send).
+   * ended while no turn was open; `unprompted` the turns it started on its own, oldest first, each kept
+   * line by line until a run takes it (takeUnpromptedTurn) or a prompt joins it (send). Only the last can
+   * still be running (ownTurn).
    * FORK 2026-10-25: each live task keeps when it was first seen, for the page's row
    * (background-tasks.ts).
    */
   private bgTasks = new Map<string, { description: string; startedAt: number }>();
   private taskDescriptions = new Map<string, string>();
-  private notices: TaskNotice[] = [];
-  private unprompted: {
-    id: string;
-    lines: unknown[];
-    startedAt: number;
-    result: CcStreamStdoutResult | null;
-    finishedAt: number;
-  } | null = null;
+  private notices: (TaskNotice & { topLevelSession?: string })[] = [];
+  private unprompted: OwnTurn[] = [];
+  /** FORK 2026-12-22: the turn that ended last, and those a run has shown and goes on from (keepLastTurn). */
+  private lastTurn: WorkerOwnTurnMeta | null = null;
+  private shown: WorkerOwnTurnMeta[] = [];
+  /** FORK 2026-12-22: the one of an adopted worker that still runs; its `init` comes again (openUnpromptedTurn). */
+  private runningBefore: WorkerOwnTurnMeta | null = null;
+  /** FORK 2026-12-22: where the next line starts in the worker's `out` (file transport). */
+  private outAt = 0;
   private strayActivityLogged = false;
   /** Session id as seen from the init line — useful for --resume later. */
   sessionId: string | null = null;
@@ -961,12 +1032,25 @@ export class ClaudeCodeWorker extends EventEmitter {
     if (this.running) {
       return;
     }
+    this.starting = true;
+    try {
+      await this.startChild();
+    } finally {
+      this.starting = false;
+    }
+  }
+
+  private async startChild(): Promise<void> {
     // FORK 2026-09-03: a respawn must not inherit the PREVIOUS child's stderr
     // tail. That tail is appended to the exit message this fork now makes
     // load-bearing for diagnosis, so a stale one pairs a fresh cause with an
     // unrelated error (and can re-trigger the dead-resume purge below on an id
     // the new child never mentioned).
     this.stderrBuf = "";
+    // FORK 2026-12-22: a later process goes on with the conversation the one before it had.
+    if (this.sessionId) {
+      this.params = { ...this.params, resumeSessionId: this.sessionId, forkSession: false };
+    }
     const binary = this.params.binary?.trim() || DEFAULT_BINARY;
     // FORK 2026-11-29 (worker-mcp.ts): the `jarvis` tools over HTTP on the gateway. The entry
     // passed here wins over the user-scope stdio `jarvis`, so the two-process helper never starts.
@@ -978,6 +1062,7 @@ export class ClaudeCodeWorker extends EventEmitter {
     const mcp: WorkerMcpSpawn = toolsOff
       ? { ok: false, reason: "tools off" }
       : await workerMcpForSpawn(chatKey, workerMcpMode);
+    this.endpointId = mcp.ok ? mcp.endpointId : null;
     if (!mcp.ok && !toolsOff) {
       log.info(`[jarvis-mcp] ${this.sessionKey}: worker starts the stdio helper: ${mcp.reason}`);
     } else if (mcp.ok) {
@@ -1019,20 +1104,36 @@ export class ClaudeCodeWorker extends EventEmitter {
     // FORK 2026-09-29 (digital amygdala C5): the new plugin's files, when present, may replace
     // the v3.1 file as the single --settings (amygdala-settings.ts); with none of them present
     // this is exactly the v3.1 behaviour above.
+    const guardSettings = amygdalaSettingsArgs(
+      {
+        v31: AMYGDALA_CC_HOOK_SETTINGS_PATH,
+        next: AMYGDALA_JEV_HOOK_SETTINGS_PATH,
+        effective: AMYGDALA_JEV_EFFECTIVE_SETTINGS_PATH,
+      },
+      (p) => {
+        try {
+          return fs.statSync(p);
+        } catch {
+          return null;
+        }
+      },
+    );
+    // FORK 2026-12-19: one listing per workspace skill (see trimmedPluginEnv).
+    // Only the user's Claude Code settings: that is where the child gets the variable from.
+    let userPluginEnv: unknown;
+    try {
+      const user = JSON.parse(
+        fs.readFileSync(path.join(os.homedir(), ".claude", "settings.json"), "utf8"),
+      ) as { env?: Record<string, unknown> };
+      userPluginEnv = user.env?.CLAUDE_CODE_PLUGIN_DIRS;
+    } catch {
+      // no user settings: nothing to patch
+    }
     args.push(
-      ...amygdalaSettingsArgs(
-        {
-          v31: AMYGDALA_CC_HOOK_SETTINGS_PATH,
-          next: AMYGDALA_JEV_HOOK_SETTINGS_PATH,
-          effective: AMYGDALA_JEV_EFFECTIVE_SETTINGS_PATH,
-        },
-        (p) => {
-          try {
-            return fs.statSync(p);
-          } catch {
-            return null;
-          }
-        },
+      ...withSettingsEnv(
+        guardSettings,
+        trimmedPluginEnv(userPluginEnv, path.resolve(this.params.cwd)),
+        (p) => fs.readFileSync(p, "utf8"),
       ),
     );
     const disallowed = this.params.disallowedTools ?? DEFAULT_DISALLOWED_TOOLS;
@@ -1048,7 +1149,10 @@ export class ClaudeCodeWorker extends EventEmitter {
     // is one plugin root; repeatable. Without this Jarvis literally couldn't
     // see outlook-hack or teams-hack — he answered the user with "no Outlook
     // connector wired up" because his skill catalog was empty.
-    const pluginDirs = this.params.pluginDirs ?? DEFAULT_PLUGIN_DIRS;
+    const pluginDirs = pluginDirsForCwd(
+      this.params.pluginDirs ?? DEFAULT_PLUGIN_DIRS,
+      path.resolve(this.params.cwd),
+    );
     for (const dir of pluginDirs) {
       const trimmed = dir?.trim();
       if (trimmed) {
@@ -1064,6 +1168,21 @@ export class ClaudeCodeWorker extends EventEmitter {
       log.warn(
         "tinkerclaw-core Claude Code plugin not found — moral code falls back to the system prompt",
       );
+    }
+    // FORK 2026-10-25 (fractal-guard.ts): a background Fractal's worker gets TC_FRACTAL_GUARD, which arms the
+    // tinkerclaw-core PreToolUse hook that turns its sends, deletes, publishes, spends and restarts into proposals.
+    const guardEnv = fractalGuardEnv(chatKey, this.params.fractalGuard, Date.now());
+    if (guardEnv.TC_FRACTAL_GUARD && !corePluginDir && !toolsOff) {
+      const missing = `[fractal-guard] ${chatKey}: tinkerclaw-core plugin not found, so the guard hook cannot be loaded`;
+      // FORK 2026-12-22: it runs with every tool and no permission asked, so "enforce" without the hook would let it
+      // send and delete: it does not start. One started with no tools (toolsOff) has nothing to hold.
+      if (guardEnv.TC_FRACTAL_GUARD === "enforce") {
+        throw new Error(
+          `${missing} and nothing would hold this background Fractal's sends and deletes; not started. ` +
+            `Restore claude-plugins/tinkerclaw-core (or point TINKERCLAW_CC_CORE_PLUGIN_DIR at it), or set plugins.entries.tinkerclaw-tinker-bridge.config.fractalGuard to "watch" or "off"`,
+        );
+      }
+      log.warn(missing);
     }
     // FORK 2026-04-18: also append the amygdala + fractal rule files so
     // Opus always has the rules in context — the per-turn UI injection
@@ -1447,36 +1566,31 @@ export class ClaudeCodeWorker extends EventEmitter {
     // a bubble. Fall back to the hash only when the canonical key is absent
     // (yields a safe no-match → silent, never a mis-routed bubble).
     cleanEnv.TC_SESSION_KEY = this.params.openclawSessionKey ?? this.sessionKey;
-    // FORK 2026-10-25 (fractal-guard.ts): a background Fractal's worker gets TC_FRACTAL_GUARD, which arms the
-    // tinkerclaw-core PreToolUse hook that turns its sends, deletes, publishes, spends and restarts into proposals.
     // Set before the Thalamus extras, which never overwrite a variable already here.
-    const guardEnv = fractalGuardEnv(cleanEnv.TC_SESSION_KEY, this.params.fractalGuard, Date.now());
     Object.assign(cleanEnv, guardEnv);
-    if (guardEnv.TC_FRACTAL_GUARD && !corePluginDir) {
-      log.warn(
-        `[fractal-guard] ${cleanEnv.TC_SESSION_KEY}: tinkerclaw-core plugin not found, so the guard hook is not loaded`,
-      );
-    }
     // Never override a variable the bridge has already set (the allowlist is also enforced in the seam).
     for (const [k, v] of Object.entries(thalamusExtras.env)) {
-      if (cleanEnv[k] === undefined) cleanEnv[k] = v;
+      if (cleanEnv[k] === undefined) {
+        cleanEnv[k] = v;
+      }
     }
     // FORK 2026-11-03 (THALAMUS seat routing, claude-seats.ts): a worker the pool placed on another
     // Claude seat runs on that seat's token. The bridge reads it from the gateway's own auth store;
     // the seam's provider never carries a credential. No token readable: stay on the primary login.
-    this.seat = PRIMARY_SEAT;
+    let seat = PRIMARY_SEAT;
     if (this.params.claudeSeat && this.params.claudeSeat !== PRIMARY_SEAT) {
       const token = await seatToken(this.params.claudeSeat);
       if (token) {
         cleanEnv.CLAUDE_CODE_OAUTH_TOKEN = token;
-        this.seat = this.params.claudeSeat;
+        seat = this.params.claudeSeat;
       } else {
         log.warn(
           `[claude-seat] ${this.sessionKey}: no token for ${this.params.claudeSeat}; staying on the primary login`,
         );
       }
     }
-    log.info(`[claude-seat] ${this.sessionKey}: spawning on ${this.seat}`);
+    this.account = seat === PRIMARY_SEAT ? { seat, login: liveLoginId() } : { seat };
+    log.info(`[claude-seat] ${this.sessionKey}: spawning on ${seat}`);
     // FORK 2026-05-29: pin the output-token ceiling PER MODEL so a paid
     // response is never silently truncated by a low CLI default. The value
     // comes from the active model's `maxOutputTokens` (defaults.ts, single
@@ -1567,15 +1681,24 @@ export class ClaudeCodeWorker extends EventEmitter {
     // (the worker's own TC_MCP_TOKEN, a seat's CLAUDE_CODE_OAUTH_TOKEN, a forwarded gateway token)
     // go to 0600 files in the worker's private dir, which the unit's shell exports and deletes
     // (WORKER_SHELL). As `--setenv` they stayed readable in the unit's properties
-    // (`systemctl --user show -p Environment`) and its transient unit file for the worker's life. The
-    // pipe transport has no worker dir and keeps them on `--setenv`; a direct child gets its env
-    // from spawn(), never from an argv.
-    const secretFiles = workerDir
-      ? writeWorkerSecretFiles(workerDir, cleanEnv)
+    // (`systemctl --user show -p Environment`) and its transient unit file for the worker's life.
+    // FORK 2026-12-22: on the pipe transport too, where they were on systemd-run's own command line, which every user of the
+    // machine can read (PIPE_WORKER_SHELL). A direct child gets its env from spawn(), never from an argv.
+    const secretDir = workerDir ?? (asUnit ? this.secretDirOnPipes(unitId, cleanEnv) : null);
+    const secretFiles = secretDir
+      ? writeWorkerSecretFiles(secretDir, cleanEnv)
       : { moved: [], failed: [] };
     if (secretFiles.failed.length > 0) {
-      log.warn(
-        `[worker-secrets] ${this.sessionKey}: could not write ${secretFiles.failed.join(", ")} to the worker dir; passed with --setenv`,
+      // FORK 2026-12-24 (gap 1 of the bridge-check-1222 review): a credential that cannot go by file does not go at
+      // all. As `--setenv` it stood on systemd-run's command line, which every user of the machine can read, for the
+      // worker's whole life. A full runtime folder, or a value the unit's shell cannot carry, stops the start instead.
+      if (secretDir) {
+        removeWorkerDir(secretDir);
+      }
+      removeSystemPromptFile(this.systemPromptFile);
+      this.systemPromptFile = null;
+      throw new Error(
+        `[worker-secrets] ${this.sessionKey}: could not write ${secretFiles.failed.join(", ")} to a private folder; the worker was not started, so they do not go on a command line`,
       );
     }
     const envKeys = Object.keys(cleanEnv).toSorted().join(", ");
@@ -1606,7 +1729,9 @@ export class ClaudeCodeWorker extends EventEmitter {
           // Preserve literal dollars for the worker shell and CLI payloads.
           ...(workerDir
             ? ["/bin/sh", "-c", WORKER_SHELL, "tc-worker", binary, ...args]
-            : [binary, ...args]
+            : secretDir
+              ? ["/bin/sh", "-c", PIPE_WORKER_SHELL, "tc-worker", secretDir, binary, ...args]
+              : [binary, ...args]
           ).map((arg) => arg.replaceAll("$", () => "$$")),
         ]
       : [binary, ...args];
@@ -1641,9 +1766,36 @@ export class ClaudeCodeWorker extends EventEmitter {
       XDG_RUNTIME_DIR: cleanEnv.XDG_RUNTIME_DIR,
     };
     if (workerDir) {
-      let channel: FileChannel;
+      const meta: WorkerMeta = {
+        version: 1,
+        unit: unitId,
+        sessionKey: this.sessionKey,
+        openclawSessionKey: this.params.openclawSessionKey,
+        openclawSessionId: this.params.openclawSessionId,
+        nextConversation: this.goesOnIn,
+        // The one it was told to go on with, until its first line names it. A copy (--fork-session) gets one of its own.
+        cliSessionId:
+          args.includes("--resume") && !this.params.forkSession
+            ? this.params.resumeSessionId
+            : undefined,
+        model: this.params.model,
+        thinkLevel: this.params.thinkLevel,
+        adaptiveEffort: this.adaptiveEffort,
+        claudeAccount: this.account,
+        toolsEndpoint: this.endpointId ?? undefined,
+        cwd,
+        systemPromptFile: this.systemPromptFile,
+        createdAt: Date.now(),
+        idleFrom: 0,
+        turn: null,
+        owner: thisOwner(),
+      };
+      // FORK 2026-12-22 (bug id start-without-a-record): before the unit starts. A gateway that went while systemd-run
+      // worked left a claude that no later one knew of.
+      ownedUnits().add(unitId);
+      writeWorkerMeta(workerDir, meta);
       try {
-        channel = await FileChannel.spawn({
+        this.channel = await FileChannel.spawn({
           unit: unitId,
           dir: workerDir,
           argv: wrapperArgs,
@@ -1651,34 +1803,26 @@ export class ClaudeCodeWorker extends EventEmitter {
           env: spawnEnv,
         });
       } catch (err) {
+        ownedUnits().delete(unitId);
         removeWorkerDir(workerDir);
         removeSystemPromptFile(this.systemPromptFile);
         this.systemPromptFile = null;
         throw err;
       }
-      this.channel = channel;
-      this.meta = {
-        version: 1,
-        unit: unitId,
-        sessionKey: this.sessionKey,
-        openclawSessionKey: this.params.openclawSessionKey,
-        openclawSessionId: this.params.openclawSessionId,
-        model: this.params.model,
-        thinkLevel: this.params.thinkLevel,
-        cwd,
-        systemPromptFile: this.systemPromptFile,
-        createdAt: Date.now(),
-        turn: null,
-      };
-      writeWorkerMeta(workerDir, this.meta);
-      ownedUnits().add(unitId);
-      this.proc = channel as unknown as ChildProcessWithoutNullStreams;
+      this.meta = meta;
+      this.proc = this.channel as unknown as ChildProcessWithoutNullStreams;
     } else if (asUnit) {
       this.proc = spawn(wrapperBinary, wrapperArgs, {
         cwd,
         stdio: ["pipe", "pipe", "pipe"],
         env: spawnEnv,
       });
+      this.pipeUnit = unitId;
+      if (secretDir) {
+        // Its shell takes the folder away. A unit that never got that far leaves it.
+        const gone = () => removeWorkerDir(secretDir);
+        this.proc.once("exit", gone).once("error", gone);
+      }
     } else {
       // The child IS claude, so kill() reaches it with nothing in between.
       this.proc = spawn(wrapperArgs[0], wrapperArgs.slice(1), {
@@ -1688,6 +1832,36 @@ export class ClaudeCodeWorker extends EventEmitter {
       });
     }
     this.wireChild(this.proc, unitId, { resumed: args.includes("--resume"), hasUnit: asUnit });
+  }
+
+  /**
+   * A private folder for the credentials of a worker on pipes; null when it has none.
+   *
+   * FORK 2026-12-24 (gap 1 of the bridge-check-1222 review): when the workers' folder is refused (another user made it
+   * first, or it is a link), a fresh folder by `mkdtemp` takes its place, as for the system prompt
+   * (writeSystemPromptFile): nobody can make it before us, so nobody can block the start either. Throws when not even
+   * that folder can be made: the credentials never fall back to the command line.
+   */
+  private secretDirOnPipes(unitId: string, env: NodeJS.ProcessEnv): string | null {
+    const names = WORKER_SECRET_ENV_KEYS.filter((key) => env[key]);
+    if (names.length === 0) {
+      return null;
+    }
+    try {
+      return makeWorkerDir(unitId);
+    } catch (err) {
+      log.warn(
+        `[worker-secrets] ${this.sessionKey}: ${err instanceof Error ? err.message : String(err)}; ${names.join(", ")} go by a fresh private folder instead`,
+      );
+    }
+    try {
+      return fs.mkdtempSync(path.join(os.tmpdir(), "tinkerclaw-secrets-"));
+    } catch (err) {
+      throw new Error(
+        `[worker-secrets] ${this.sessionKey}: no private folder for ${names.join(", ")} (${err instanceof Error ? err.message : String(err)}); the worker was not started, so they do not go on a command line`,
+        { cause: err },
+      );
+    }
   }
 
   /**
@@ -1701,14 +1875,16 @@ export class ClaudeCodeWorker extends EventEmitter {
   ): void {
     this.proc = child;
     this.running = true;
+    this.stdoutBuf = "";
+    this.outAt = 0;
     // FORK 2026-09-25 (logging.md §4.9, §9 step 5): one `worker.spawn` row per child, and the unit
     // handed to the worker-resources sampler, which charts its cgroup (never `child.pid`: that is
     // the systemd-run wrapper, not claude). A spawn that throws above never reaches this line.
     this.unitId = unitId;
     this.turnsServed = 0;
-    // FORK 2026-10-09 (effort per turn): a new child (spawned, or adopted from the last gateway)
-    // runs no effort this gateway applied: its first turn that names one applies it.
-    this.appliedEffort = "none";
+    // FORK 2026-10-09 (effort per turn): a new child runs no effort this gateway applied: its first
+    // turn that names one applies it. FORK 2026-12-22: an adopted one still runs its last turn's.
+    this.appliedEffort = spawned ? "none" : "unknown";
     this.lastReadBack = null;
     // Anything still waiting belongs to a child this worker let go of, which may still run (finding 6).
     this.settlePendingControls("unknown");
@@ -1728,6 +1904,8 @@ export class ClaudeCodeWorker extends EventEmitter {
       const stale = this.currentTurn;
       this.currentTurn = null;
       this.running = false;
+      this.toldToGo = null;
+      this.pipeUnit = null;
       this.proc = null;
       this.settlePendingControls("child-died");
       if (stale) {
@@ -1738,6 +1916,7 @@ export class ClaudeCodeWorker extends EventEmitter {
       if (child.pid === undefined) {
         this.reportWorkerExit(unitId, null, null);
       }
+      this.drainQueue();
     });
     this.attachChildStreamGuards(this.proc);
 
@@ -1748,7 +1927,11 @@ export class ClaudeCodeWorker extends EventEmitter {
     this.proc.stderr.on("data", (chunk: string) => this.onStderrChunk(chunk));
     // The unit is bound here, not read at exit time: a late 'exit' of an earlier child must never
     // be reported as the end of the child that replaced it.
-    this.proc.on("exit", (code, signal) => this.onExit(code, signal, unitId));
+    this.proc.on("exit", (code, signal) => {
+      // On pipes the client ends with a status of its own when its unit has got the signal.
+      const told = this.pipeUnit === unitId ? this.toldToGo : null;
+      this.onExit(told ? null : code, signal ?? told, unitId);
+    });
   }
 
   /**
@@ -1774,6 +1957,7 @@ export class ClaudeCodeWorker extends EventEmitter {
       stale.reject(
         new Error(`claude stdin closed before the turn could be written (${err.message})`),
       );
+      this.drainQueue();
     });
   }
 
@@ -1783,8 +1967,14 @@ export class ClaudeCodeWorker extends EventEmitter {
     while ((idx = this.stdoutBuf.indexOf("\n")) >= 0) {
       const line = this.stdoutBuf.slice(0, idx);
       this.stdoutBuf = this.stdoutBuf.slice(idx + 1);
+      const startOffset = this.outAt;
+      this.outAt += Buffer.byteLength(line) + 1;
       const parsed = parseStreamJsonLine(line);
       if (!parsed) {
+        const garbled = this.ownTurn();
+        if (garbled) {
+          garbled.completedWake = undefined;
+        }
         log.warn(`unparseable stdout line [${this.sessionKey}]: ${line.slice(0, 300)}`);
         continue;
       }
@@ -1805,7 +1995,7 @@ export class ClaudeCodeWorker extends EventEmitter {
       this.lastStdoutAt = Date.now();
       this.observeCallBoundary(parsed);
       if (parsed.type === "rate_limit_event") {
-        noteSeatLine(this.seat, parsed);
+        noteSeatLine(this.account?.seat ?? PRIMARY_SEAT, parsed, this.account?.login);
       }
       if (parsed.type === "system" && (parsed as { subtype?: string }).subtype === "init") {
         const sid = (parsed as { session_id?: string }).session_id;
@@ -1825,11 +2015,13 @@ export class ClaudeCodeWorker extends EventEmitter {
       // FORK 2026-10-01 (bug-log [monitor-notify-idle-session-lost]): lines no turn of ours asked
       // for. A turn the CLI starts on its own is kept here until a run takes it.
       this.noteBackgroundLine(parsed);
-      if (!this.currentTurn) {
-        this.keepUnpromptedLine(parsed);
+      // FORK 2026-12-22: a prompt that waits for its effort (send) has not joined that turn yet, so its result ends only itself.
+      const own = this.ownTurn();
+      if (own || !this.currentTurn || this.currentTurn.waiting) {
+        this.keepUnpromptedLine(parsed, startOffset);
       }
       this.emit("stream_line", { type: "stream_line", line: parsed } as WorkerEvent);
-      const turn = this.currentTurn;
+      const turn = own || this.currentTurn?.waiting ? null : this.currentTurn;
       if (turn && !turn.active && TURN_ACTIVITY_TYPES.has(parsed.type)) {
         turn.active = true;
         if (turn.heldEmpty) {
@@ -1866,13 +2058,16 @@ export class ClaudeCodeWorker extends EventEmitter {
           continue;
         }
         this.finishTurn(turn, result);
-      } else if (parsed.type === "result" && this.unprompted && !this.unprompted.result) {
-        const kept = this.unprompted;
-        kept.result = parsed as CcStreamStdoutResult;
-        kept.finishedAt = Date.now();
+      } else if (parsed.type === "result" && own) {
+        own.result = parsed as CcStreamStdoutResult;
+        own.finishedAt = Date.now();
+        if (own.completedWake) {
+          noteSilentBackgroundResult(own.completedWake, own.lines, own.result);
+        }
         this.turnsServed += 1;
+        this.updateMeta({ idleFrom: this.outAt });
         log.info(
-          `[unprompted-turn] ${kept.id} ended (num_turns=${kept.result.num_turns}, ${kept.lines.length} lines kept); waiting for the run that takes it [${this.sessionKey}]`,
+          `[unprompted-turn] ${own.id} ended (num_turns=${own.result.num_turns}, ${own.lines.length} lines kept); waiting for the run that takes it [${this.sessionKey}]`,
         );
       }
     }
@@ -1892,6 +2087,8 @@ export class ClaudeCodeWorker extends EventEmitter {
       subtype?: unknown;
       tasks?: unknown;
       task_id?: unknown;
+      session_id?: unknown;
+      parent_tool_use_id?: unknown;
       description?: unknown;
       summary?: unknown;
       status?: unknown;
@@ -1920,6 +2117,7 @@ export class ClaudeCodeWorker extends EventEmitter {
       ) {
         this.logBgTasks();
       }
+      this.updateMeta({ backgroundTasks: [...this.bgTasks] });
     } else if (
       rec.subtype === "task_started" &&
       typeof rec.task_id === "string" &&
@@ -1929,14 +2127,17 @@ export class ClaudeCodeWorker extends EventEmitter {
     } else if (
       rec.subtype === "task_notification" &&
       typeof rec.task_id === "string" &&
-      !this.currentTurn &&
-      !(this.unprompted && !this.unprompted.result)
+      (!this.currentTurn || this.currentTurn.waiting) &&
+      !this.ownTurn()
     ) {
       const description =
         this.taskDescriptions.get(rec.task_id) ??
         (typeof rec.summary === "string" ? rec.summary : undefined);
       this.notices.push({
         taskId: rec.task_id,
+        ...(rec.parent_tool_use_id == null && typeof rec.session_id === "string"
+          ? { topLevelSession: rec.session_id }
+          : {}),
         ...(typeof rec.status === "string" ? { status: rec.status } : {}),
         ...(description ? { description } : {}),
       });
@@ -1974,14 +2175,16 @@ export class ClaudeCodeWorker extends EventEmitter {
    * Turn activity with no `init` before it is logged once, so a turn that starts some other way
    * shows up in the journal instead of vanishing.
    */
-  private keepUnpromptedLine(line: { type: string }): void {
-    const queued = this.turnQueue.length > 0 || this.draining || this.pendingTurn !== null;
+  private keepUnpromptedLine(line: CcStreamStdoutLine, startOffset: number): void {
+    const queued =
+      !this.currentTurn?.waiting &&
+      (this.turnQueue.length > 0 || this.draining || this.pendingTurn !== null);
     const isInit = line.type === "system" && (line as { subtype?: unknown }).subtype === "init";
-    if (isInit && !queued && (!this.unprompted || this.unprompted.result)) {
-      this.openUnpromptedTurn();
+    if (isInit && !queued && !this.ownTurn()) {
+      this.openUnpromptedTurn(startOffset);
     }
-    const kept = this.unprompted;
-    if (kept && !kept.result) {
+    const kept = this.ownTurn();
+    if (kept) {
       kept.lines.push(line);
       return;
     }
@@ -1993,28 +2196,84 @@ export class ClaudeCodeWorker extends EventEmitter {
     }
   }
 
-  private openUnpromptedTurn(): void {
-    const replaced = this.unprompted;
-    if (replaced) {
-      log.warn(
-        `[unprompted-turn] ${replaced.id} was never taken; a new turn of the CLI replaces it [${this.sessionKey}]`,
-      );
+  /** The turn the CLI is in on its own now, not joined by any prompt. */
+  private ownTurn(): OwnTurn | null {
+    const last = this.unprompted.at(-1);
+    return last && !last.result ? last : null;
+  }
+
+  private waitsForItsRun(kept: OwnTurn): boolean {
+    return !kept.result || Date.now() - kept.finishedAt <= UNPROMPTED_KEEP_MS;
+  }
+
+  /** Kept in the worker's metadata too: a restart must not lose an answer that no run has taken. */
+  private setUnprompted(kept: OwnTurn[], patch: Partial<WorkerMeta> = {}): void {
+    this.unprompted = kept;
+    const ownTurns = [...this.shown, ...kept]
+      .map(({ id, startOffset, startedAt }) => ({ id, startOffset, startedAt }))
+      .toSorted((a, b) => a.startOffset - b.startOffset);
+    this.updateMeta({ ...patch, ownTurns });
+  }
+
+  /**
+   * FORK 2026-12-22 (bug id first-answer-lost-at-second-restart): a run shows the turn that ended last and goes on with another
+   * one. The chat stores the text of a run when the run ends. Until then (call what this returns) the metadata names the
+   * shown turn too, so after a restart in the second one the next gateway asks the chat to take it, like any answer that no
+   * run has taken.
+   */
+  keepLastTurn(): () => void {
+    const turn = this.lastTurn;
+    if (!turn) {
+      return () => {};
     }
-    const id = newUnpromptedTurnId();
-    const notices = this.notices;
-    const liveTasks = [...this.bgTasks.values()].map((t) => t.description);
-    this.notices = [];
-    this.strayActivityLogged = false;
-    this.unprompted = { id, lines: [], startedAt: Date.now(), result: null, finishedAt: 0 };
-    log.info(
-      `[unprompted-turn] ${id} the CLI started a turn on its own [${this.sessionKey}] notices=${notices.length} liveTasks=${liveTasks.length}`,
-    );
-    void requestUnpromptedWake({
-      info: { id, notices, liveTasks },
+    this.shown.push(turn);
+    this.setUnprompted(this.unprompted);
+    return () => {
+      this.shown = this.shown.filter((kept) => kept !== turn);
+      this.setUnprompted(this.unprompted);
+    };
+  }
+
+  private askForRun(id: string, notices: TaskNotice[]): ReturnType<typeof requestUnpromptedWake> {
+    return requestUnpromptedWake({
+      info: { id, notices, liveTasks: [...this.bgTasks.values()].map((t) => t.description) },
       openclawSessionKey: this.params.openclawSessionKey,
       model: this.params.model,
       workerKey: this.sessionKey,
     });
+  }
+
+  private openUnpromptedTurn(startOffset: number): void {
+    const waiting = this.unprompted
+      .filter((kept) => this.waitsForItsRun(kept))
+      .slice(1 - OWN_TURN_CAP);
+    for (const kept of this.unprompted.filter((k) => !waiting.includes(k))) {
+      log.warn(`[unprompted-turn] ${kept.id} was never taken; let go [${this.sessionKey}]`);
+    }
+    const before = this.runningBefore?.startOffset === startOffset ? this.runningBefore : null;
+    this.runningBefore = null;
+    const id = before?.id ?? newUnpromptedTurnId();
+    const notices = this.notices;
+    const liveTasks = this.bgTasks.size;
+    this.notices = [];
+    this.strayActivityLogged = false;
+    const startedAt = before?.startedAt ?? Date.now();
+    const opened: OwnTurn = { id, startOffset, startedAt, lines: [], result: null, finishedAt: 0 };
+    this.setUnprompted([...waiting, opened]);
+    log.info(
+      `[unprompted-turn] ${id} the CLI started a turn on its own [${this.sessionKey}] notices=${notices.length} liveTasks=${liveTasks}`,
+    );
+    const wake = this.askForRun(id, notices);
+    if (
+      notices.length === 1 &&
+      notices[0].status === "completed" &&
+      notices[0].taskId &&
+      notices[0].topLevelSession &&
+      notices[0].topLevelSession === this.sessionId &&
+      liveTasks === 0
+    ) {
+      opened.completedWake = wake;
+    }
   }
 
   private replayLines(lines: unknown[]): void {
@@ -2032,7 +2291,11 @@ export class ClaudeCodeWorker extends EventEmitter {
       t.heldEmpty = undefined;
     }
     this.currentTurn = null;
-    this.updateMeta({ turn: null });
+    const ended = this.meta?.turn;
+    this.lastTurn = ended
+      ? { id: newUnpromptedTurnId(), startOffset: ended.startOffset, startedAt: ended.startedAt }
+      : null;
+    this.updateMeta({ turn: null, idleFrom: this.outAt });
     this.turnsServed += 1;
     t.resolve(result);
     this.drainQueue();
@@ -2053,6 +2316,8 @@ export class ClaudeCodeWorker extends EventEmitter {
     exitedUnitId: string | null = this.unitId,
   ): void {
     this.running = false;
+    this.toldToGo = null;
+    this.pipeUnit = null;
     removeSystemPromptFile(this.systemPromptFile);
     this.systemPromptFile = null;
     const stale = this.currentTurn;
@@ -2061,12 +2326,14 @@ export class ClaudeCodeWorker extends EventEmitter {
     // FORK 2026-10-09 (effort per turn): nothing will answer a control request any more.
     this.settlePendingControls("child-died");
     // FORK 2026-10-01: the child's background tasks and any turn of its own die with it.
-    if (this.unprompted) {
+    for (const kept of this.unprompted) {
       log.warn(
-        `[unprompted-turn] ${this.unprompted.id} lost: the CLI exited before a run took it [${this.sessionKey}]`,
+        `[unprompted-turn] ${kept.id} lost: the CLI exited before a run took it [${this.sessionKey}]`,
       );
     }
-    this.unprompted = null;
+    this.unprompted = [];
+    this.lastTurn = null;
+    this.shown = [];
     if (this.bgTasks.size > 0) {
       this.bgTasks.clear();
       this.logBgTasks();
@@ -2127,6 +2394,7 @@ export class ClaudeCodeWorker extends EventEmitter {
     }
     this.reportWorkerExit(exitedUnitId, code, signal);
     this.emit("exit", { type: "exit", code, signal } as WorkerEvent);
+    this.drainQueue();
   }
 
   /**
@@ -2158,8 +2426,13 @@ export class ClaudeCodeWorker extends EventEmitter {
     });
   }
 
+  /**
+   * Open the next turn, once the one before it has ended.
+   * FORK 2026-12-22: a `result` line names no prompt. With two turns open, the first answer went to the second run and
+   * the first run got none. So every end of a turn (its result, its child's end) asks here again.
+   */
   private drainQueue(): void {
-    if (this.draining) {
+    if (this.draining || this.currentTurn) {
       return;
     }
     const next = this.turnQueue.shift();
@@ -2229,9 +2502,53 @@ export class ClaudeCodeWorker extends EventEmitter {
     }
   }
 
+  /**
+   * The run's Stop ends the turn just opened, and only that one: the signal lives as long as the run.
+   * FORK 2026-12-22: a run that was stopped before it got here ends its turn now, because a signal that
+   * has fired never calls a listener added to it.
+   */
+  private stopTurnOn(signal: AbortSignal | undefined): void {
+    const turn = this.currentTurn;
+    const stop = () => {
+      if (turn && this.currentTurn === turn) {
+        turn.aborted = true;
+        // FORK 2026-09-03: carry the abort's own cause through to the exit
+        // message. `AbortSignal.reason` is whatever the aborter passed to
+        // `AbortController.abort(reason)` — an Error for a user Stop, a
+        // restart drain, the run deadline, the idle timeout or budget
+        // exhaustion; the bare string "sessions_yield" for a yield. Node's
+        // DEFAULT (nothing passed) names no cause and formats to "", so the
+        // envelope stays neutral instead of claiming a restart.
+        this.kill("SIGTERM", signal?.reason);
+      }
+    };
+    if (signal?.aborted) {
+      stop();
+    } else {
+      signal?.addEventListener("abort", stop, { once: true });
+    }
+  }
+
   send(params: WorkerTurnParams): Promise<CcStreamStdoutResult> {
     return new Promise((resolve, reject) => {
+      // FORK 2026-12-22: a Stop while this turn waits (behind another send, or for a cold start) ends it
+      // at once, and its prompt is never written. The start goes on: the worker serves the next prompt.
+      const { signal } = params;
+      if (signal?.aborted) {
+        reject(stoppedBeforePrompt(signal));
+        return;
+      }
+      const stopWaiting = () => reject(stoppedBeforePrompt(signal as AbortSignal));
+      signal?.addEventListener("abort", stopWaiting, { once: true });
       const task = async () => {
+        if (this.toldToGo || this.channel?.ending) {
+          // Its process goes or has ended: this prompt waits for the exit and goes to the next one.
+          await new Promise<void>((exited) => this.once("exit", () => exited()));
+        }
+        if (signal?.aborted) {
+          return;
+        }
+        const wasRunning = this.running && this.proc !== null;
         if (!this.running || !this.proc) {
           try {
             await this.start();
@@ -2244,52 +2561,25 @@ export class ClaudeCodeWorker extends EventEmitter {
           reject(new Error("claude subprocess not started"));
           return;
         }
+        if (signal?.aborted) {
+          return;
+        }
+        signal?.removeEventListener("abort", stopWaiting);
         // FORK 2026-09-03: the kill-cause latch belongs to THIS turn. Cleared
         // here rather than in start(), because a pooled worker serves many turns
         // without ever restarting its child.
         this.lastKillCause = null;
-        // FORK 2026-10-01 (bug-log [monitor-notify-idle-session-lost]): the CLI is in a turn of its
-        // own. Its result would end this one, so this turn takes it: its lines so far are replayed
-        // and the prompt joins it, as a prompt sent mid-turn does. A finished one is left for the
-        // run its wake starts.
-        const joining = this.unprompted && !this.unprompted.result ? this.unprompted : null;
-        if (joining) {
-          this.unprompted = null;
-        }
-        this.notices = [];
         this.strayActivityLogged = false;
-        this.currentTurn = {
+        const turn: NonNullable<ClaudeCodeWorker["currentTurn"]> = {
           resolve: (line) => resolve(line),
           reject: (err) => reject(err),
           aborted: false,
-          ...(joining
-            ? {
-                active: joining.lines.some((l) =>
-                  TURN_ACTIVITY_TYPES.has((l as { type?: string }).type ?? ""),
-                ),
-              }
-            : {}),
+          // Not on a process started for this prompt: a resumed one begins with an empty turn about the jobs that were
+          // killed with the last process, and that is nothing to wake the chat for.
+          waiting: wasRunning,
         };
-        if (joining) {
-          log.info(
-            `[unprompted-turn] ${joining.id}: a prompt came while the CLI was in a turn of its own; it joins that turn (${joining.lines.length} lines replayed) [${this.sessionKey}]`,
-          );
-          this.replayLines(joining.lines);
-        }
-        const abortHandler = () => {
-          if (this.currentTurn) {
-            this.currentTurn.aborted = true;
-            // FORK 2026-09-03: carry the abort's own cause through to the exit
-            // message. `AbortSignal.reason` is whatever the aborter passed to
-            // `AbortController.abort(reason)` — an Error for a user Stop, a
-            // restart drain, the run deadline, the idle timeout or budget
-            // exhaustion; the bare string "sessions_yield" for a yield. Node's
-            // DEFAULT (nothing passed) names no cause and formats to "", so the
-            // envelope stays neutral instead of claiming a restart.
-            this.kill("SIGTERM", params.signal?.reason);
-          }
-        };
-        params.signal?.addEventListener("abort", abortHandler, { once: true });
+        this.currentTurn = turn;
+        this.stopTurnOn(signal);
         // FORK 2026-10-09 (effort per turn): an adaptive-effort model takes this turn's effort on
         // its live process BEFORE the prompt (applyTurnEffort: never throws, never waits more than
         // EFFORT_CONTROL_TIMEOUT_MS). Only a turn that changes the effort waits at all; every other
@@ -2304,7 +2594,6 @@ export class ClaudeCodeWorker extends EventEmitter {
           );
         }
         if (effort) {
-          const turn = this.currentTurn;
           // A prompt steered in meanwhile must still land AFTER this turn's own (steer()).
           this.heldSteers = [];
           await this.applyTurnEffort(effort, params);
@@ -2320,6 +2609,33 @@ export class ClaudeCodeWorker extends EventEmitter {
             reject(new Error("claude subprocess went away before the turn could be written"));
             return;
           }
+          if (signal?.aborted) {
+            // Stopped meanwhile: the child was asked to go (stopTurnOn), and its exit ends the turn.
+            this.heldSteers = null;
+            return;
+          }
+        }
+        // The CLI may have ended a turn of its own and the poll has not read that yet: the prompt must not join it.
+        this.channel?.readNow();
+        turn.waiting = false;
+        this.notices = [];
+        params.onOpen?.();
+        // FORK 2026-10-01 (bug-log [monitor-notify-idle-session-lost]): the CLI is in a turn of its
+        // own. Its result would end this one, so this turn takes it: its lines so far are replayed
+        // and the prompt joins it, as a prompt sent mid-turn does. A finished one is left for the
+        // run its wake starts. FORK 2026-12-22: decided when the prompt is written, not before its
+        // effort is set: that turn can end meanwhile, and it ended this one with it.
+        const joining = this.ownTurn();
+        if (joining) {
+          this.setUnprompted(this.unprompted.slice(0, -1));
+          noteUnpromptedTurnAnswered(joining.id);
+          turn.active = joining.lines.some((l) =>
+            TURN_ACTIVITY_TYPES.has((l as { type?: string }).type ?? ""),
+          );
+          log.info(
+            `[unprompted-turn] ${joining.id}: a prompt came while the CLI was in a turn of its own; it joins that turn (${joining.lines.length} lines replayed) [${this.sessionKey}]`,
+          );
+          this.replayLines(joining.lines);
         }
         // FORK 2026-09-25 (context-window-panel.md §6.1 A6 (i); cli-command.ts): a turn whose text
         // IS a CLI command reaches the CLI as that command and nothing else. The CLI runs a slash
@@ -2362,7 +2678,7 @@ export class ClaudeCodeWorker extends EventEmitter {
           // FORK 2026-10-01 (bug-log [chat-divergence], cause 4): and the run it belongs to, so
           // the run that takes this turn after a restart can name it to the webchat (frozenTurn).
           const turnMeta: WorkerTurnMetaWithRun = {
-            startOffset: this.channel.outSize(),
+            startOffset: joining?.startOffset ?? this.channel.outSize(),
             startedAt: Date.now(),
             ...(params.runId ? { runId: params.runId } : {}),
           };
@@ -2377,6 +2693,7 @@ export class ClaudeCodeWorker extends EventEmitter {
           return;
         }
         this.flushHeldSteers();
+        this.flushBoundaryWaiters(); // a drain may wait for this write (holdAtBoundary)
         // A turn that starts while a restart drains spends nothing until the next gateway takes
         // it: frozen at once, its prompt waits in the FIFO.
         if (this.channel && restartDrainActive()) {
@@ -2429,7 +2746,7 @@ export class ClaudeCodeWorker extends EventEmitter {
     // handled by writing nothing (true).
     const wakeId = parseUnpromptedWakeMarker(text);
     if (wakeId !== null) {
-      if (this.unprompted?.id === wakeId) {
+      if (this.unprompted.some((kept) => kept.id === wakeId)) {
         return false;
       }
       log.info(
@@ -2752,6 +3069,16 @@ export class ClaudeCodeWorker extends EventEmitter {
     return this.params.openclawSessionId;
   }
 
+  /** FORK 2026-12-22: the one the gateway itself put in its place (worker-pool.ts conversationGoesOn). */
+  get nextConversation(): string | undefined {
+    return this.goesOnIn;
+  }
+
+  set nextConversation(id: string | undefined) {
+    this.goesOnIn = id;
+    this.updateMeta({ nextConversation: id }); // the next gateway has to know it too
+  }
+
   /** FORK 2026-10-25: the CLI's live background tasks, oldest first (background-tasks.ts). */
   backgroundTasks(): LiveBackgroundTask[] {
     return [...this.bgTasks]
@@ -2785,8 +3112,23 @@ export class ClaudeCodeWorker extends EventEmitter {
     return { asked: ids.length, stopped };
   }
 
+  /** FORK 2026-12-22: the account its process was started on; null when it has not started, or an older version did it. */
+  runsOn(): ClaudeAccount | null {
+    return this.account;
+  }
+
+  /** FORK 2026-12-22: which gateway endpoint its tools and plan calls go to; null when it got none, or none is recorded. */
+  toolsEndpoint(): string | null {
+    return this.endpointId;
+  }
+
   isFileTransport(): boolean {
     return this.channel !== null;
+  }
+
+  /** The turn in flight on files, as their meta.json has it. */
+  turnAtWork(): WorkerTurnMetaWithRun | null {
+    return this.meta?.turn ?? null;
   }
 
   /** An adopted turn is waiting for a run (resumeTurn). */
@@ -2860,17 +3202,30 @@ export class ClaudeCodeWorker extends EventEmitter {
     }
   }
 
+  /** Never throws: send() starts one it does not wait for, and a drain asks every worker at once. */
   private async freezeUnit(): Promise<boolean> {
-    if (!this.channel) {
+    const channel = this.channel;
+    if (!channel) {
       return false;
     }
-    const ok = await this.channel.freeze();
+    let ok = false;
+    let why = "";
+    try {
+      ok = await channel.freeze();
+    } catch (err) {
+      why = `: ${err instanceof Error ? err.message : String(err)}`;
+    }
+    // FORK 2026-12-22: the child may have exited, or been let go, while systemd answered.
+    if (this.channel !== channel) {
+      return false;
+    }
+    this.wouldNotFreeze = !ok;
     if (ok) {
       this.updateMeta({ frozenAt: Date.now() });
-      log.info(`[restart-hold] froze ${this.channel.unit} sessionKey=${this.sessionKey}`);
+      log.info(`[restart-hold] froze ${channel.unit} sessionKey=${this.sessionKey}`);
     } else {
       log.warn(
-        `[restart-hold] could not freeze ${this.channel.unit} sessionKey=${this.sessionKey}`,
+        `[restart-hold] could not freeze ${channel.unit} sessionKey=${this.sessionKey}${why}`,
       );
     }
     return ok;
@@ -2888,8 +3243,18 @@ export class ClaudeCodeWorker extends EventEmitter {
     if (!this.currentTurn) {
       return "idle";
     }
+    if (this.isHeld()) {
+      // FORK 2026-12-22: an earlier drain has frozen it, and a frozen call comes to no end.
+      return this.callOpen || this.heldSteers ? "unfinished" : "held";
+    }
     let reached = true;
-    if (this.callOpen) {
+    // FORK 2026-12-22: a turn whose prompt is not written yet (heldSteers: its effort is being applied) waits for that
+    // too. Frozen before it, the worker has no turn on disk, and the next gateway would find it idle.
+    if (this.wouldNotFreeze && this.callOpen && !this.heldSteers) {
+      // FORK 2026-12-23: an earlier drain could not freeze it, and it goes on without this process. The closing server of a
+      // restart waited here for the end of the call until it was ended by force.
+      reached = false;
+    } else if (this.callOpen || this.heldSteers) {
       reached = await new Promise<boolean>((resolve) => {
         const timer = setTimeout(() => resolve(false), Math.max(0, budgetMs));
         timer.unref?.();
@@ -2904,6 +3269,9 @@ export class ClaudeCodeWorker extends EventEmitter {
     }
     // A unit that would not freeze runs on while the gateway is down: not held.
     const frozen = await this.freezeUnit();
+    if (!this.currentTurn) {
+      return "ended"; // its child exited meanwhile, and the exit settled the turn
+    }
     return frozen && reached ? "held" : "unfinished";
   }
 
@@ -2918,7 +3286,9 @@ export class ClaudeCodeWorker extends EventEmitter {
    * thaw used to pass in silence, and the turn on it waited out the idle timeout).
    */
   async releaseHold(): Promise<boolean> {
+    this.wouldNotFreeze = false; // the next restart waits for the end of the call again
     const channel = this.channel;
+    await channel?.freezing;
     if (!channel?.frozen) {
       return true;
     }
@@ -2965,21 +3335,16 @@ export class ClaudeCodeWorker extends EventEmitter {
     return new Promise((resolve, reject) => {
       this.lastKillCause = null;
       this.currentTurn = { resolve, reject, aborted: false };
-      params.signal?.addEventListener(
-        "abort",
-        () => {
-          if (this.currentTurn) {
-            this.currentTurn.aborted = true;
-            this.kill("SIGTERM", params.signal?.reason);
-          }
-        },
-        { once: true },
-      );
+      this.stopTurnOn(params.signal);
       this.callOpen = false;
       log.info(
         `[reattach] resuming ${channel.unit} sessionKey=${this.sessionKey} from byte ${turn.startOffset} (turn of run ${typeof turn.runId === "string" && turn.runId ? turn.runId : "?"}, started ${turn.startedAt})`,
       );
+      this.outAt = turn.startOffset;
       channel.startStdout(turn.startOffset);
+      if (params.signal?.aborted) {
+        return; // stopTurnOn has ended it: thawed, it would go on until the kill is through
+      }
       // A unit nothing can thaw never answers (FORK 2026-10-18, bug-log `freeze-stuck-freezing`).
       // End the turn now rather than at the idle timeout: SIGKILL is the one signal a frozen cgroup
       // does not hold, and the exit settles the turn with this cause.
@@ -2993,7 +3358,7 @@ export class ClaudeCodeWorker extends EventEmitter {
 
   /**
    * Adopt a unit an earlier gateway started on the file transport. A turn it left in flight is
-   * kept for resumeTurn and its output is not read until then; an idle one is read from the end.
+   * kept for resumeTurn and its output is not read until then; an idle one is read from the end of its last turn.
    */
   static adopt(
     meta: WorkerMeta,
@@ -3010,15 +3375,76 @@ export class ClaudeCodeWorker extends EventEmitter {
       openclawSessionKey: meta.openclawSessionKey,
     });
     worker.sessionId = meta.cliSessionId ?? null;
+    worker.goesOnIn = meta.nextConversation;
     worker.systemPromptFile = meta.systemPromptFile ?? null;
-    const channel = FileChannel.attach(meta.unit, dir, meta.turn ? null : workerOutSize(dir), run);
+    worker.account = meta.claudeAccount ?? null;
+    worker.endpointId = meta.toolsEndpoint ?? null;
+    worker.adaptiveEffort = meta.adaptiveEffort ?? worker.adaptiveEffort;
+    const from = worker.takeOver(meta, dir);
+    const channel = FileChannel.attach(
+      meta.unit,
+      dir,
+      meta.turn ? null : from,
+      run,
+      meta.turn?.startOffset ?? null,
+    );
     channel.frozen = frozen;
     worker.channel = channel;
     worker.meta = meta;
+    worker.updateMeta({ owner: thisOwner() });
+    worker.knowsOnlyItsMeta = true;
     worker.pendingTurn = meta.turn;
     ownedUnits().add(meta.unit);
     worker.wireChild(channel as unknown as ChildProcessWithoutNullStreams, meta.unit, null);
+    worker.outAt = from;
+    for (const kept of worker.unprompted) {
+      void worker.askForRun(kept.id, []); // the same key as before the restart: the chat gets one run
+    }
     return worker;
+  }
+
+  /**
+   * FORK 2026-12-22 (bug id adopted-starts-bare): the first run that gets an adopted worker gives it the settings that are
+   * not in its metadata: system prompt, forbidden tools, binary, seat. When its process ends under a waiting prompt, the
+   * worker starts the next one itself, and that one ran without the owner's rules. What the process runs with stays.
+   * It is that run's conversation from now on, also when the gateway had put it in the place of the worker's.
+   */
+  learnFrom(run: WorkerSpawnParams): void {
+    if (this.knowsOnlyItsMeta) {
+      this.knowsOnlyItsMeta = false;
+      const { cwd, model, thinkLevel } = this.params;
+      const openclawSessionId = run.openclawSessionId ?? this.params.openclawSessionId;
+      this.params = { ...run, cwd, model, thinkLevel, openclawSessionId };
+      if (this.goesOnIn === openclawSessionId) {
+        this.goesOnIn = undefined;
+      }
+      this.updateMeta({ openclawSessionId, nextConversation: this.goesOnIn });
+    }
+  }
+
+  /**
+   * FORK 2026-12-22 (bug ids background-reply-lost, adopted-forgets-background-jobs): what the CLI did between its turns, as the
+   * last gateway knew it: its live background jobs, and the turns of its own that no run has taken. Returns where its output
+   * goes on; everything after that is new to this gateway.
+   */
+  private takeOver(meta: WorkerMeta, dir: string): number {
+    this.bgTasks = new Map(meta.backgroundTasks);
+    let from = meta.idleFrom ?? workerOutSize(dir);
+    for (const own of meta.ownTurns ?? []) {
+      const ended = readTurnOutput(dir, own.startOffset);
+      if (!ended) {
+        this.runningBefore = own; // the last one: its lines come again, from its first
+        return own.startOffset;
+      }
+      this.unprompted.push({
+        ...own,
+        lines: ended.lines.filter((l) => l.type !== "control_response"),
+        result: ended.lines.at(-1) as CcStreamStdoutResult,
+        finishedAt: Date.now(),
+      });
+      from = Math.max(from, ended.end);
+    }
+    return from;
   }
 
   /**
@@ -3034,19 +3460,36 @@ export class ClaudeCodeWorker extends EventEmitter {
    * upgrade is from an EMPTY cause — "" carries no claim, so replacing it with a
    * named one can only add information.
    *
-   * The extra parameter keeps `PoolWorker.kill(signal?: NodeJS.Signals)`
-   * satisfied (an additional OPTIONAL parameter stays assignable), so the pool's
-   * reason-less `kill("SIGTERM")` is unchanged and lands on "". That is correct
-   * for the pool: both of its kill paths are gated on `!isBusy()`, so neither
-   * can produce a user-visible envelope.
+   * The pool's reason-less `kill("SIGTERM")` lands on "". That is correct there: it ends workers that
+   * are idle, or hold a turn nobody asks for, so it can produce no user-visible envelope. Its killAll
+   * does end busy ones, and names the gateway's stop.
+   *
+   * `atOnce` (killAll): the turn ends now, also when claude needs a moment more.
    */
-  kill(signal: NodeJS.Signals = "SIGTERM", cause?: unknown): void {
+  kill(signal: NodeJS.Signals = "SIGTERM", cause?: unknown, opts: { atOnce?: boolean } = {}): void {
     if (this.lastKillCause === null || this.lastKillCause === "") {
       this.lastKillCause = formatKillCause(cause);
     }
-    if (this.proc) {
+    const { proc } = this;
+    if (proc) {
+      if (!this.toldToGo) {
+        // FORK 2026-12-22 (bug id stop-blocks-the-chat): the next prompt waits for its exit, and one that hangs never went.
+        const end = () => {
+          if (this.proc === proc) {
+            log.warn(`claude[${this.sessionKey}] was told to go and is still there: ending it`);
+            this.kill("SIGKILL");
+          }
+        };
+        setTimeout(end, GOES_WITHIN_MS).unref();
+      }
+      this.toldToGo ??= signal; // an end that has to be forced keeps its reason: the card takes a SIGKILL for a lack of memory
+      this.updateMeta({ toldToGo: true }); // the gateway can go before the signal is through
+      if (this.pipeUnit) {
+        void signalPipeUnit(this.pipeUnit, proc, signal, opts);
+        return;
+      }
       try {
-        this.proc.kill(signal);
+        proc.kill(signal);
       } catch {
         /* ignore */
       }
@@ -3054,12 +3497,26 @@ export class ClaudeCodeWorker extends EventEmitter {
   }
 
   isAlive(): boolean {
-    return this.running && this.proc !== null;
+    return this.starting || (this.running && this.proc !== null);
   }
 
   /** When the child last printed a line; the pool's idle sweep counts it as use. */
   lastActivityAt(): number {
     return this.lastStdoutAt;
+  }
+
+  /**
+   * FORK 2026-12-22 (bug id rewind-under-starting-worker): the CLI session its process is on. Until the process has named it
+   * in its first line, that is the one it was told to resume; a copy (`forkSession`) has none of its own yet.
+   */
+  onSession(): string | null {
+    const resumed = this.params.forkSession ? null : this.params.resumeSessionId;
+    return this.sessionId ?? resumed ?? null;
+  }
+
+  /** FORK 2026-12-22 (bug id thalamus-model-think-level): its process takes a think level while it runs. */
+  takesEffortLive(): boolean {
+    return this.adaptiveEffort;
   }
 
   /**
@@ -3077,9 +3534,22 @@ export class ClaudeCodeWorker extends EventEmitter {
       this.turnQueue.length > 0 ||
       this.draining ||
       this.pendingTurn !== null ||
+      this.loginHolds > 0 ||
       this.bgTasks.size > 0 ||
       this.holdsUnpromptedTurn()
     );
+  }
+
+  /** Keep this worker from being stopped or respawned until the returned function is called. */
+  holdForLogin(): () => void {
+    this.loginHolds += 1;
+    let held = true;
+    return () => {
+      if (held) {
+        held = false;
+        this.loginHolds -= 1;
+      }
+    };
   }
 
   /** FORK 2026-11-29: which of isBusy()'s guards holds, for the pool's kept-idle log. */
@@ -3093,6 +3563,9 @@ export class ClaudeCodeWorker extends EventEmitter {
     if (this.draining) {
       return "it is draining for a restart";
     }
+    if (this.loginHolds > 0) {
+      return "its turn waits for a renewed login";
+    }
     if (this.bgTasks.size > 0) {
       const names = [...this.bgTasks.values()].map((t) => t.description.slice(0, 60)).join("; ");
       return `${this.bgTasks.size} background task(s) it started are live (${names})`;
@@ -3104,17 +3577,19 @@ export class ClaudeCodeWorker extends EventEmitter {
   }
 
   private holdsUnpromptedTurn(): boolean {
-    const kept = this.unprompted;
-    return kept !== null && (!kept.result || Date.now() - kept.finishedAt <= UNPROMPTED_KEEP_MS);
+    return this.unprompted.some((kept) => this.waitsForItsRun(kept));
   }
 
   /**
    * FORK 2026-10-01 (bug-log [monitor-notify-idle-session-lost]): the turn the CLI started on its
-   * own and nobody has taken yet, if any.
+   * own and nobody has taken yet, if any: the one with this id, or the latest. One that a prompt is
+   * about to join (send) is no longer there to take.
    */
-  unpromptedTurn(): { id: string; finished: boolean; startedAt: number } | null {
-    const kept = this.unprompted;
-    return kept ? { id: kept.id, finished: kept.result !== null, startedAt: kept.startedAt } : null;
+  unpromptedTurn(id?: string): { id: string; finished: boolean; startedAt: number } | null {
+    const kept = id ? this.unprompted.find((k) => k.id === id) : this.unprompted.at(-1);
+    return kept && (kept.result || !this.currentTurn)
+      ? { id: kept.id, finished: kept.result !== null, startedAt: kept.startedAt }
+      : null;
   }
 
   /**
@@ -3123,16 +3598,23 @@ export class ClaudeCodeWorker extends EventEmitter {
    * ended. Nothing is written to the CLI: it has already answered. Resolves like send().
    */
   takeUnpromptedTurn(params: { id: string; signal?: AbortSignal }): Promise<CcStreamStdoutResult> {
-    const kept = this.unprompted;
-    if (!kept || kept.id !== params.id) {
+    const kept = this.unpromptedTurn(params.id) && this.unprompted.find((k) => k.id === params.id);
+    if (!kept) {
       return Promise.reject(new Error(`no unprompted turn ${params.id} on this worker`));
     }
-    this.unprompted = null;
+    // FORK 2026-12-22: one that still runs is now a turn in flight, also for the gateway after a restart.
+    const { startOffset, startedAt } = kept;
+    this.setUnprompted(
+      this.unprompted.filter((k) => k !== kept),
+      kept.result ? {} : { turn: { startOffset, startedAt } },
+    );
+    noteUnpromptedTurnAnswered(kept.id);
     log.info(
       `[unprompted-turn] ${kept.id} taken by a run (${kept.lines.length} lines replayed, ${kept.result ? "ended" : "still running"}) [${this.sessionKey}]`,
     );
     return new Promise((resolve, reject) => {
       if (kept.result) {
+        this.lastTurn = { id: kept.id, startOffset, startedAt };
         this.replayLines(kept.lines);
         resolve(kept.result);
         return;
@@ -3146,16 +3628,7 @@ export class ClaudeCodeWorker extends EventEmitter {
           TURN_ACTIVITY_TYPES.has((l as { type?: string }).type ?? ""),
         ),
       };
-      params.signal?.addEventListener(
-        "abort",
-        () => {
-          if (this.currentTurn) {
-            this.currentTurn.aborted = true;
-            this.kill("SIGTERM", params.signal?.reason);
-          }
-        },
-        { once: true },
-      );
+      this.stopTurnOn(params.signal);
       this.replayLines(kept.lines);
     });
   }

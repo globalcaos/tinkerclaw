@@ -26,6 +26,15 @@ describe("run state", () => {
     expect(w).toHaveLength(3);
     expect(w.every((e) => e.result.length <= 11)).toBe(true);
   });
+  it("counts the whole run, not only the log it keeps", () => {
+    const s = createRunStates({ maxWork: 2 });
+    s.toolResult("r", "c0", "edit", "ok", false);
+    s.toolResult("r", "c1", "exec", "boom", true);
+    for (let n = 0; n < 6; n++) s.toolResult("r", `r${n}`, "read", "body", false);
+    expect(s.get("r")).toMatchObject({ toolCalls: 8, toolErrors: 1, committed: true });
+    s.toolResult("failed", "c0", "edit", "denied", true);
+    expect(s.get("failed")).toMatchObject({ toolErrors: 1, committed: false });
+  });
   it("keeps the newest runs only", () => {
     const s = createRunStates({ maxRuns: 2 });
     s.ensure("a");
@@ -33,6 +42,22 @@ describe("run state", () => {
     s.ensure("c");
     expect(s.size()).toBe(2);
     expect(s.get("a")).toBeUndefined();
+  });
+  it("a run still working outlives newer ones that ended, also when it goes on after an end", () => {
+    const s = createRunStates({ maxRuns: 2 });
+    s.toolResult("long", "c0", "edit", "ok", false);
+    for (let n = 0; n < 5; n++) {
+      s.ensure(`short-${n}`);
+      s.noteEnd(`short-${n}`);
+    }
+    expect(s.size()).toBe(2);
+    expect(s.get("long")).toMatchObject({ toolCalls: 1, committed: true });
+    // One attempt of it ended and the next one is at work.
+    s.noteEnd("long");
+    s.toolStart("long", "c1", "exec", { command: "ls" });
+    s.ensure("next");
+    expect(s.get("long")).toBeDefined();
+    expect(s.get("short-4")).toBeUndefined();
   });
   it("remembers the writer and counts other models, and forgets on request", () => {
     const s = createRunStates();

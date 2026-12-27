@@ -85,6 +85,19 @@ describe("the store", () => {
     expect(() => new ThalamusStore(file)).toThrow(/schema 99/);
   });
 
+  it("leaves a newer build's file exactly as it was", () => {
+    const file = join(tmp, "newer-tables.sqlite");
+    new ThalamusStore(file).close();
+    const raw = new Database(file);
+    // The newer build dropped a table this one still knows.
+    raw.exec("DROP TABLE units; UPDATE meta SET value='99' WHERE key='schema_version'");
+    raw.close();
+    expect(() => new ThalamusStore(file)).toThrow(/schema 99/);
+    const after = new Database(file, { readonly: true });
+    expect(after.prepare("SELECT name FROM sqlite_master WHERE name='units'").all()).toEqual([]);
+    after.close();
+  });
+
   it("records a decision with its options, vetoes and ladder, and reads it back", () => {
     const s = new ThalamusStore(":memory:");
     const d = decision({ cooling: new Set(["xai"]) });
@@ -145,6 +158,8 @@ describe("the store", () => {
     expect(s.listDecisions({ sinceTs: 1003 }).map((r) => r.id)).toEqual(["d4", "d3"]);
     expect(s.listDecisions({ limit: 2 })).toHaveLength(2);
     expect(s.listDecisions({ limit: 99999 })).toHaveLength(5);
+    // A caller's fraction is rounded down, not refused by the database.
+    expect(s.listDecisions({ limit: 2.5 })).toHaveLength(2);
     s.close();
   });
 
@@ -173,6 +188,87 @@ describe("the store", () => {
     expect(s.counts()).toMatchObject({ decisions: 1, outcomes: 1 });
     expect(s.pruneDecisions(11)).toBe(1);
     expect(s.counts()).toMatchObject({ decisions: 0, outcomes: 0 });
+    s.close();
+  });
+});
+
+describe("what the learning reads back", () => {
+  it("marks the last recorded call of a run as the refused one, and no other", () => {
+    const s = new ThalamusStore(":memory:");
+    const d = decision();
+    const outcome = { ts: 11, actualModel: OPUS, outcome: "done", refused: false };
+    for (const [run, i] of [
+      ["run-1", 0],
+      ["run-1", 1],
+      ["run-2", 0],
+    ] as const) {
+      const id = `${run}:${i}`;
+      s.insertDecision({ ...d, id, runId: run, callIndex: i });
+      s.insertOutcome({ ...outcome, decisionId: id } as never);
+    }
+    // The third call of run-1 has no outcome yet.
+    s.insertDecision({ ...d, id: "run-1:2", runId: "run-1", callIndex: 2 });
+    expect(s.markRunRefused("run-1")).toBe(true);
+    expect(s.markRunRefused("nobody")).toBe(false);
+    const refused = ["run-1:0", "run-1:1", "run-2:0"].map((id) => s.getOutcome(id)!.refused);
+    expect(refused).toEqual([0, 1, 0]);
+    s.close();
+  });
+
+  it("reads every call of a long run, its last one too", () => {
+    const s = new ThalamusStore(":memory:");
+    const d = decision();
+    for (let i = 0; i < 230; i += 1)
+      s.insertDecision({ ...d, id: `long:${i}`, runId: "long", callIndex: i });
+    expect(s.decisionsForRun("long")).toHaveLength(230);
+    expect(s.decisionsForRun("long").at(-1)?.callIndex).toBe(229);
+    s.close();
+  });
+
+  it("gives the recent uses of one chat, not of whichever chats were busiest", () => {
+    const s = new ThalamusStore(":memory:");
+    const use = (taskId: string, session: string, ts: number) =>
+      s.upsertUse({
+        taskId,
+        ts,
+        session,
+        source: "tinker",
+        private: false,
+        shuffled: false,
+        shown: [],
+        noneFits: 0,
+        listShown: false,
+        listReason: "empty",
+        listSource: "local",
+        used: [],
+        outcome: "done",
+        cardVersions: {},
+        questionVersion: 0,
+        mode: "shadow",
+      });
+    use("mine", "s1", 1);
+    for (let i = 0; i < 30; i++) use(`other-${i}`, "s2", 10 + i);
+    expect(s.recentUses(20, "s1").map((u) => u.taskId)).toEqual(["mine"]);
+    expect(s.recentUses(20)).toHaveLength(20);
+    s.close();
+  });
+
+  it("counts the reviews saved since a time, failed ones too, by kind", () => {
+    const s = new ThalamusStore(":memory:");
+    const routing = { session: "s", ran: OPUS, hadNext: true };
+    s.insertRoutingReview({ ...routing, runId: "r1", ts: 100, status: "done" });
+    s.insertRoutingReview({ ...routing, runId: "r2", ts: 200, status: "failed", error: "late" });
+    s.insertEnhReview({
+      taskId: "t1",
+      ts: 200,
+      session: "s",
+      shown: [],
+      usedOffList: [],
+      status: "done",
+    } as never);
+    expect(s.reviewsSince("routing", 100)).toBe(2);
+    expect(s.reviewsSince("routing", 101)).toBe(1);
+    expect(s.reviewsSince("enh", 0)).toBe(1);
     s.close();
   });
 });
@@ -281,12 +377,39 @@ describe("reading a call's context", () => {
     });
     const v = viewContext(context);
     expect(v).toMatchObject({
-      firstUserText: "Compare my translation.",
+      requestText: "and now the second one",
       lastUserText: "and now the second one",
       lastToolName: "Grep",
       messageCount: 5,
     });
     expect(v.estimatedTokens).toBeGreaterThan(20);
+  });
+
+  it("takes this turn's request, not the context added behind it nor a summary in front of it", () => {
+    const user = (content: string) => ({ role: "user", content });
+    const before = [user("Translate this letter."), { role: "assistant", content: "Done." }];
+    const added = user("Sent from the phone app.");
+    expect(viewContext({ messages: [...before, user("Fix the parser."), added] }).requestText).toBe(
+      "Fix the parser.",
+    );
+    // Later calls of the same turn end in replies and tool results.
+    expect(
+      viewContext({
+        messages: [
+          ...before,
+          user("Fix the parser."),
+          added,
+          { role: "assistant", content: "Looking." },
+          { role: "toolResult", toolName: "Read", content: "text" },
+        ],
+      }).requestText,
+    ).toBe("Fix the parser.");
+    const summary = user(
+      "The conversation history before this point was compacted into the following summary:\n\n<summary>\nx\n</summary>",
+    );
+    expect(viewContext({ messages: [summary, user("Fix the parser.")] }).requestText).toBe(
+      "Fix the parser.",
+    );
   });
 
   it("gives an empty view, never an exception, for a shape it does not know", () => {

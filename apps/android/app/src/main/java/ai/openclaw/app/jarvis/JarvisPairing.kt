@@ -6,7 +6,7 @@ import java.net.URI
 import java.net.URLDecoder
 import java.util.Locale
 
-// FORK 2026-10-19 (the architect: phone app) — the Jarvis build is a shell around the Tinker page that the
+// FORK 2026-10-19 (the owner: phone app) — the Jarvis build is a shell around the Tinker page that the
 // phone door (scripts/phone-door/door.mjs) serves on the tailnet. This file holds the pure parts:
 // the door addresses, the jarvis://pair link the door's pair page hands over, and the host rules.
 
@@ -76,7 +76,7 @@ fun parseJarvisPairLink(
 }
 
 /**
- * "100.64.0.10", "http://100.64.0.10:18794/tinker/" -> "http://100.64.0.10:18794".
+ * "100.64.0.1", "http://100.64.0.1:18794/tinker/" -> "http://100.64.0.1:18794".
  * A plain http origin without a port means the door port, not 80.
  */
 fun normalizeJarvisDoorOrigin(raw: String?): String? {

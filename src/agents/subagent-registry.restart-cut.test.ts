@@ -187,7 +187,10 @@ describe("a sub-agent run cut by a gateway stop", () => {
   });
 
   /** The run record the stopping gateway left on disk; `ended` when it recorded an end. */
-  function restoreRun(ended?: { outcome: { status: "ok" | "timeout" } }): void {
+  function restoreRun(
+    ended?: { outcome: { status: "ok" | "timeout" } },
+    startedAt = STOP_AT - 50_000,
+  ): void {
     mocks.restoreSubagentRunsFromDisk.mockImplementation(((params: {
       runs: Map<string, unknown>;
     }) => {
@@ -198,8 +201,8 @@ describe("a sub-agent run cut by a gateway stop", () => {
         requesterDisplayKey: "main",
         task: "write the chapter notes",
         cleanup: "keep",
-        createdAt: STOP_AT - 60_000,
-        startedAt: STOP_AT - 50_000,
+        createdAt: startedAt - 10_000,
+        startedAt,
         expectsCompletionMessage: true,
         ...(ended
           ? { endedAt: STOP_AT, outcome: ended.outcome, endedReason: "subagent-complete" }
@@ -327,6 +330,56 @@ describe("a sub-agent run cut by a gateway stop", () => {
     });
   });
 
+  // FORK 2026-12-23 (bug-log `pipe-turn-cut-at-the-signal`): a restart waits up to twenty seconds for the runs at work. The stopping
+  // gateway records no end here, but the row of a run that answers in that time says `done`.
+  describe("a run that had answered before the stop could cut it", () => {
+    const done = (startedAt: number, endedAt: number) => ({
+      sessionId: "sess-child",
+      updatedAt: endedAt,
+      status: "done",
+      startedAt,
+      endedAt,
+    });
+
+    it("is told to its parent once, as finished, with its answer, also after hours of work", async () => {
+      const startedAt = STOP_AT - 3 * 60 * 60_000;
+      store[CHILD] = done(startedAt - 1_000, STOP_AT); // it began a moment before the registry had its record
+      restoreRun(undefined, startedAt);
+
+      await bootAndRelease();
+
+      expect(runRecord()).toMatchObject({
+        endedAt: STOP_AT,
+        endedReason: "subagent-complete",
+        outcome: { status: "ok" },
+      });
+      expect(store[CHILD]?.status).toBe("done");
+      await vi.advanceTimersByTimeAsync(mod.RESTORED_ANNOUNCE_MAX_HOLD_MS + 120_000);
+      expect(mocks.runSubagentAnnounceFlow.mock.calls).toEqual([
+        [
+          expect.objectContaining({
+            childRunId: "run-cut",
+            outcome: expect.objectContaining({ status: "ok" }),
+            roundOneReply: "final completion reply",
+          }),
+        ],
+      ]);
+    });
+
+    // The parent has steered the sub-agent, and the new run waits for its place. The claude of the stopped run goes later than that.
+    it.each([
+      ["an earlier run, however late it came", STOP_AT - 90_000, STOP_AT - 40_000],
+      ["a run that came in between", STOP_AT - 46_000, STOP_AT - 44_000],
+    ])("was cut when the end is that of %s", async (_which, startedAt, endedAt) => {
+      store[CHILD] = done(startedAt, endedAt);
+      restoreRun(undefined, STOP_AT - 50_000);
+
+      await bootAndRelease();
+
+      expectEndedByRestart();
+    });
+  });
+
   describe("1c: the parent", () => {
     it("is told once, as cut by the restart, and only after the gateway can take it", async () => {
       store[CHILD] = {
@@ -361,6 +414,315 @@ describe("a sub-agent run cut by a gateway stop", () => {
       await mod.releaseRestoredSubagentAnnounces("gateway-ready");
       await vi.advanceTimersByTimeAsync(mod.RESTORED_ANNOUNCE_MAX_HOLD_MS + 120_000);
       expect(mocks.runSubagentAnnounceFlow).toHaveBeenCalledTimes(1);
+    });
+  });
+  // FORK 2026-12-25 (bug-log `subagent-cut-by-restart-parent-not-told`): the 13:41 restart cut seven headless
+  // children. Their announces went to the synthetic requester `agent:main:orchestrator`; two whose rows had been
+  // evicted were pruned with no announce at all. The chat that waited for their reports heard nothing.
+  describe("a restart in the middle of sub-agent turns: who is told, what runs again", () => {
+    const HEADLESS = "agent:main:orchestrator";
+    const CHAT = "agent:main:tinker:mxxo8hld";
+    const KEPT = "agent:main:subagent:kept-row";
+    const EVICTED = "agent:main:subagent:evicted-row";
+    const FINISHED = "agent:main:subagent:finished";
+    const STOPPED = "agent:main:subagent:stopped";
+    const UNDER_CHAT = "agent:main:subagent:under-chat";
+    const startedAt = STOP_AT - 50_000;
+
+    function restoreFiveRuns(): void {
+      const base = {
+        requesterDisplayKey: "orchestrator",
+        cleanup: "keep" as const,
+        createdAt: startedAt - 1_000,
+        startedAt,
+        expectsCompletionMessage: true,
+      };
+      const records = [
+        {
+          ...base,
+          runId: "run-kept",
+          childSessionKey: KEPT,
+          requesterSessionKey: HEADLESS,
+          chatSessionKey: CHAT,
+          label: "s19",
+          task: "rebase s19 and run its tests",
+        },
+        {
+          ...base,
+          runId: "run-evicted",
+          childSessionKey: EVICTED,
+          requesterSessionKey: HEADLESS,
+          chatSessionKey: CHAT,
+          label: "s5",
+          task: "write the s5 report",
+        },
+        {
+          ...base,
+          runId: "run-finished",
+          childSessionKey: FINISHED,
+          requesterSessionKey: HEADLESS,
+          chatSessionKey: CHAT,
+          label: "done-one",
+          task: "already done",
+          endedAt: STOP_AT - 5_000,
+          outcome: { status: "ok" },
+          endedReason: "subagent-complete",
+          cleanupHandled: true,
+          cleanupCompletedAt: STOP_AT - 4_000,
+        },
+        {
+          ...base,
+          runId: "run-stopped",
+          childSessionKey: STOPPED,
+          requesterSessionKey: HEADLESS,
+          chatSessionKey: CHAT,
+          label: "killed-one",
+          task: "stopped by chat.abort",
+          endedAt: STOP_AT - 8_000,
+          outcome: { status: "error", error: "killed" },
+          endedReason: "subagent-killed",
+          suppressAnnounceReason: "killed",
+          cleanupHandled: true,
+          cleanupCompletedAt: STOP_AT - 7_000,
+        },
+        {
+          ...base,
+          runId: "run-under-chat",
+          childSessionKey: UNDER_CHAT,
+          requesterSessionKey: PARENT,
+          requesterDisplayKey: "main",
+          label: "chat-child",
+          task: "spawned by the chat itself",
+        },
+      ];
+      mocks.restoreSubagentRunsFromDisk.mockImplementation(((params: {
+        runs: Map<string, unknown>;
+      }) => {
+        for (const record of records) {
+          params.runs.set(record.runId, record);
+        }
+        return records.length;
+      }) as never);
+      store[KEPT] = {
+        sessionId: "s-kept",
+        updatedAt: STOP_AT,
+        status: "running",
+        abortedLastRun: true,
+      };
+      // EVICTED has no row: entry maintenance dropped it while the run worked
+      store[FINISHED] = {
+        sessionId: "s-fin",
+        updatedAt: STOP_AT - 5_000,
+        status: "done",
+        startedAt,
+        endedAt: STOP_AT - 5_000,
+      };
+      store[STOPPED] = {
+        sessionId: "s-stop",
+        updatedAt: STOP_AT - 8_000,
+        status: "killed",
+        startedAt,
+        endedAt: STOP_AT - 8_000,
+      };
+      store[UNDER_CHAT] = {
+        sessionId: "s-chat",
+        updatedAt: STOP_AT,
+        status: "running",
+        abortedLastRun: true,
+      };
+      bridgeReattachTesting.endSubagentTurn(KEPT);
+    }
+
+    type Call = {
+      method?: string;
+      params?: { sessionKey?: string; message?: string; idempotencyKey?: string };
+    };
+    const calls = (method: string) =>
+      (mocks.callGateway.mock.calls as unknown as Array<[Call]>)
+        .map(([c]) => c)
+        .filter((c) => c.method === method);
+
+    function tally() {
+      const announced = mocks.runSubagentAnnounceFlow.mock.calls as unknown as Array<
+        [{ childSessionKey?: string; childRunId?: string; requesterSessionKey?: string }]
+      >;
+      const notices = calls("chat.send");
+      const reruns = calls("agent");
+      const toldAbout = (child: string, requester: string) =>
+        (requester !== HEADLESS &&
+          announced.some(
+            ([a]) =>
+              a.childRunId && a.requesterSessionKey === requester && a.childSessionKey === child,
+          )) ||
+        notices.some((c) => c.params?.sessionKey === CHAT && c.params?.message?.includes(child));
+      const ranAgain = (child: string) => reruns.some((c) => c.params?.sessionKey === child);
+      const mentioned = (child: string) =>
+        announced.some(([a]) => a.childSessionKey === child) ||
+        notices.some((c) => c.params?.message?.includes(child));
+      const cut = [
+        [KEPT, HEADLESS],
+        [EVICTED, HEADLESS],
+        [UNDER_CHAT, PARENT],
+      ] as const;
+      return {
+        cut: cut.length,
+        cutAndResumed: cut.filter(([child]) => ranAgain(child)).length,
+        cutAndParentTold: cut.filter(([child, requester]) => toldAbout(child, requester)).length,
+        finishedNotRerun: !ranAgain(FINISHED) && !mentioned(FINISHED) ? 1 : 0,
+        stoppedNotRerun: !ranAgain(STOPPED) && !mentioned(STOPPED) ? 1 : 0,
+      };
+    }
+
+    it("tells the chat of every cut child once, and runs nothing again", async () => {
+      restoreFiveRuns();
+
+      mod.initSubagentRegistry({ holdRestoredAnnounces: true });
+      await vi.advanceTimersByTimeAsync(30_000);
+      await mod.releaseRestoredSubagentAnnounces("gateway-ready");
+      await waitForFast(() => {
+        expect(mocks.runSubagentAnnounceFlow).toHaveBeenCalledTimes(2);
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      const counts = tally();
+      // the before/after numbers the bug-log entry cites
+      console.log(`[restart-cut tally] ${JSON.stringify(counts)}`);
+
+      expect(counts).toEqual({
+        cut: 3,
+        cutAndResumed: 0,
+        cutAndParentTold: 3,
+        finishedNotRerun: 1,
+        stoppedNotRerun: 1,
+      });
+      const notices = calls("chat.send");
+      expect(notices).toHaveLength(1);
+      expect(notices[0]?.params?.message).toMatch(
+        /^⟦AGENT:⚠ Restart cut⟧ The gateway restart cut 2 sub-agents/,
+      );
+      expect(notices[0]?.params?.message).toContain("s19");
+      expect(notices[0]?.params?.message).toContain("s5");
+      expect(notices[0]?.params?.message).toContain("write the s5 report");
+
+      // a second release (the max-hold timer) sends nothing new
+      await mod.releaseRestoredSubagentAnnounces("max-hold");
+      await vi.advanceTimersByTimeAsync(mod.RESTORED_ANNOUNCE_MAX_HOLD_MS + 120_000);
+      expect(calls("chat.send")).toHaveLength(1);
+      expect(mocks.runSubagentAnnounceFlow).toHaveBeenCalledTimes(2);
+    });
+
+    it("tells the chat when every restored run was pruned (no announce held)", async () => {
+      mocks.restoreSubagentRunsFromDisk.mockImplementation(((params: {
+        runs: Map<string, unknown>;
+      }) => {
+        params.runs.set("run-evicted", {
+          runId: "run-evicted",
+          childSessionKey: EVICTED,
+          requesterSessionKey: HEADLESS,
+          requesterDisplayKey: "orchestrator",
+          chatSessionKey: CHAT,
+          label: "s5",
+          task: "write the s5 report",
+          cleanup: "keep",
+          createdAt: startedAt - 1_000,
+          startedAt,
+          expectsCompletionMessage: true,
+        });
+        return 1;
+      }) as never);
+
+      mod.initSubagentRegistry({ holdRestoredAnnounces: true });
+      await vi.advanceTimersByTimeAsync(30_000);
+      await mod.releaseRestoredSubagentAnnounces("gateway-ready");
+      await vi.advanceTimersByTimeAsync(0);
+
+      const notices = calls("chat.send");
+      expect(notices).toHaveLength(1);
+      expect(notices[0]?.params).toMatchObject({ sessionKey: CHAT });
+      expect(notices[0]?.params?.message).toContain(EVICTED);
+      expect(calls("agent")).toHaveLength(0);
+    });
+
+    it("a pruned depth-2 child with no chat key starts no run in its parent sub-agent", async () => {
+      const PARENT_SUBAGENT = "agent:main:subagent:parent-worker";
+      mocks.restoreSubagentRunsFromDisk.mockImplementation(((params: {
+        runs: Map<string, unknown>;
+      }) => {
+        params.runs.set("run-depth2", {
+          runId: "run-depth2",
+          childSessionKey: EVICTED,
+          requesterSessionKey: PARENT_SUBAGENT,
+          requesterDisplayKey: "parent-worker",
+          task: "a grandchild's job",
+          cleanup: "keep",
+          createdAt: startedAt - 1_000,
+          startedAt,
+        });
+        return 1;
+      }) as never);
+
+      mod.initSubagentRegistry({ holdRestoredAnnounces: true });
+      await vi.advanceTimersByTimeAsync(30_000);
+      await mod.releaseRestoredSubagentAnnounces("gateway-ready");
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(calls("chat.send")).toHaveLength(0);
+      expect(calls("agent")).toHaveLength(0);
+    });
+
+    it("a worker with no timeout of its own, cut three hours into its turn, is reported", async () => {
+      const threeHoursIn = STOP_AT - 3 * 60 * 60_000;
+      mocks.restoreSubagentRunsFromDisk.mockImplementation(((params: {
+        runs: Map<string, unknown>;
+      }) => {
+        params.runs.set("run-long", {
+          runId: "run-long",
+          childSessionKey: EVICTED,
+          requesterSessionKey: HEADLESS,
+          requesterDisplayKey: "orchestrator",
+          chatSessionKey: CHAT,
+          label: "long-one",
+          task: "a long build",
+          cleanup: "keep",
+          createdAt: threeHoursIn - 1_000,
+          startedAt: threeHoursIn,
+        });
+        return 1;
+      }) as never);
+
+      mod.initSubagentRegistry({ holdRestoredAnnounces: true });
+      await vi.advanceTimersByTimeAsync(30_000);
+      await mod.releaseRestoredSubagentAnnounces("gateway-ready");
+      await vi.advanceTimersByTimeAsync(0);
+
+      const notices = calls("chat.send");
+      expect(notices).toHaveLength(1);
+      expect(notices[0]?.params?.message).toContain("long-one");
+    });
+
+    it("an old leftover the boot prunes as past its time is not reported", async () => {
+      mocks.restoreSubagentRunsFromDisk.mockImplementation(((params: {
+        runs: Map<string, unknown>;
+      }) => {
+        params.runs.set("run-old", {
+          runId: "run-old",
+          childSessionKey: EVICTED,
+          requesterSessionKey: HEADLESS,
+          requesterDisplayKey: "orchestrator",
+          chatSessionKey: CHAT,
+          task: "days ago",
+          cleanup: "keep",
+          createdAt: STOP_AT - 3 * 24 * 60 * 60_000,
+          startedAt: STOP_AT - 3 * 24 * 60 * 60_000,
+        });
+        return 1;
+      }) as never);
+
+      mod.initSubagentRegistry({ holdRestoredAnnounces: true });
+      await vi.advanceTimersByTimeAsync(30_000);
+      await mod.releaseRestoredSubagentAnnounces("gateway-ready");
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(calls("chat.send")).toHaveLength(0);
     });
   });
 });

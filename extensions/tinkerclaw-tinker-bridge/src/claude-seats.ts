@@ -24,6 +24,9 @@ import { ensureAuthProfileStore, resolveApiKeyForProfile } from "openclaw/plugin
 import { liveClaudeLoginId } from "openclaw/plugin-sdk/fork-rate-limit-reset";
 import { resolveStateDir } from "openclaw/plugin-sdk/state-paths";
 
+/** The seat a worker runs on, and on the primary one the account its login was on when it started, if known. */
+export type ClaudeAccount = { seat: string; login?: string };
+
 export const PRIMARY_SEAT = "primary";
 export const SEAT_PROFILE_PREFIX = "anthropic:seat-";
 
@@ -40,6 +43,8 @@ export type SeatWindow = {
   resetsAt?: number;
   /** `allowed`, `allowed_warning`, `rejected`. */
   status?: string;
+  /** When it was reported (epoch ms), if that was before its state's `at`. */
+  at?: number;
 };
 
 export type SeatState = { fiveHour?: SeatWindow; sevenDay?: SeatWindow; at: number };
@@ -53,7 +58,7 @@ export function seatBlockedUntil(state: SeatState | undefined, now: number): num
     if (!w) continue;
     const spent = w.status === "rejected" || (w.utilization ?? 0) >= 1;
     if (!spent) continue;
-    const end = w.resetsAt ?? state.at + WINDOW_MS[key];
+    const end = w.resetsAt ?? (w.at ?? state.at) + WINDOW_MS[key];
     if (end > now) until = Math.max(until ?? 0, end);
   }
   return until;
@@ -125,34 +130,69 @@ function statePath(): string {
   );
 }
 
-let states: Record<string, SeatState> | undefined;
+/** The records as they are in the file, by recordKey. */
+let records: Record<string, SeatState> | undefined;
 
-function loadStates(): Record<string, SeatState> {
-  if (states) return states;
+function loadRecords(): Record<string, SeatState> {
+  if (records) return records;
   try {
-    states = JSON.parse(fs.readFileSync(statePath(), "utf8")) as Record<string, SeatState>;
+    records = JSON.parse(fs.readFileSync(statePath(), "utf8")) as Record<string, SeatState>;
   } catch {
-    states = {};
+    records = {};
   }
-  return states;
+  return records;
+}
+
+/**
+ * FORK 2026-12-22: a record is about one account. `primary` is whatever login the CLI has, and a keeper may swap that
+ * login (below), so its record carries the login it was measured on, when known. Under one name, the block of a spent
+ * account was held against the fresh one that took its place.
+ */
+function recordKey(seat: string, login: string | undefined): string {
+  return seat === PRIMARY_SEAT && login ? `${seat}:${login}` : seat;
+}
+
+/** What is known about each seat now: about `primary`, what was measured on the login it has at this moment. */
+function loadStates(): Record<string, SeatState> {
+  const all = loadRecords();
+  const own = all[recordKey(PRIMARY_SEAT, liveLoginId())];
+  return own ? { ...all, [PRIMARY_SEAT]: own } : all;
 }
 
 export function getSeatStates(): Readonly<Record<string, SeatState>> {
   return loadStates();
 }
 
-/** Records what a worker on `seat` just reported. Never throws. */
-export function noteSeatLine(seat: string, line: unknown, now = Date.now()): void {
+/** FORK 2026-12-22: by a file beside it and a rename, so a write that is cut short leaves the last whole one. */
+function saveStates(all: Record<string, SeatState>): void {
+  const file = statePath();
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(all, null, 1), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+/** Records what a worker on `seat`, and on that `login` if it is the primary one, just reported. Never throws. */
+export function noteSeatLine(seat: string, line: unknown, login?: string, now = Date.now()): void {
   try {
     const next = seatStateFromEvent(line, now);
     if (!next) return;
-    const all = loadStates();
-    const prev = all[seat];
-    // A single-window event (no unifiedWindows) updates only the window it names.
-    all[seat] = "fiveHour" in next && "sevenDay" in next ? next : { ...prev, ...next, at: now };
-    const file = statePath();
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(all, null, 1), { mode: 0o600 });
+    const all = loadRecords();
+    const key = recordKey(seat, login);
+    const prev = all[key];
+    // A single-window event (no unifiedWindows) updates only the window it names; the other one keeps its own time.
+    const kept: Partial<SeatState> = {};
+    for (const window of ["fiveHour", "sevenDay"] as const) {
+      if (prev?.[window]) {
+        kept[window] = { ...prev[window], at: prev[window].at ?? prev.at };
+      }
+    }
+    all[key] = "fiveHour" in next && "sevenDay" in next ? next : { ...kept, ...next };
+    saveStates(all);
   } catch {
     // Counting only: a failed write costs a stale choice, never a turn.
   }
@@ -176,9 +216,17 @@ export function listSeats(): string[] {
   }
 }
 
+/**
+ * FORK 2026-12-22 (bug id seat-fallback-not-seen): until when a seat whose token could not be read is left out. A worker sent
+ * there starts on the primary login; asked at every prompt, the chat would get a new process each time.
+ */
+const unreadableUntil = new Map<string, number>();
+const SEAT_RETRY_MS = 5 * 60_000;
+
 /** The seat a new worker should use now. */
 export function seatForSpawn(now = Date.now()): string {
-  return chooseSeat(listSeats(), loadStates(), now);
+  const usable = listSeats().filter((seat) => (unreadableUntil.get(seat) ?? 0) <= now);
+  return chooseSeat(usable, loadStates(), now);
 }
 
 // ── the primary seat's own login, which a keeper outside the gateway may swap ────────────────────
@@ -220,10 +268,17 @@ export function askSeatKeeper(): boolean {
 /** The token for a non-primary seat, or undefined (the worker then stays on primary). */
 export async function seatToken(seat: string): Promise<string | undefined> {
   if (seat === PRIMARY_SEAT) return undefined;
+  let token: string | undefined;
   try {
     const res = await resolveApiKeyForProfile({ store: ensureAuthProfileStore(), profileId: seat });
-    return res?.apiKey || undefined;
+    token = res?.apiKey || undefined;
   } catch {
-    return undefined;
+    token = undefined;
   }
+  if (token) {
+    unreadableUntil.delete(seat);
+  } else {
+    unreadableUntil.set(seat, Date.now() + SEAT_RETRY_MS);
+  }
+  return token;
 }

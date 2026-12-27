@@ -174,7 +174,7 @@ export const bareModelTail = (m?: string | null): string | undefined => {
 /**
  * The key a live run is COUNTED under — and the key a catalog row is LOOKED UP by.
  *
- * FORK 2026-08-04 (the architect: one run on `google/gemini-3.1-pro-preview` also lit the zero-traffic
+ * FORK 2026-08-04 (the owner: one run on `google/gemini-3.1-pro-preview` also lit the zero-traffic
  * `github-copilot/gemini-3.1-pro-preview` row). The models panel deliberately renders ONE ROW PER
  * PROVIDER for the same base model, so the bare tail is not a model identity — it is a whole
  * COLUMN of twins, and keying the count map by it made every twin share a single bucket. Confirmed
@@ -406,7 +406,7 @@ export function resolveSessionRunState(params: {
       // turn's client run is newer than the snapshot and passes the guard below.
       const stoppedAfterSnapshot =
         typeof endedAt === "number" && typeof rowsFetchedAt === "number" && endedAt > rowsFetchedAt;
-      // FORK 2026-08-20 (the architect: Stop Grok, it spins again). The dying run is
+      // FORK 2026-08-20 (the owner: Stop Grok, it spins again). The dying run is
       // still in the process map for hundreds of ms after Stop (Grok stream +
       // a process.poll that ignored abort). sessions.list taken AFTER Stop
       // therefore still says live, and the snapshot-vs-stamp test lifts the

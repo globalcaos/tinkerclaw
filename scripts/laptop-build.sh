@@ -30,7 +30,7 @@
 # USAGE  scripts/laptop-build.sh [--sha <sha>]          (default: develop)
 # EXIT   0 ok · 69 laptop unreachable (caller builds locally) · 10 worktree · 11 bundle/transfer ·
 #        12 remote install/build failed · 13 copy back failed · 20-29 gates (as deploy-worktree.sh)
-# ENV    TC_BUILD_HOST (default user@100.64.0.20), TC_BUILD_KEY (default ~/.ssh/id_ed25519_build),
+# ENV    TC_BUILD_HOST (default: the laptop's user@tailnet-address, below), TC_BUILD_KEY (default ~/.ssh/id_ed25519_build),
 #        TC_REPO (default: this script's repo)
 set -uo pipefail
 

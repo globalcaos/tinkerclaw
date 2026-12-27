@@ -8,7 +8,7 @@ import {
   rootAreaOf,
 } from "../../gateway/tab-chain-contract.js";
 // Not from command-queue.js: harnesses mock that module with a few functions (lane-priority.ts says why).
-import { LanePriority } from "../../process/lane-priority.js";
+import { isAgentWakeKey, LanePriority } from "../../process/lane-priority.js";
 
 /**
  * FORK 2026-12-11: the lane priority of a run, from its session key.
@@ -49,12 +49,30 @@ function currentAreaView(statePath: string): AreaView | null {
  * Never throws: it runs at the start of every turn and every compaction, so a bad desk file or a partial module
  * must cost the run its place in the queue (Normal), never the run itself.
  */
-export function resolveRunPriority(sessionKey: string | undefined, statePath?: string): number {
+export function resolveRunPriority(
+  sessionKey: string | undefined,
+  statePath?: string,
+  runId?: string,
+): number {
   try {
-    return classifyRun(sessionKey, statePath ?? defaultUiStatePath());
+    const priority = classifyRun(sessionKey, statePath ?? defaultUiStatePath());
+    return priority === LanePriority.Owner && isAgentWakeRun(runId)
+      ? LanePriority.Normal
+      : priority;
   } catch {
     return LanePriority.Normal;
   }
+}
+
+/**
+ * FORK 2026-12-22 (bug-log `aged-ticket-beats-owner-prompt`, step 2): a run an agent started in one of the owner's
+ * chats (a ticket's wake, a longjob wake, a reminder, a background result, a subagent report) is not his prompt and
+ * ranks Normal; only what he typed or tapped keeps the Owner class and the reserve. 16:48-22:30 that day the
+ * mega-chats ran 58 agent wakes against 8 typed prompts, and the wakes held the reserved slot he was waiting for.
+ * A run id the list does not name keeps Owner: an unknown source is never demoted (process/lane-priority.ts).
+ */
+function isAgentWakeRun(runId: string | undefined): boolean {
+  return isAgentWakeKey(runId);
 }
 
 function classifyRun(sessionKey: string | undefined, statePath: string): number {

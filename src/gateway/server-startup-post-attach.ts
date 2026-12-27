@@ -674,6 +674,7 @@ export async function startGatewayPostAttachRuntime(
               getCron: () =>
                 params.getCronService?.() ??
                 (params.deps.cron as PluginHookGatewayCronService | undefined),
+              broadcast: params.broadcast,
             },
           )
           .catch((err) => {

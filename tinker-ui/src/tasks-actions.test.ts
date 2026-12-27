@@ -315,7 +315,9 @@ describe("viewForStep", () => {
     expect(after.querySelector(sel)).not.toBeNull();
   });
 
-  it("a finished single ask draws no step row, so its link lands on the card", () => {
+  // FORK 2026-12-18 (subjects weave): the Docket lists ALL a subject's tasks, a finished single one too; a step the
+  // board does not draw still lands on its card.
+  it("a finished single ask draws its row; a step not drawn lands on the card", () => {
     const one = card({
       id: "cd",
       state: "done",
@@ -345,8 +347,9 @@ describe("viewForStep", () => {
       viewForStep(v1, tasksCardSections(f, base)["cm"], "cm")!,
       esc,
     );
-    expect(host.querySelector('li[data-tasks-step="s1"][data-card-id="cd"]')).toBeNull();
-    expect(stepTarget(host, "cd", "s1")?.dataset.tasksCard).toBe("cd");
+    expect(host.querySelector('li[data-tasks-step="s1"][data-card-id="cd"]')).not.toBeNull();
+    expect(stepTarget(host, "cd", "s1")?.dataset.tasksStep).toBe("s1");
+    expect(stepTarget(host, "cd", "s9")?.dataset.tasksCard).toBe("cd");
     expect(stepTarget(host, "cm", "s1")?.dataset.tasksStep).toBe("s1");
     expect(stepTarget(host, "cm", "s2")?.dataset.tasksStep).toBe("s2");
     expect(stepTarget(host, "gone", "s1")).toBeNull();

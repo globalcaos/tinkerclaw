@@ -31,7 +31,8 @@ const harness = vi.hoisted(() => {
         listeners.delete(listener);
       },
       kill: () => undefined,
-      send: async () => {
+      send: async ({ onOpen }: { onOpen: () => void }) => {
+        onOpen();
         for (const line of state.lines) {
           for (const listener of listeners) {
             listener({ type: "stream_line", line });

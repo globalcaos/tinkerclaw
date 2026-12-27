@@ -163,6 +163,44 @@ describe("session tracker feeds the list", () => {
     expect(readFileSync(file, "utf-8")).toContain("part1.js");
   });
 
+  it("a file the agent made stays its own through its own later save, until the owner changes it", () => {
+    const d = fresh();
+    const f = join(d, "draft.md");
+    const o = { homeDir: join(d, "home"), ownFilesPath: join(d, "own.jsonl"), ownSkipRoots: [] };
+    const t = new SessionTracker(o);
+    const write = (id: string, save: () => void) => {
+      const hook = { tool_name: "Write", tool_input: { file_path: f }, tool_use_id: id, cwd: d };
+      t.notePreTool("tab", hook);
+      save();
+      t.recordToolResult("tab", { ...hook, tool_response: { stdout: "" } });
+    };
+    // Claude Code's Edit and Write save this way: a new file takes the old path.
+    const atomic = (text: string) => () => {
+      writeFileSync(`${f}.tmp`, text);
+      renameSync(`${f}.tmp`, f);
+    };
+    const why = () => {
+      const c = t.sessionContext("tab");
+      return ownedTargetsOf([{ path: f, kind: "file" as const, resolvedFrom: f }], {
+        created: c.createdPaths,
+        edited: c.editedPaths,
+        fresh: c.freshPath,
+        own: c.ownPath,
+      }).map((x) => x.why);
+    };
+    write("1", () => writeFileSync(f, "first version"));
+    expect(why()).toEqual(["created"]);
+    write("2", atomic("second version"));
+    expect(why()).toEqual(["created"]);
+    expect(new SessionTracker(o).sessionContext("other").ownPath?.(f)).toBe(true);
+    // The owner writes in it: the owner's from then on, also after the agent's next edit.
+    const later = new Date(Date.now() + 60_000);
+    utimesSync(f, later, later);
+    expect(why()).toEqual(["edited"]);
+    write("3", atomic("the owner's version, corrected"));
+    expect(why()).toEqual(["edited"]);
+  });
+
   it("a read-only call records nothing", () => {
     const d = fresh();
     const repo = join(d, "repo");

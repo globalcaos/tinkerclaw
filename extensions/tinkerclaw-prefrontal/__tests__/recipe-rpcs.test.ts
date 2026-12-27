@@ -26,6 +26,7 @@ import {
 } from "../recipe-marketplace.js";
 import { invalidateRecipeIndexCache } from "../recipe-matcher.js";
 import { createRecipeRpcs, type KitRpcsDeps } from "../recipe-rpcs.js";
+import { loadRecipeText } from "../recipe-runner.js";
 import { RecipeStore } from "../recipe-store.js";
 
 const SKILL_MD = `---
@@ -215,11 +216,65 @@ describe("U11 recipe.install — CC SKILL.md bridging", () => {
     expect(written).toContain("Read the release manifest");
   });
 
+  it("opens and loads an import by the ref the matcher gives for it", async () => {
+    const fetchJsonImpl = vi.fn().mockRejectedValue(new Error("offline"));
+    const rpcs = createRecipeRpcs(baseDeps({ fetchJsonImpl }));
+    await rpcs["prefrontal.recipe.install"]({ kitRef: "cc/deploy-check", skillMd: SKILL_MD });
+    const found: any = await rpcs["prefrontal.recipe.search"]({ query: "deploy check healthy" });
+    const { kitRef } = found.results.find((r: any) => r.slug === "deploy-check");
+
+    const res: any = await rpcs["prefrontal.recipe.read"]({ kitRef });
+    expect(res.recipe.steps.map((s: any) => s.title)).toEqual([
+      "Read the release manifest",
+      "Run the smoke suite",
+    ]);
+    expect(await loadRecipeText(kitRef, ownRecipesDir, sandbox)).toContain("Run the smoke suite");
+  });
+
+  it("does not write through a symlink planted at the import's place", async () => {
+    const outside = path.join(tmp, "notes.md");
+    await fs.writeFile(outside, "keep me", "utf8");
+    const dir = path.join(sandbox, BRIDGED_SKILLS_DIRNAME, "deploy-check");
+    await fs.mkdir(dir, { recursive: true });
+    await fs.symlink(outside, path.join(dir, "recipe.md"));
+
+    const rpcs = createRecipeRpcs(baseDeps());
+    await expect(
+      rpcs["prefrontal.recipe.install"]({ kitRef: "cc/deploy-check", skillMd: SKILL_MD }),
+    ).rejects.toThrow(/symbolic link|another skill named "deploy-check"/);
+    // The import refuses a place another skill holds first; the store refuses any write through a link.
+    expect(await fs.readFile(outside, "utf8")).toBe("keep me");
+  });
+
+  it("imports into an install folder that is itself a symlink", async () => {
+    const linked = path.join(tmp, "linked-sandbox");
+    await fs.symlink(sandbox, linked);
+
+    const rpcs = createRecipeRpcs(baseDeps({ recipeInstallSandbox: linked }));
+    const res: any = await rpcs["prefrontal.recipe.install"]({
+      kitRef: "cc/deploy-check",
+      skillMd: SKILL_MD,
+    });
+    expect(res.ok).toBe(true);
+  });
+
   it("rejects a malformed SKILL.md before any write", async () => {
     const rpcs = createRecipeRpcs(baseDeps());
     await expect(
       rpcs["prefrontal.recipe.install"]({ kitRef: "cc/bad", skillMd: "no frontmatter here" }),
     ).rejects.toThrow(/frontmatter/i);
+  });
+
+  it("does not write through a symbolic link planted in the sandbox", async () => {
+    const outside = path.join(tmp, "outside");
+    await fs.mkdir(outside);
+    await fs.mkdir(path.join(sandbox, BRIDGED_SKILLS_DIRNAME));
+    await fs.symlink(outside, path.join(sandbox, BRIDGED_SKILLS_DIRNAME, "deploy-check"));
+    const rpcs = createRecipeRpcs(baseDeps());
+    await expect(
+      rpcs["prefrontal.recipe.install"]({ kitRef: "cc/deploy-check", skillMd: SKILL_MD }),
+    ).rejects.toThrow(/symbolic link/);
+    expect(await fs.readdir(outside)).toEqual([]);
   });
 });
 
@@ -275,6 +330,44 @@ describe("U11 recipe.install — transitive dependency resolution", () => {
         .catch(() => false);
       expect(written).toBe(true);
     }
+  });
+
+  // Everything is fetched and checked before anything is written, so a refusal leaves what was there.
+  it.each([
+    ["is refused for its risk", { files: [], risk: [{ source: "scan", level: "Critical" }] }],
+    ["has a path outside the sandbox", { files: [{ path: "../../../x.md", content: "x" }] }],
+  ])("keeps the installed recipe when a dependency %s", async (_why, leafPayload) => {
+    const before = "---\nslug: top\n---\n### 1. Mine\nKeep me.\n";
+    const installed = path.join(sandbox, "globalcaos", "top", "kit.md");
+    await fs.mkdir(path.dirname(installed), { recursive: true });
+    await fs.writeFile(installed, before, "utf8");
+    const fetchJsonImpl = vi.fn(async (p: string) => {
+      const ref = /\/api\/kits\/([^/]+\/[^/]+)\/install/.exec(p)?.[1] ?? "";
+      return ref === "globalcaos/leaf" ? leafPayload : { files: files[ref], risk: [] };
+    });
+    const rpcs = createRecipeRpcs(baseDeps({ fetchJsonImpl }));
+    await expect(rpcs["prefrontal.recipe.install"]({ kitRef: "globalcaos/top" })).rejects.toThrow(
+      /refused|escapes sandbox/,
+    );
+    expect(await fs.readFile(installed, "utf8")).toBe(before);
+    await expect(fs.access(path.join(sandbox, "globalcaos", "mid"))).rejects.toThrow();
+  });
+
+  it("finds the dependencies of a kit.md that the install leaves as it is on disk", async () => {
+    const installed = path.join(sandbox, "globalcaos", "top", "kit.md");
+    await fs.mkdir(path.dirname(installed), { recursive: true });
+    await fs.writeFile(installed, files["globalcaos/top"][0].content, "utf8");
+    const fetchJsonImpl = vi.fn(async (p: string) => {
+      const ref = /\/api\/kits\/([^/]+\/[^/]+)\/install/.exec(p)?.[1] ?? "";
+      if (ref !== "globalcaos/top") {
+        return { files: files[ref], risk: [] };
+      }
+      return { files: [{ path: "kit.md", content: "other", writeMode: "skip-if-exists" }] };
+    });
+    const rpcs = createRecipeRpcs(baseDeps({ fetchJsonImpl }));
+    const res: any = await rpcs["prefrontal.recipe.install"]({ kitRef: "globalcaos/top" });
+    expect(res.dependenciesInstalled).toEqual(["globalcaos/mid", "globalcaos/leaf"]);
+    expect(await fs.readFile(installed, "utf8")).toBe(files["globalcaos/top"][0].content);
   });
 
   it("does not loop forever on a dependency cycle", async () => {

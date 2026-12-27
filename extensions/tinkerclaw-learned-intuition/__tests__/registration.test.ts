@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
@@ -118,9 +118,16 @@ describe("Learned Intuition registration", () => {
     expect(existsSync(join(dataDir, "cc-hook-settings.json"))).toBe(false);
   });
 
-  // 2026-10-15, one amygdala: the pre-execution hook ships with tinkerclaw-amygdala (hooks/hard-rules.mjs). This
-  // plugin never installs its own, even with hookEnforcement on, or the hard rules would run twice.
-  it("never writes hook settings, even when hookEnforcement is on", async () => {
+  // 2026-10-15, one amygdala: the pre-execution hook ships with tinkerclaw-amygdala (hooks/hard-rules.mjs). While
+  // that plugin has installed its own hook settings, this plugin installs none, even with hookEnforcement on.
+  function installAmygdalaHook(): void {
+    const jev = join(home, ".openclaw", "data", "amygdala-jev");
+    mkdirSync(jev, { recursive: true });
+    writeFileSync(join(jev, "cc-hook-settings.json"), "{}");
+  }
+
+  it("writes no hook settings when tinkerclaw-amygdala already provides the hook", async () => {
+    installAmygdalaHook();
     const { api } = createMockApi();
     (api as { pluginConfig: Record<string, unknown> }).pluginConfig = { hookEnforcement: true };
 
@@ -130,6 +137,39 @@ describe("Learned Intuition registration", () => {
     const dataDir = join(home, ".openclaw", "data", "amygdala");
     expect(existsSync(join(dataDir, "cc-hook-settings.json"))).toBe(false);
     expect(existsSync(join(dataDir, "policy.json"))).toBe(true);
+    const info = api.logger.info.mock.calls.map((c: unknown[]) => String(c[0]));
+    expect(info.some((m: string) => m.includes("tinkerclaw-amygdala"))).toBe(true);
+  });
+
+  // ClawHub 0.1.3 finding: registration wrote hookEnforcement:false and deleted the settings even when the owner
+  // asked for enforcement and nothing else provided it.
+  it("installs the hook when hookEnforcement is on and nothing else provides one", async () => {
+    const { api } = createMockApi();
+    (api as { pluginConfig: Record<string, unknown> }).pluginConfig = { hookEnforcement: true };
+
+    const mod = await import("../index.js");
+    mod.default.register(api as any);
+
+    const dataDir = join(home, ".openclaw", "data", "amygdala");
+    expect(existsSync(join(dataDir, "cc-hook-settings.json"))).toBe(true);
+    expect(JSON.parse(readFileSync(join(dataDir, "policy.json"), "utf-8")).hookEnforcement).toBe(
+      true,
+    );
+  });
+
+  it("installs the hook when tinkerclaw-amygdala is switched off, even if its old settings remain", async () => {
+    installAmygdalaHook();
+    const { api } = createMockApi();
+    (api as { pluginConfig: Record<string, unknown> }).pluginConfig = { hookEnforcement: true };
+    (api as { config: unknown }).config = {
+      plugins: { entries: { "tinkerclaw-amygdala": { enabled: false } } },
+    };
+
+    const mod = await import("../index.js");
+    mod.default.register(api as any);
+
+    const dataDir = join(home, ".openclaw", "data", "amygdala");
+    expect(existsSync(join(dataDir, "cc-hook-settings.json"))).toBe(true);
   });
 
   it("shouldEnforce: observeOnly blocks nothing, AEGIS included", async () => {

@@ -184,7 +184,7 @@ fun PostOnboardingTabs(
   }
 }
 
-// FORK 2026-10-19 (the architect: phone app) — internal so the Jarvis home can show it too.
+// FORK 2026-10-19 (the owner: phone app) — internal so the Jarvis home can show it too.
 @Composable
 internal fun ScreenTabScreen(
   viewModel: MainViewModel,

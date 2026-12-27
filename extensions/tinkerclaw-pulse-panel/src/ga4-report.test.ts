@@ -52,13 +52,13 @@ type Handler = (arg: { params?: Record<string, unknown>; respond: Respond }) => 
 type Respond = (ok: boolean, payload?: unknown, error?: { code: string; message: string }) => void;
 
 /** Registers the plugin's methods on a fake api with one ga4.sessions metric. */
-function setup() {
+function setup(source = "ga4.sessions:529436250") {
   const cfg = resolveControlPanelConfig({ dataDir: tmpDir() });
   getDb(cfg);
   addMetric(cfg, {
     id: "graph.website.visits.daily",
     class: "SNAPSHOT",
-    source: "ga4.sessions:529436250",
+    source,
     cadence_seconds: 3600,
   });
   const handlers = new Map<string, { handler: Handler; scope: string }>();
@@ -153,6 +153,13 @@ describe("pulsepanel.ga4.report", () => {
     expect(res).toMatchObject({ ok: true, payload: { rows: [], rowCount: 0 } });
     expect(reports[0].metrics).toEqual([{ name: "sessions" }]);
     expect(reports[0].limit).toBe(50);
+  });
+
+  it("knows the property of a metric whose source has a space in it, which is polled too", async () => {
+    configurePollerCredentials({ ga4ServiceAccountFile: fakeServiceAccount() });
+    const { call } = setup("ga4.sessions: 529436250");
+    stubGa4({ rows: [] });
+    expect(await call("pulsepanel.ga4.report", base)).toMatchObject({ ok: true });
   });
 
   it("refuses a property no ga4.sessions metric uses, without calling GA4", async () => {

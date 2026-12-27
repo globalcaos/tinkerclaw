@@ -13,7 +13,7 @@ import {
   type RailLookups,
 } from "./chat-rail.js";
 
-// FORK 2026-10-01 (the architect): a line at the left of the model's answer, in its EEG colour, opened
+// FORK 2026-10-01: a line at the left of the model's answer, in its EEG colour, opened
 // and closed by its company's logo, its full name on hover, and none beside a prompt.
 
 const opus = { model: "claude-opus-5-5", provider: "claude-code" };

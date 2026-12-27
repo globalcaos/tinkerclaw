@@ -141,16 +141,41 @@ export interface CcUsage {
   cache_read_input_tokens?: number;
 }
 
+const isObject = (value: unknown): value is object => typeof value === "object" && value !== null;
+
+/**
+ * One stdout line, in the shape its readers expect; null for a line that holds none.
+ *
+ * FORK 2026-12-22: the readers run inside the pipe's `data` handler, where a throw is an uncaught exception that ends
+ * the gateway. A line of the wrong shape is therefore repaired here, once: a value that is no object is no line, and an
+ * assistant or user message carries only blocks that are objects. An assistant's plain string stays, as a text block.
+ */
 export function parseStreamJsonLine(line: string): CcStreamStdoutLine | null {
   const trimmed = line.trim();
   if (!trimmed) {
     return null;
   }
+  let parsed: unknown;
   try {
-    return JSON.parse(trimmed) as CcStreamStdoutLine;
+    parsed = JSON.parse(trimmed);
   } catch {
     return null;
   }
+  if (!isObject(parsed) || Array.isArray(parsed)) {
+    return null;
+  }
+  const { type, message } = parsed as { type?: unknown; message?: { content?: unknown } };
+  if ((type === "assistant" || type === "user") && isObject(message)) {
+    const { content } = message;
+    if (Array.isArray(content)) {
+      message.content = content.filter(isObject);
+    } else if (typeof content !== "string") {
+      message.content = [];
+    } else if (type === "assistant") {
+      message.content = [{ type: "text", text: content }];
+    }
+  }
+  return parsed as CcStreamStdoutLine;
 }
 
 export function serializeStdinLine(msg: CcStreamStdinLine): string {

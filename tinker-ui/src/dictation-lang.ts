@@ -9,6 +9,11 @@ export const DICTATION_LANGS: readonly DictationLang[] = [
   { code: "en-US", short: "EN", label: "English" },
   { code: "es-ES", short: "ES", label: "Español (España)" },
   { code: "ca-ES", short: "CA", label: "Català" },
+  // 2026-12-24: the page's other languages (ui-lang-packs.ts).
+  { code: "pt-BR", short: "PT", label: "Português (Brasil)" },
+  { code: "fr-FR", short: "FR", label: "Français" },
+  { code: "de-DE", short: "DE", label: "Deutsch" },
+  { code: "zh-CN", short: "ZH", label: "简体中文" },
 ];
 
 export const DICTATION_LANG_KEY = "tinker.dictationLang";

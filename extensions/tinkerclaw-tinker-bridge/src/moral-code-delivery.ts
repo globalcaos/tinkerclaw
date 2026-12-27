@@ -28,9 +28,14 @@ import {
 
 export { MORAL_CODE_MARKER, transcriptHasMoralCode };
 
+/**
+ * The tinkerclaw-core plugin's directory, always absolute: the caller passes it to a claude that runs in
+ * the chat's workspace, where a relative override would name another place and load nothing.
+ */
 export function resolveCorePluginDir(moduleDir: string = __dirname): string | undefined {
+  const override = process.env.TINKERCLAW_CC_CORE_PLUGIN_DIR?.trim();
   const candidates = [
-    process.env.TINKERCLAW_CC_CORE_PLUGIN_DIR?.trim(),
+    override && path.resolve(override),
     path.join(moduleDir, "..", "..", "..", "claude-plugins", "tinkerclaw-core"),
     path.join(moduleDir, "..", "..", "..", "..", "claude-plugins", "tinkerclaw-core"),
     path.join(os.homedir(), "src", "tinkerclaw", "claude-plugins", "tinkerclaw-core"),

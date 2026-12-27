@@ -129,6 +129,7 @@ two names.
 uses: git-instructions
 model: opus
 thinking: high
+out: {"type":"object","required":["units"],"properties":{"units":{"type":"array","items":{"type":"object","required":["id","task","writes","complexity","wave"],"properties":{"id":{"type":"string"},"task":{"type":"string"},"writes":{"type":"array","items":{"type":"string"}},"reads":{"type":"array","items":{"type":"string"}},"complexity":{"type":"string","enum":["simple","complicated"]},"wave":{"type":"string","enum":["isolate","integrate"]}}}}}}
 **Done when:** Every task is one hop along the traced path, carries its files, steps of 2-5 minutes, complete
 code, an exact verify command with expected output, a complexity tag and an
 edit-unit id whose `writes` are disjoint from its wave siblings.
@@ -185,6 +186,13 @@ between tasks and the Interfaces block. Isolation ordering: every complicated
 unit's own tests appear in the isolate wave before any integrate task reads
 it. Defects are fixed here, in the draft — never carried forward as a note
 for the executor to discover.
+
+Then one fresh reviewer (the Elephant-Goldfish split, Google, adopted from the
+tech radar 2026-12-19): spawn ONE agent that never saw this conversation, give
+it only the spec file and the plan draft paths, and ask for gaps, unstated
+assumptions and the step most likely to fail. It may read the repo; it must not
+edit. Fix what it finds in the draft and add one line to Risks naming what it
+caught (or "fresh review: nothing new"). A plan of one or two tasks skips this.
 
 ### 6. Write the plan file and hand off
 

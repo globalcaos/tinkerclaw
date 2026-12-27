@@ -51,9 +51,15 @@ describe("resolveReasoningEffort (#71946)", () => {
       expect(resolveReasoningEffort("adaptive", "gpt-4o")).toBeNull();
     });
 
-    it("returns null for 'max' (non-effort enum value)", () => {
-      expect(resolveReasoningEffort("max", "gpt-5.5")).toBeNull();
+    it("returns null for 'max' on a model outside the gpt-5.6 / gpt-6 family and the modern xhigh set", () => {
       expect(resolveReasoningEffort("max", "gpt-4o")).toBeNull();
     });
+  });
+
+  it("passes max through for gpt-6 models and clamps the older family to xhigh", () => {
+    expect(resolveReasoningEffort("max", "gpt-6.3-astra")).toBe("max");
+    expect(resolveReasoningEffort("max", "gpt-6.2-sol")).toBe("max");
+    expect(resolveReasoningEffort("max", "gpt-5.6-luna")).toBe("max");
+    expect(resolveReasoningEffort("max", "gpt-5.5")).toBe("xhigh");
   });
 });

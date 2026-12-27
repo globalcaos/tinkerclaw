@@ -169,12 +169,22 @@ export const PRICE_TABLE: readonly ModelPrice[] = [
   anthropic("claude-fable-5-2", /^claude-fable-5-2$/, 8, 40, 0.025), // OpenRouter 2026-11-10: cache read $0.20/M
   anthropic("claude-fable-5-1", /^claude-fable-5-1$/, 10, 50, 0.025),
   anthropic("claude-fable-5", /^claude-fable-5$/, 10, 50, 0.1),
+  {
+    ...anthropic("claude-opus-5-6", /^claude-opus-5-6$/, 4, 20, 0.05),
+    sourceUrl: "https://openrouter.ai/api/v1/models",
+    readOn: "2026-12-21",
+  },
   anthropic("claude-opus-5-5", /^claude-opus-5-5$/, 4, 20, 0.05),
   anthropic("claude-opus-5", /^claude-opus-5$/, 5, 25, 0.1),
   anthropic("claude-opus-4-8", /^claude-opus-4-8$/, 5, 25, 0.1),
   anthropic("claude-opus-4-7", /^claude-opus-4-7$/, 5, 25, 0.1),
   anthropic("claude-opus-4-6", /^claude-opus-4-6$/, 5, 25, 0.1),
   anthropic("claude-opus-4-5", /^claude-opus-4-5$/, 5, 25, 0.1),
+  {
+    ...anthropic("claude-sonnet-5-6", /^claude-sonnet-5-6$/, 2, 10, 0.05),
+    sourceUrl: "https://platform.claude.com/docs/en/models/sonnet-5-6/overview",
+    readOn: "2026-12-22",
+  },
   anthropic("claude-sonnet-5-5", /^claude-sonnet-5-5$/, 2, 10, 0.05),
   anthropic("claude-sonnet-5", /^claude-sonnet-5$/, 2, 10, 0.1),
   anthropic("claude-sonnet-4-6", /^claude-sonnet-4-6$/, 3, 15, 0.1),

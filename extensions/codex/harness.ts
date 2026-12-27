@@ -7,6 +7,22 @@ import type {
 
 const DEFAULT_CODEX_HARNESS_PROVIDER_IDS = new Set(["codex"]);
 
+let runAttemptModule: Promise<typeof import("./src/app-server/run-attempt.js")> | undefined;
+
+function loadRunAttemptModule() {
+  runAttemptModule ??= import("./src/app-server/run-attempt.js");
+  return runAttemptModule;
+}
+
+/** gateway_stop: interrupt Codex turns still running. No-op when no Codex run ever started here. */
+export async function interruptActiveCodexTurnsAtGatewayStop(): Promise<void> {
+  if (!runAttemptModule) {
+    return;
+  }
+  const { interruptActiveCodexTurnsAtGatewayStop: interrupt } = await runAttemptModule;
+  await interrupt();
+}
+
 export type { CodexAppServerListModelsOptions, CodexAppServerModel, CodexAppServerModelListResult };
 
 export function createCodexAppServerAgentHarness(options?: {
@@ -34,7 +50,7 @@ export function createCodexAppServerAgentHarness(options?: {
       };
     },
     runAttempt: async (params) => {
-      const { runCodexAppServerAttempt } = await import("./src/app-server/run-attempt.js");
+      const { runCodexAppServerAttempt } = await loadRunAttemptModule();
       return runCodexAppServerAttempt(params, { pluginConfig: options?.pluginConfig });
     },
     compact: async (params) => {

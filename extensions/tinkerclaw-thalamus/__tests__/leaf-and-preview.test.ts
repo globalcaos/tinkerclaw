@@ -7,13 +7,23 @@ import {
   supplyOfKey,
   type ThalamusBoardLike,
 } from "openclaw/plugin-sdk/fork-thalamus";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, afterEach, describe, expect, it } from "vitest";
 import { NOW, R, supplies } from "../../../src/shared/thalamus-v4.test-support.js";
 import type { AgentEventLike } from "../src/cache-feed.js";
 import { parseConfig } from "../src/config.js";
 import { MAX_PLAN_UNITS, parsePlanRequest } from "../src/plan-input.js";
 import { createRuntime, type RuntimeDeps } from "../src/runtime.js";
 import { ThalamusStore } from "../src/store.js";
+
+// The five-hour reserve (src/infra/thalamus-reserve.ts) has its own tests; these cases test routing without it.
+const reserveBefore = process.env.OPENCLAW_THALAMUS_FIVEH_RESERVE;
+beforeAll(() => {
+  process.env.OPENCLAW_THALAMUS_FIVEH_RESERVE = "off";
+});
+afterAll(() => {
+  if (reserveBefore === undefined) delete process.env.OPENCLAW_THALAMUS_FIVEH_RESERVE;
+  else process.env.OPENCLAW_THALAMUS_FIVEH_RESERVE = reserveBefore;
+});
 
 // Phase E3: `model: "auto"` and the plan preview, through the runtime as the plugin starts it.
 
@@ -267,6 +277,10 @@ describe("thalamus.plan.preview", () => {
     });
     const big = { units: Array.from({ length: MAX_PLAN_UNITS + 1 }, (_, i) => ({ id: `u${i}` })) };
     expect(t.rt.previewPlan(big)).toEqual({ ok: false, error: `units: at most ${MAX_PLAN_UNITS}` });
+    expect(t.rt.previewPlan({ ...plan, planId: "p".repeat(65) })).toEqual({
+      ok: false,
+      error: "planId: at most 64 characters",
+    });
     const off = make({ mode: "off" });
     await off.rt.start();
     expect(off.rt.previewPlan(plan)).toBeUndefined();
@@ -310,7 +324,7 @@ describe("parsePlanRequest", () => {
       model: "auto",
     });
     expect(u.estIn).toBeGreaterThan(0);
-    expect(u.sharedStart).toEqual({ id: "s", tokens: 5_000_000 });
+    expect(u.sharedStart).toEqual({ id: "s", tokens: u.estIn });
     expect(r.req.task).toMatchObject({
       kind: "general",
       shape: "parts",

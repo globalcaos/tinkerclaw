@@ -163,7 +163,7 @@ function parseAnswers(
 }
 
 /**
- * One seed prompt file, laid out for a person first (the architect 2026-10-01): the `# title` (the prompt's name), the idea
+ * One seed prompt file, laid out for a person first (2026-10-01): the `# title` (the prompt's name), the idea
  * and examples, then `## The question Jev is asked`, `## The answers Jev can pick` and a YAML block under
  * `## Settings`. Only those four parts are read; everything else is for the reader. Throws on a malformed file.
  */

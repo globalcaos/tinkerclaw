@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import type { EventEmitter } from "node:events";
 import fs from "node:fs";
+import http, { type ServerResponse } from "node:http";
 import net, { type AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -91,6 +92,11 @@ type TcRpc = {
     scopes: readonly string[];
     timeoutMs: number;
   }) => Promise<CallResult>;
+  main: (
+    argv: string[],
+    env: Record<string, string>,
+    io: { stdout: { write(text: string): void }; stderr: { write(text: string): void } },
+  ) => Promise<number>;
 };
 // By URL: the script ships as plain .mjs, with no type declarations to import against.
 const tcRpc = (await import(pathToFileURL(SCRIPT).href)) as TcRpc;
@@ -264,6 +270,58 @@ const PLAN_SET = [
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+describe("tc-rpc and the worker route's answer", () => {
+  let gateway: FakeGateway;
+  let route: http.Server;
+  let taken: number;
+  let answer: { status: number; body: string };
+
+  beforeEach(async () => {
+    taken = 0;
+    gateway = await startFakeGateway({ token: TOKEN });
+    route = http.createServer((req, res) => {
+      req.resume().on("end", () => {
+        taken += 1;
+        res.statusCode = answer.status;
+        res.end(answer.body);
+      });
+    });
+    await new Promise<void>((resolve) => route.listen(0, "127.0.0.1", () => resolve()));
+  });
+  afterEach(async () => {
+    route.closeAllConnections();
+    await new Promise<void>((resolve) => route.close(() => resolve()));
+    await gateway.close();
+  });
+
+  const run = () =>
+    runTcRpc(PLAN_SET, {
+      ...gatewayEnv(gateway),
+      TC_RPC_URL: `http://127.0.0.1:${(route.address() as AddressInfo).port}/rpc`,
+      TC_MCP_TOKEN: "worker-fixture-token",
+    });
+
+  // The route took the call, and nothing says what became of it: sending it again could apply it twice.
+  it.each(["<html>not the route</html>", "", "{}", '{"code":"0"}', "null"])(
+    "does not send a call again after a 200 that carries no exit code: %s",
+    async (body) => {
+      answer = { status: 200, body };
+      const result = await run();
+      expect(taken).toBe(1);
+      expect(gateway.frames).toEqual([]);
+      expect(result.code).toBe(tcRpc.EXIT.OUTCOME_UNKNOWN);
+      expect(result.stderr).toContain("the gateway may have applied it");
+    },
+  );
+
+  it("still falls back to the gateway when the route refuses the call before dispatch", async () => {
+    answer = { status: 404, body: "not found" };
+    const result = await run();
+    expect(result.code).toBe(tcRpc.EXIT.OK);
+    expect(gateway.frames.map((frame) => frame.method)).toEqual(["connect", "prefrontal.plan.set"]);
+  });
+});
+
 describe("tc-rpc against a fake gateway", () => {
   let gateway: FakeGateway | undefined;
   afterEach(async () => {
@@ -359,6 +417,26 @@ describe("tc-rpc against a fake gateway", () => {
     expect(run.stderr).not.toContain(TOKEN);
     expect(gateway.frames.map((frame) => frame.method)).toEqual(["connect"]);
   });
+
+  // FORK 2026-12-22 (bug id redaction-breaks-json): the token was cut from the text of the answer. One of digits also met a number,
+  // and one with a quote in it was not found.
+  it.each(["123456", 'pass"word'])(
+    "prints an answer that is still JSON, without the token %s",
+    async (token) => {
+      const payload = { count: 123456, note: `token ${token}`, [token]: [token, null] };
+      gateway = await startFakeGateway({ token, answer: { ok: true, payload } });
+      const run = await runTcRpc(["health"], {
+        OPENCLAW_GATEWAY_URL: gateway.url,
+        OPENCLAW_GATEWAY_TOKEN: token,
+      });
+      expect(run).toMatchObject({ code: 0, stderr: "" });
+      expect(JSON.parse(run.stdout)).toEqual({
+        count: 123456,
+        note: "token <redacted>",
+        "<redacted>": ["<redacted>", null],
+      });
+    },
+  );
 
   it("times out as OUTCOME_UNKNOWN once the request is written and as NOT_SENT before, without printing the token", async () => {
     gateway = await startFakeGateway({ token: TOKEN, behavior: "never-answer" });
@@ -474,6 +552,172 @@ describe("tc-rpc against a fake gateway", () => {
   });
 });
 
+// FORK 2026-12-22: what tc-rpc may conclude from each answer of the worker route (src/worker-mcp.ts).
+// The env also names the gateway's WebSocket, the way tc-rpc sends the call again, so a second send
+// shows in `gateway.frames`. The route has the whole call in hand before it answers.
+describe("tc-rpc and the answer of the worker route", () => {
+  type Respond = (res: ServerResponse) => void;
+  const ROUTE_OFF = "the gateway has not configured the worker endpoint yet";
+  let gateway: FakeGateway;
+  let servers: http.Server[];
+  /** The calls each server got, in full. */
+  let received: string[];
+
+  beforeEach(async () => {
+    gateway = await startFakeGateway({ token: TOKEN });
+    servers = [];
+    received = [];
+  });
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    for (const server of servers) {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    await gateway.close();
+  });
+
+  const startRoute = async (respond: Respond): Promise<string> => {
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (chunk: string) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        received.push((JSON.parse(body || "{}") as { method?: string }).method ?? "");
+        respond(res);
+      });
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}/tinker-bridge/rpc`;
+  };
+
+  /** One plan.set, in process, with both ways to the gateway in the env. */
+  const planSetVia = async (routeUrl: string): Promise<Run> => {
+    let stdout = "";
+    let stderr = "";
+    const code = await tcRpc.main(
+      PLAN_SET,
+      { ...gatewayEnv(gateway), TC_RPC_URL: routeUrl, TC_MCP_TOKEN: "fixture-worker-token" },
+      {
+        stdout: { write: (text) => void (stdout += text) },
+        stderr: { write: (text) => void (stderr += text) },
+      },
+    );
+    return { code, stdout, stderr };
+  };
+
+  const answer =
+    (status: number, body: string, headers: Record<string, string> = {}): Respond =>
+    (res) => {
+      res.writeHead(status, headers);
+      res.end(body);
+    };
+  const json = (status: number, body: unknown): Respond =>
+    answer(status, JSON.stringify(body), { "content-type": "application/json" });
+  /** The status and the first bytes of the body arrive, then the gateway is gone. */
+  const cut =
+    (status: number, headers: Record<string, string> = {}): Respond =>
+    (res) => {
+      res.writeHead(status, headers);
+      res.write('{"code":', () => res.destroy());
+    };
+
+  it.each<[string, Respond]>([
+    ["a 200 that breaks off", cut(200, { "content-length": "24" })],
+    ["a chunked 200 that breaks off", cut(200)],
+    ["a 200 with half of its JSON", answer(200, '{"code":0,"out":"{')],
+    ["a 200 with no body", answer(200, "")],
+    ["a 200 that is not JSON", answer(200, "<!doctype html><title>fixture</title>")],
+    ["a 200 with JSON of another shape", json(200, { ok: true })],
+    ["a 200 with a code that is not a number", json(200, { code: "3", err: "fixture" })],
+    ["a 200 with a code tc-rpc does not have", json(200, { code: 256, err: "fixture" })],
+    ["a 200 with null", json(200, null)],
+    ["another 2xx", json(202, { code: 3, err: "fixture" })],
+    ["a refusal that breaks off", cut(401, { "content-length": "24" })],
+    ["a 500", answer(500, "Internal Server Error")],
+    ["a 503 that is not the route's own", answer(503, "Service Unavailable")],
+    ["a connection lost without an answer", (res) => void res.destroy()],
+  ])("sends the call once and says the outcome is unknown after %s", async (_what, respond) => {
+    const run = await planSetVia(await startRoute(respond));
+    expect(received).toEqual(["prefrontal.plan.set"]);
+    expect(gateway.frames.map((frame) => frame.method)).toEqual([]);
+    expect(run.code).toBe(tcRpc.EXIT.OUTCOME_UNKNOWN);
+    expect(run.stdout).toBe("");
+    expect(run.stderr).toContain("the request was sent, so the gateway may have applied it");
+  });
+
+  it("sends the call once when the time is up in the middle of the answer", async () => {
+    const limit = new AbortController();
+    vi.spyOn(AbortSignal, "timeout").mockReturnValue(limit.signal);
+    const realFetch = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (...args) => {
+      const res = await realFetch(...args);
+      setImmediate(() => limit.abort(new DOMException("fixture", "TimeoutError")));
+      return res;
+    });
+    const url = await startRoute((res) => {
+      res.writeHead(200, { "content-length": "24" });
+      res.write('{"code":');
+    });
+    const run = await planSetVia(url);
+    expect(received).toEqual(["prefrontal.plan.set"]);
+    expect(gateway.frames.map((frame) => frame.method)).toEqual([]);
+    expect(run.code).toBe(tcRpc.EXIT.OUTCOME_UNKNOWN);
+    expect(run.stderr).toContain("timed out after 60000 ms");
+  });
+
+  it("does not carry the call to another address after a redirect", async () => {
+    const elsewhere = await startRoute(json(200, { code: 0, out: "{}" }));
+    const url = await startRoute(answer(307, "", { location: elsewhere }));
+    const run = await planSetVia(url);
+    expect(received).toEqual(["prefrontal.plan.set"]);
+    expect(gateway.frames.map((frame) => frame.method)).toEqual([]);
+    expect(run.code).toBe(tcRpc.EXIT.OUTCOME_UNKNOWN);
+  });
+
+  it.each<[string, Respond]>([
+    ["a 401", json(401, { error: "unauthorized" })],
+    ["a 403", json(403, { error: "loopback only" })],
+    ["a gateway without the route", answer(404, "Not Found")],
+    ["a 405", answer(405, "")],
+    ["the route's own not-sent code", json(200, { code: 3, err: "fixture" })],
+    ["the route's own 503", json(503, { error: ROUTE_OFF })],
+  ])(
+    "sends the call over the WebSocket after %s, which proves it did not run",
+    async (_, respond) => {
+      const run = await planSetVia(await startRoute(respond));
+      expect(run.code).toBe(tcRpc.EXIT.OK);
+      expect(gateway.frames.map((frame) => frame.method)).toEqual([
+        "connect",
+        "prefrontal.plan.set",
+      ]);
+    },
+  );
+
+  it("sends the call over the WebSocket when nothing listens at the route's address", async () => {
+    const url = await startRoute(answer(200, ""));
+    const [server] = servers.splice(0, 1);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    const run = await planSetVia(url);
+    expect(run.code).toBe(tcRpc.EXIT.OK);
+    expect(received).toEqual([]);
+    expect(gateway.frames.map((frame) => frame.method)).toEqual(["connect", "prefrontal.plan.set"]);
+  });
+
+  it.each([
+    ["RPC_ERROR", "fixture: no plan"],
+    ["OUTCOME_UNKNOWN", "fixture: timed out"],
+  ])("reports the route's %s as it is and sends nothing more", async (name, err) => {
+    const run = await planSetVia(await startRoute(json(200, { code: tcRpc.EXIT[name], err })));
+    expect(run.code).toBe(tcRpc.EXIT[name]);
+    expect(run.stderr).toContain(err);
+    expect(gateway.frames.map((frame) => frame.method)).toEqual([]);
+  });
+});
+
 describe("the facts tc-rpc copies match their sources", () => {
   it("speaks the gateway's protocol version", () => {
     const source = readRepoFile("src/gateway/protocol/schema/protocol-schemas.ts");
@@ -586,8 +830,10 @@ describe.skipIf(!workerImport.module)(
       "OPENCLAW_GATEWAY_TOKEN",
       "TINKERCLAW_TC_RPC_BIN",
       "OPENCLAW_BUNDLED_PLUGINS_DIR",
+      "XDG_RUNTIME_DIR",
     ];
     const saved = new Map<string, string | undefined>();
+    let runtimeDir: string;
     beforeEach(async () => {
       // The systemd start, whatever machine runs the test. Imported here: like worker.ts it needs
       // openclaw/plugin-sdk (see workerImport).
@@ -597,9 +843,12 @@ describe.skipIf(!workerImport.module)(
         saved.set(key, process.env[key]);
         delete process.env[key];
       }
+      runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "tc-rpc-worker-"));
+      process.env.XDG_RUNTIME_DIR = runtimeDir;
     });
     afterEach(async () => {
       (await import("./systemd-run.js")).setSystemdUnitAnswerForTest(null);
+      fs.rmSync(runtimeDir, { recursive: true, force: true });
       for (const key of KEYS) {
         const value = saved.get(key);
         if (value === undefined) {

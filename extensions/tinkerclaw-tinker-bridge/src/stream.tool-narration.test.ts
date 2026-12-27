@@ -17,7 +17,8 @@ const harness = vi.hoisted(() => {
         listeners.delete(listener);
       },
       kill: () => undefined,
-      send: async () => {
+      send: async ({ onOpen }: { onOpen: () => void }) => {
+        onOpen();
         for (const line of state.lines) {
           for (const listener of [...listeners]) {
             listener({ type: "stream_line", line });
@@ -56,7 +57,7 @@ const FIRST = "Counting today's tool calls that arrived with no narration.";
 const SECOND = "Reading the delta branch in stream.ts to see why.";
 
 /** One API call: narration streamed as deltas, then the cumulative frame with the tool_use. */
-function streamedStep(i: number, narration: string): CcStreamStdoutLine[] {
+function streamedStep(i: number, narration: string, tool = "tool_use"): CcStreamStdoutLine[] {
   const msgId = `msg_${i}`;
   const toolId = `toolu_${i}`;
   return [
@@ -80,7 +81,7 @@ function streamedStep(i: number, narration: string): CcStreamStdoutLine[] {
         role: "assistant",
         content: [
           { type: "text", text: narration },
-          { type: "tool_use", id: toolId, name: "Bash", input: { command: "true" } },
+          { type: tool, id: toolId, name: "Bash", input: { command: "true" } },
         ],
       },
     }),
@@ -95,44 +96,85 @@ function streamedStep(i: number, narration: string): CcStreamStdoutLine[] {
   ];
 }
 
+/** Plays the lines as one turn and lists the tool starts it announces. */
+async function toolStartsOf(runId: string, lines: CcStreamStdoutLine[]): Promise<unknown[]> {
+  harness.state.lines = [
+    asLine({ type: "system", subtype: "init", session_id: SESSION, model: MODEL.id }),
+    ...lines,
+    asLine({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result: "done",
+      num_turns: 3,
+      session_id: SESSION,
+    }),
+  ];
+  const starts: unknown[] = [];
+  const off = onAgentEvent((evt) => {
+    const data = evt.data as { phase?: string; toolCallId?: string; purpose?: string } | undefined;
+    if (evt.runId === runId && evt.stream === "tool" && data?.phase === "start") {
+      starts.push([data.toolCallId, data.purpose]);
+    }
+  });
+  try {
+    const stream = await createClaudeCodeStreamFn()(
+      MODEL as never,
+      {
+        systemPrompt: "tool narration test",
+        messages: [{ role: "user", content: "hi" }],
+      } as never,
+      { __openclawRunId: runId, __openclawSessionKey: `agent:main:tinker:${runId}` } as never,
+    );
+    await stream.result();
+  } finally {
+    off();
+  }
+  return starts;
+}
+
 describe("tool narration with streamed text deltas", () => {
   it("hands each tool start the sentence streamed before it", async () => {
-    const sessionKey = "agent:main:tinker:tool-narration";
-    const runId = "run-tool-narration";
-    harness.state.lines = [
-      asLine({ type: "system", subtype: "init", session_id: SESSION, model: MODEL.id }),
-      ...streamedStep(0, FIRST),
-      ...streamedStep(1, SECOND),
-      asLine({
-        type: "result",
-        subtype: "success",
-        is_error: false,
-        result: "done",
-        num_turns: 3,
-        session_id: SESSION,
-      }),
-    ];
-    const purposes: unknown[] = [];
-    const off = onAgentEvent((evt) => {
-      const data = evt.data as { phase?: string; purpose?: unknown } | undefined;
-      if (evt.runId === runId && evt.stream === "tool" && data?.phase === "start") {
-        purposes.push(data.purpose);
-      }
+    const lines = [...streamedStep(0, FIRST), ...streamedStep(1, SECOND)];
+    expect(await toolStartsOf("run-tool-narration", lines)).toEqual([
+      ["toolu_0", FIRST],
+      ["toolu_1", SECOND],
+    ]);
+  });
+
+  // FORK 2026-12-22: the second start had no title, and it took the sentence of the next tool.
+  it.each(["tool_use", "server_tool_use"])(
+    "starts a %s once when its frame comes again",
+    async (tool) => {
+      const first = streamedStep(0, FIRST, tool);
+      const second = streamedStep(1, SECOND, tool);
+      const repeated = first.filter((line) => line.type === "assistant");
+      const at = second.findIndex((line) => line.type === "assistant");
+      const lines = [...first, ...second.slice(0, at), ...repeated, ...second.slice(at)];
+      expect(await toolStartsOf(`run-repeated-${tool}`, lines)).toEqual([
+        ["toolu_0", FIRST],
+        ["toolu_1", SECOND],
+      ]);
+    },
+  );
+
+  // FORK 2026-12-22 (bug id subagent-line-in-text): the sub-agent's row took the half sentence that was there.
+  it("keeps the sentence for its own tool when a sub-agent starts one in the middle of it", async () => {
+    const subagentTool = asLine({
+      type: "assistant",
+      session_id: SESSION,
+      parent_tool_use_id: "toolu_agent",
+      message: {
+        id: "msg_of_the_subagent",
+        role: "assistant",
+        content: [{ type: "tool_use", id: "toolu_sub", name: "Read", input: {} }],
+      },
     });
-    try {
-      const streamFn = createClaudeCodeStreamFn();
-      const stream = await streamFn(
-        MODEL as never,
-        {
-          systemPrompt: "tool narration test",
-          messages: [{ role: "user", content: "hi" }],
-        } as never,
-        { __openclawRunId: runId, __openclawSessionKey: sessionKey } as never,
-      );
-      await stream.result();
-    } finally {
-      off();
-    }
-    expect(purposes).toEqual([FIRST, SECOND]);
+    const [start, block, firstHalf, ...rest] = streamedStep(0, FIRST);
+    const lines = [start, block, firstHalf, subagentTool, ...rest];
+    expect(await toolStartsOf("run-subagent-tool", lines)).toEqual([
+      ["toolu_sub", undefined],
+      ["toolu_0", FIRST],
+    ]);
   });
 });

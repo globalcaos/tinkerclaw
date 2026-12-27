@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { acquireSideRun } from "openclaw/plugin-sdk/fork-side-runs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 // Test-only reset of the shared governor state.
@@ -33,6 +34,20 @@ describe("embeddedTutorRun and the side-run governor", () => {
       runId: expect.stringMatching(/^(jev-explain|thalamus-tutor)-/),
     });
     expect(await acquireSideRun({ kind: "thalamus-tutor" })).not.toBeNull();
+  });
+
+  it("frees the slot when the run's folder cannot be made", async () => {
+    const run = vi.fn(async () => ({ payloads: [{ text: "ok" }] }));
+    const aFile = fileURLToPath(import.meta.url);
+    const p = embeddedTutorRun(fakeApi(run), 1000, aFile)(
+      "prompt",
+      "prov/model",
+      new AbortController().signal,
+    );
+    await expect(p).rejects.toThrow("EEXIST");
+    expect(run).not.toHaveBeenCalled();
+    const next = await acquireSideRun({ kind: "announce", signal: AbortSignal.timeout(100) });
+    expect(next).not.toBeNull();
   });
 
   it("a wait the caller's clock ends fails the rung like a timeout, without starting the run", async () => {

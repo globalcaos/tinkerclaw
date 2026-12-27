@@ -40,7 +40,7 @@ internal fun doorBackoffMs(
   return minOf(firstMs shl (failures - 1).coerceIn(0, 30), DOOR_BACKOFF_MAX_MS)
 }
 
-// FORK 2026-10-19 (the architect: phone app) — finding the phone door and talking to it outside the WebView
+// FORK 2026-10-19 (the owner: phone app) — finding the phone door and talking to it outside the WebView
 // (health probe, trip snapshot, update check). The WebView itself authenticates with the cookie.
 object JarvisDoor {
   private const val PROBE_TIMEOUT_MS = 2_500L

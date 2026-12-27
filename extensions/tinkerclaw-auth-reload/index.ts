@@ -1,7 +1,7 @@
 /**
  * FORK: Auth Reload extension.
  *
- * 1. File watcher on auth-profiles.json — invalidates runtime cache on change.
+ * 1. Check of every agent's auth-profiles.json — invalidates runtime cache on change.
  * 2. auth.reload RPC — force re-read from disk + clear cooldowns.
  * 3. auth.reauth.start / auth.reauth.exchange RPC — in-UI OAuth PKCE flow.
  * 4. /auth/oauth/callback HTTP — auto-capture OAuth redirect.
@@ -12,22 +12,30 @@ import { URL } from "node:url";
 import {
   clearRuntimeAuthProfileStoreSnapshots,
   ensureAuthProfileStore,
-  saveAuthProfileStore,
 } from "openclaw/plugin-sdk/agent-runtime";
 import { clearAuthProfileCooldown } from "openclaw/plugin-sdk/agent-runtime";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/core";
-import {
-  startReauth,
-  getSession,
-  deleteSession,
-  clearAllSessions,
-  exchangeCodeForTokens,
-  completeTokenExchange,
-} from "./reauth.js";
+import { updateAuthProfileStoreWithLock } from "openclaw/plugin-sdk/provider-auth";
+import { startReauth, getSession, clearAllSessions, finishReauth } from "./reauth.js";
 import { startAuthProfileWatcher, stopAuthProfileWatcher, setBroadcast } from "./watcher.js";
 
+/** Providers whose credential goes to Anthropic: its API, and the login of its CLI. */
+const ANTHROPIC_PROVIDERS = new Set(["anthropic", "claude-cli"]);
+
+/** A string parameter of an RPC, or undefined when it is missing, empty or of another type. */
+function readString(params: unknown, key: string): string | undefined {
+  const value = (params as Record<string, unknown>)[key];
+  return typeof value === "string" && value ? value : undefined;
+}
+
 export default function register(api: OpenClawPluginApi) {
-  startAuthProfileWatcher();
+  startAuthProfileWatcher(api.config);
+  // At each start, so the pages hear of a login renewed in the terminal although nobody has clicked on one here yet.
+  api.on("gateway_start", (_event, { broadcast }) => {
+    if (broadcast) {
+      setBroadcast(broadcast);
+    }
+  });
 
   api.registerGatewayMethod("auth.reload", async ({ params, respond, context }) => {
     setBroadcast(context.broadcast);
@@ -58,9 +66,8 @@ export default function register(api: OpenClawPluginApi) {
   // FORK: Direct token paste — write an access token to a profile without OAuth flow
   api.registerGatewayMethod("auth.applyToken", async ({ params, respond, context }) => {
     setBroadcast(context.broadcast);
-    const p = params as Record<string, unknown>;
-    const profileId = p.profileId as string | undefined;
-    const accessToken = p.accessToken as string | undefined;
+    const profileId = readString(params, "profileId");
+    const accessToken = readString(params, "accessToken");
     if (!profileId || !accessToken) {
       respond(false, undefined, {
         code: "INVALID_REQUEST",
@@ -76,26 +83,53 @@ export default function register(api: OpenClawPluginApi) {
       return;
     }
     try {
-      const store = ensureAuthProfileStore();
-      const profile = store.profiles[profileId];
-      if (!profile) {
-        respond(false, undefined, {
-          code: "PROFILE_NOT_FOUND",
-          message: `Profile ${profileId} not found`,
-        });
+      let refused: { code: string; message: string } | undefined;
+      // FORK 2026-12-22: under the store's lock and from disk, like the OAuth login: a copy from memory put back the
+      // old login of every other profile that was renewed since.
+      const store = await updateAuthProfileStoreWithLock({
+        updater: ({ profiles }) => {
+          const profile = profiles[profileId];
+          if (!profile) {
+            refused = { code: "PROFILE_NOT_FOUND", message: `Profile ${profileId} not found` };
+            return false;
+          }
+          // The pasted value is an Anthropic credential (checked above). On a profile of another
+          // provider it would be sent to that provider's servers as its key.
+          if (!ANTHROPIC_PROVIDERS.has(profile.provider)) {
+            refused = {
+              code: "PROVIDER_MISMATCH",
+              message: `Profile ${profileId} belongs to ${profile.provider}, not Anthropic`,
+            };
+            return false;
+          }
+          // "token" and "oauth" profiles hold an OAuth token (sk-ant-oat…). An API key there would
+          // bill per token under a profile that says subscription, and the login would be lost.
+          if (profile.type !== "api_key" && !accessToken.startsWith("sk-ant-oat")) {
+            refused = {
+              code: "TOKEN_KIND_MISMATCH",
+              message: `Profile ${profileId} holds an OAuth token; paste one that starts with sk-ant-oat`,
+            };
+            return false;
+          }
+          if (profile.type === "api_key") {
+            profile.key = accessToken;
+          } else if (profile.type === "token") {
+            profile.token = accessToken;
+            profile.expires = Date.now() + 3600_000; // 1 hour from now
+          } else if (profile.type === "oauth") {
+            profile.access = accessToken;
+            profile.expires = Date.now() + 3600_000; // 1 hour from now
+          }
+          return true;
+        },
+      });
+      if (refused) {
+        respond(false, undefined, refused);
         return;
       }
-      // FORK: sk-ant-* tokens are API keys; write to `key` field on the credential
-      if (profile.type === "api_key") {
-        profile.key = accessToken;
-      } else if (profile.type === "token") {
-        profile.token = accessToken;
-        profile.expires = Date.now() + 3600_000; // 1 hour from now
-      } else if (profile.type === "oauth") {
-        profile.access = accessToken;
-        profile.expires = Date.now() + 3600_000; // 1 hour from now
+      if (!store) {
+        throw new Error("the login store could not be written");
       }
-      saveAuthProfileStore(store);
       clearRuntimeAuthProfileStoreSnapshots();
       await clearAuthProfileCooldown({ store: ensureAuthProfileStore(), profileId });
       context.broadcast("auth.profiles.updated", {
@@ -113,7 +147,7 @@ export default function register(api: OpenClawPluginApi) {
   api.registerGatewayMethod("auth.reauth.start", async ({ params, respond, context }) => {
     setBroadcast(context.broadcast);
 
-    const profileId = (params as Record<string, unknown>).profileId as string | undefined;
+    const profileId = readString(params, "profileId");
     if (!profileId) {
       respond(false, undefined, { code: "INVALID_REQUEST", message: "profileId is required" });
       return;
@@ -133,9 +167,8 @@ export default function register(api: OpenClawPluginApi) {
   api.registerGatewayMethod("auth.reauth.exchange", async ({ params, respond, context }) => {
     setBroadcast(context.broadcast);
 
-    const p = params as Record<string, unknown>;
-    const sessionId = p.sessionId as string | undefined;
-    const rawCode = p.code as string | undefined;
+    const sessionId = readString(params, "sessionId");
+    const rawCode = readString(params, "code");
     if (!sessionId || !rawCode) {
       respond(false, undefined, {
         code: "INVALID_REQUEST",
@@ -156,11 +189,17 @@ export default function register(api: OpenClawPluginApi) {
     // Parse pasted input: "code#state", bare code, or full callback URL
     let code: string;
     let state: string | undefined;
-    if (rawCode.includes("?code=")) {
+    // The provider takes a code only with the redirect_uri it was issued for.
+    let redirectUri = session.fallbackRedirectUri;
+    if (/[?&]code=/.test(rawCode)) {
       // Full URL pasted: extract code and state from query params
       const url = new URL(rawCode, "https://placeholder");
       code = url.searchParams.get("code") || rawCode;
       state = url.searchParams.get("state") || undefined;
+      // endsWith: pasted without `http://`, "localhost:" reads as the scheme and the port starts the path.
+      if (url.pathname.endsWith(new URL(session.primaryRedirectUri).pathname)) {
+        redirectUri = session.primaryRedirectUri;
+      }
     } else if (rawCode.includes("#")) {
       // code#state format
       const parts = rawCode.split("#");
@@ -171,14 +210,7 @@ export default function register(api: OpenClawPluginApi) {
     }
 
     try {
-      const tokenData = await exchangeCodeForTokens({
-        code,
-        state,
-        redirectUri: session.fallbackRedirectUri,
-        verifier: session.verifier,
-      });
-      const result = await completeTokenExchange(session, tokenData);
-      deleteSession(sessionId);
+      const result = await finishReauth(session, { code, state, redirectUri });
       respond(true, { ok: true, ...result });
     } catch (err) {
       respond(false, undefined, {
@@ -220,14 +252,7 @@ export default function register(api: OpenClawPluginApi) {
       }
 
       try {
-        const tokenData = await exchangeCodeForTokens({
-          code,
-          state: state || undefined,
-          redirectUri: session.primaryRedirectUri,
-          verifier: session.verifier,
-        });
-        await completeTokenExchange(session, tokenData);
-        deleteSession(state);
+        await finishReauth(session, { code, state, redirectUri: session.primaryRedirectUri });
         sendHtml(
           200,
           [

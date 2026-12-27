@@ -27,6 +27,7 @@ import {
   selectModelsForDebateWithProviderDiversity,
   type ProviderProfile,
 } from "./src/cognitive-diversity.js";
+import type { ArchitectureType } from "./src/debate-architectures.js";
 import {
   emitSynapseDebate,
   getOrchestrator,
@@ -35,10 +36,12 @@ import {
   type DebateOrchestrator,
 } from "./src/orchestrator-api.js";
 import { createPersistentDeliberation } from "./src/persistent-deliberation.js";
-import type { SpeakerMemory, SpeakerTurn } from "./src/persistent-deliberation.js";
+import type { SpeakerTurn } from "./src/persistent-deliberation.js";
 import {
   DEFAULT_DEBATE_CONFIG,
   ROLE_AFFINITY,
+  decidingRound,
+  isAnswer,
   resolveDebateBudget,
   type BillingHeadroom,
   type ContextMixin,
@@ -144,6 +147,16 @@ function resolvePersistencePaths(): { tracesPath: string; conclusionsPath: strin
   }
   ensureDir(DEFAULT_TRACES_DIR);
   return { tracesPath: DEFAULT_TRACES_PATH, conclusionsPath: DEFAULT_CONCLUSIONS_PATH };
+}
+
+/**
+ * FORK 2026-12-24: the profile with the prices of the model it will call. A `roleModels` override or another
+ * role can give it one of the other builtin models, and the budget was kept with the prices of its own. A
+ * model of nobody here has no known price: the profile's own stays the estimate.
+ */
+function pricedFor(profile: ProviderProfile, ref: string): ProviderProfile {
+  const of = DEFAULT_PROVIDER_PROFILES.find((p) => modelForRole(p.role) === ref) ?? profile;
+  return { ...profile, costPer1kInput: of.costPer1kInput, costPer1kOutput: of.costPer1kOutput };
 }
 
 // -- Plugin Entry --
@@ -282,18 +295,43 @@ export default definePluginEntry({
             config.maxBudgetPerDebate = clamped;
           }
 
+          // Whichever choreography would run: it pays for its first calls before it looks at the budget.
+          if (config.maxBudgetPerDebate <= 0) {
+            const noDebate = {
+              consensus: "No debate: there is no budget left for one in this billing window.",
+              confidence: 0,
+              dissent: [],
+              orchestratorId,
+              ...(resumeMemoryId ? { resumeMemoryId } : {}),
+              actionItems: ["Ask again when the billing window has room"],
+              diversityScore: 0,
+              rounds: [],
+            };
+            return {
+              content: [{ type: "text" as const, text: JSON.stringify(noDebate, null, 2) }],
+              details: noDebate,
+            };
+          }
+
           // 7F: resume a prior debate thread. The last stored synthesis seeds round 1's
           // propose via contextMixin (prior reasoning carried across tool calls, used as
           // context only — never replayed as live state).
-          let priorMemory: SpeakerMemory | undefined;
+          let priorTurns: SpeakerTurn[] = [];
+          let threadUnread = false;
           let contextMixin: ContextMixin | undefined;
+          // FORK 2026-12-22: an older thread may hold the error text of a debate that reached no model.
+          const answeredTurns = (memoryId: string): SpeakerTurn[] =>
+            (deliberation.recallSpeakerMemory(memoryId)?.turns ?? []).filter((t) =>
+              isAnswer(t.synthesis),
+            );
           if (resumeMemoryId) {
             try {
-              priorMemory = deliberation.recallSpeakerMemory(resumeMemoryId);
+              priorTurns = answeredTurns(resumeMemoryId);
             } catch (err) {
+              threadUnread = true;
               api.logger.warn(`[round-table] recallSpeakerMemory failed: ${err}`);
             }
-            const lastSynthesis = priorMemory?.turns[priorMemory.turns.length - 1]?.synthesis;
+            const lastSynthesis = priorTurns[priorTurns.length - 1]?.synthesis;
             if (lastSynthesis && lastSynthesis.trim().length > 0) {
               contextMixin = { priorSynthesis: lastSynthesis };
             }
@@ -452,10 +490,10 @@ export default definePluginEntry({
           );
           // Route the ASSIGNED role into each profile so modelForRole (with 7B
           // overrides) picks the right cross-provider model.
-          const assignedProfiles: ProviderProfile[] = profiles.map((p) => ({
-            ...p,
-            role: roleAssignment[p.modelId] ?? p.role,
-          }));
+          const assignedProfiles: ProviderProfile[] = profiles.map((p) => {
+            const role = roleAssignment[p.modelId] ?? p.role;
+            return { ...pricedFor(p, modelForRole(role, roleModels)), role };
+          });
           const participants: DebateParticipant[] = assignedProfiles.map((p) =>
             createRealParticipant(p, { callModel }, roleModels),
           );
@@ -488,7 +526,13 @@ export default definePluginEntry({
                   },
                 );
                 if (!backupProfile) return null;
-                return createRealParticipant({ ...backupProfile, role }, { callModel }, roleModels);
+                // The role it takes over would give it the model that just failed; it keeps its own.
+                const ownRef = resolveRef(backupProfile);
+                return createRealParticipant(
+                  { ...pricedFor(backupProfile, ownRef), role },
+                  { callModel },
+                  { ...roleModels, [role]: ownRef },
+                );
               })(),
             callBackup: async (backup, phase) => {
               switch (phase) {
@@ -540,26 +584,50 @@ export default definePluginEntry({
 
           // Persist traces
           try {
-            deliberation.updateDeliberationMemory(resultWithOrch, "full-synapse");
+            // The form that ran, by its id; RAAC is filed as "full-synapse".
+            const architecture = orchestrator.id === "raac" ? "full-synapse" : orchestrator.id;
+            deliberation.updateDeliberationMemory(resultWithOrch, architecture as ArchitectureType);
           } catch (err) {
             api.logger.warn(`[round-table] trace persistence failed: ${err}`);
           }
 
+          // FORK 2026-12-22: a debate that ended without a synthesis has no consensus to report, and leaves its
+          // thread as it was. Same shape as the host makes of a tool that throws.
+          if (!isAnswer(result.finalSynthesis)) {
+            const failure = {
+              status: "error" as const,
+              tool: "synapse_debate",
+              error:
+                "The debate has no result: not enough models answered. " +
+                `Asked: ${[...new Set(debateRefs)].join(", ")}. ` +
+                "The gateway log says why each call failed.",
+            };
+            return {
+              content: [{ type: "text" as const, text: JSON.stringify(failure, null, 2) }],
+              details: failure,
+            };
+          }
+          const decided = decidingRound(result.rounds);
+
           // 7F: append this debate as a new turn to the resumed (or new) speaker
-          // memory thread so a later resume picks up from this synthesis.
-          if (resumeMemoryId) {
+          // memory thread so a later resume picks up from this synthesis. The newest snapshot is all a
+          // resume reads, so a thread that could not be read is left alone: one holding only this
+          // turn would hide every earlier one.
+          if (resumeMemoryId && !threadUnread) {
             try {
-              const lastResultRound = result.rounds[result.rounds.length - 1];
+              // FORK 2026-12-24: read again, since a debate that ran beside this one may have added its turn.
+              const turns = answeredTurns(resumeMemoryId);
               const newTurn: SpeakerTurn = {
-                roundNum: (priorMemory?.turns.length ?? 0) + 1,
-                modelResponses: lastResultRound?.proposals ?? {},
+                // Not their count: a thread keeps its last ten turns only.
+                roundNum: (turns.at(-1)?.roundNum ?? 0) + 1,
+                modelResponses: decided?.proposals ?? {},
                 synthesis: result.finalSynthesis,
-                ratification: lastResultRound?.ratification ?? {},
+                ratification: decided?.ratification ?? {},
               };
               deliberation.storeSpeakerMemory({
                 debateTopic: topic,
                 memoryId: resumeMemoryId,
-                turns: [...(priorMemory?.turns ?? []), newTurn],
+                turns: [...turns, newTurn],
                 lastUpdated: new Date().toISOString(),
               });
             } catch (err) {
@@ -568,30 +636,34 @@ export default definePluginEntry({
           }
 
           // Compute confidence from convergence + ratification
-          const lastRound = result.rounds[result.rounds.length - 1];
-          const acceptCount = lastRound
-            ? Object.values(lastRound.ratification).filter((v) => v === "accept").length
-            : 0;
-          const totalVoters = lastRound ? Object.values(lastRound.ratification).length : 1;
+          const votes = decided?.ratification ?? {};
+          const acceptCount = Object.values(votes).filter((v) => v === "accept").length;
+          const totalVoters = Object.values(votes).length;
           const confidence = result.converged
             ? 0.7 + 0.3 * (acceptCount / totalVoters)
             : 0.3 + 0.4 * (acceptCount / totalVoters);
 
           // Collect dissent
           const dissent: string[] = [];
-          if (lastRound) {
-            for (const [modelId, vote] of Object.entries(lastRound.ratification)) {
-              if (vote !== "accept") {
-                dissent.push(`${modelId}: ${vote}`);
-              }
+          for (const [modelId, vote] of Object.entries(votes)) {
+            if (vote !== "accept") {
+              dissent.push(`${modelId}: ${vote}`);
             }
           }
+          // Not every form takes a vote. In one that does, a model without a vote was down.
+          const voteTaken = decided?.costs.some((c) => c.phase === "ratify") ?? false;
+          const didNotVote = participants
+            .map((p) => p.modelId)
+            .filter((id) => voteTaken && !(id in votes));
 
           // Build response matching types.ts DebateResult shape
           const toolResult = {
             consensus: result.finalSynthesis,
-            confidence,
+            // Without votes there is none: 0 of 0 is not a number, and the caller read `null`.
+            ...(totalVoters > 0 ? { confidence } : {}),
             dissent,
+            // The confidence is that of the others.
+            ...(didNotVote.length > 0 ? { didNotVote } : {}),
             // 7G: surface which orchestrator produced the conclusion.
             orchestratorId: resultWithOrch.orchestratorId,
             // 7F: echo the resumed/created memory thread so the caller can chain refines.
@@ -599,6 +671,11 @@ export default definePluginEntry({
             actionItems: [
               `Review debate traces (${result.rounds.length} rounds)`,
               ...(result.converged ? [] : ["Consider re-running with deeper analysis"]),
+              ...(threadUnread
+                ? [
+                    `Memory thread ${resumeMemoryId} could not be read: this debate started without it and is not part of it`,
+                  ]
+                : []),
             ],
             diversityScore: profiles.length / 5,
             rounds: result.rounds.map((r) => ({

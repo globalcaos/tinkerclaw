@@ -1,7 +1,7 @@
 // src/shared/thalamus-frontier.ts
 //
 // THE FRONTIER THALAMUS ROUTES ALONG — one module, imported by the smart × cost chart
-// (the yellow envelope) and by the reply-path Auto router, so the line the architect sees and
+// (the yellow envelope) and by the reply-path Auto router, so the line the owner sees and
 // the model that actually answers cannot disagree.
 //
 // FORK 2026-09-02: the yellow envelope was wrong. It must trace the top-left outline,
@@ -135,7 +135,7 @@ export function paretoFrontier(rungs: readonly FrontierRung[]): FrontierRung[] {
 export const THALAMUS_BIAS_GAP: readonly number[] = [15, 10, 7, 5, 3, 1.5, 0];
 
 /**
- * Where the dial sits when nobody has set it: the MIDDLE stop, "default" (the architect, 2026-10-02, full deploy:
+ * Where the dial sits when nobody has set it: the MIDDLE stop, "default" (2026-10-02, full deploy:
  * "an unset dial is default"). It was SMART from 2026-10-01 to 2026-10-02. One constant for the gateway's
  * router, the tier bands and the page's dial, so an unset dial can never mean two things.
  */
@@ -185,12 +185,16 @@ export const THALAMUS_ANCHOR_KEY = "claude-code/claude-opus-5";
 // FORK 2026-12-08: Sol takes Opus's tier and Astra takes Fable's, now that the ChatGPT seat is Pro 500
 // (flat fee, 25x Plus), so Astra sits in the reserved set beside Fable: reached by the same named reasons, never by
 // drifting up the dial.
+// 2026-12-18 (owner order): Astra's standing use is now the main reasoner's SPARRING PARTNER, a named model on a
+// read-only helper (src/shared/thalamus-advisor.ts, scripts/openclaw-astra-spar.mjs). That is not the dial, so this set
+// still keeps the main turn from drifting onto it.
 export const THALAMUS_RESERVED_RE = /fable|astra/i;
 
 export const THALAMUS_CHAT_FIRST_KEY = "claude-code/claude-opus-5-5";
 
-/** Fable remains in the manual catalog, but cannot take an automatic turn. */
+/** Fable and Opus 5.6 are available by explicit selection only. */
 export function isManualOnlyThalamusModel(key: string): boolean {
+  if (/^(?:claude-code\/)?claude-opus-5[.-]6$/i.test(key)) return true;
   return /(?:^|[/.:-])(?:claude-)?fable(?:$|[/.:-])/i.test(key.slice(key.indexOf("/") + 1));
 }
 
@@ -471,7 +475,7 @@ const DOMAIN_CUES: { domain: TaskDomain; re: RegExp; w: number }[] = [
   },
   {
     domain: "cad",
-    re: /\b(cad|openscad|cadquery|freecad|build123d|solidworks|fusion 360|stl|step file|dxf|b-rep|3d print\w*|parametric|tolerances?|clearance fit|fillet|chamfer|extrude|revolve|bracket|enclosure|gears?|thread pitch|cross-section|dimensioned drawing|mechanical design)\b/gi,
+    re: /\b(cad|openscad|cadquery|freecad|build123d|solidworks|fusion 360|stl|step file|dxf|b-rep|3d print\w*|parametric|tolerances?|clearance fit|fillet|chamfer|extrude|revolve|bracket|enclosure|gears?|thread pitch|cross-section|dimensioned drawing|mechanical design|three\.js|3d (?:model|scene|world|town|mesh|map)s?|shaders?|glb|gltf|meshes|geometry|terrain|height ?map|vertex|vertices|normals|retopolog\w*|rigging|instancing|draw calls)\b/gi,
     w: 1,
   },
   {
@@ -628,7 +632,7 @@ export const DOMAIN_SWITCH_MAX_COST_MULT = 5;
  * has. A general task, or a suggestion with no measured row for the domain, has nothing to move it, so it keeps
  * the turn: comparing on the AA index instead would let every smarter rung in the band beat a suggestion set at
  * a low effort, and the stop would never run what he picked. A relative bonus survives a vendor rescaling its
- * measure; a fixed number of points would not. 10 % is the architect's default to tune.
+ * measure; a fixed number of points would not. 10 % is the owner's default to tune.
  *
  * SUPERSEDED AS THE TEST 2026-11-13. A bonus of 10 % of the stop's own score cannot be beaten once the stop
  * sits above p0.91, and the smart stop (Fable 5.2) sits at p0.95 to p0.99 in seven of its eight measured
@@ -768,7 +772,7 @@ export function thalamusRoute(params: ThalamusRouteParams): ThalamusRoute | unde
     target,
     (anchor?.smart ?? frontier[frontier.length - 1].smart) - THALAMUS_BELOW_ANCHOR[0],
   );
-  // THE SMART STOP MEANS THE BEST MODEL FOR THIS DECISION (the architect, 2026-10-01). Below it the dial
+  // THE SMART STOP MEANS THE BEST MODEL FOR THIS DECISION (2026-10-01). Below it the dial
   // is also a statement about money, so a specialist must fit the cost cap and lead by
   // DOMAIN_SWITCH_MIN_GAIN. At the top stop neither applies: the measured leader of the task's
   // domain takes the turn whatever it costs, by any measured lead, at its strongest effort. The

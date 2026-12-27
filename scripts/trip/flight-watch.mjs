@@ -23,7 +23,7 @@
  *      connected android node), TRIP_WHATSAPP_TARGET (fallback, E.164; unset = no fallback),
  *      OPENCLAW_BIN (default "openclaw"), AERODATABOX_KEY (optional third provider).
  */
-// FORK 2026-10-19 (the architect: phone app) — trip corner flight watcher.
+// FORK 2026-10-19 (the owner: phone app) — trip corner flight watcher.
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";

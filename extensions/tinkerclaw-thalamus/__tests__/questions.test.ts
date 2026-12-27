@@ -19,7 +19,7 @@ import {
   loadQuestions,
   type RoutingQuestion,
 } from "../src/reads/questions.js";
-import { redactForRouting } from "../src/reads/redact.js";
+import { buildRoutingState, redactForRouting } from "../src/reads/redact.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const dir = join(here, "..", "questions");
@@ -128,6 +128,12 @@ describe("templates", () => {
     expect(questions[0].instructions.length).toBeLessThan(q.parallel.instructions.length + 260);
   });
 
+  it("carry an item with dollar signs as it is written", () => {
+    const item = "Save $$ to the pid file, then replace $&, $' and $` in the script";
+    const { questions } = buildParallelQuestions([item], q.parallel);
+    expect(questions[0].instructions).toBe(q.parallel.instructions.split("{item}").join(item));
+  });
+
   it("ask nothing when there are no pending items", () => {
     expect(buildParallelQuestions([], q.parallel)).toEqual({ questions: [], asked: [] });
   });
@@ -163,9 +169,49 @@ describe("redaction before anything leaves the machine", () => {
     expect(out).toContain("~/src/x.ts");
   });
 
+  it("removes the name of a home folder at the end of a path, and in a Windows path", () => {
+    const value =
+      "Read /home/alice, then /Users/bob.smith. The old one is C:\\Users\\Carol Jones\\notes.txt or C:\\Users\\dave.";
+    expect(buildRoutingState({ request: { value } }, []).request).toBe(
+      "Read ~, then ~. The old one is ~\\notes.txt or ~.",
+    );
+    const noHome = "Move App\\Users\\Repository out of /home/ please.";
+    expect(redactForRouting(noHome)).toBe(noHome);
+  });
+
+  it("removes every address, also the second one of two that touch", () => {
+    for (const between of ["+", "...", ",", " "]) {
+      expect(redactForRouting(`to jane.doe+a@example.com${between}joe@mail.example.org now`)).toBe(
+        `to [email]${between.replace(/[.+]/g, "")}[email] now`,
+      );
+    }
+  });
+
+  it("takes no seconds for one long word", () => {
+    const from = performance.now();
+    redactForRouting(`What is in this dump? ${"0123456789abcdef".repeat(6_250)}`);
+    redactForRouting(`What is in this dump? @${"a.".repeat(50_000)}`);
+    expect(performance.now() - from).toBeLessThan(1_000);
+  }, 120_000);
+
   it("removes long tokens and hashes", () => {
     expect(redactForRouting(`token ${"a1".repeat(30)}`)).toContain("[secret]");
     expect(redactForRouting(`hash ${"deadbeef".repeat(5)}`)).toContain("[secret]");
+  });
+
+  it("removes the credentials the shared redaction knows: a short bearer token, a key block, a password in a URL", () => {
+    const bearer = "abcd1234".repeat(2);
+    const mark = (edge: string) => `-----${edge} ${"PRIVATE"} KEY-----`; // in pieces: secret scanners read this file
+    const key = `${mark("BEGIN")}\nMIIB+short/line\nq2w3+e4r5/t6\n${mark("END")}`;
+    const out = redactForRouting(
+      `Why does this fail?\nAuthorization: Bearer ${bearer}\n${key}\nfetch https://bot:p$w!rd9@host.example.com/x?sig=q1w2`,
+    );
+    for (const leak of [bearer, "MIIB", "q2w3", "p$w", "rd9", "q1w2"]) {
+      expect(out, leak).not.toContain(leak);
+    }
+    expect(out).toContain("Why does this fail?");
+    expect(out).toContain("https://host.example.com/x");
+    expect(redactForRouting("mail jane.doe@example.com")).toBe("mail [email]");
   });
 
   it("keeps ordinary prose and cuts at the limit", () => {

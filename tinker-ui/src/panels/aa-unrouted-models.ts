@@ -17,40 +17,16 @@ export interface AaUnroutedModel {
 
 export const AA_UNROUTED_MODELS: AaUnroutedModel[] = [
   {
-    id: "openrouter/openai/gpt-6.2-astra",
-    name: "GPT-6.2 Astra",
-    index: 62.1388,
-    why: "OpenRouter $8/$40 and OpenAI's own API serve it; our ChatGPT sign-in is revoked, OpenRouter is at -$0.04 and the OpenAI key has no credit",
-  },
-  {
-    id: "openrouter/openai/gpt-6.2-sol",
-    name: "GPT-6.2 Sol",
-    index: 57.2577,
-    why: "OpenRouter $2/$10 and OpenAI's own API serve it; our ChatGPT sign-in is revoked, OpenRouter is at -$0.04 and the OpenAI key has no credit",
-  },
-  {
     id: "openrouter/meta/muse-wonder-full",
     name: "Muse Wonder Full",
-    index: 50.0772,
+    index: 46.4893,
     why: "no seller lists the Full variant; OpenRouter sells only Muse Wonder",
-  },
-  {
-    id: "openrouter/stepfun/step-5",
-    name: "Step 5",
-    index: 40.3986,
-    why: "OpenRouter now lists Step 5 itself ($1/$2.70) but with no open weights, so it stays closed to us; the open-weight Step 5 Preview is a different row",
   },
   {
     id: "openrouter/qwen/qwen3.8-flash-next",
     name: "Qwen3.8-Flash-Next",
     index: 28.575,
     why: "no catalog lists it; Qwen3.8 Flash is a different model",
-  },
-  {
-    id: "openrouter/mistralai/mistral-large-4",
-    name: "Mistral Large 4 Preview",
-    index: 26.125,
-    why: "OpenRouter lists Mistral Large 4 ($0.68/$2.09), not the Preview AA scored; not matched without proof",
   },
   {
     id: "unlisted/agnes-2.5-pro-beta",
@@ -67,4 +43,16 @@ export const AA_UNROUTED_MODELS: AaUnroutedModel[] = [
 ];
 
 /** Routed-elsewhere models that need a dossier row but no config entry (OpenAI list price, Google preview). */
-export const AA_DOSSIER_ONLY_IDS: string[] = ["openai/gpt-5.4", "google/gemini-4-argon"];
+export const AA_DOSSIER_ONLY_IDS: string[] = [
+  "openai/gpt-5.4",
+  "openrouter/moonshotai/kimi-k3.2-flash",
+  "google/gemini-4-argon",
+  "openrouter/meta/muse-spark-1.3",
+  "openrouter/meta/muse-spark-1.2",
+  "openrouter/meta/muse-wonder",
+  "openrouter/minimax/minimax-m4",
+  "openrouter/qwen/qwen4-max",
+  "openrouter/meta/muse-ember",
+  "openrouter/meta/muse-ember-1.1",
+  "openrouter/subquadratic/subq-savant-1.5",
+];

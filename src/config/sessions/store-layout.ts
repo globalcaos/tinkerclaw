@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { writeTextAtomic } from "../../infra/json-files.js";
+import { writeTextAtomic, type JsonFileReadError } from "../../infra/json-files.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 import {
   collectUnreferencedPromptReports,
@@ -155,7 +155,10 @@ export type ColdFileStat = { mtimeMs: number; sizeBytes: number; ino: number };
 export type ColdFileState = {
   /** Undefined when the cold file does not exist. */
   stat: ColdFileStat | undefined;
-  /** The cold file's bytes as last read or written; undefined when it does not exist. */
+  /**
+   * The cold file's bytes as last read or written; undefined when it does not exist or, with a
+   * `stat`, when it could not be read or parsed.
+   */
   raw: string | undefined;
   keys: ReadonlySet<string>;
 };
@@ -169,12 +172,20 @@ export function clearSessionStoreLayoutStateForTest(): void {
   REPORT_REFS.clear();
 }
 
+/** Same as no other stat, itself included: the file may be there, nothing is known about it. */
+const UNKNOWN_COLD_STAT: ColdFileStat = {
+  mtimeMs: Number.NaN,
+  sizeBytes: Number.NaN,
+  ino: Number.NaN,
+};
+
+/** Undefined only when there is no cold file. */
 export function statColdFile(coldPath: string): ColdFileStat | undefined {
   try {
     const stat = fs.statSync(coldPath);
     return { mtimeMs: stat.mtimeMs, sizeBytes: stat.size, ino: stat.ino };
-  } catch {
-    return undefined;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? undefined : UNKNOWN_COLD_STAT;
   }
 }
 
@@ -211,10 +222,16 @@ function readColdFileNow(storePath: string): ColdFileState {
   let raw: string | undefined;
   try {
     raw = fs.readFileSync(coldPath, "utf8");
+    JSON.parse(raw);
   } catch {
     raw = undefined;
   }
   return { stat, raw, keys: new Set(Object.keys(parseRecord(raw))) };
+}
+
+/** There is a cold file, but not what it holds: a save leaves it as it is. */
+function isColdFileUnread(cold: ColdFileState): boolean {
+  return cold.stat !== undefined && cold.raw === undefined;
 }
 
 function readFileIfExists(filePath: string): string | undefined {
@@ -254,6 +271,27 @@ export function markSessionStoreUnion<T extends object>(store: T): T {
 
 export function isSessionStoreUnion(store: object): boolean {
   return UNION_STORES.has(store);
+}
+
+/**
+ * FORK 2026-12-23: a store the loader returned although a file of it is there and could not be read
+ * or parsed. It lacks chats nobody removed, so it is no union, is never cached, and its save does
+ * not rewrite that file.
+ */
+export type SessionStoreUnread = {
+  /** Set when it was the hot file: such a store cannot be saved. */
+  hotError: JsonFileReadError | undefined;
+};
+
+const UNREAD_STORES = new WeakMap<object, SessionStoreUnread>();
+
+export function markSessionStoreUnread<T extends object>(store: T, unread: SessionStoreUnread): T {
+  UNREAD_STORES.set(store, unread);
+  return store;
+}
+
+export function getSessionStoreUnread(store: object): SessionStoreUnread | undefined {
+  return UNREAD_STORES.get(store);
 }
 
 // ---------------------------------------------------------------------------
@@ -507,6 +545,8 @@ export type SessionStorePersistPlan = {
   coldJson?: string;
   /** Whether nothing on disk needs to change (the caller skips every write). */
   unchanged: boolean;
+  /** Whether the cold file holds chats the saved store lacks: then it is not cached. */
+  partial: boolean;
   /** Runs the writes in crash-safe order. Resolves when the hot file is on disk. */
   write: () => Promise<void>;
   /** Split only: report refs the new files reference. */
@@ -534,8 +574,15 @@ export async function planSessionStorePersist(params: {
   // On disk the store is split when it has a cold file or its entries hold refs.
   const isSplitOnDisk =
     coldExists || Object.keys(params.store).some((key) => hasLazyFields(params.store[key]));
+  // A cold file that could not be read cannot be joined yet.
   const layout: "single" | "split" =
-    mode === "join" ? "single" : mode === "keep" ? (isSplitOnDisk ? "split" : "single") : "split";
+    mode === "join" && !isColdFileUnread(cold)
+      ? "single"
+      : mode === "keep"
+        ? isSplitOnDisk
+          ? "split"
+          : "single"
+        : "split";
   if (layout === "single") {
     return await planSingleFile({ ...params, cold, coldExists, nowMs });
   }
@@ -577,6 +624,7 @@ async function planSingleFile(params: {
     layout: "single",
     hotJson,
     unchanged,
+    partial: source !== params.store,
     write: async () => {
       if (convertingBack) {
         // Converting back: keep the split hot file as it was, write one file, park the cold one.
@@ -648,6 +696,9 @@ async function planSplit(params: {
     }
   }
 
+  // FORK 2026-12-23: then every chat of this store goes to the hot file, closed ones too.
+  const coldUnread = isColdFileUnread(params.cold);
+  let partial = coldUnread;
   const hot: Record<string, unknown> = {};
   const cold: Record<string, unknown> = {};
   const hotKeys: string[] = [];
@@ -655,7 +706,7 @@ async function planSplit(params: {
     const entry = params.store[key];
     const persisted =
       entry && typeof entry === "object" ? await persistEntrySplit(entry, scratch) : entry;
-    if (isColdSessionEntry(entry, params.nowMs, coldAfterMs)) {
+    if (!coldUnread && isColdSessionEntry(entry, params.nowMs, coldAfterMs)) {
       defineData(cold, key, persisted);
     } else {
       defineData(hot, key, persisted);
@@ -669,6 +720,7 @@ async function planSplit(params: {
         continue;
       }
       const kept = onDiskCold[key];
+      partial = true;
       defineData(cold, key, kept);
       const ref = (kept as Record<string, unknown> | undefined)?.systemPromptReportRef;
       if (isValidPromptReportRef(ref)) {
@@ -691,9 +743,9 @@ async function planSplit(params: {
   const hotJson = JSON.stringify(hot, null, 2);
   const coldJson = JSON.stringify(cold, null, 2);
   // No cold file is created for a store without closed chats.
-  const coldChanged = params.coldExists
-    ? params.cold.raw !== coldJson
-    : Object.keys(cold).length > 0;
+  const coldChanged =
+    !coldUnread &&
+    (params.coldExists ? params.cold.raw !== coldJson : Object.keys(cold).length > 0);
   const hotChanged = params.previousHotRaw !== hotJson;
   const unchanged = !coldChanged && !hotChanged;
   const movedToHot = hotKeys.filter((key) => params.cold.keys.has(key));
@@ -705,6 +757,7 @@ async function planSplit(params: {
     hotJson,
     coldJson,
     unchanged,
+    partial,
     reportRefs: scratch.reportRefs,
     write: async () => {
       if (coldChanged) {
@@ -726,8 +779,10 @@ async function planSplit(params: {
       if (coldChanged && movedToHot.length > 0) {
         await writeStep("cold-2", coldPath, coldJson);
       }
-      const stat = statColdFile(coldPath);
-      COLD_STATE.set(params.storePath, { stat, raw: coldJson, keys: coldKeys });
+      if (!coldUnread) {
+        const stat = statColdFile(coldPath);
+        COLD_STATE.set(params.storePath, { stat, raw: coldJson, keys: coldKeys });
+      }
       const before = REPORT_REFS.get(params.storePath);
       REPORT_REFS.set(params.storePath, scratch.reportRefs);
       if (before) {
@@ -735,6 +790,10 @@ async function planSplit(params: {
         if (superseded.length > 0) {
           await touchSupersededPromptReports(scratch.reportDir, superseded);
         }
+      }
+      if (coldUnread) {
+        // The chats in it may still use any of these reports.
+        return;
       }
       await collectUnreferencedPromptReports({
         dir: scratch.reportDir,

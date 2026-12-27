@@ -544,7 +544,7 @@ const esc = (s) =>
 
 function prepare(cardHtml) {
   let c = cardHtml.replace(/<button class="sc-close"[\s\S]*?<\/button>/g, "");
-  // The LOG <-> LINEAR switch lives in the panel's bottom axis bar; on the page the architect
+  // The LOG <-> LINEAR switch lives in the panel's bottom axis bar; on the page the owner
   // wants it beside the €/MTOK <-> €/TASK switch (2026-09-14). Lift it out and seat it
   // right after that one. Both drawings are captured, so it is a live control.
   const scaleSw = (c.match(/<label class="sc-switch" data-hint="Bottom axis[\s\S]*?<\/label>/) ||
@@ -778,7 +778,7 @@ var fullOn = false;
 // back empty the moment it does (that killed RESET VIEW and the vendor chips).
 var stage = root.querySelector('.tzai-stage');
 function svgs(){ return [].slice.call(stage.querySelectorAll('.sc-svg')); }
-// The panel's applyFocus (tinker-ui app.ts HIGHLIGHT), ported 2026-09-24 after the architect found
+// The panel's applyFocus (tinker-ui app.ts HIGHLIGHT), ported 2026-09-24 after the owner found
 // the site still lit only on the vendor chips: hovering a model's circle or triangle
 // lights that whole model (path, bubbles, triangles, bridges) plus every other seller of
 // the same brain (data-twin). The brightness itself is the captured .sc-focus/.sc-hl CSS.
@@ -1007,7 +1007,7 @@ function el(tag, cls, txt){
   if (txt) n.textContent = txt;
   return n;
 }
-// No toolbar row (the architect 2026-09-23): the close button floats top-right over the drawing,
+// No toolbar row (2026-09-23): the close button floats top-right over the drawing,
 // and RESET VIEW is gone — reloading the page resets the view.
 var fs = el('div', 'tzai tzai-chart tzai-fs');
 var fsBody = el('div', 'tzai-fs-body');

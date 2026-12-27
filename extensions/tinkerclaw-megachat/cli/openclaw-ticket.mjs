@@ -17,6 +17,10 @@
  *                                            each line names the pin (Auto when none is stored)
  *   openclaw-ticket.mjs open "<title>" [--model <id>]
  *                                            a new chat, filed as a ticket; its key is the last line
+ *   openclaw-ticket.mjs delegate "<title>" <file> --ask "<one line>" [--card <id> | --card-new "<title>" [--icon "<emoji>"]]
+ *                            [--no-wake] [--thinking <level>] [--model <id> [--paid]]
+ *                                            open + send in ONE call: the hand-over for a new subject (same flags
+ *                                            as send); `send` is for a ticket already on it
  *   openclaw-ticket.mjs send <key> <file> [--ask "<one line>"] [--no-wake] [--thinking <level>] [--model <id> [--paid]]
  *                                            arm the wake (the ticket's turn end wakes the caller), then send;
  *                                            the last line names the area's other tickets busy right now;
@@ -25,8 +29,11 @@
  *                                            first quoted passage of the message, askLineOf), and a `going` step
  *                                            on the Tasks panel: --card <id> names the card, --card-new "<title>"
  *                                            makes one, else the ticket's open card or a new one; --step <id>
- *                                            --again counts a repeat of that step
- *   openclaw-ticket.mjs read <key> [n]       the ticket's last n assistant answers (default 1)
+ *                                            --again counts a repeat of that step; a brief of 200 characters or
+ *                                            more that went to another ticket of this root in the last 24 h is
+ *                                            refused (exit 1): one brief, one ticket (delegate too)
+ *   openclaw-ticket.mjs read <key> [n]       the ticket's last n assistant answers (default 1), after one
+ *                                            `on the board:` line for each card step of it still to move
  *   openclaw-ticket.mjs need add --title "<short title>" --why "<two or three sentences>" \
  *       --option "<line>" --option "<line>" [--option …] [--ticket <key>] [--before "<YYYY-MM-DD HH:MM>"] \
  *       (an option is "[*]<label, 40 characters at most>[ => <the full answer>]"; a longer label is refused)
@@ -42,8 +49,9 @@
  *                                            take an item off the panel
  *   openclaw-ticket.mjs wake [--task "<one line>"]
  *                                            from a TICKET only: arm the butler's wake on this ticket toward its
- *                                            area's root, so the root hears when this turn ends. Exit 0 armed,
- *                                            2 not a ticket of an area with a root, 3 the wake could not be armed
+ *                                            area's root, so the root hears when this turn ends. It sends no
+ *                                            message. Exit 0 armed, 2 not a ticket of an area with a root,
+ *                                            3 the wake could not be armed, 4 the ticket has no turn running
  *   openclaw-ticket.mjs report list [--all] [--json]
  *                                            the reports in the caller's own chat, open first (--all: every one);
  *                                            --json: {chat, reports:[{key, at, from, label, task, title, state,
@@ -54,12 +62,14 @@
  *   openclaw-ticket.mjs report open <key> [<key> …]
  *                                            unfold them, whoever folded them
  *
- *   openclaw-ticket.mjs card add --title "<60 max>" [--link "<kind>|<label>|<href or path>"]
+ *   openclaw-ticket.mjs card add --title "<60 max>" [--link "<kind>|<label>|<href or path>"] [--icon "<emoji>"]
  *                                            a card on the area's Tasks panel (root only); its id is the last line
+ *   openclaw-ticket.mjs card icon <card> "<emoji>"
+ *                                            the subject's icon in the mega-chat ("" takes it away; root only)
  *   openclaw-ticket.mjs card step <card> add --label "<60 max>" --ask "<his words>" [--ticket <key>]
  *                                            a step on the card; its id is the last line. The same active ask
  *                                            filed by the other side of a handoff returns its existing id.
- *   openclaw-ticket.mjs card step <card> <step> --going | --claimed | --done --proof "<what was checked>" |
+ *   openclaw-ticket.mjs card step <card> <step> --going | --claimed [--proof "<check>"] | --done --proof "<what was checked>" |
  *       --parked --waits-for "<what>" [--until "<YYYY-MM-DD HH:MM>"] | --needs <pending id> | --again ["<his new words>"]
  *                                            move a step (--done and --again: root only)
  *   openclaw-ticket.mjs card say <card> "<one sentence, 140 max>" [--link "<kind>|<label>|<href or path>"]
@@ -69,13 +79,14 @@
  *   openclaw-ticket.mjs card list [--all] [--json]
  *                                            the area's open cards, one line each (--all: done and dismissed too;
  *                                            --json: the feed cards)
+ *   openclaw-ticket.mjs card show <card>       one card, then one line per step (id | state | label | ticket)
  *   openclaw-ticket.mjs card stuck [<area>] [--send]   every stuck step of the area; --send: the blue sweep into its root
  *   openclaw-ticket.mjs card drop <card> --why "<text>"
  *                                            a card made by mistake leaves the board (root only; never finished work)
  *   openclaw-ticket.mjs card reopen <card> --why "<text>"
  *                                            file a card he dismissed again, with the reason (root only)
  *
- *   openclaw-ticket.mjs stop <key>          stop the ticket's turn and every child run it started
+ *   openclaw-ticket.mjs stop <key>          stop the ticket's turn, every child run it started and its long jobs (no wake)
  *   openclaw-ticket.mjs model <key> <id|auto>
  *                                            pin the ticket's model (auto, or the default model, stores no pin: Auto)
  *   openclaw-ticket.mjs model --idle <id|auto>
@@ -91,7 +102,7 @@
  *                                            TC_SESSION_KEY: the mega-chat plugin runs it at gateway start
  *
  * Exit codes: 0 done · 1 bad usage · 2 not a root, or the key is not a ticket of this area · 3 the wake
- * could not be armed (nothing sent) · 4 the gateway refused or did not answer.
+ * could not be armed (nothing sent) · 4 the gateway refused or did not answer, or `wake` outside a turn.
  *
  * FORK 2026-12-06 (pending decisions): `need` is also open to a ticket of an area that has a root (the
  * reading of isTicketOf): a ticket files, lists and drops its own items; a root files for one of its tickets
@@ -161,6 +172,7 @@ import {
   reportsOf,
   setRead,
   sortOpen,
+  sweepMarksOf,
   takeSweepMark,
   TASK_MARK,
 } from "../lib/pending-decisions.mjs";
@@ -174,6 +186,8 @@ import {
   dropCard,
   findCard,
   linkNeed,
+  minionHubOf,
+  minionJobChats,
   openCardForTicket,
   openNeedSet,
   parseLink,
@@ -183,6 +197,7 @@ import {
   reopenCard,
   runningJobChats,
   sayCard,
+  setIcon,
   setLink,
   setStep,
   similarStep,
@@ -214,10 +229,21 @@ const ROOT = tinkerclawRoot();
 export const WAKE_SCRIPT = ROOT ? path.join(ROOT, WAKE_REL) : "";
 const MAIN = "main";
 const RECENT_OPEN_MS = 60_000;
+// FORK 2026-12-19: one brief, one ticket. The IE3 vendor-block worker was sent the PLC work order another ticket
+// had received two minutes before (the root re-used the file it had read for the exploration gate) and started on
+// the plant PLC until a safeguard stopped its session. A brief this long that already went to another ticket of the
+// same root inside this window is refused before any call; short lines ("stop", "continue") stay free.
+const BRIEF_ONCE_MS = 24 * 60 * 60_000;
+const BRIEF_ONCE_MIN_CHARS = 200;
+// FORK 2026-12-23: a chat creation that timed out keeps its key for the next try. On 22 Dec the gateway answered 15
+// of 42 creations after this tool's 60 s limit (the slowest after 336 s), all of them with the chat made. Every retry
+// asked under a new key: nine hand-overs filed nothing and left empty chats behind. A second creation under the same
+// key is the same chat to the gateway, so a retry can never make two.
+const LATE_OPEN_MS = 60 * 60_000;
 const RETRY_MS = 2_000;
 const TRIES = 3;
 const USAGE =
-  'usage: openclaw-ticket.mjs rearm [--dry-run] | sweep [--all] | plan <file.json> | list [--json] | wake [--task "<one line>"] | open "<title>" [--model <id>] | send <key> <file> [--ask "<one line>"] [--card <id> | --card-new "<title>"] [--step <id> --again] [--no-wake] [--thinking <level>] [--model <id> [--paid]] | read <key> [n] | need add --title "<title>" --why "<why>" --option "[*]<label, 40 characters at most>[ => <the full answer>]" --option "<label>[ => …]" [--ticket <key>] [--before "<YYYY-MM-DD HH:MM>"] [--again "<why it is back>"] | need add <file.json> | need list [--all] [--json] | need drop <id> [--why "<text>"] | report list [--all] [--json] | report collapse <key> [<key> …] --why obsolete|answered|overtaken [--note "<text>"] | report open <key> [<key> …] | card add --title "<title>" [--link "<kind>|<label>|<href>"] | card step <card> add --label "<label>" --ask "<his words>" [--ticket <key>] | card step <card> <step> --going|--claimed|--done --proof "<check>"|--parked --waits-for "<what>" [--until "<YYYY-MM-DD HH:MM>"]|--needs <pending id>|--again ["<his new words>"] | card say <card> "<one sentence>" [--link "<kind>|<label>|<href>"] | card link <card> "<kind>|<label>|<href>" | card list [--all] [--json] | card drop <card> --why "<text>" | card reopen <card> --why "<text>" | card stuck [<area>] [--send] | stop <key> | model <key> <id|auto> [--paid] | model --idle <id|auto> [--paid] | effort <key> <level|auto> | close <key> | delete <key> --yes | usage [--json]';
+  'usage: openclaw-ticket.mjs rearm [--dry-run] | sweep [--all] | plan <file.json> | list [--json] | wake [--task "<one line>"] | open "<title>" [--model <id>] | delegate "<title>" <file> --ask "<one line>" [--card <id> | --card-new "<title>" [--icon "<emoji>"]] [--no-wake] [--thinking <level>] [--model <id> [--paid]] | send <key> <file> [--ask "<one line>"] [--card <id> | --card-new "<title>" [--icon "<emoji>"]] [--step <id> --again] [--no-wake] [--thinking <level>] [--model <id> [--paid]] | read <key> [n] | need add --title "<title>" --why "<why>" --option "[*]<label, 40 characters at most>[ => <the full answer>]" --option "<label>[ => …]" [--ticket <key>] [--before "<YYYY-MM-DD HH:MM>"] [--again "<why it is back>"] | need add <file.json> | need list [--all] [--json] | need drop <id> [--why "<text>"] | report list [--all] [--json] | report collapse <key> [<key> …] --why obsolete|answered|overtaken [--note "<text>"] | report open <key> [<key> …] | card add --title "<title>" [--link "<kind>|<label>|<href>"] | card step <card> add --label "<label>" --ask "<his words>" [--ticket <key>] | card step <card> <step> --going|--claimed [--proof "<check>"]|--done --proof "<check>"|--parked --waits-for "<what>" [--until "<YYYY-MM-DD HH:MM>"]|--needs <pending id>|--again ["<his new words>"] | card say <card> "<one sentence>" [--link "<kind>|<label>|<href>"] | card link <card> "<kind>|<label>|<href>" | card list [--all] [--json] | card show <card> | card drop <card> --why "<text>" | card reopen <card> --why "<text>" | card stuck [<area>] [--send] | stop <key> | model <key> <id|auto> [--paid] | model --idle <id|auto> [--paid] | effort <key> <level|auto> | close <key> | delete <key> --yes | usage [--json]';
 
 // ─── the definition (pure) ───
 
@@ -345,6 +371,30 @@ export function ticketKeyOf(ctx, key, rootKey) {
   return isTicketOf(ctx, sibling, rootKey) ? sibling : key;
 }
 
+/**
+ * Why `send` and `read` refuse this key. A chat of another area is named with its key and its area, and the line asks
+ * for that key in the brief of the ticket that takes the subject over.
+ * FORK 2026-12-20: an ask came back whose ticket sat in another area. The root tried to read that ticket first, as its
+ * contract says, and was told only to open a new one. The new brief did not name the old ticket, so a measurement
+ * against the repair reached neither the new worker nor the owner, who was told the repair was verified.
+ */
+function notMyTicketLine(ctx, key, rootKey, area) {
+  const { desk, book } = ctx;
+  const t = typeof key === "string" ? key.trim() : "";
+  const k = canon(t.includes(":") ? t : canon(rootKey).replace(/[^:]*$/, t));
+  const elsewhere =
+    book &&
+    rootAreaOf(book, k) === null &&
+    (openTabOf(desk, k) || own(book.chats, k) !== undefined);
+  if (!elsewhere) {
+    return `${canon(key)} is not a ticket of the area ${area.name}: open a ticket with \`open\`, or move that chat into this area on the page`;
+  }
+  const id = areaOfChat(desk, book, k);
+  const a = book.areas.find((x) => isObj(x) && x.id === id);
+  const name = (typeof a?.name === "string" && a.name.trim()) || id;
+  return `${k} is not a ticket of the area ${area.name}, it belongs to the area ${name}: to go on with its subject, open a ticket with \`open\` and name ${k} in the brief, so the new worker reads first what that one found; or move that chat into this area on the page`;
+}
+
 /** The slave ends of the desk's master-slave chains (a tab's live key wins, as in tab-chain-contract.ts). */
 export function chainSlaves(desk) {
   const keyOfTab = new Map();
@@ -419,6 +469,8 @@ export function pathsFrom(env = process.env) {
     desk,
     requests: path.join(path.dirname(desk), "chain-requests.json"),
     opened: path.join(stateDir, "ticket-tool", "opened.json"),
+    late: path.join(stateDir, "ticket-tool", "late.json"),
+    sent: path.join(stateDir, "ticket-tool", "sent.json"),
     sessions: path.join(stateDir, "agents", "main", "sessions", "sessions.json"),
     wakes: wakeRecordDirOf(env),
   };
@@ -474,6 +526,127 @@ function rememberOpen(paths, { rootKey, key, now }) {
   fs.renameSync(tmp, paths.opened);
 }
 
+/** The creations that timed out in the last hour: {root, title, key, at}. */
+function lateOpens(paths, now) {
+  const list = readJson(paths.late)?.late;
+  return (Array.isArray(list) ? list : []).filter(
+    (o) =>
+      isObj(o) &&
+      typeof o.key === "string" &&
+      typeof o.at === "number" &&
+      now - o.at < LATE_OPEN_MS,
+  );
+}
+
+function saveLateOpens(paths, late) {
+  fs.mkdirSync(path.dirname(paths.late), { recursive: true });
+  const tmp = `${paths.late}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ late }));
+  fs.renameSync(tmp, paths.late);
+}
+
+const briefHash = (message) =>
+  crypto.createHash("sha256").update(String(message).trim()).digest("hex").slice(0, 16);
+
+function recentSends(paths, now) {
+  const list = readJson(paths.sent)?.sent;
+  return (Array.isArray(list) ? list : []).filter(
+    (s) => isObj(s) && typeof s.at === "number" && now - s.at < BRIEF_ONCE_MS,
+  );
+}
+
+/** The last send of this same brief to another ticket of this root (any ticket when `key` is null), or null. */
+function briefSentElsewhere(paths, { rootKey, key, message, now }) {
+  if (String(message).trim().length < BRIEF_ONCE_MIN_CHARS) {
+    return null;
+  }
+  const hash = briefHash(message);
+  const hits = recentSends(paths, now).filter(
+    (s) => s.root === canon(rootKey) && s.hash === hash && (key === null || s.key !== canon(key)),
+  );
+  return hits.at(-1) ?? null;
+}
+
+function rememberSend(paths, { rootKey, key, message, now }) {
+  if (String(message).trim().length < BRIEF_ONCE_MIN_CHARS) {
+    return;
+  }
+  const row = { root: canon(rootKey), key: canon(key), hash: briefHash(message), at: now };
+  fs.mkdirSync(path.dirname(paths.sent), { recursive: true });
+  const tmp = `${paths.sent}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ sent: [...recentSends(paths, now), row] }));
+  fs.renameSync(tmp, paths.sent);
+}
+
+function briefElsewhereLine(ctx, me, prior, outcome) {
+  const title = ticketsOf(ctx, me)
+    .find((t) => t.key === prior.key)
+    ?.title?.trim();
+  return `this brief already went to ${prior.key}${title ? ` (${title})` : ""} at ${hhmm(prior.at)}: a brief is written for one ticket, and ${outcome}. Write this ticket its own brief in the same call: what he asked of it, and what is new. A ticket that died gets its ask again in a new brief that says what its last answer was (\`read ${prior.key} 1\`).`;
+}
+
+// FORK 2026-12-18 (ticket titles follow the task): a ticket's name is the subject of the last task handed to it,
+// written by the butler (the `open`/`delegate` title, then the title of the card each send carries). Machine notices
+// (wakes, longjob ends, rebuild reports) never come through here, so they never rename. Only `cookiePhrase` is
+// written: the `label` keeps its key suffix because sessions.patch refuses a label another chat holds.
+const LEAD_ICON = /^[^\p{L}\p{N}\s]+/u;
+
+/**
+ * The name a ticket gets: the icon (given, else the one it wears) and the words; "" when there are no words. The
+ * key's last four letters at the end of the words go: older cards copied the ticket's label, suffix and all.
+ */
+export function ticketName(words, icon, current, key = "") {
+  const tail = String(key).split(":").pop().slice(-4);
+  let raw = String(words ?? "")
+    .replace(LEAD_ICON, "")
+    .trim();
+  if (tail && raw.endsWith(` ${tail}`)) {
+    raw = raw.slice(0, -(tail.length + 1));
+  }
+  const w = oneLine(raw, LABEL_MAX, { wordEnd: true });
+  if (!w) {
+    return "";
+  }
+  const i = (icon ?? "").trim() || LEAD_ICON.exec(String(current ?? "").trim())?.[0] || "";
+  return i ? `${i} ${w}` : w;
+}
+
+/**
+ * FORK 2026-12-18: the name a ticket shows, as the page shows it: its open tab's title, else the display name the
+ * gateway keeps (`cookiePhrase`, set from the task), else the title of its pending request, else its label without
+ * the four key letters. `list` used to put the label first, so it printed "Chat choice buttons 0zks" while the page
+ * showed the task's name.
+ */
+export function shownName(t, row) {
+  const tab = t?.open && typeof t.title === "string" ? t.title.trim() : "";
+  const cookie = typeof row?.cookiePhrase === "string" ? row.cookiePhrase.trim() : "";
+  const req = typeof t?.title === "string" ? t.title.trim() : "";
+  const label =
+    typeof row?.label === "string" ? ticketName(row.label, "", row.label, t?.key ?? "") : "";
+  return tab || cookie || req || label || null;
+}
+
+/** Names the ticket after its task; prints one `name:` line either way, and never fails the command. */
+async function nameTicket(paths, key, words, icon, source, deps) {
+  const k = canon(key);
+  const current = readJson(paths.sessions)?.[k]?.cookiePhrase;
+  const name = ticketName(words, icon, current, k);
+  if (!name) {
+    deps.out(`name: kept (${source}: no card title to name it after)`);
+    return;
+  }
+  if (typeof current === "string" && current.trim() === name) {
+    deps.out(`name: kept "${name}" (${source}: same task subject)`);
+    return;
+  }
+  try {
+    await deps.gw.call("sessions.patch", { key: k, cookiePhrase: name, cookiePhraseUserSet: true });
+    deps.out(`name: "${name}" (${source})`);
+  } catch (e) {
+    deps.out(`name: not changed (${source}: ${e.message})`);
+  }
+}
+
 // ─── gateway (as openclaw-spawn-subagent.mjs reaches it) ───
 
 export class GatewayError extends Error {
@@ -493,7 +666,12 @@ function resolveToken(env) {
   return typeof t === "string" && t ? t : "";
 }
 
-async function openGateway(env) {
+// How long a busy gateway may take to greet. 2026-12-23: its stalls outlast the old 10 s. In three days 104 calls of
+// chats came back with "no gateway handshake", and the chats wrote their own retry loops. A gateway that is down
+// refuses at once, so the longer wait costs nothing there. It stays under the 60 s the chats give a small call.
+const HANDSHAKE_MS = 45_000;
+
+async function openGateway(env, readOnly) {
   const token = resolveToken(env);
   if (!token) {
     throw new GatewayError(
@@ -529,6 +707,7 @@ async function openGateway(env) {
     });
   await new Promise((resolve, reject) => {
     const fail = (why) => {
+      clearTimeout(timer);
       down = why;
       for (const p of pending.values()) {
         p.reject(new GatewayError("no-answer", why));
@@ -536,7 +715,10 @@ async function openGateway(env) {
       pending.clear();
       reject(new GatewayError("no-answer", why));
     };
-    const timer = setTimeout(() => fail(`no gateway handshake at ${url} after 10 s`), 10_000);
+    const timer = setTimeout(
+      () => fail(`no gateway handshake at ${url} after ${HANDSHAKE_MS / 1000} s`),
+      HANDSHAKE_MS,
+    );
     ws.on("message", (buf) => {
       let f;
       try {
@@ -558,11 +740,11 @@ async function openGateway(env) {
               mode: "webchat",
             },
             role: "operator",
-            scopes: ["operator.admin"],
+            scopes: [readOnly ? "operator.read" : "operator.admin"],
             caps: [],
             auth: { token },
           },
-          10_000,
+          HANDSHAKE_MS,
         ).then(
           () => {
             clearTimeout(timer);
@@ -599,11 +781,11 @@ async function openGateway(env) {
 }
 
 /** One connection, opened at the first call. */
-export function lazyGateway(env = process.env) {
+export function lazyGateway(env = process.env, { readOnly = false } = {}) {
   let conn = null;
   return {
     call: async (method, params, ms) => {
-      conn ??= openGateway(env).catch((e) => {
+      conn ??= openGateway(env, readOnly).catch((e) => {
         throw e instanceof GatewayError
           ? e
           : new GatewayError("no-answer", String(e?.message ?? e));
@@ -625,7 +807,8 @@ export function lazyGateway(env = process.env) {
 // FORK 2026-12-11 (bug-log `ticket-wake-dies-with-its-process`): the wake's duty was only a transient systemd unit,
 // so a reboot or a crash lost it and nothing armed it again. It is written down first: one record per unit, the
 // exact systemd-run argv, deleted by the watcher when its wake is delivered or its timeout ends (wake-on-finish.mjs
-// exit codes), or by disarmWake. `rearm` starts every record whose unit is gone.
+// exit codes), or by disarmWake. `rearm` starts every record whose unit is gone. The watcher adds `queuedTold` to it, the
+// waiting prompt it told the root of, so the one that replaces it does not tell it twice.
 
 /** `<state dir>/ticket-wakes`, beside the tool's other files. */
 export function wakeRecordDirOf(env = process.env) {
@@ -938,11 +1121,29 @@ async function liveFields(gw, keys) {
       }
     } catch {} // the prompt is optional; busy and activity still stand
   }
-  return { byKey, prompts };
+  return { byKey, prompts, listed: Array.isArray(rows) };
 }
 
 /** In a turn right now: true or false from its sessions.list row, null with no row. */
 const isBusy = (row) => (row ? (row.run ? row.run.live === true : row.status === "running") : null);
+
+/**
+ * FORK 2026-12-24 (bug-log `silent-tail-settled-answered`): chat -> how many tools its last turn ran before it ended on
+ * the silent token alone. chat.history does not show that token, so such a turn looks like one that answered with its
+ * narration; the gateway's prompt ledger knows. Empty when it cannot say (an older gateway, or one that is starting).
+ */
+async function silentEnds(gw) {
+  try {
+    const ends = (await gw.call("promptLedger.status", {}))?.silentEnds;
+    return new Map((Array.isArray(ends) ? ends : []).map((e) => [canon(e?.sessionKey), e?.tools]));
+  } catch {
+    return new Map();
+  }
+}
+
+/** The mark of such an idle ticket on its line in `sweep` and `list`; "" when its last turn spoke. */
+const silentMarkOf = (tools) =>
+  typeof tools === "number" ? ` | ⚠ ended silent after ${tools} tool${tools === 1 ? "" : "s"}` : "";
 
 /**
  * FORK 2026-12-06: the last line of `send`. The butler's reply names what runs beside the new task (contract
@@ -960,7 +1161,7 @@ async function busyBesideLine(ctx, me, key, deps) {
 }
 
 /**
- * FORK 2026-12-08 (butler flow study, a private note): 15 lanes of one
+ * FORK 2026-12-08 (butler flow study, private notes): 15 lanes of one
  * area died at start on a Claude usage limit, and failed lanes were restarted within minutes 19 times (12 failed
  * again). `send` prints whether a Claude seat has room, so the brief can say "wait for the reset" before the
  * ticket starts lanes. The real CLI passes `seatRoom`; without it (tests) no line is printed.
@@ -977,7 +1178,12 @@ function seatRoomLine(deps) {
     return "Claude seat: room for new Claude lanes";
   }
   const why = r.full.length ? ` (${r.full.join("; ")})` : "";
-  return `Claude seat: NO ROOM${why}. A Claude lane started now dies at start: tell the ticket to wait for the reset or use a flat seat (Grok, GPT), never to retry`;
+  // 2026-12-16: weeks full with extra usage on still starts worker lanes (role leads bill it, journal
+  // `[thalamus-auto] billing=claude-extra-usage`); three sends that evening printed "dies at start" and every lane ran.
+  if (r.extra?.length) {
+    return `Claude seat: weeks full${why}. Extra usage is on for ${r.extra.join(", ")}: worker lanes run on Astra (ChatGPT) first and bill that extra usage only when ChatGPT has no room either (journal \`[thalamus-auto] billing=\`). Never restart a lane that stopped on a usage limit`;
+  }
+  return `Claude seat: NO ROOM${why}. A Claude lane started now dies at start. Name no model: Auto runs the work on Astra (ChatGPT), code too, and it waits when neither has room. Never retry`;
 }
 
 /** The seat keeper's `room` answer, or null when the keeper is not installed or did not answer in 5 s. */
@@ -989,11 +1195,10 @@ export function readSeatRoom(script) {
   if (r.error || (r.status !== 0 && r.status !== 1)) {
     return null;
   }
-  const full = (r.stdout ?? "")
-    .split("\n")
-    .filter((l) => l.startsWith("FULL "))
-    .map((l) => l.slice(5).trim());
-  return { room: r.status === 0, full };
+  const lines = (r.stdout ?? "").split("\n");
+  const full = lines.filter((l) => l.startsWith("FULL ")).map((l) => l.slice(5).trim());
+  const extra = lines.filter((l) => l.startsWith("EXTRA ")).map((l) => l.slice(6).trim());
+  return { room: r.status === 0, full, extra };
 }
 
 /**
@@ -1041,22 +1246,38 @@ export function openWorkOf(text) {
 // FORK 2026-12-11 (tasks panel): runningJobChats moved to lib/task-cards.mjs, shared with the board.
 export { runningJobChats };
 
+/**
+ * FORK 2026-12-18: a ticket whose chat was deleted. The gateway answered, it holds no session for the key, and no
+ * tab is open or pending for it: nothing can be sent there and the page shows no row for it, so `list` and `plan`
+ * leave it out instead of printing a nameless row. Only an answer from the gateway can tell; without one nothing
+ * is hidden.
+ */
+function chatDeleted(t, live) {
+  return live.listed === true && !live.byKey.has(t.key) && !t.open && !t.pending;
+}
+
 async function cmdList(ctx, me, area, flags, deps) {
-  const tickets = ticketsOf(ctx, me);
+  const all = ticketsOf(ctx, me);
   const live = await liveFields(
     deps.gw,
-    tickets.map((t) => t.key),
+    all.map((t) => t.key),
   );
+  const silent = live.why ? new Map() : await silentEnds(deps.gw);
+  const deleted = all.filter((t) => chatDeleted(t, live)).map((t) => t.key);
+  const tickets = all.filter((t) => !chatDeleted(t, live));
   const rows = tickets.map((t) => {
     const row = live.byKey?.get(t.key);
     const lastAt = row ? (row.run?.lastActiveAt ?? row.updatedAt ?? null) : null;
     const pin = typeof row?.modelOverride === "string" ? row.modelOverride.trim() : "";
     const lastModel = typeof row?.model === "string" ? row.model.trim() : "";
+    const busy = isBusy(row);
     return {
       key: t.key,
-      title: t.title ?? ((row?.label || row?.cookiePhrase || "").trim() || null),
+      title: shownName(t, row),
       tab: t.open ? "open" : t.pending ? "pending" : "asleep",
-      busy: isBusy(row),
+      busy,
+      // FORK 2026-12-24 (silent tail): how many tools its last turn ran before it ended silent, else null.
+      silentAfterTools: busy ? null : (silent.get(t.key) ?? null),
       model: lastModel || null,
       modelOverride: pin || null,
       lastActivityAt: typeof lastAt === "number" ? lastAt : null,
@@ -1072,7 +1293,13 @@ async function cmdList(ctx, me, area, flags, deps) {
   if (flags.json) {
     deps.out(
       JSON.stringify(
-        { area, root: canon(me), gateway: live.why ? "unknown" : "ok", tickets: rows },
+        {
+          area,
+          root: canon(me),
+          gateway: live.why ? "unknown" : "ok",
+          tickets: rows,
+          deletedChats: deleted,
+        },
         null,
         2,
       ),
@@ -1088,12 +1315,16 @@ async function cmdList(ctx, me, area, flags, deps) {
         ? "last ?"
         : `last ${minute(r.lastActivityAt)} (${ago(r.lastActivityAt, deps.now())})`;
     const prompt = r.lastPrompt ? ` | prompt: ${r.lastPrompt}` : "";
+    const silentMark = silentMarkOf(r.silentAfterTools);
     deps.out(
-      `${r.key} | ${r.title ?? "(untitled)"} | ${r.tab} | ${busy} | ${model} | ${last}${prompt}`,
+      `${r.key} | ${r.title ?? "(untitled)"} | ${r.tab} | ${busy} | ${model} | ${last}${silentMark}${prompt}`,
     );
   }
   if (!rows.length) {
     deps.out('no ticket yet: open one with `open "<title>"`');
+  }
+  if (deleted.length) {
+    deps.out(`hidden: ${deleted.length} ticket(s) whose chat was deleted (${deleted.join(", ")})`);
   }
   if (live.why) {
     deps.out(`gateway: no answer (${live.why}); busy and last activity unknown`);
@@ -1122,6 +1353,38 @@ export function sweepTextOf(raw) {
   return kept || whole;
 }
 
+// A sweep marks an answer read, not delivered. If another prompt cut off that wake after
+// a tool call, flag it on the next sweep only. Never replay the job or post a reply here.
+export function interruptedSweepWakes(messages, previous) {
+  const wakes = [];
+  let opener;
+  let afterTool = null;
+  for (const m of messages) {
+    if (m?.role === "user") {
+      // Date the interruption by the next prompt. The wake can start on either side of
+      // the sweep mark, and the current exchange has no next prompt yet.
+      if (opener && afterTool && Number.isFinite(m.timestamp) && m.timestamp > previous) {
+        const [wake] = reportsOf([opener, ...afterTool]);
+        if (wake?.from && wake.at !== null && !wake.answered) {
+          wakes.push(wake);
+        }
+      }
+      opener = m;
+      afterTool = null;
+    } else if (
+      m?.role === "toolResult" ||
+      m?.stopReason === "toolUse" ||
+      (Array.isArray(m?.content) &&
+        m.content.some((b) => b?.type === "toolCall" || b?.type === "tool_use"))
+    ) {
+      afterTool = []; // Progress before the last tool isn't the answer.
+    } else {
+      afterTool?.push(m);
+    }
+  }
+  return wakes;
+}
+
 /**
  * FORK 2026-12-06: contract rule 0 in one call. The last answer of every ticket active in the last 7 days,
  * newest first, a long one cut to its first 600 and last 1400 characters (`read` gives the whole). Before this
@@ -1140,6 +1403,14 @@ export function sweepTextOf(raw) {
  * waking ticket's answer whole, to hold it against the ask, and with the middle cut the butler judged a cut
  * answer or paid a `read` after the sweep. An answer printed again keeps the 2,000 cut (`--all`, a busy
  * ticket that has not moved, a caller's first sweep).
+ *
+ * FORK 2026-12-23 (unread history): a ticket whose history could not be read keeps the mark it had, so the next
+ * sweep reads it again and still calls it new. A gateway that is starting lists the sessions and refuses
+ * chat.history: the mark moved for every ticket, and the next sweep called answers nobody had printed unchanged.
+ *
+ * FORK 2026-12-24 (silent tail): an idle ticket whose last turn ran tools and then ended silent has
+ * ` | ⚠ ended silent after N tools` on its line until its next turn, unchanged or not, and its text is called what it
+ * is: written before the last tool; no text after it.
  */
 async function cmdSweep(paths, ctx, me, area, deps, all = false) {
   const live = await liveFields(deps.gw, []);
@@ -1147,34 +1418,55 @@ async function cmdSweep(paths, ctx, me, area, deps, all = false) {
     deps.err(`no session list from the gateway (${live.why}); nothing was swept`);
     return 4;
   }
+  const silent = await silentEnds(deps.gw);
   const now = deps.now();
   const rows = ticketsOf(ctx, me)
     .map((t) => {
       const row = live.byKey.get(t.key);
       const lastAt = row?.run?.lastActiveAt ?? row?.updatedAt ?? null;
-      return { key: t.key, title: t.title, row, lastAt, asleep: !t.open };
+      return { key: t.key, title: shownName(t, row), row, lastAt, asleep: !t.open };
     })
     .filter((r) => typeof r.lastAt === "number" && now - r.lastAt < SWEEP_DAYS * 86_400_000)
     .toSorted((a, b) => b.lastAt - a.lastAt);
-  // The mark of the previous sweep, taken once: the tickets below and the panel section both look back to it.
-  const { previous } = takeSweepMark(pendingDirFor(paths.desk), canon(me), now);
+  // The mark of the previous sweep: the tickets below and the panel section both look back to it. This sweep's own
+  // mark is taken at the end, so one that is stopped on the way (a slow gateway) marks nothing.
+  const { previous: lastSweep, unswept } = sweepMarksOf(pendingDirFor(paths.desk), canon(me));
   let unchanged = 0;
   const asleep = rows.filter((r) => r.asleep).length;
   // Open work per ticket, kept beside the sweep mark: an unchanged answer is not read again, and a stall is
   // exactly a ticket whose answer stays unchanged. Only the real CLI passes `longjobRoot`.
   const openFile = path.join(pendingDirFor(paths.desk), "sweep-open.json");
   const openSeen = deps.longjobRoot ? (readJson(openFile) ?? {}) : {};
-  const jobs = deps.longjobRoot ? runningJobChats(deps.longjobRoot, now) : new Set();
+  const jobs = await runningJobs(deps, now);
   // FORK 2026-12-11 (tasks panel): the board first, before the tickets.
   const openWork = rows.some((r) => isBusy(r.row) === true || Boolean(openSeen[r.key]?.open));
-  boardSection(paths, area, liveOfRows(live.byKey, jobs, now), previous, now, openWork, deps);
+  boardSection(paths, area, liveOfRows(live.byKey, jobs, now), lastSweep, now, openWork, deps);
   deps.out(
     `sweep of the area ${area.name}: ${rows.length} tickets active in the last ${SWEEP_DAYS} days (${asleep} asleep)`,
   );
+  if (lastSweep !== null && rows.length) {
+    try {
+      const history = await deps.gw.call("chat.history", {
+        sessionKey: canon(me),
+        limit: REPORT_ROWS,
+        maxChars: 1024,
+      });
+      for (const wake of interruptedSweepWakes(history?.messages ?? [], lastSweep)) {
+        if (rows.some((r) => r.key === wake.from)) {
+          deps.out(
+            `⚠ interrupted ticket wake at ${minute(wake.at)}: no answer here after tools. Check \`read ${wake.from} 5\` against the request and later replies. Report only what is still owed, including requested pictures. Do not retry the job.`,
+          );
+        }
+      }
+    } catch (e) {
+      deps.err(`could not check the previous wake: ${e.message}`);
+    }
+  }
   for (const r of rows) {
     const running = isBusy(r.row);
     const busy = running ? "busy" : "idle";
-    const title = r.title ?? ((r.row?.label || r.row?.cookiePhrase || "").trim() || "(untitled)");
+    const title = r.title ?? "(untitled)";
+    const previous = Object.hasOwn(unswept, r.key) ? unswept[r.key] : lastSweep;
     const same = !all && previous !== null && !running && r.lastAt <= previous;
     const fresh = typeof previous === "number" && r.lastAt > previous;
     const marks = `${r.asleep ? " | asleep" : ""}${same ? " | unchanged" : ""}${fresh ? " | new" : ""}`;
@@ -1187,7 +1479,10 @@ async function cmdSweep(paths, ctx, me, area, deps, all = false) {
         STALL_QUIET_MS
         ? ` | ⚠ open work, quiet ${ago(r.lastAt, now).replace(/ ago$/, "")}, no job running: "${open}"`
         : "";
-    deps.out(`--- ${r.key} | ${title} | ${busy} | last ${ago(r.lastAt, now)}${marks}${stalled}`);
+    const silentMark = running ? "" : silentMarkOf(silent.get(r.key));
+    deps.out(
+      `--- ${r.key} | ${title} | ${busy} | last ${ago(r.lastAt, now)}${marks}${silentMark}${stalled}`,
+    );
     if (same) {
       unchanged += 1;
       continue;
@@ -1203,11 +1498,13 @@ async function cmdSweep(paths, ctx, me, area, deps, all = false) {
         (m) => m?.role === "assistant" && textOf(m).trim(),
       );
       text = sweepTextOf(textOf(last));
+      delete unswept[r.key];
       if (deps.longjobRoot) {
         openSeen[r.key] = { at: r.lastAt, open: openWorkOf(textOf(last)) };
       }
     } catch (e) {
       deps.out(`(no history: ${e.message})`);
+      unswept[r.key] = previous;
       continue;
     }
     const room = fresh ? SWEEP_NEW_CHARS : SWEEP_CHARS;
@@ -1216,21 +1513,28 @@ async function cmdSweep(paths, ctx, me, area, deps, all = false) {
       const cut = text.length - room;
       text = `${text.slice(0, head)}\n[… ${cut} characters cut; \`read ${r.key}\` gives all …]\n${text.slice(head - room)}`;
     }
+    if (silentMark && text) {
+      deps.out(
+        "(no text after its last tool: the text below came before it and may be only narration)",
+      );
+    }
     deps.out(text || "(no answer yet)");
   }
   if (deps.longjobRoot) {
     try {
+      fs.mkdirSync(path.dirname(openFile), { recursive: true });
       fs.writeFileSync(openFile, JSON.stringify(openSeen));
     } catch {} // the mark is a hint; the next sweep reads the answers again
   }
   if (unchanged) {
     deps.out(
-      `${unchanged} unchanged since your last sweep (${ago(previous, now)}): you read their last answers then; \`sweep --all\` prints every answer again`,
+      `${unchanged} unchanged since your last sweep (${ago(lastSweep, now)}): you read their last answers then; \`sweep --all\` prints every answer again`,
     );
   }
-  const since = panelSection(paths, ctx, me, area, now, previous, deps);
+  const since = panelSection(paths, ctx, me, area, now, lastSweep, deps);
   dismissedSection(paths, me, since, deps);
   summarySection(paths, area, now, deps);
+  takeSweepMark(pendingDirFor(paths.desk), canon(me), now, unswept);
   return 0;
 }
 
@@ -1268,7 +1572,16 @@ function ticketNamer(ctx, rootKey) {
   return (key) => titles.get(key) ?? key;
 }
 
-const optionLabel = (item, i) => item.options?.[i]?.label ?? `option ${i + 1}`;
+// A Discuss reply goes to the mega-chat. The panel stores no option or reply text for it.
+function panelAnswer(item, detailed = false) {
+  const { discuss, option, text } = item.answer;
+  if (discuss) {
+    const label = "Discuss in the mega-chat, no option selected";
+    return detailed ? `answered via ${label}` : label;
+  }
+  const label = item.options?.[option]?.label ?? `option ${option + 1}`;
+  return detailed ? `answered with option ${option + 1}, ${label}: "${text}"` : label;
+}
 
 function itemLine(item, nameOf, now) {
   const before = item.before ? ` | before ${localMinute(Date.parse(item.before))}` : "";
@@ -1336,9 +1649,7 @@ function answeredLines(items, since, now, deps) {
   if (answered.length) {
     deps.out("Answered since your last sweep:");
     for (const i of answered) {
-      deps.out(
-        `- ${i.title} → ${optionLabel(i, i.answer.option)} (${ago(Date.parse(i.answer.at), now)})`,
-      );
+      deps.out(`- ${i.title} → ${panelAnswer(i)} (${ago(Date.parse(i.answer.at), now)})`);
     }
   }
 }
@@ -1583,9 +1894,7 @@ function needList(dir, ctx, me, caller, area, flags, deps) {
     for (const i of closed) {
       const head = `${i.id} | ${nameOf(i.ticket)} | ${i.title}`;
       if (i.state === "answered") {
-        deps.out(
-          `${head} | answered with option ${i.answer.option + 1}, ${optionLabel(i, i.answer.option)}: "${i.answer.text}" ${ago(endAt(i), now)}`,
-        );
+        deps.out(`${head} | ${panelAnswer(i, true)} ${ago(endAt(i), now)}`);
       } else if (i.state === "dismissed") {
         deps.out(`${head} | dismissed ${ago(endAt(i), now)}`);
       } else {
@@ -1614,12 +1923,18 @@ function needDrop(dir, me, caller, area, id, flags, deps) {
     return 2;
   }
   const r = dropItem(dir, area.id, id, canon(me), flags.why ?? "", deps.now());
-  if (!r.ok) {
-    deps.err(
-      r.why === "not-open"
-        ? `${id} was answered or dropped already: nothing to drop`
-        : `nothing was dropped: ${plainWhy(r.why)}`,
+  if (!r.ok && r.why === "not-open") {
+    // FORK 2026-12-26: already off the panel is what the caller wanted, so it is no failure. His tap often lands
+    // first (n-my4a4f30vh73, seconds before the drop), and exit 1 here marked a whole hand-over as failed.
+    const now = readArea(dir, area.id).items.find((i) => i.id === id) ?? item;
+    const how = now.state === "answered" ? panelAnswer(now, true) : now.state;
+    deps.out(
+      `${id} was off the panel already: ${how} ${ago(endedAt(now), deps.now())}; nothing changed`,
     );
+    return 0;
+  }
+  if (!r.ok) {
+    deps.err(`nothing was dropped: ${plainWhy(r.why)}`);
     return 1;
   }
   deps.out(`dropped ${id}: "${item.title}" left the panel`);
@@ -1645,7 +1960,7 @@ const BOARD_WHY = {
   unreadable: "the board file cannot be read, so nothing is written over it",
   "bad-area": "the area id is not a slug",
   "bad-link":
-    'the link must be "<kind>|<label>|<href or path>": kind doc, page, app, picture, draft or answer; href an http(s) URL, a /path or a ~/path',
+    'the link must be "<kind>|<label>|<href or path>": kind doc, page, app, picture, draft or answer (url is stored as page); href an http(s) URL, a /path or a ~/path',
   "too-long": "a text is longer than the board takes (title and label 60, sentence 140, proof 300)",
   full: "the board is full of open cards",
   "no-such": "no such card or step",
@@ -1653,6 +1968,7 @@ const BOARD_WHY = {
   "no-waits-for": 'a parked step needs --waits-for "<what>"',
   "no-need": "a needs step names the panel item: --needs <pending id>",
   "no-why": 'say why: --why "<text>"',
+  "bad-icon": "the icon must be one emoji (no letters, digits or spaces)",
   "nothing-to-reopen":
     "it is not dismissed, not dropped and has no open step: nothing to reopen (a finished card gets a new step with `card step <card> add`)",
 };
@@ -1675,6 +1991,22 @@ function ticketRef(ctx, rootKey, key) {
     .find((t) => t.key === k)
     ?.title?.trim();
   return { key: k, title: title || k };
+}
+
+/**
+ * FORK 2026-12-20 (stuck sweep): the chats running a job: a longjob (`longjobRoot`) or a minion job the chat started
+ * (`minionJobs`, the hub's `labels.session`). Only the real CLI passes them; tests inject their own.
+ */
+async function runningJobs(deps, now) {
+  const jobs = deps.longjobRoot ? runningJobChats(deps.longjobRoot, now) : new Set();
+  if (deps.minionJobs) {
+    try {
+      for (const k of await deps.minionJobs()) {
+        jobs.add(canon(k));
+      }
+    } catch {} // the hub did not answer: longjobs only, as before
+  }
+  return jobs;
 }
 
 /** Sessions.list rows and running jobs -> the `live` the board reads. */
@@ -1718,14 +2050,36 @@ const BUTLER_ONLY = {
   reopen: "only the butler reopens a card",
   done: "only the butler marks a step done: say `claimed` and what you checked",
   again: "only the butler counts his asking again",
+  icon: "only the butler chooses a card's icon",
 };
 
 const STEP_MOVES = ["going", "claimed", "done", "parked", "needs", "again"];
+const MOVE_TAIL = {
+  done: ' --proof "<check>"',
+  parked: ' --waits-for "<what>"',
+  needs: " <pending id>",
+};
+
+/** `card step <card> <move>` with no step id: the flag form, with the card's open step ids when it is on a board. */
+function moveWordLine(paths, cardId, move) {
+  const hit = findCard(taskCardsDirFor(paths.desk), cardId);
+  const open = hit && !hit.card.dropped ? openSteps(hit.card) : [];
+  const step = open.length === 1 ? open[0].id : "<step>";
+  const steps = open.length
+    ? `(open steps: ${open.map((st) => `${st.id} ${st.state}`).join(", ")})`
+    : `(\`card show ${cardId}\` lists its steps)`;
+  return `usage: the step id comes first, then the move as a flag: card step ${cardId} ${step} --${move}${MOVE_TAIL[move] ?? ""} ${steps}; nothing was written`;
+}
 
 /** The step change the flags ask for -> { change } or { why } (said to him as is). */
 function stepChange(paths, area, flags) {
-  if (flags.going || flags.claimed) {
-    return { change: { state: flags.going ? "going" : "claimed" } };
+  if (flags.going) {
+    return { change: { state: "going" } };
+  }
+  if (flags.claimed) {
+    // FORK 2026-12-25: an optional short proof note rides with the claim; a bare --claimed stores none.
+    const proof = (flags.proof ?? "").trim();
+    return { change: proof ? { state: "claimed", proof } : { state: "claimed" } };
   }
   if (flags.done) {
     const proof = (flags.proof ?? "").trim();
@@ -1875,7 +2229,45 @@ function cardList(dir, area, flags, live, deps, openNeeds = null) {
   for (const c of cards) {
     const open = c.steps.filter((st) => st.state !== "done").length;
     deps.out(
-      `${c.id} | ${c.dismissedAt ? "dismissed" : c.state} | ${c.title} | ${open} open step${open === 1 ? "" : "s"} | ${c.line || "no line"}`,
+      `${c.id} | ${c.dismissedAt ? "dismissed" : c.state} | ${c.icon ? `${c.icon} ` : ""}${c.title} | ${open} open step${open === 1 ? "" : "s"} | ${c.line || "no line"}`,
+    );
+  }
+  return 0;
+}
+
+/**
+ * FORK 2026-12-24: what a parked step waits for, whole (the board caps it at 200 characters); "" for any other step.
+ * `card show` and `read` printed the state alone, so whoever wrote the next brief had to look elsewhere for the case
+ * that closes the step.
+ */
+const waitsForOf = (st) =>
+  st.state === "parked"
+    ? `waits for: ${st.waitsFor ?? "unknown"}${st.until ? ` until ${localMinute(st.until)}` : ""}`
+    : "";
+
+function cardShow(dir, area, id, live, deps, openNeeds = null) {
+  const feed = boardFeed({
+    dir,
+    areas: [{ id: area.id, name: area.name }],
+    area: area.id,
+    now: deps.now(),
+    live,
+    familiesOf: () => null,
+    openNeeds,
+  });
+  const c = feed.cards.find((x) => x.id === id);
+  if (!c) {
+    deps.err(`no card ${id} on the board of the area ${area.name}: \`card list\` shows the ids`);
+    return 1;
+  }
+  const open = c.steps.filter((st) => st.state !== "done").length;
+  deps.out(
+    `${c.id} | ${c.dismissedAt ? "dismissed" : c.state} | ${c.icon ? `${c.icon} ` : ""}${c.title} | ${open} open step${open === 1 ? "" : "s"} | ${c.line || "no line"}`,
+  );
+  for (const st of c.steps) {
+    const waits = waitsForOf(st);
+    deps.out(
+      `  ${st.id} | ${st.state} | ${st.label || ""} | ticket: ${st.ticket?.title || st.ticket?.key || "none"}${waits ? ` | ${waits}` : ""}`,
     );
   }
   return 0;
@@ -1902,7 +2294,7 @@ async function cardStuck(paths, dir, ctx, caller, area, target, flags, deps) {
     return 2;
   }
   const got = await liveFields(deps.gw, []);
-  const jobs = deps.longjobRoot ? runningJobChats(deps.longjobRoot, deps.now()) : new Set();
+  const jobs = await runningJobs(deps, deps.now());
   const live = liveOfRows(got.byKey, jobs, deps.now());
   if (flags.send) {
     const r = await sweepNow({
@@ -1953,11 +2345,28 @@ async function cmdCard(paths, ctx, me, caller, area, args, flags, deps) {
   }
   if (sub === "list") {
     const got = await liveFields(deps.gw, []);
-    const jobs = deps.longjobRoot ? runningJobChats(deps.longjobRoot, deps.now()) : new Set();
+    const jobs = await runningJobs(deps, deps.now());
     return cardList(
       dir,
       area,
       flags,
+      liveOfRows(got.byKey, jobs, deps.now()),
+      deps,
+      openNeedSet(pendingDirFor(paths.desk)),
+    );
+  }
+  // FORK 2026-12-16: one card and its steps in one call, read from the same feed as `card list`.
+  if (sub === "show") {
+    const hit = boardCard(dir, area, rest[0], deps);
+    if (!hit.card) {
+      return hit.code;
+    }
+    const got = await liveFields(deps.gw, []);
+    const jobs = await runningJobs(deps, deps.now());
+    return cardShow(
+      dir,
+      area,
+      hit.card.id,
       liveOfRows(got.byKey, jobs, deps.now()),
       deps,
       openNeedSet(pendingDirFor(paths.desk)),
@@ -1980,7 +2389,17 @@ async function cmdCard(paths, ctx, me, caller, area, args, flags, deps) {
     }
   }
   if (sub === "add") {
-    const r = addCard(dir, area.id, { title: flags.title, link, by: canon(me) }, now);
+    const r = addCard(
+      dir,
+      area.id,
+      {
+        title: flags.title,
+        link,
+        by: canon(me),
+        ...(flags.icon !== null ? { icon: flags.icon } : {}),
+      },
+      now,
+    );
     if (!r.ok) {
       deps.err(`nothing was written: ${boardWhy(r.why)}`);
       return 1;
@@ -1996,7 +2415,9 @@ async function cmdCard(paths, ctx, me, caller, area, args, flags, deps) {
   }
   const card = got.card;
   let r;
-  if (sub === "link") {
+  if (sub === "icon") {
+    r = setIcon(dir, area.id, card.id, rest[1], now);
+  } else if (sub === "link") {
     if (caller.kind === "ticket" && !holdsStepOf(card, me)) {
       deps.err(
         `${card.id} holds no step of this ticket: a ticket sets the link only on a card that holds one of its own steps`,
@@ -2023,13 +2444,15 @@ async function cmdCard(paths, ctx, me, caller, area, args, flags, deps) {
     return 1;
   }
   deps.out(
-    sub === "link"
-      ? `card ${card.id}: link "${link.label}"`
-      : sub === "say"
-        ? `card ${card.id} says: ${r.card.line}`
-        : sub === "drop"
-          ? `dropped card ${card.id}: "${card.title}" left the board`
-          : `reopened card ${card.id}: "${card.title}" is back on the board (${reopenedWhat(r.was)})`,
+    sub === "icon"
+      ? `card ${card.id}: icon ${r.card.icon || "taken away (the page shows its default)"}`
+      : sub === "link"
+        ? `card ${card.id}: link "${link.label}"`
+        : sub === "say"
+          ? `card ${card.id} says: ${r.card.line}`
+          : sub === "drop"
+            ? `dropped card ${card.id}: "${card.title}" left the board`
+            : `reopened card ${card.id}: "${card.title}" is back on the board (${reopenedWhat(r.was)})`,
   );
   return 0;
 }
@@ -2094,7 +2517,16 @@ function attachSteps(paths, ctx, me, area, key, flags, deps) {
       card = r.card;
     }
   } else if (flags.cardNew !== null) {
-    const r = addCard(dir, area.id, { title: flags.cardNew.trim(), by: canon(me) }, now);
+    const r = addCard(
+      dir,
+      area.id,
+      {
+        title: flags.cardNew.trim(),
+        by: canon(me),
+        ...(flags.icon !== null ? { icon: flags.icon } : {}),
+      },
+      now,
+    );
     if (!r.ok) {
       return boardWhy(r.why);
     }
@@ -2137,7 +2569,8 @@ function attachSteps(paths, ctx, me, area, key, flags, deps) {
       area.id,
       card.id,
       step.id,
-      { again: true, ...(ask ? { ask } : {}) },
+      // FORK 2026-12-20: the step moves to the ticket this send goes to (checkChange says why).
+      { again: true, ticket, ...(ask ? { ask } : {}) },
       now,
     );
     if (!r.ok) {
@@ -2346,10 +2779,51 @@ function summarySection(paths, area, now, deps) {
   }
 }
 
+/** A chat row a turn writes on its way: a tool call or its result (rows of the claude CLI keep its own spelling). */
+const isToolStep = (m) =>
+  m?.role === "toolResult" ||
+  /^tool_?use$/i.test(m?.stopReason ?? "") ||
+  (Array.isArray(m?.content) && /^tool/i.test(m.content.at(-1)?.type ?? ""));
+
+/**
+ * FORK 2026-12-24 (bug-log `wake-armed-with-no-turn`): true only when every sign the gateway has says that chat `key`
+ * is idle: no live run, no prompt held or owed (a turn the worker opened by itself runs tools before its run shows),
+ * and no tool step as its last row (a turn that calls this tool has one, and some providers' runs read `done` while
+ * they work). A turn that ended silent leaves a tool step there too: the ledger lists that end until it hears of the next
+ * turn, so it speaks only for a step that is not newer. A call that fails, a step with no time, or an older gateway without
+ * the fields proves nothing: false.
+ */
+async function provenIdle(key, gw) {
+  const read = (method, params) => gw.call(method, params, 10_000);
+  const isMine = (e) => canon(e?.sessionKey) === key;
+  try {
+    const rows = (await read("sessions.list", { search: key }))?.sessions;
+    const row = (Array.isArray(rows) ? rows : []).find((r) => canon(r?.key) === key);
+    if (isBusy(row) !== false || row.status === "running" || row.pendingPrompts?.length) {
+      return false;
+    }
+    const { open, silentEnds: silent } = await read("promptLedger.status", {});
+    if (!Array.isArray(open) || open.some(isMine)) {
+      return false;
+    }
+    const { messages } = await read("chat.history", { sessionKey: key, limit: 1 });
+    if (!Array.isArray(messages)) {
+      return false;
+    }
+    const last = messages.at(-1);
+    const isOver = (e) => isMine(e) && Number.isFinite(last.timestamp) && last.timestamp <= e.at;
+    return !isToolStep(last) || (Array.isArray(silent) && silent.some(isOver));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * FORK 2026-12-07 (wake from a ticket): a ticket arms the butler's wake on its own key toward its area's root, so
  * the root hears when this turn ends. Code, not prompt: the same armWake `send` uses, one path. The label is the
  * ticket's title as the tab or the pending request knows it, else "".
+ * FORK 2026-12-24: refused when the ticket has no turn running. A script on a timer ran it for an idle ticket, took "the
+ * butler is woken" for "the message is sent", and nothing was sent.
  */
 async function cmdWake(ctx, me, flags, deps) {
   const caller = callerOf(ctx, me);
@@ -2362,6 +2836,15 @@ async function cmdWake(ctx, me, flags, deps) {
           : `not a ticket: ${me} is not a ticket of any area that has a root (the area switch must be on and the area book must name the root)`,
     );
     return 2;
+  }
+  for (let t = 1; await provenIdle(canon(me), deps.gw); t++) {
+    if (t >= TRIES) {
+      deps.err(
+        `${canon(me)} has no turn running, so nothing was armed: \`wake\` arms a watcher for a running turn and does not send anything. To message a ticket from a script, use chat.send with an idempotency key`,
+      );
+      return 4;
+    }
+    await deps.sleep(RETRY_MS); // the run of a turn that just began can show a moment later
   }
   const title =
     ticketsOf(ctx, caller.root)
@@ -2394,34 +2877,55 @@ async function cmdOpen(paths, me, area, title, flags, deps) {
   for (let n = deps.now(); n; n = Math.floor(n / 36)) {
     sid = "0123456789abcdefghijklmnopqrstuvwxyz"[n % 36] + sid;
   }
-  const want = `agent:main:tinker:${sid}`;
+  const late = lateOpens(paths, deps.now());
+  const again = late.find((o) => o.root === canon(me) && o.title === title);
+  const want = again?.key ?? `agent:main:tinker:${sid}`;
+  const made = () => {
+    const store = readJson(paths.sessions);
+    return isObj(store) && (want in store || canon(want) in store);
+  };
   let res;
-  try {
-    // No model: the owner's default and Thalamus decide. The label stays unique for the gateway.
-    const model =
-      flags.model && flags.model !== "auto"
-        ? { model: flags.model, ...(flags.paid ? { paidModelOk: true } : {}) }
-        : {};
-    res = await deps.gw.call(
-      "sessions.create",
-      { key: want, label: `${title.slice(0, 200)} ${sid.slice(-4)}`, ...model },
-      60_000,
+  if (again && made()) {
+    deps.err(
+      `the gateway made ${want} after the last try for "${title}" timed out: taking that chat`,
     );
-  } catch (e) {
-    // FORK 2026-12-13: a request that was SENT and timed out may still have made the chat under `want` (an orphan
-    // chat outside the area, while this line said "nothing was filed"). The key is ours, so look in the session
-    // store: there, the chat is filed as if the gateway had answered; absent, say which key could still appear.
-    const sent = e?.kind === "no-answer" && /^no answer to /.test(e.message ?? "");
-    const store = sent ? readJson(paths.sessions) : null;
-    if (!(isObj(store) && (want in store || canon(want) in store))) {
-      deps.err(
-        sent
-          ? `the gateway did not answer in time (${e.message}); nothing was filed, and the chat may still appear as ${want}, outside the area`
-          : `the gateway did not create the chat (${e.message}); nothing was filed`,
+  } else {
+    try {
+      // No model: the owner's default and Thalamus decide. The label stays unique for the gateway.
+      const model =
+        flags.model && flags.model !== "auto"
+          ? { model: flags.model, ...(flags.paid ? { paidModelOk: true } : {}) }
+          : {};
+      res = await deps.gw.call(
+        "sessions.create",
+        { key: want, label: `${title.slice(0, 200)} ${want.slice(-4)}`, ...model },
+        60_000,
       );
-      return 4;
+    } catch (e) {
+      // FORK 2026-12-13: a request that was SENT and timed out may still have made the chat under `want` (an orphan
+      // chat outside the area, while this line said "nothing was filed"). The key is ours, so look in the session
+      // store: there, the chat is filed as if the gateway had answered; absent, say which key could still appear.
+      const sent = e?.kind === "no-answer" && /^no answer to /.test(e.message ?? "");
+      if (!(sent && made())) {
+        if (sent) {
+          const entry = { root: canon(me), title, key: want, at: deps.now() };
+          saveLateOpens(paths, [...late.filter((o) => o !== again), entry]);
+        }
+        deps.err(
+          sent
+            ? `the gateway did not answer in time (${e.message}); nothing was filed, and the chat may still appear as ${want}, outside the area. Run this same command again in a minute or two (same title): it takes that chat and makes no second one`
+            : `the gateway did not create the chat (${e.message}); nothing was filed`,
+        );
+        return 4;
+      }
+      deps.err(`the gateway answered late (${e.message}), but it made ${want}: filing it`);
     }
-    deps.err(`the gateway answered late (${e.message}), but it made ${want}: filing it`);
+  }
+  if (again) {
+    saveLateOpens(
+      paths,
+      late.filter((o) => o !== again),
+    );
   }
   const key = canon(typeof res?.key === "string" ? res.key : want);
   fileTicketRequest(paths, { rootKey: me, key, title, now: deps.now() });
@@ -2429,6 +2933,8 @@ async function cmdOpen(paths, me, area, title, flags, deps) {
   deps.out(
     `ticket opened in the area ${area.name}: "${title}"; an open page draws its tab, a closed one at its next load`,
   );
+  // Named at birth: a ticket with no name showed as "New chat" or as its label with the key suffix.
+  await nameTicket(paths, key, title, flags.cardNew !== null ? flags.icon : null, "open", deps);
   deps.out(key);
   return 0;
 }
@@ -2455,9 +2961,7 @@ async function cmdSend(paths, me, area, key, file, flags, deps) {
       break;
     }
     if (!opened) {
-      deps.err(
-        `${canon(key)} is not a ticket of the area ${area.name}: open a ticket with \`open\`, or move that chat into this area on the page`,
-      );
+      deps.err(notMyTicketLine(ctx, key, me, area));
       return 2;
     }
     if (t >= TRIES) {
@@ -2474,14 +2978,29 @@ async function cmdSend(paths, me, area, key, file, flags, deps) {
     );
     return 2;
   }
+  const prior = briefSentElsewhere(paths, { rootKey: me, key, message, now: deps.now() });
+  if (prior) {
+    deps.err(briefElsewhereLine(ctx, me, prior, "nothing was sent"));
+    return 1;
+  }
+  let modelLine = null;
   if (flags.model) {
     // As the page's model picker sets it; "auto" gives the choice back to the owner's default and Thalamus.
     try {
-      await deps.gw.call("sessions.patch", {
+      const res = await deps.gw.call("sessions.patch", {
         key: canon(key),
         model: flags.model === "auto" ? null : flags.model,
         ...(flags.paid ? { paidModelOk: true } : {}),
       });
+      // FORK 2026-12-17: the butler's line names the model the ticket runs on (contract rule 4). A patch to the
+      // default model stores no pin (sessions-patch.ts isDefault): a send with --model claude-code/claude-opus-5-5
+      // left the ticket on Auto, pace ran the turn on GPT Sol, and the reply told the owner Opus.
+      modelLine =
+        flags.model === "auto"
+          ? "model: Auto (Thalamus picks it each turn)"
+          : res?.entry?.modelOverride
+            ? `model: ${res.entry.modelOverride} pinned`
+            : `model: Auto, not ${flags.model}: it is the default model, so no pin is stored and Thalamus may run a turn on another model`;
     } catch (e) {
       deps.err(
         `the gateway did not set the model ${flags.model} on ${canon(key)} (${e.message}); nothing was sent`,
@@ -2552,6 +3071,11 @@ async function cmdSend(paths, me, area, key, file, flags, deps) {
   }
   const run = typeof res?.runId === "string" ? ` (run ${res.runId})` : "";
   deps.out(`sent to ${canon(key)}${run}${card}`);
+  try {
+    rememberSend(paths, { rootKey: me, key, message, now: deps.now() });
+  } catch {
+    // The note only guards the next send; a failed write never fails a send that went out.
+  }
   deps.out(
     wake
       ? `wake armed: unit ${wake.unit}, log ${wake.log}; its turn end wakes this chat${wake.task ? ` with the task line "${wake.task}"` : ""} (stop: systemctl --user stop ${wake.unit})`
@@ -2561,6 +3085,26 @@ async function cmdSend(paths, me, area, key, file, flags, deps) {
   if (flags.ask !== null || flags.step !== null) {
     attachAsk(paths, ctx, me, area, key, flags, deps);
   }
+  // FORK 2026-12-18: the ticket takes the subject of the task it was just handed (the card this send carries).
+  // A send with no card (a general order, a quick question) leaves the name as it is.
+  if (flags.cardNew !== null) {
+    await nameTicket(paths, key, flags.cardNew, flags.icon, "send", deps);
+  } else if (flags.card !== null) {
+    const hit = findCard(taskCardsDirFor(paths.desk), flags.card);
+    // A card several workers share (seven J-series workers on one) names none of them: its title would give them
+    // all one name. Each keeps the name that tells it apart.
+    const shared = (hit?.card.steps ?? []).some(
+      (s) => typeof s?.ticket?.key === "string" && canon(s.ticket.key) !== canon(key),
+    );
+    if (hit && !hit.card.dropped && shared) {
+      deps.out("name: kept (send: the card is shared with other workers)");
+    } else if (hit && !hit.card.dropped) {
+      await nameTicket(paths, key, hit.card.title, hit.card.icon, "send", deps);
+    }
+  }
+  if (modelLine) {
+    deps.out(modelLine);
+  }
   deps.out(await busyBesideLine(ctx, me, key, deps));
   const seat = seatRoomLine(deps);
   if (seat) {
@@ -2569,12 +3113,43 @@ async function cmdSend(paths, me, area, key, file, flags, deps) {
   return 0;
 }
 
-async function cmdRead(ctx, me, area, key, n, deps) {
+/**
+ * FORK 2026-12-23: the ticket's steps still to move on its area's board, one line each, and the close command. A
+ * completion wake names the ticket alone; the butler spent `card list` (no step ids), a refused
+ * `card step <card> done` and `card show` to close one step.
+ */
+function ticketStepLines(paths, area, key) {
+  let cards;
+  try {
+    cards = readBoard(taskCardsDirFor(paths.desk), area.id).cards.filter((c) => !c.dropped);
+  } catch (e) {
+    return [`board: unreadable (${e?.message ?? e})`];
+  }
+  const held = cards.flatMap((c) =>
+    openSteps(c)
+      .filter((st) => st.ticket?.key === canon(key))
+      .map((st) => ({ card: c.id, st })),
+  );
+  const lines = held.map(({ card, st }) => {
+    const waits = waitsForOf(st);
+    return `on the board: card ${card} step ${st.id} ${st.state} "${st.label}"${waits ? `, ${waits}` : ""}`;
+  });
+  // One step (the usual case) gets its own command; a standing ticket's many steps share one form.
+  if (held.length === 1) {
+    lines[0] += `; close it with: card step ${held[0].card} ${held[0].st.id} --done --proof "<check>"`;
+  } else if (held.length > 1) {
+    lines.push('close one with: card step <card> <step> --done --proof "<check>"');
+  }
+  return lines;
+}
+
+async function cmdRead(paths, ctx, me, area, key, n, deps) {
   if (!isTicketOf(ctx, key, me)) {
-    deps.err(
-      `${canon(key)} is not a ticket of the area ${area.name}: open a ticket with \`open\`, or move that chat into this area on the page`,
-    );
+    deps.err(notMyTicketLine(ctx, key, me, area));
     return 2;
+  }
+  for (const line of ticketStepLines(paths, area, key)) {
+    deps.out(line);
   }
   let res;
   try {
@@ -2587,9 +3162,9 @@ async function cmdRead(ctx, me, area, key, n, deps) {
     deps.err(`the gateway did not give the history of ${canon(key)}: ${e.message}`);
     return 4;
   }
-  const answers = (res?.messages ?? [])
-    .filter((m) => m?.role === "assistant" && textOf(m).trim())
-    .slice(-n);
+  const msgs = res?.messages ?? [];
+  const said = (m) => m?.role === "assistant" && textOf(m).trim();
+  const answers = msgs.filter(said).slice(-n);
   if (!answers.length) {
     deps.out(`no answer yet in ${canon(key)}`);
     return 0;
@@ -2599,6 +3174,16 @@ async function cmdRead(ctx, me, area, key, n, deps) {
     deps.out(`--- answer ${i + 1} of ${answers.length}${at}`);
     deps.out(textOf(m).trim());
   });
+  // 2026-12-24: a worker's final reply split by a late tool call left only its last paragraph here, and
+  // the root spent three more calls finding the rest. Say what the last turn wrote above what is shown.
+  const turnStart = msgs.findLastIndex((m) => m?.role === "user") + 1;
+  const inTurn = msgs.slice(turnStart).filter(said).length;
+  const hidden = inTurn - Math.min(n, inTurn);
+  if (hidden > 0) {
+    deps.out(
+      `(its last turn wrote ${hidden} more text block${hidden === 1 ? "" : "s"} above this; \`read ${key} ${n + hidden}\` shows them)`,
+    );
+  }
   return 0;
 }
 
@@ -2850,6 +3435,7 @@ const CARD_VALUE_FLAGS = {
   "--card": "card",
   "--card-new": "cardNew",
   "--step": "step",
+  "--icon": "icon",
 };
 const STEP_STATE_FLAGS = {
   "--going": "going",
@@ -2889,6 +3475,7 @@ function parseArgs(argv) {
     card: null,
     cardNew: null,
     step: null,
+    icon: null,
     going: false,
     claimed: false,
     done: false,
@@ -3006,6 +3593,7 @@ function needFlagsSet(flags) {
     card: flags.card !== null,
     cardNew: flags.cardNew !== null,
     step: flags.step !== null,
+    icon: flags.icon !== null,
     going: flags.going,
     claimed: flags.claimed,
     done: flags.done,
@@ -3038,12 +3626,14 @@ function needUsageOk(args, flags) {
 
 /** FORK 2026-12-11 (tasks panel): which flags each `card` form takes (`move` = card step <card> <step>). */
 const CARD_FLAGS = {
-  add: ["title", "link"],
+  add: ["title", "link", "icon"],
+  icon: [],
   stepAdd: ["label", "ask", "ticket"],
   move: ["going", "claimed", "done", "proof", "parked", "waitsFor", "until", "needs", "again"],
   say: ["link"],
   link: [],
   list: ["all", "json"],
+  show: [],
   drop: ["why"],
   reopen: ["why"],
   stuck: ["send"],
@@ -3082,15 +3672,19 @@ function cardUsageOk(args, flags) {
         filled(rest[0]) &&
         filled(rest[1]) &&
         moves.length === 1 &&
-        (!set.includes("proof") || moves[0] === "done") &&
+        (!set.includes("proof") || moves[0] === "done" || moves[0] === "claimed") &&
         (!set.some((k) => k === "waitsFor" || k === "until") || moves[0] === "parked")
       );
     }
     case "say":
     case "link":
       return rest.length === 2 && filled(rest[0]) && filled(rest[1]);
+    case "icon":
+      return rest.length === 2 && filled(rest[0]);
     case "list":
       return rest.length === 0;
+    case "show":
+      return rest.length === 1 && filled(rest[0]);
     case "stuck":
       return rest.length === 0 || (rest.length === 1 && filled(rest[0]));
     default:
@@ -3101,6 +3695,9 @@ function cardUsageOk(args, flags) {
 /** send's board flags: --card or --card-new (with an --ask), --step only with --card and --again. */
 function sendBoardOk(flags) {
   if (flags.card !== null && flags.cardNew !== null) {
+    return false;
+  }
+  if (flags.icon !== null && (flags.cardNew === null || !filled(flags.icon))) {
     return false;
   }
   if ((flags.step !== null) !== (flags.again !== null)) {
@@ -3193,7 +3790,32 @@ async function stopTicket(key, deps) {
   } catch (e) {
     deps.err(`the turn of ${key} is stopped, its helpers maybe not: ${e.message}`);
   }
-  return { aborted, killed, tasks };
+  return { aborted, killed, tasks, jobs: stopLongjobsOf(key, deps) };
+}
+
+// FORK 2026-12-16: a stopped ticket's long jobs kept running and the board still counted the ticket as working, so the
+// owner had to ask twice; a plain `systemctl stop` of them would have woken the ticket with the job's own wake text,
+// which can start new work. The longjob tool's `stop --no-wake` ends them with no wake and an end record the board
+// reads as stopped. Returns how many it ended: 0 when the ticket has no running job or the tool is not installed.
+function stopLongjobsOf(key, deps) {
+  const script = deps.longjobScript;
+  if (!deps.longjobRoot || !script || !fs.existsSync(script)) {
+    return 0;
+  }
+  const k = canon(key);
+  if (!runningJobChats(deps.longjobRoot, deps.now ? deps.now() : Date.now()).has(k)) {
+    return 0;
+  }
+  const r = (deps.run ?? spawnSync)(
+    process.execPath,
+    [script, "stop", "--session", k, "--no-wake", "--why", `ticket ${k} stopped`],
+    { encoding: "utf8", timeout: 120_000 },
+  );
+  const out = String(r?.stdout ?? "");
+  if (r?.status !== 0) {
+    deps.err(`the long jobs of ${key} did not all stop: ${(out + String(r?.stderr ?? "")).trim()}`);
+  }
+  return out.split("\n").filter((l) => l.includes(": stopped, no wake")).length;
 }
 
 /** Pin every idle ticket of the area; a busy ticket is left. Gateway unknown busy is left too. */
@@ -3252,8 +3874,8 @@ async function cmdControl(paths, me, cmd, key, value, deps) {
       return 4;
     }
     deps.out(
-      r.aborted || r.killed || r.tasks
-        ? `stopped ${key}: ${r.aborted ? "its turn" : "no turn was running"}, ${r.killed} helper${r.killed === 1 ? "" : "s"}, ${r.tasks} background job${r.tasks === 1 ? "" : "s"}`
+      r.aborted || r.killed || r.tasks || r.jobs
+        ? `stopped ${key}: ${r.aborted ? "its turn" : "no turn was running"}, ${r.killed} helper${r.killed === 1 ? "" : "s"}, ${r.tasks} background job${r.tasks === 1 ? "" : "s"}${r.jobs ? `, ${r.jobs} long job${r.jobs === 1 ? "" : "s"} ended without a wake` : ""}`
         : `${key} was not thinking and had no helper or background job running; nothing to stop`,
     );
     return 0;
@@ -3478,7 +4100,9 @@ export async function main(argv, deps) {
           ? reportUsageOk(args, flags)
           : needFlagsSet(flags).every(
               (k) =>
-                (cmd === "send" && ["ask", "card", "cardNew", "step", "again"].includes(k)) ||
+                (cmd === "send" &&
+                  ["ask", "card", "cardNew", "icon", "step", "again"].includes(k)) ||
+                (cmd === "delegate" && ["ask", "card", "cardNew", "icon"].includes(k)) ||
                 (cmd === "sweep" && k === "all") ||
                 (cmd === "wake" && k === "task") ||
                 (cmd === "model" && k === "idle"),
@@ -3499,9 +4123,35 @@ export async function main(argv, deps) {
               (cmd === "list" && args.length === 0) ||
               (CONTROL_CMDS.has(cmd) && controlUsageOk(cmd, args, flags)) ||
               (cmd === "open" && args.length === 1 && args[0].trim()) ||
+              (cmd === "delegate" &&
+                args.length === 2 &&
+                args[0].trim() &&
+                flags.ask !== null &&
+                sendBoardOk(flags)) ||
               (cmd === "send" && args.length === 2 && sendBoardOk(flags)) ||
               (cmd === "read" &&
                 (args.length === 1 || (args.length === 2 && /^[1-9]\d*$/.test(args[1]))))));
+  // FORK 2026-12-16: `card step … --again` takes his new words, `send … --again` does not (--ask carries them),
+  // so the card form typed on send left one positional too many and printed the whole 2 KB usage.
+  if (!ok && p && cmd === "send" && flags.again !== null && args.length === 3) {
+    deps.err(
+      `usage: on send, --again takes no words: put his words in --ask; the extra "${args[2]}" was not sent`,
+    );
+    return 1;
+  }
+  // FORK 2026-12-23: `card step <card> done --proof …` (the move typed as a word, no step id) printed the whole 2 KB
+  // usage, and the butler spent a `card show` on the step id. Name the form and the card's open steps.
+  if (
+    !ok &&
+    p &&
+    cmd === "card" &&
+    args[0] === "step" &&
+    args.length === 3 &&
+    STEP_MOVES.includes(args[2])
+  ) {
+    deps.err(moveWordLine(pathsFrom(deps.env), args[1], args[2]));
+    return 1;
+  }
   if (!ok) {
     deps.err(USAGE);
     return 1;
@@ -3551,16 +4201,18 @@ export async function main(argv, deps) {
         throw new Error(`cannot plan against current ticket state: ${live.why}`);
       }
       const now = deps.now();
-      const jobs = deps.longjobRoot ? runningJobChats(deps.longjobRoot, now) : new Set();
-      const tickets = ticketsOf(ctx, me).map((ticket) => {
-        const row = live.byKey.get(ticket.key);
-        return {
-          key: ticket.key,
-          title: ticket.title ?? row?.label ?? row?.cookiePhrase,
-          updatedAt: row?.run?.lastActiveAt ?? row?.updatedAt,
-          busy: jobs.has(ticket.key) ? true : isBusy(row),
-        };
-      });
+      const jobs = await runningJobs(deps, now);
+      const tickets = ticketsOf(ctx, me)
+        .filter((ticket) => !chatDeleted(ticket, live))
+        .map((ticket) => {
+          const row = live.byKey.get(ticket.key);
+          return {
+            key: ticket.key,
+            title: shownName(ticket, row),
+            updatedAt: row?.run?.lastActiveAt ?? row?.updatedAt,
+            busy: jobs.has(ticket.key) ? true : isBusy(row),
+          };
+        });
       deps.out(JSON.stringify(planCoordination(input, tickets, now), null, 2));
       return 0;
     } catch (error) {
@@ -3579,6 +4231,44 @@ export async function main(argv, deps) {
   }
   if (cmd === "open") {
     return cmdOpen(paths, me, area, args[0].trim(), flags, deps);
+  }
+  // FORK 2026-12-15: the mega-chat's hand-over for a new subject in ONE call, open then send. A root on Astra 6.3
+  // spent 81-307 s and 10-29 tool calls per ask before handing anything over; the contract now makes this its
+  // first call. The send reads the brief before the chat is made, so a missing file opens nothing.
+  if (cmd === "delegate") {
+    let brief = "";
+    try {
+      brief = fs.readFileSync(args[1], "utf8");
+    } catch (e) {
+      deps.err(`cannot read the brief ${args[1]} (${e.code ?? e.message}); no ticket was opened`);
+      return 1;
+    }
+    if (!brief.trim()) {
+      deps.err(`the brief ${args[1]} is empty; no ticket was opened`);
+      return 1;
+    }
+    const prior = briefSentElsewhere(paths, {
+      rootKey: me,
+      key: null,
+      message: brief,
+      now: deps.now(),
+    });
+    if (prior) {
+      deps.err(briefElsewhereLine(ctx, me, prior, "no ticket was opened"));
+      return 1;
+    }
+    let opened = "";
+    const code = await cmdOpen(paths, me, area, args[0].trim(), flags, {
+      ...deps,
+      out: (line) => {
+        opened = line;
+        deps.out(line);
+      },
+    });
+    if (code !== 0) {
+      return code;
+    }
+    return cmdSend(paths, me, area, canon(opened), args[1], flags, deps);
   }
   if (cmd === "usage") {
     return cmdUsage(ctx, me, area, flags, deps);
@@ -3599,7 +4289,7 @@ export async function main(argv, deps) {
   if (cmd === "send") {
     return cmdSend(paths, me, area, key, args[1], flags, deps);
   }
-  return cmdRead(ctx, me, area, key, Number(args[1] ?? 1), deps);
+  return cmdRead(paths, ctx, me, area, key, Number(args[1] ?? 1), deps);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
@@ -3620,9 +4310,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process
           process.env.OPENCLAW_SEAT_ROOM_SCRIPT ||
             path.join(os.homedir(), ".openclaw", "workspace", "scripts", "claude-seat-vault.py"),
         ),
+      minionJobs: () => minionJobChats(minionHubOf(process.env, os.homedir())),
       longjobRoot:
         process.env.OPENCLAW_LONGJOB_ROOT ||
         path.join(os.homedir(), ".openclaw", "canvas", "documents"),
+      longjobScript:
+        process.env.OPENCLAW_LONGJOB_SCRIPT ||
+        path.join(os.homedir(), ".claude", "skills", "longjob", "scripts", "longjob.mjs"),
     });
   } catch (e) {
     console.error(`openclaw-ticket: ${e?.message ?? e}`);

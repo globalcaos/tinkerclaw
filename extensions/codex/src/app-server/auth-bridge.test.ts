@@ -17,7 +17,7 @@ const oauthMocks = vi.hoisted(() => ({
 const providerRuntimeMocks = vi.hoisted(() => ({
   formatProviderAuthProfileApiKeyWithPlugin: vi.fn(),
   refreshProviderOAuthCredentialWithPlugin: vi.fn(
-    async (params: { provider?: string; context: { refresh: string } }) => {
+    async (params: { provider?: string; context: { refresh: string; expires?: number } }) => {
       const refreshed = await oauthMocks.refreshOpenAICodexToken(params.context.refresh);
       return refreshed
         ? {
@@ -523,6 +523,36 @@ describe("bridgeCodexAppServerStartOptions", () => {
         chatgptPlanType: null,
       });
       expect(oauthMocks.refreshOpenAICodexToken).toHaveBeenCalledWith("refresh-token");
+    } finally {
+      await fs.rm(agentDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not make the login look older than it is to force a refresh", async () => {
+    // Its date tells which copy of a login is the newer one, this agent's or the main agent's.
+    const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-app-server-"));
+    oauthMocks.refreshOpenAICodexToken.mockResolvedValueOnce({
+      access: "refreshed-access-token",
+      refresh: "refreshed-refresh-token",
+      expires: Date.now() + 60_000,
+    });
+    try {
+      upsertAuthProfile({
+        agentDir,
+        profileId: "openai-codex:work",
+        credential: {
+          type: "oauth",
+          provider: "openai-codex",
+          access: "refused-access-token",
+          refresh: "refresh-token",
+          expires: Date.now() + 24 * 60 * 60_000,
+          accountId: "account-123",
+        },
+      });
+      const asked = Date.now();
+      await refreshCodexAppServerAuthTokens({ agentDir, authProfileId: "openai-codex:work" });
+      const [refresh] = providerRuntimeMocks.refreshProviderOAuthCredentialWithPlugin.mock.calls;
+      expect(refresh?.[0].context.expires).toBeGreaterThanOrEqual(asked);
     } finally {
       await fs.rm(agentDir, { recursive: true, force: true });
     }

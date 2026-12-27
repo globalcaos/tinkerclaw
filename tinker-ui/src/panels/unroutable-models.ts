@@ -59,7 +59,7 @@ export function openRouterBlockedAttrs(name: string): string {
 }
 
 /**
- * 2026-11-13 (the architect): every chip hovers with the same black card. It always names the model;
+ * 2026-11-13: every chip hovers with the same black card. It always names the model;
  * a note follows only when there is a direction to give (out of tokens, no route). A chip that
  * can be picked keeps its click: only [data-unroutable-note] swallows it.
  */

@@ -18,6 +18,7 @@ import {
 } from "../../config/sessions/reset-policy.js";
 import { resolveChannelResetConfig, resolveSessionResetType } from "../../config/sessions/reset.js";
 import { resolveSessionKey } from "../../config/sessions/session-key.js";
+import { getSessionStoreUnread } from "../../config/sessions/store-layout.js";
 import { loadSessionStore } from "../../config/sessions/store-load.js";
 import type { SessionEntry } from "../../config/sessions/types.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
@@ -56,6 +57,15 @@ type SessionIdMatchSet = {
 
 function buildExplicitSessionIdSessionKey(params: { sessionId: string; agentId?: string }): string {
   return `agent:${normalizeAgentId(params.agentId)}:explicit:${params.sessionId.trim()}`;
+}
+
+function loadSessionStoreForRequest(storePath: string) {
+  const store = loadSessionStore(storePath);
+  const hotError = getSessionStoreUnread(store)?.hotError;
+  if (hotError) {
+    throw hotError;
+  }
+  return store;
 }
 
 function resolveLegacyMainStoreSessionForDefaultAgent(opts: {
@@ -98,7 +108,7 @@ function resolveLegacyMainStoreSessionForDefaultAgent(opts: {
     }
     return undefined;
   }
-  const legacyStore = loadSessionStore(legacyStorePath);
+  const legacyStore = loadSessionStoreForRequest(legacyStorePath);
   for (const legacyKey of legacyKeys) {
     const legacyEntry = legacyStore[legacyKey];
     if (legacyEntry) {
@@ -156,7 +166,7 @@ function collectSessionIdMatchesForRequest(opts: {
       continue;
     }
     const candidateStorePath = resolveStorePath(opts.cfg.session?.store, { agentId });
-    addMatches(loadSessionStore(candidateStorePath), candidateStorePath);
+    addMatches(loadSessionStoreForRequest(candidateStorePath), candidateStorePath);
   }
 
   return { matches, primaryStoreMatches, storeByKey };
@@ -220,7 +230,7 @@ export function resolveSessionKeyForRequest(opts: {
   const storePath = resolveStorePath(sessionCfg?.store, {
     agentId: storeAgentId,
   });
-  const sessionStore = loadSessionStore(storePath);
+  const sessionStore = loadSessionStoreForRequest(storePath);
 
   const ctx: MsgContext | undefined = opts.to?.trim() ? { From: opts.to } : undefined;
   let sessionKey: string | undefined =

@@ -123,16 +123,31 @@ export function buildCodexProvider(options: BuildCodexProviderOptions = {}): Pro
         ...(expires && expires > Date.now() ? { expiresAt: expires } : {}),
       };
     },
-    resolveThinkingProfile: ({ modelId }) => ({
-      levels: [
-        { id: "off" },
-        { id: "minimal" },
-        { id: "low" },
-        { id: "medium" },
-        { id: "high" },
-        ...(isKnownXHighCodexModel(modelId) ? [{ id: "xhigh" as const }] : []),
-      ],
-    }),
+    // FORK 2026-12-18: GPT-6 on the codex route takes low→max and refuses minimal (the same seat list as the
+    // openai-codex profile, 2026-12-13). Without this branch a codex/gpt-6.3-astra spawn asked for max was
+    // clamped to high by agent-command.ts before the request was built (bug codex-gpt6-max-clamped).
+    resolveThinkingProfile: ({ modelId }) =>
+      /^gpt-6(?:\.\d+)?(?:-|$)/i.test(modelId.trim())
+        ? {
+            levels: [
+              { id: "off" },
+              { id: "low" },
+              { id: "medium" },
+              { id: "high" },
+              { id: "xhigh" },
+              { id: "max" },
+            ],
+          }
+        : {
+            levels: [
+              { id: "off" },
+              { id: "minimal" },
+              { id: "low" },
+              { id: "medium" },
+              { id: "high" },
+              ...(isKnownXHighCodexModel(modelId) ? [{ id: "xhigh" as const }] : []),
+            ],
+          },
     resolveSystemPromptContribution: ({ config, modelId }) =>
       resolveCodexSystemPromptContribution({ config, modelId }),
     isModernModelRef: ({ modelId }) => isModernCodexModel(modelId),

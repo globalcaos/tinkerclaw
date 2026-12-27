@@ -60,6 +60,8 @@ const MESSAGE_KEY_RE = /^[A-Za-z0-9:._-]{1,96}$/;
 const HIDDEN = "_hidden.json";
 export const HIDDEN_LIMITS = Object.freeze({ perArea: 200, keepMs: 14 * 86_400_000, title: 120 });
 const GUARD_ID_RE = /^[A-Za-z0-9:._-]{1,120}$/;
+const TOPIC_DISMISSALS = "_topic-dismissals.json";
+const isTopic = (id) => typeof id === "string" && /^t-[0-9a-z]{4,24}$/.test(id);
 /** The longest `again` line an item keeps. */
 export const AGAIN_MAX = 200;
 /** How long GET /api/pending lists a dismissed item, so the page can offer to restore it. */
@@ -550,9 +552,9 @@ export function dropItem(dir, areaId, id, by, why, now) {
 /**
  * FORK 2026-12-06 (need dismiss, C8): his Dismiss on a card of the panel. Seen, not answered: the item leaves the
  * panel and nothing reaches the ticket. -> { ok: true, item } or { ok: false, why } ("no-such", "not-open",
- * "bad-area", "busy", "unreadable").
+ * "stale", "bad-area", "busy", "unreadable"). With a revision, compare the filed time and round under lock.
  */
-export function dismissItem(dir, areaId, id, now) {
+export function dismissItem(dir, areaId, id, now, revision) {
   return mutateArea(dir, areaId, now, (items) => {
     const i = items.findIndex((x) => x.id === id);
     if (i < 0) {
@@ -560,6 +562,9 @@ export function dismissItem(dir, areaId, id, now) {
     }
     if (items[i].state !== "open") {
       return { refuse: "not-open" };
+    }
+    if (revision && (items[i].at !== revision.at || (items[i].round ?? 0) !== revision.round)) {
+      return { refuse: "stale" };
     }
     const item = { ...without(items[i], "again"), state: "dismissed", dismissed: { at: iso(now) } };
     items[i] = item;
@@ -616,22 +621,52 @@ export function findItem(dir, id) {
   return null;
 }
 
+/** The sweeps file: { roots, unswept }, each {} when the file does not hold it. */
+function readSweeps(file) {
+  let doc;
+  try {
+    doc = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {}
+  return {
+    roots: isObj(doc?.roots) ? doc.roots : {},
+    unswept: isObj(doc?.unswept) ? doc.unswept : {},
+  };
+}
+
+const sweepTime = (roots, rootKey) => {
+  const t = Date.parse(roots[rootKey] ?? "");
+  return Number.isFinite(t) ? t : null;
+};
+
+/**
+ * What this root's next sweep looks back to: `previous`, the time of its previous sweep (ms, or null for none), and
+ * `unswept`, the older mark of each ticket whose history that sweep could not read: { <ticket key>: <ms or null> }.
+ */
+export function sweepMarksOf(dir, rootKey) {
+  const { roots, unswept } = readSweeps(path.join(dir, SWEEPS));
+  return { previous: sweepTime(roots, rootKey), unswept: { ...unswept[rootKey] } };
+}
+
 /**
  * The butler's sweep mark: the time of this root's previous sweep (ms, or null for none), and this sweep's
- * time stored in its place. -> { previous } ; previous is null when the mark could not be taken either.
+ * time stored in its place, with the tickets it leaves unswept (sweepMarksOf). -> { previous } ; previous is null
+ * when the mark could not be taken either.
  */
-export function takeSweepMark(dir, rootKey, now) {
+export function takeSweepMark(dir, rootKey, now, unswept = {}) {
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, SWEEPS);
   const done = withLock(file, () => {
-    let roots = {};
-    try {
-      const doc = JSON.parse(fs.readFileSync(file, "utf8"));
-      roots = isObj(doc?.roots) ? doc.roots : {};
-    } catch {}
-    const prev = Date.parse(roots[rootKey] ?? "");
-    writeJson(file, { v: 1, roots: { ...roots, [rootKey]: iso(now) } });
-    return Number.isFinite(prev) ? prev : null;
+    const doc = readSweeps(file);
+    const left = without(doc.unswept, rootKey);
+    if (Object.keys(unswept).length) {
+      left[rootKey] = unswept;
+    }
+    writeJson(file, {
+      v: 1,
+      roots: { ...doc.roots, [rootKey]: iso(now) },
+      ...(Object.keys(left).length ? { unswept: left } : {}),
+    });
+    return sweepTime(doc.roots, rootKey);
   });
   return { previous: done ? done.value : null };
 }
@@ -1240,15 +1275,38 @@ function blocksOf(row) {
 }
 
 /** report-acts.ts rowText: the text blocks joined, or the string content. */
+// FORK 2026-12-17 (mega-chat subjects, tinker-ui.md §5.8CA): the butler ends an answer with `⟦subject:<card id>⟧`
+// (or `… final⟧`) on its last line. The page keys a report on the answer WITHOUT that line (tinker-ui
+// subject-groups.ts rowWithoutSubject), so the keys here drop it the same way: on an assistant row, the last
+// non-empty text block loses its last line when that line is a whole marker.
+const SUBJECT_MARK_LINE_RE = /^⟦subject:t-[0-9a-z]{4,24}(?:\s+final)?⟧$/;
+
+/** subject-groups.ts splitSubjectMarker's text, for a complete marker (a server row is never mid-stream). */
+export function stripSubjectMarker(text) {
+  const end = text.trimEnd();
+  const nl = end.lastIndexOf("\n");
+  if (!end || !SUBJECT_MARK_LINE_RE.test(end.slice(nl + 1).trim())) {
+    return text;
+  }
+  return nl < 0 ? "" : end.slice(0, nl).trimEnd();
+}
+
 function rowWords(row) {
   const c = row?.content;
+  const own = roleOf(row) === "assistant";
   if (typeof c === "string") {
-    return c;
+    return own ? stripSubjectMarker(c) : c;
   }
-  return blocksOf(row)
+  const texts = blocksOf(row)
     .filter((b) => b?.type === "text")
-    .map((b) => String(b.text ?? ""))
-    .join("\n");
+    .map((b) => String(b.text ?? ""));
+  if (own) {
+    const k = texts.findLastIndex((t) => t.trim());
+    if (k >= 0) {
+      texts[k] = stripSubjectMarker(texts[k]);
+    }
+  }
+  return texts.join("\n");
 }
 
 const roleOf = (row) => String(row?.role ?? "").toLowerCase();
@@ -1660,10 +1718,79 @@ function readBody(req, max) {
   });
 }
 
+// A topic fold is independent of task status and of the receipts on individual answers.
+// The revision orders snapshots from the stream, a concurrent GET and the POST response.
+// Zero records an explicit reopen, so an older browser cannot import the topic as closed again.
+function topicDismissals(dir) {
+  let doc;
+  try {
+    doc = JSON.parse(fs.readFileSync(path.join(dir, TOPIC_DISMISSALS), "utf8"));
+  } catch (err) {
+    if (err?.code === "ENOENT") return { rev: 0, areas: {} };
+    return null;
+  }
+  if (!isObj(doc) || !Number.isSafeInteger(doc.rev) || doc.rev < 0 || !isObj(doc.areas))
+    return null;
+  for (const [area, marks] of Object.entries(doc.areas)) {
+    if (!isAreaId(area) || !isObj(marks)) return null;
+    for (const [id, at] of Object.entries(marks)) {
+      if (!isTopic(id) || !Number.isSafeInteger(at) || at < 0) return null;
+    }
+  }
+  return doc;
+}
+
+function changeTopicDismissals(dir, body) {
+  const { area, topic, dismissed, importTopics } = body;
+  const importing = importTopics !== undefined;
+  if (
+    !isAreaId(area) ||
+    body.id !== undefined ||
+    body.guard !== undefined ||
+    body.at !== undefined ||
+    (importing
+      ? topic !== undefined || dismissed !== undefined || !isObj(importTopics)
+      : !isTopic(topic) || typeof dismissed !== "boolean")
+  )
+    return { why: "bad-body" };
+  const entries = importing ? Object.entries(importTopics) : [];
+  if (
+    importing &&
+    (!entries.length ||
+      entries.some(([id, at]) => !isTopic(id) || !Number.isSafeInteger(at) || at <= 0))
+  ) {
+    return { why: "bad-body" };
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, TOPIC_DISMISSALS);
+  const done = withLock(file, () => {
+    const doc = topicDismissals(dir);
+    if (!doc) return { why: "unreadable" };
+    const now = Date.now();
+    const marks = new Map(Object.entries(Object.hasOwn(doc.areas, area) ? doc.areas[area] : {}));
+    if (importing) {
+      // Put legacy marks first. They never evict a more recent, shared choice.
+      const fresh = entries
+        .filter(([id]) => !marks.has(id))
+        .map(([id, at]) => [id, Math.min(at, now)]);
+      if (!fresh.length) return { doc, changed: false };
+      doc.areas[area] = Object.fromEntries([...fresh, ...marks].slice(-200));
+    } else {
+      marks.delete(topic);
+      marks.set(topic, dismissed ? now : 0);
+      doc.areas[area] = Object.fromEntries([...marks].slice(-200));
+    }
+    doc.rev++;
+    writeJson(file, doc);
+    return { doc, changed: true };
+  });
+  return done ? done.value : { why: "busy" };
+}
+
 /** A cheap fingerprint of the area files, the Read marks and the hidden guards (name, size, mtime): what the 5 s
  *  check compares. */
 function dirStamp(dir) {
-  return [...areaIds(dir).map((id) => `${id}.json`), READ, HIDDEN, RECEIPTS]
+  return [...areaIds(dir).map((id) => `${id}.json`), READ, HIDDEN, RECEIPTS, TOPIC_DISMISSALS]
     .map((name) => {
       try {
         const s = fs.statSync(path.join(dir, name));
@@ -1709,6 +1836,7 @@ export function createPendingApi({
     hidden: hiddenGuards(dir),
     // FORK 2026-12-13 (response receipts): his glimpse and read receipts, the same on every page and device.
     receipts: readReceipts(dir),
+    topicDismissals: topicDismissals(dir),
   });
   const eventOf = (dir) => `event: pending\ndata: ${JSON.stringify(bodyOf(dir))}\n\n`;
 
@@ -1920,6 +2048,18 @@ export function createPendingApi({
       body = JSON.parse((await readBody(req, MAX_BODY)).toString("utf8"));
     } catch (e) {
       return sendJson(res, e?.code === "OVERFLOW" ? 413 : 400, { ok: false, why: "bad-body" });
+    }
+    if (isObj(body) && (body.topic !== undefined || body.importTopics !== undefined)) {
+      const result = changeTopicDismissals(dir, body);
+      if (result.why) {
+        const status = result.why === "busy" ? 503 : result.why === "unreadable" ? 500 : 400;
+        return sendJson(res, status, { ok: false, why: result.why });
+      }
+      if (result.changed) {
+        watch(dir);
+        push(dir);
+      }
+      return sendJson(res, 200, { ok: true, topicDismissals: result.doc });
     }
     const { area, id, guard, dismissed, ticket, title, at } = isObj(body) ? body : {};
     const isItem = typeof id === "string" && id !== "" && guard === undefined;

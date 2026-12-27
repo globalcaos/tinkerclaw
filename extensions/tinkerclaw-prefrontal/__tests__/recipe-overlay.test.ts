@@ -12,7 +12,7 @@ import { describe, it, expect } from "vitest";
 import { loadRecipeText, resolveRecipeOverlayDir } from "../recipe-runner.js";
 
 const SLUG = "overlay-demo";
-const KIT_REF = `owner/${SLUG}`;
+const KIT_REF = `globalcaos/${SLUG}`;
 
 // FORK 2026-09-02: the library also stores recipes as `<category>/<name>.md`, and
 // `feature` composes `parallel-build`, `test-hardening`, `code-review` and

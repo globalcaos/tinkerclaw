@@ -4,9 +4,19 @@ import {
   type SupplyState,
   type ThalamusBoardLike,
 } from "openclaw/plugin-sdk/fork-thalamus";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { parseConfig } from "../src/config.js";
 import { createLeafResolver, pacePeerLeaf, peerFirstLeaf } from "../src/leaf-resolver.js";
+
+// The five-hour reserve (src/infra/thalamus-reserve.ts) has its own tests; these cases test routing without it.
+const reserveBefore = process.env.OPENCLAW_THALAMUS_FIVEH_RESERVE;
+beforeAll(() => {
+  process.env.OPENCLAW_THALAMUS_FIVEH_RESERVE = "off";
+});
+afterAll(() => {
+  if (reserveBefore === undefined) delete process.env.OPENCLAW_THALAMUS_FIVEH_RESERVE;
+  else process.env.OPENCLAW_THALAMUS_FIVEH_RESERVE = reserveBefore;
+});
 
 // GPT first for workers (2026-12-08 18:27): a worker Thalamus prices on Claude runs on its GPT peer when that seat is
 // open; otherwise the Claude pick stands as the fallback.
@@ -57,6 +67,14 @@ describe("peerFirstLeaf", () => {
     expect(peerFirstLeaf(OPUS, "high", board({ cooling: true }), "openai")).toBeUndefined();
     expect(peerFirstLeaf(OPUS, "high", board({ rungs: [OPUS] }), "openai")).toBeUndefined();
     expect(peerFirstLeaf(HAIKU, "medium", board(), "openai")).toBeUndefined();
+  });
+
+  it("never moves a pick onto a reserved model, whichever seat is first", () => {
+    const FABLE = "claude-code/claude-fable-5-2";
+    const ASTRA = "openai-codex/gpt-6.3-astra";
+    const both = board({ rungs: [FABLE, ASTRA] });
+    expect(peerFirstLeaf(FABLE, "high", both, "openai")).toBeUndefined();
+    expect(peerFirstLeaf(ASTRA, "high", both, "anthropic")).toBeUndefined();
   });
 
   it("does nothing with no first seat, or for a pick already on it", () => {
@@ -180,6 +198,67 @@ describe("pacePeerLeaf", () => {
   });
 });
 
+describe("a peer the priced effort or the allowed list does not cover", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+  const withSol = (...efforts: string[]): ThalamusBoardLike => {
+    const b = paced(-0.01, 0.051);
+    const [sample] = b.rungs;
+    return {
+      ...b,
+      rungs: [
+        ...b.rungs.filter((r) => r.key !== SOL),
+        ...efforts.map((effort) => ({ ...sample!, key: SOL, effort })),
+      ],
+    };
+  };
+
+  it("runs the peer at an effort the peer has: the next one down, else its lowest", () => {
+    expect(pacePeerLeaf(OPUS, "high", withSol("low", "medium", "xhigh")).swap?.effort).toBe(
+      "medium",
+    );
+    expect(pacePeerLeaf(OPUS, "high", withSol("xhigh", "max")).swap?.effort).toBe("xhigh");
+    expect(peerFirstLeaf(OPUS, "high", withSol("medium"), "openai")?.effort).toBe("medium");
+  });
+
+  const resolverFor = (records: unknown[], orchestrate?: { allowedLeafProviders: string[] }) =>
+    createLeafResolver({
+      cfg: () =>
+        parseConfig({
+          mode: "enforce",
+          enforce: { ownModelChoices: true },
+          ...(orchestrate ? { orchestrate } : {}),
+        }),
+      board: () => paced(-0.01, 0.051),
+      priceUnit: (() => ({
+        chosen: { rung: { key: OPUS, effort: "high" }, price: 1 },
+        options: [
+          { rung: { key: OPUS, effort: "high" }, price: 1 },
+          { rung: { key: SOL, effort: "high" }, price: 0.4 },
+        ],
+      })) as never,
+      now: () => 1,
+      record: (row) => records.push(row),
+    });
+  const ask = { prompt: "Write the summary of the report", site: "subagent" as const };
+
+  it("never leaves the allowed providers, by pace or by a fixed first seat", () => {
+    vi.stubEnv("OPENCLAW_THALAMUS_PEER_FIRST", "");
+    expect(resolverFor([]).resolve(ask)?.model).toBe(OPUS);
+    vi.stubEnv("OPENCLAW_THALAMUS_PEER_FIRST", "openai");
+    expect(resolverFor([]).resolve(ask)?.model).toBe(OPUS);
+  });
+
+  it("records the price of the peer that runs, not of the pick it replaced", () => {
+    vi.stubEnv("OPENCLAW_THALAMUS_PEER_FIRST", "");
+    const records: { model?: string; detail?: { price?: number } }[] = [];
+    const both = { allowedLeafProviders: ["claude-code", "openai-codex"] };
+    expect(resolverFor(records, both).resolve(ask)?.model).toBe(SOL);
+    expect(records[0]).toMatchObject({ model: SOL, detail: { price: 0.4 } });
+  });
+});
+
 describe("spawned worker on Auto", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
@@ -192,7 +271,7 @@ describe("spawned worker on Auto", () => {
       now: () => 1,
       record: (row) => records.push(row),
     });
-  it("chooses inside the worker pair by pace and returns the pace reason", () => {
+  it("keeps a spawned worker on Opus when the board has no live rows to share between (2026-12-21)", () => {
     vi.stubEnv("OPENCLAW_GPT_RUNTIME", "embedded");
     const records: { detail?: { pace?: string } }[] = [];
     const choice = resolverFor(records).resolve({
@@ -200,13 +279,22 @@ describe("spawned worker on Auto", () => {
       role: "worker",
       site: "subagent",
     });
-    expect(choice?.model).toBe(SOL);
-    expect(choice?.reason).toMatch(
-      /^pace: openai -1 pts vs anthropic \+5\.1 pts → openai-codex\/gpt-6\.2-sol@/,
-    );
-    expect(records[0]?.detail?.pace).toBe("pace: openai -1 pts vs anthropic +5.1 pts");
+    expect(choice?.model).toBe(OPUS);
+    expect(choice?.reason).toMatch(/^worker share: .*claude-opus-5-5/);
+    expect(records).toHaveLength(1);
   });
-  it("keeps the stronger model when its lead on the task is above the trade (code: Opus over Sol)", () => {
+  it("five-hour reserve: a held Claude is not offered to new work, but a running child's re-pick still gets it", () => {
+    vi.stubEnv("OPENCLAW_GPT_RUNTIME", "embedded");
+    vi.stubEnv("OPENCLAW_THALAMUS_FIVEH_RESERVE", "10"); // no usage snapshot here: no evidence of room
+    const req = {
+      prompt: "Write the summary of the report",
+      role: "worker" as const,
+      site: "subagent" as const,
+    };
+    expect(resolverFor([]).resolve(req)?.model).not.toBe(OPUS);
+    expect(resolverFor([]).resolve({ ...req, reserve: false })?.model).toBe(OPUS);
+  });
+  it("does the same for code", () => {
     vi.stubEnv("OPENCLAW_GPT_RUNTIME", "embedded");
     const choice = resolverFor([]).resolve({
       prompt: "Implement the patch",
@@ -214,6 +302,6 @@ describe("spawned worker on Auto", () => {
       site: "subagent",
     });
     expect(choice?.model).toBe(OPUS);
-    expect(choice?.reason).toMatch(/^pace: anthropic \+5\.1 pts vs openai -1 pts → claude-code/);
+    expect(choice?.reason).toMatch(/^code share: .*claude-opus-5-5/);
   });
 });

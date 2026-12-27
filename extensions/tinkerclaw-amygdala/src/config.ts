@@ -52,8 +52,8 @@ export interface AmygdalaConfig {
   /** Progressive activation (2026-10-15): a rule Sonnet's reviews find worth it acts on its own (earned.ts). */
   earned: EarnedConfig;
   /**
-   * FORK 2026-12-05 (stand-in.ts): a Claude model answers Jev's questions for one step before a tool call when Jev is on
-   * and silent (breaker open, timeout, error). With no Jev token it never runs.
+   * FORK 2026-12-05 (stand-in.ts): a model answers Jev's questions for one step before a tool call when Jev is on and
+   * silent (breaker open, timeout, error). With no Jev token it never runs. Since 2026-12-17: Luna, then Grok, never Claude.
    */
   standIn: StandInConfig;
 }
@@ -61,15 +61,27 @@ export interface AmygdalaConfig {
 /** FORK 2026-12-05: the stand-in judge (stand-in.ts). */
 export interface StandInConfig {
   mode: "off" | "on";
-  /** `claude-code/<model>`, run through the guard's embedded runner with no tools. */
-  model: string;
+  /**
+   * `provider/model` routes tried in order under one shared clock, run through the guard's embedded runner with no tools.
+   * Owner, 2026-12-17 21:33: the stand-in sends only the Jev alternatives when Jev does not answer, so it is not Claude
+   * work: Luna first, then Grok, never Claude. A `claude-code/` entry is dropped when the config is read.
+   */
+  models: string[];
   timeoutMs: number;
   hourlyCap: number;
 }
 
+/** The stand-in's routes from config: `provider/model` strings, no Claude; none valid → the default ladder. */
+export function standInModels(v: unknown): string[] {
+  const list = (Array.isArray(v) ? v : [v]).filter(
+    (x): x is string => typeof x === "string" && x.includes("/") && !x.startsWith("claude-code/"),
+  );
+  return list.length > 0 ? list : [...DEFAULT_STAND_IN.models];
+}
+
 export const DEFAULT_STAND_IN: StandInConfig = {
   mode: "on",
-  model: "claude-code/claude-sonnet-5-5",
+  models: ["openai-codex/gpt-6-luna", "xai/grok-4.7"],
   timeoutMs: 12_000,
   hourlyCap: 30,
 };
@@ -90,7 +102,7 @@ export const DEFAULT_REVIEW_LADDER = [
   "claude-code/claude-haiku-4-5",
 ];
 
-/** Grok first (the architect's ask, 2026-10-05; the subscription lane), then a different supply so one outage does not end it. */
+/** Grok first (the owner's ask, 2026-10-05; the subscription lane), then a different supply so one outage does not end it. */
 export const DEFAULT_EXPLAIN_LADDER = ["xai/grok-4.6", "claude-code/claude-haiku-4-5"];
 
 const optStr = (v: unknown): string | undefined =>
@@ -212,11 +224,9 @@ export function parseConfig(raw: Raw): AmygdalaConfig {
     },
     standIn: {
       mode: standIn.mode === "off" ? "off" : DEFAULT_STAND_IN.mode,
-      // Claude only, as the fact check: the stand-in reads the same state Jev would, through the guard's own runner.
-      model:
-        typeof standIn.model === "string" && standIn.model.startsWith("claude-code/")
-          ? standIn.model
-          : DEFAULT_STAND_IN.model,
+      // Owner, 2026-12-17 21:33: Luna, then Grok, never Claude. The state is the one Jev itself receives (redacted, no
+      // tool output text: a tool record carries only digests, exit codes and line counts).
+      models: standInModels(standIn.models ?? standIn.model),
       timeoutMs: num(standIn.timeoutMs, DEFAULT_STAND_IN.timeoutMs),
       hourlyCap: num(standIn.hourlyCap, DEFAULT_STAND_IN.hourlyCap),
     },

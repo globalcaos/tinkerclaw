@@ -46,6 +46,7 @@ function endpoint(dir: string, o: object) {
 function run(
   stdin: string,
   env: Record<string, string> = {},
+  reads = true,
 ): Promise<{ code: number | null; out: string }> {
   return new Promise((resolve) => {
     const p = spawn(process.execPath, [SCRIPT], {
@@ -55,6 +56,9 @@ function run(
     let out = "";
     p.stdout.on("data", (d) => (out += d));
     p.on("close", (code) => resolve({ code, out }));
+    if (!reads) {
+      p.stdout.destroy();
+    }
     p.stdin.end(stdin);
   });
 }
@@ -83,6 +87,19 @@ describe("the Claude Code hook script", () => {
     expect(JSON.parse(r.out)).toEqual({
       hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "the list" },
     });
+  });
+
+  it("hands over a note longer than a pipe holds, whole", async () => {
+    const dir = join(tmp, "long");
+    endpoint(dir, { port, token: "tok" });
+    const note = "n".repeat(3_000_000);
+    reply = async () => ({ status: 200, body: JSON.stringify({ additionalContext: note }) });
+    const r = await run(hookJson, { THALAMUS_DATA_DIR: dir });
+    expect(r.code).toBe(0);
+    expect(r.out.length).toBeGreaterThan(note.length);
+    expect(JSON.parse(r.out).hookSpecificOutput.additionalContext === note).toBe(true);
+    // A reader that went away is no failure either.
+    expect(await run(hookJson, { THALAMUS_DATA_DIR: dir }, false)).toEqual({ code: 0, out: "" });
   });
 
   it("sends the token from endpoint.json and the prompt and session from the hook", async () => {

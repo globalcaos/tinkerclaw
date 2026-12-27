@@ -3,7 +3,7 @@ schema: recipe/1.0
 id: visual-feedback-loop
 title: Visual Feedback Loop
 category: operations
-summary: Render any HTML/SVG/UI to a PNG you can actually SEE, then iterate visual edits against the real render instead of guessing
+summary: Render any HTML/SVG/UI to a PNG you can actually SEE, then iterate visual edits against the real render instead of guessing. A replica of a real tool starts from that tool's own front-end code and passes only side by side with a screenshot of the real one
 triggers:
   [
     visual,
@@ -21,6 +21,9 @@ triggers:
     layout,
     "not quite",
     iterate visually,
+    mockup,
+    indistinguishable,
+    replica,
   ]
 effort: standard
 tools: [exec, read, edit]
@@ -142,8 +145,8 @@ render comes first. Then comes every preset the page offers: each zoom, each tab
    words. A refinement of your own is a second change and needs its own renders at every view.
 
 For a page that is already live, try the change there before it ships: a browser on a test machine opens the live
-address, the new styles go into that browser only, and it writes one picture per view. For the OrbisMove panels
-that is one call: `fleet/preview.sh` (usage in its header).
+address, the new styles go into that browser only, and it writes one picture per view. For the robot panels
+that is one call: `fleet/<test-host>-preview.sh` in the panel's build folder (usage in its header).
 
 ## Constraints
 
@@ -154,6 +157,8 @@ that is one call: `fleet/preview.sh` (usage in its header).
 - The render is the verification artifact (Iron Law: evidence before "done").
 
 ## Failures Overcome
+
+- **2026-12-17, tool demos drawn instead of copied.** Four presentation slides meant to show the company's own tools (the robot panel, the vision product, a conveyor app, a fleet view) were built as hand-drawn mockups and reported ready; they were judged not close enough to the real tools. A replica of a real tool now starts from that tool's own HTML/CSS/JS and data shape with a fake backend, and passes only when same-size screenshots of the real tool and the replica, side by side, cannot be told apart.
 
 - **Simulation drift** — previewing a hand-rebuilt overlay instead of the file;
   fixed by screenshotting the real artifact.

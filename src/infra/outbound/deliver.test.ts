@@ -3,6 +3,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { chunkText } from "../../auto-reply/chunk.js";
 import type { ChannelOutboundAdapter } from "../../channels/plugins/types.js";
 import type { OpenClawConfig } from "../../config/config.js";
+import { buildErrorEnvelope } from "../../fork/error-envelope.js";
 import * as mediaCapabilityModule from "../../media/read-capability.js";
 import { createHookRunner } from "../../plugins/hooks.js";
 import { addTestHook } from "../../plugins/hooks.test-helpers.js";
@@ -41,6 +42,9 @@ const queueMocks = vi.hoisted(() => ({
   enqueueDelivery: vi.fn(async () => "mock-queue-id"),
   ackDelivery: vi.fn(async () => {}),
   failDelivery: vi.fn(async () => {}),
+  markDeliveryPartsSent: vi.fn<(id: string, parts: readonly number[]) => Promise<void>>(
+    async () => {},
+  ),
   withActiveDeliveryClaim: vi.fn<
     (
       entryId: string,
@@ -81,6 +85,7 @@ vi.mock("./delivery-queue.js", () => ({
   enqueueDelivery: queueMocks.enqueueDelivery,
   ackDelivery: queueMocks.ackDelivery,
   failDelivery: queueMocks.failDelivery,
+  markDeliveryPartsSent: queueMocks.markDeliveryPartsSent,
   withActiveDeliveryClaim: queueMocks.withActiveDeliveryClaim,
 }));
 vi.mock("../../logging/subsystem.js", () => ({
@@ -279,6 +284,8 @@ describe("deliverOutboundPayloads", () => {
     queueMocks.ackDelivery.mockResolvedValue(undefined);
     queueMocks.failDelivery.mockClear();
     queueMocks.failDelivery.mockResolvedValue(undefined);
+    queueMocks.markDeliveryPartsSent.mockReset();
+    queueMocks.markDeliveryPartsSent.mockResolvedValue(undefined);
     queueMocks.withActiveDeliveryClaim.mockClear();
     queueMocks.withActiveDeliveryClaim.mockImplementation(async (_entryId, fn) => ({
       status: "claimed",
@@ -291,6 +298,20 @@ describe("deliverOutboundPayloads", () => {
     resetDiagnosticEventsForTest();
     releasePinnedPluginChannelRegistry();
     setActivePluginRegistry(emptyRegistry);
+  });
+
+  it("sends the plain line of an error envelope, never its JSON", async () => {
+    const envelope = buildErrorEnvelope({ code: "lane_busy", sessionKey: "agent:main:main" });
+    const sendMatrix = vi.fn().mockResolvedValue({ messageId: "m1", roomId: "!room:example" });
+
+    await deliverMatrixPayload({
+      sendMatrix,
+      payload: { text: `Half an answer.__ERR_ENV__:${JSON.stringify(envelope)}` },
+    });
+
+    expect(sendMatrix.mock.calls.map((call) => call[1])).toEqual([
+      "Half an answer.\n\n🔄 Previous run still shutting down",
+    ]);
   });
 
   it("emits bounded delivery diagnostics for successful outbound sends", async () => {
@@ -1379,6 +1400,275 @@ describe("deliverOutboundPayloads", () => {
       "mock-queue-id",
       "partial delivery failure (bestEffort)",
     );
+  });
+
+  // FORK 2026-12-22 (bug-log `phone-answer-lost-at-restart`): WhatsApp looks for its own error in the queue when it connects.
+  it("says in the queue why a best-effort delivery sent nothing at all", async () => {
+    const sendMatrix = vi.fn().mockRejectedValue(new Error("No active listener"));
+    const onError = vi.fn();
+
+    await deliverOutboundPayloads({
+      cfg: matrixChunkConfig,
+      channel: "matrix",
+      to: "!room:example",
+      payloads: [{ text: "a" }, { text: "b" }],
+      deps: { matrix: sendMatrix },
+      bestEffort: true,
+      onError,
+    });
+
+    expect(onError).toHaveBeenCalledTimes(2);
+    expect(queueMocks.ackDelivery).not.toHaveBeenCalled();
+    expect(queueMocks.failDelivery).toHaveBeenCalledWith("mock-queue-id", "No active listener");
+  });
+
+  describe("queue entry is removed as soon as the channel confirms the send", () => {
+    const registerLine = (outbound: Record<string, unknown>) =>
+      setActivePluginRegistry(
+        createTestRegistry([
+          {
+            pluginId: "line",
+            source: "test",
+            plugin: createOutboundTestPlugin({
+              id: "line",
+              outbound: { deliveryMode: "direct", ...outbound },
+            }),
+          },
+        ]),
+      );
+    const deliverLine = (extra: Partial<Parameters<typeof deliverOutboundPayloads>[0]> = {}) =>
+      deliverOutboundPayloads({
+        cfg: { channels: { line: {} } } as OpenClawConfig,
+        channel: "line",
+        to: "U123",
+        payloads: [{ text: "hello" }],
+        ...extra,
+      });
+
+    it("acks before an after-delivery hook that never returns", async () => {
+      const sendText = vi.fn(async () => ({ channel: "line", messageId: "l-1" }));
+      const afterDeliverPayload = vi.fn(() => new Promise<void>(() => {}));
+      registerLine({ sendText, afterDeliverPayload });
+
+      void deliverLine();
+      await vi.waitFor(() => expect(afterDeliverPayload).toHaveBeenCalled());
+
+      expect(sendText).toHaveBeenCalledTimes(1);
+      expect(queueMocks.ackDelivery).toHaveBeenCalledWith("mock-queue-id");
+      expect(queueMocks.failDelivery).not.toHaveBeenCalled();
+    });
+
+    it("acks and does not fail the send when the transcript copy throws", async () => {
+      const sendText = vi.fn(async () => ({ channel: "line", messageId: "l-1" }));
+      registerLine({ sendText });
+      mocks.appendAssistantMessageToSessionTranscript.mockRejectedValueOnce(new Error("disk full"));
+
+      await expect(
+        deliverLine({ mirror: { sessionKey: "agent:main:main", text: "hello" } }),
+      ).resolves.toHaveLength(1);
+
+      expect(sendText).toHaveBeenCalledTimes(1);
+      expect(queueMocks.ackDelivery).toHaveBeenCalledTimes(1);
+      expect(queueMocks.failDelivery).not.toHaveBeenCalled();
+      expect(logMocks.warn).toHaveBeenCalledWith(
+        "deliverOutboundPayloads: transcript copy of a sent message failed",
+        expect.objectContaining({ error: "disk full" }),
+      );
+    });
+
+    it("has already acked when work after the confirm throws, so recovery cannot resend", async () => {
+      const order: string[] = [];
+      const sendText = vi.fn(async () => {
+        order.push("send");
+        return { channel: "line", messageId: "l-1" };
+      });
+      const pinDeliveredMessage = vi.fn(async () => {
+        order.push("pin");
+        throw new Error("pin denied");
+      });
+      queueMocks.ackDelivery.mockImplementation(async () => {
+        order.push("ack");
+      });
+      registerLine({ sendText, pinDeliveredMessage });
+
+      await expect(
+        deliverLine({
+          payloads: [{ text: "hello", delivery: { pin: { enabled: true, required: true } } }],
+        }),
+      ).rejects.toThrow("pin denied");
+
+      expect(order).toEqual(["send", "ack", "pin"]);
+      expect(queueMocks.failDelivery).not.toHaveBeenCalled();
+    });
+
+    it("still sends an unconfirmed message to retry", async () => {
+      const sendText = vi.fn(async () => {
+        throw new Error("socket closed");
+      });
+      registerLine({ sendText });
+
+      await expect(deliverLine()).rejects.toThrow("socket closed");
+
+      expect(queueMocks.ackDelivery).not.toHaveBeenCalled();
+      expect(queueMocks.failDelivery).toHaveBeenCalledWith("mock-queue-id", "socket closed");
+    });
+
+    it("calls the recovery's early ack before a hook that never returns", async () => {
+      const sendText = vi.fn(async () => ({ channel: "line", messageId: "l-1" }));
+      const afterDeliverPayload = vi.fn(() => new Promise<void>(() => {}));
+      const onSendsConfirmed = vi.fn(async () => {});
+      registerLine({ sendText, afterDeliverPayload });
+
+      void deliverLine({ skipQueue: true, onSendsConfirmed });
+      await vi.waitFor(() => expect(afterDeliverPayload).toHaveBeenCalled());
+
+      expect(onSendsConfirmed).toHaveBeenCalledTimes(1);
+      expect(queueMocks.enqueueDelivery).not.toHaveBeenCalled();
+    });
+
+    it("keeps the post-send work of a sent payload when the next payload fails", async () => {
+      const sendText = vi
+        .fn()
+        .mockResolvedValueOnce({ channel: "line", messageId: "l-1" })
+        .mockRejectedValueOnce(new Error("socket closed"));
+      const afterDeliverPayload = vi.fn(async () => {});
+      registerLine({ sendText, afterDeliverPayload });
+
+      await expect(deliverLine({ payloads: [{ text: "one" }, { text: "two" }] })).rejects.toThrow(
+        "socket closed",
+      );
+
+      expect(afterDeliverPayload).toHaveBeenCalledTimes(1);
+      expect(queueMocks.ackDelivery).not.toHaveBeenCalled();
+      expect(queueMocks.failDelivery).toHaveBeenCalledWith("mock-queue-id", "socket closed");
+    });
+
+    it("logs a queue entry it could not remove", async () => {
+      registerLine({ sendText: vi.fn(async () => ({ channel: "line", messageId: "l-1" })) });
+      queueMocks.ackDelivery.mockRejectedValueOnce(new Error("EACCES"));
+
+      await expect(deliverLine()).resolves.toHaveLength(1);
+
+      expect(logMocks.warn).toHaveBeenCalledWith(
+        "deliverOutboundPayloads: could not remove the queue entry of a sent message",
+        expect.objectContaining({ queueId: "mock-queue-id", error: "EACCES" }),
+      );
+    });
+  });
+
+  describe("a retry sends only the parts the channel did not confirm (bug deliver-partial-resend)", () => {
+    const registerLine = (sendText: ReturnType<typeof vi.fn>) =>
+      setActivePluginRegistry(
+        createTestRegistry([
+          {
+            pluginId: "line",
+            source: "test",
+            plugin: createOutboundTestPlugin({
+              id: "line",
+              outbound: { deliveryMode: "direct", sendText },
+            }),
+          },
+        ]),
+      );
+    const three = [{ text: "one" }, { text: "two" }, { text: "three" }];
+
+    it("records the confirmed parts before marking a batch failed on its third part", async () => {
+      const order: string[] = [];
+      const sendText = vi.fn(async (ctx: { text: string }) => {
+        if (ctx.text === "three") {
+          throw new Error("rate limited");
+        }
+        return { channel: "line", messageId: `l-${ctx.text}` };
+      });
+      registerLine(sendText);
+      queueMocks.markDeliveryPartsSent.mockImplementation(async (_id, parts) => {
+        order.push(`mark ${parts.join(",")}`);
+      });
+      queueMocks.failDelivery.mockImplementationOnce(async () => {
+        order.push("fail");
+      });
+
+      await expect(
+        deliverOutboundPayloads({
+          cfg: { channels: { line: {} } } as OpenClawConfig,
+          channel: "line",
+          to: "U123",
+          payloads: three,
+        }),
+      ).rejects.toThrow("rate limited");
+
+      expect(sendText).toHaveBeenCalledTimes(3);
+      expect(order).toEqual(["mark 0", "mark 1", "mark 0,1", "fail"]);
+      expect(queueMocks.ackDelivery).not.toHaveBeenCalled();
+    });
+
+    it("keeps an unconfirmed middle part queued without an error callback, including on recovery", async () => {
+      const sendText = vi.fn(async (ctx: { text: string }) => {
+        if (ctx.text === "two") {
+          throw new Error("rate limited");
+        }
+        return { channel: "line", messageId: ctx.text };
+      });
+      registerLine(sendText);
+      const batch = {
+        cfg: { channels: { line: {} } } as OpenClawConfig,
+        channel: "line" as const,
+        to: "U123",
+        payloads: three,
+        bestEffort: true,
+      };
+      await deliverOutboundPayloads(batch);
+      expect(queueMocks.markDeliveryPartsSent).toHaveBeenLastCalledWith("mock-queue-id", [0, 2]);
+      expect(queueMocks.failDelivery).toHaveBeenCalledTimes(1);
+      expect(queueMocks.ackDelivery).not.toHaveBeenCalled();
+
+      const onSendsConfirmed = vi.fn(async () => {});
+      sendText.mockClear();
+      // The retry sends only part "two" and it fails: nothing at all went out in this attempt, so the error names its own
+      // cause (bug-log `phone-answer-lost-at-restart`), not "partial delivery failure".
+      await expect(
+        deliverOutboundPayloads({ ...batch, skipQueue: true, skipParts: [0, 2], onSendsConfirmed }),
+      ).rejects.toThrow("rate limited");
+      expect(sendText).toHaveBeenCalledTimes(1);
+      expect(sendText.mock.calls[0]?.[0].text).toBe("two");
+      expect(onSendsConfirmed).not.toHaveBeenCalled();
+    });
+
+    it("skips the parts an earlier attempt delivered", async () => {
+      const sendText = vi.fn(async (ctx: { text: string }) => ({
+        channel: "line",
+        messageId: `l-${ctx.text}`,
+      }));
+      registerLine(sendText);
+
+      const results = await deliverOutboundPayloads({
+        cfg: { channels: { line: {} } } as OpenClawConfig,
+        channel: "line",
+        to: "U123",
+        payloads: three,
+        skipQueue: true,
+        skipParts: [0, 1],
+      });
+
+      expect(sendText).toHaveBeenCalledTimes(1);
+      expect(sendText.mock.calls[0]?.[0]).toEqual(expect.objectContaining({ text: "three" }));
+      expect(results).toHaveLength(1);
+    });
+
+    it("writes no part record for a single-part message", async () => {
+      const sendText = vi.fn(async () => ({ channel: "line", messageId: "l-1" }));
+      registerLine(sendText);
+
+      await deliverOutboundPayloads({
+        cfg: { channels: { line: {} } } as OpenClawConfig,
+        channel: "line",
+        to: "U123",
+        payloads: [{ text: "hello" }],
+      });
+
+      expect(queueMocks.markDeliveryPartsSent).not.toHaveBeenCalled();
+      expect(queueMocks.ackDelivery).toHaveBeenCalledWith("mock-queue-id");
+    });
   });
 
   it("writes raw payloads to the queue before normalization", async () => {

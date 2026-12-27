@@ -82,12 +82,17 @@ export class NodeRegistry {
     return session;
   }
 
+  /** Returns the id of the node that went offline with this connection, or null when none did. */
   unregister(connId: string): string | null {
     const nodeId = this.nodesByConn.get(connId);
     if (!nodeId) {
       return null;
     }
     this.nodesByConn.delete(connId);
+    // The node has reconnected and this is its earlier connection: the one in use keeps the node.
+    if (this.nodesById.get(nodeId)?.connId !== connId) {
+      return null;
+    }
     this.nodesById.delete(nodeId);
     for (const [id, pending] of this.pendingInvokes.entries()) {
       if (pending.nodeId !== nodeId) {

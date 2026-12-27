@@ -1,4 +1,4 @@
-// FORK 2026-10-19 (the architect: phone app) — provider fallback chain with a politeness cache.
+// FORK 2026-10-19 (the owner: phone app) — provider fallback chain with a politeness cache.
 // Order: FlightStats (has belts and an explicit delay), FlightAware, AeroDataBox (only with a key).
 // The first provider that recognises the flight wins. Each provider is asked at most once per flight
 // per POLITE_MS; within that window the cached answer (hit or miss) is reused.

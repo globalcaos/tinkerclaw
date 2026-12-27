@@ -9,7 +9,11 @@
  * With no provider registered (Thalamus off, the normal case) this file does nothing and `decide()` is unchanged.
  * The provider is registered through `openclaw/plugin-sdk/fork-thalamus`; this extension imports no other extension.
  */
-import { getRoutingReadProvider, type ProviderQuestion } from "openclaw/plugin-sdk/fork-thalamus";
+import {
+  getRoutingReadProvider,
+  type ProviderQuestion,
+  type RoutingReadProvider,
+} from "openclaw/plugin-sdk/fork-thalamus";
 import type { FamilyId, Question, Seam, Situation, Verdict } from "./types.js";
 
 export interface Companion {
@@ -44,11 +48,18 @@ function view(s: Situation) {
   };
 }
 
-/** Delegates to whatever provider THALAMUS registered, if any. */
+/** Who asked at each step still waiting for its verdicts. */
+const askedBy = new WeakMap<Situation, RoutingReadProvider>();
+
+/**
+ * Delegates to whatever provider THALAMUS registered, if any. The verdicts go back to the provider that asked: one
+ * registered while the call was out never asked them, and holds no options to read them with.
+ */
 export const routingCompanion: Companion = {
   questionsFor(seam, s) {
     const p = getRoutingReadProvider();
     if (!p) return [];
+    askedBy.set(s, p);
     try {
       return p.questionsFor(seam, view(s)).map((q) => toQuestion(q, seam));
     } catch {
@@ -57,7 +68,7 @@ export const routingCompanion: Companion = {
   },
   observe(seam, s, verdicts) {
     const p = getRoutingReadProvider();
-    if (!p) return;
+    if (!p || askedBy.get(s) !== p) return;
     try {
       p.observe(seam, view(s), verdicts);
     } catch {

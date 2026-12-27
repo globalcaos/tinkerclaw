@@ -206,7 +206,7 @@ describe("window bar", () => {
   });
 });
 
-// FORK 2026-08-28 (the architect): the fixed 1M ruler, the provider-coloured window outline, the red
+// FORK 2026-08-28: the fixed 1M ruler, the provider-coloured window outline, the red
 // excess warning, and the two manual action buttons.
 describe("fixed 1M ruler", () => {
   it("is the denominator regardless of which model answered", () => {
@@ -437,7 +437,7 @@ describe("escaping", () => {
   });
 });
 
-// FORK 2026-08-29 (the architect): THIS CALL and THIS SESSION are panels of numbers, not bars —
+// FORK 2026-08-29: THIS CALL and THIS SESSION are panels of numbers, not bars —
 // "it does not make sense to represent in a graph an unbounded value".
 describe("THIS CALL / THIS SESSION stat panels", () => {
   it("draws no bar for the unbounded values", () => {

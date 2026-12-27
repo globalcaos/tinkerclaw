@@ -1,6 +1,7 @@
 import type { SessionEntry } from "../../config/sessions.js";
 import { logVerbose } from "../../globals.js";
 import { createInternalHookEvent, triggerInternalHook } from "../../hooks/internal-hooks.js";
+import { stopBridgeHeldTurn } from "../../infra/bridge-reattach.js";
 import { normalizeOptionalString } from "../../shared/string-coerce.js";
 import {
   resolveAbortCutoffFromContext,
@@ -92,6 +93,7 @@ async function applyAbortTarget(params: {
   const { abortTarget } = params;
   if (abortTarget.key) {
     replyRunRegistry.abort(abortTarget.key);
+    stopBridgeHeldTurn(abortTarget.key);
   }
   if (abortTarget.sessionId) {
     await abortEmbeddedPiRunForSession(abortTarget.sessionId);

@@ -4,7 +4,7 @@
  * Harness mirrors ingestion.test.ts: mkdtempSync per test, rmSync afterEach.
  */
 
-import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
@@ -47,6 +47,17 @@ describe("createLinkIndex — append + persistence", () => {
     const b = makeIndex();
     expect(b.getLinks("src-1").map((r) => r.targetKey)).toEqual(["beta"]);
     expect(b.getBacklinks("beta").map((r) => r.sourceId)).toEqual(["src-1"]);
+  });
+
+  it("skips a damaged line and keeps the links before and after it", () => {
+    const a = makeIndex();
+    a.append("src-1", { raw: "Alpha", normalized: "alpha", kind: "wikilink" });
+    appendFileSync(a.filePath, '{"id":"torn","sourceId":"src-2","targ\n');
+    a.append("src-3", { raw: "Alpha", normalized: "alpha", kind: "wikilink" });
+
+    const b = makeIndex();
+    expect(b.getBacklinks("alpha").map((r) => r.sourceId)).toEqual(["src-1", "src-3"]);
+    expect(b.backlinkCount("alpha")).toBe(2);
   });
 });
 

@@ -79,7 +79,7 @@ describe("logs.ingest RPC (logging.md §8.2, §9 step 7) — CONTROL: the method
           n2: 1450,
           runId: "9f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f",
           sessionKey: rawKey,
-          fields: { from: "acked", proof: "keyed" },
+          fields: { from: "acked", proof: "transcript" },
         },
         {
           name: "ui.prompt.state",
@@ -124,7 +124,7 @@ describe("logs.ingest RPC (logging.md §8.2, §9 step 7) — CONTROL: the method
           attempts: 2,
           age_ms: 1450,
           from: "acked",
-          proof: "keyed",
+          proof: "transcript",
           run_id: "9f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f",
           session_kind: "tinker",
           session_hash: expect.stringMatching(/^[0-9a-f]{16}$/),

@@ -5,9 +5,22 @@
 // the area holds. The chat on screen is named in the CHAT HEAD, a strip at the top of the chat area. Pure string
 // builders: app.ts gathers the state (areas.ts, the run state, the unread stamps) and binds the clicks.
 import { type Area, type AreaLinePart, type AreaStatus, areaLine, MAIN_AREA_ID } from "./areas.js";
+import { lookChoicesNow } from "./look-parts.js";
+import { type LookLang, lookText } from "./look-settings.js";
 import { dropBeforeId } from "./tab-session-order.js";
 
 type Escape = (s: string) => string;
+
+/** The reader's language now (look.ts); English on an install without the look. */
+const langNow = (): LookLang => lookChoicesNow()?.lang ?? "en";
+
+/**
+ * An area's name as the page shows it (2026-12-22, from Zen's page): Main keeps its English name in the book and shows
+ * "Principal" to a reader in Spanish. Every other name is the reader's own and stays as written.
+ */
+export function shownAreaName(name: string, lang: LookLang = langNow()): string {
+  return name === "Main" ? lookText(lang, name) : name;
+}
 
 export type AreaTabView = {
   area: Area;
@@ -67,7 +80,7 @@ export function areaTabHtml(v: AreaTabView, esc: Escape): string {
   return (
     `<div class="${classes.join(" ")}"${glow} data-area-id="${esc(v.area.id)}" data-hint="${esc(v.hint)}">` +
     `<span class="area-l1"><span class="tab-icon"><span class="tab-icon-glyph">${v.iconHtml}</span></span>` +
-    `<span class="tab-title">${esc(v.area.name)}</span></span>` +
+    `<span class="tab-title">${esc(shownAreaName(v.area.name))}</span></span>` +
     `<span class="area-l2">${line}</span>` +
     `</div>`
   );
@@ -95,31 +108,33 @@ export function areaHint(
 /**
  * Where a dragged area tab would land (FORK 2026-12-05, lane drag): the area it goes before, null for the end. The
  * chat tabs' rule (dropBeforeId: the leading half of the tab under the pointer means "before it"), except that nothing
- * lands before Main: a drop on Main's leading half goes right after Main. `areaIds` is the bar's order.
+ * lands before Main or a permanent area (`fixed`): such a drop goes right after them. `areaIds` is the bar's order.
  */
 export function areaDropBefore(
   areaIds: readonly string[],
   draggedId: string,
   overId: string | null,
   closerToStart: boolean,
+  fixed: readonly string[] = [],
 ): string | null {
   const rest = areaIds.filter((id) => id !== draggedId);
   const before = dropBeforeId(rest, overId, closerToStart);
-  return before === MAIN_AREA_ID ? (rest[rest.indexOf(MAIN_AREA_ID) + 1] ?? null) : before;
+  const pinned = (id: string) => id === MAIN_AREA_ID || fixed.includes(id);
+  return before !== null && pinned(before) ? (rest.find((id) => !pinned(id)) ?? null) : before;
 }
 
 export type AreaMenuAction = "new-chat" | "rename" | "new-area" | "left" | "right" | "delete";
 
-/** The right-click menu of an area tab. Main offers only a new chat and a new area. */
+/** The right-click menu of an area tab. Main and a permanent area (`place.fixed`) offer only a new chat and a new area. */
 export function areaMenuHtml(
   area: Area,
-  place: { canLeft: boolean; canRight: boolean },
+  place: { canLeft: boolean; canRight: boolean; fixed?: boolean },
   esc: Escape,
 ): string {
   const item = (action: AreaMenuAction, label: string, extra = "") =>
     `<button type="button" data-area-action="${action}" class="exec-context-item${extra}">${label}</button>`;
   const sep = `<div class="exec-context-sep"></div>`;
-  if (area.id === MAIN_AREA_ID) {
+  if (area.id === MAIN_AREA_ID || place.fixed) {
     return item("new-chat", "＋ New chat here") + item("new-area", "🗂️ New area…");
   }
   return (
@@ -186,7 +201,7 @@ export type ChatHeadView = {
 export function chatHeadPathHtml(v: ChatHeadView, esc: Escape): string {
   return (
     `<span class="chat-head-area"><span class="chat-head-area-icon">${v.areaIconHtml}</span>` +
-    `<span class="chat-head-area-name">${esc(v.area.name)}</span></span>` +
+    `<span class="chat-head-area-name">${esc(shownAreaName(v.area.name))}</span></span>` +
     `<span class="chat-head-sep" aria-hidden="true">›</span>` +
     `<span class="chat-head-chat${v.titleClasses.map((c) => ` ${c}`).join("")}" data-head-act="title" data-hint="${esc(v.hint)}">${v.titleHtml}</span>`
   );
@@ -263,8 +278,8 @@ export function chatHeadParts(i: {
 export function megaHeadPathHtml(v: { area: Area; areaIconHtml: string }, esc: Escape): string {
   return (
     `<span class="chat-head-area chat-head-area--mega"><span class="chat-head-area-icon">${v.areaIconHtml}</span>` +
-    `<span class="chat-head-area-name">${esc(v.area.name)}</span></span>` +
-    `<span class="chat-head-mega" data-hint="The chat of the whole area: it opens or wakes a ticket for each task">mega-chat</span>`
+    `<span class="chat-head-area-name">${esc(shownAreaName(v.area.name))}</span></span>` +
+    `<span class="chat-head-mega" data-hint="The chat of the whole area: it opens or wakes a worker for each task">mega-chat</span>`
   );
 }
 
@@ -275,18 +290,32 @@ export function megaHeadPathHtml(v: { area: Area; areaIconHtml: string }, esc: E
 export function ticketHeadPathHtml(v: ChatHeadView, esc: Escape): string {
   return (
     `<button type="button" class="chat-head-back" data-head-act="back" data-hint="${esc(`Back to the mega-chat of ${v.area.name}`)}">` +
-    `<span aria-hidden="true">‹</span> ${esc(v.area.name)}</button>` +
+    `<span aria-hidden="true">‹</span> ${esc(shownAreaName(v.area.name))}</button>` +
     `<span class="chat-head-chat chat-head-chat--ticket${v.titleClasses.map((c) => ` ${c}`).join("")}" data-head-act="title" data-hint="${esc(v.hint)}">${v.titleHtml}</span>`
   );
 }
 
-/** The composer's words: the root takes what he needs in the area, a ticket is talked to directly. */
-export function composerPlaceholder(view: ChatView, agentName: string, areaName: string): string {
+/**
+ * The composer's words: the root takes what he needs in the area, a ticket is talked to directly. In the reader's
+ * language since 2026-12-22 (Zen's ask: "Dile a Mia qué necesitas en …"); English unless the look says otherwise.
+ */
+export function composerPlaceholder(
+  view: ChatView,
+  agentName: string,
+  areaName: string,
+  lang: LookLang = langNow(),
+): string {
   if (view === "ticket") {
-    return "Talk to this ticket directly…";
+    return lookText(lang, "Talk to this worker directly…");
   }
-  const who = agentName.trim() || "the agent";
-  return `Tell ${who} what you need in ${areaName}…`;
+  const who = agentName.trim();
+  // Two sentences, not one with "the agent" put in: Spanish says "al agente", not "a el agente".
+  return lookText(
+    lang,
+    who ? "Tell {who} what you need in {area}…" : "Tell the agent what you need in {area}…",
+  )
+    .replace("{who}", () => who)
+    .replace("{area}", () => shownAreaName(areaName, lang));
 }
 
 /** Right of the chat head: 📊 when the chat has a Gantt chart, ⋯ for the chat's menu, ✕ (not on Main's own chat). */
@@ -303,4 +332,57 @@ export function chatHeadButtonsHtml(b: {
       ? `<button type="button" class="chat-head-btn chat-head-close" data-head-act="close" aria-label="Close chat" data-hint="Close chat">✕</button>`
       : "")
   );
+}
+
+/**
+ * Brings an area's tab wholly into view in the tab row; true when it had to scroll (2026-12-22, from Zen's page, row 5).
+ * On her page a tab made by "+" stayed hidden at the end of the row although the bar's own render scrolls the active
+ * tab into view smoothly. Why that scroll fell short is not proven, so this is a guard, run through
+ * revealAreaTabWhenSettled below. A tab already in view, or one that is gone, is left alone.
+ */
+export function revealAreaTab(scroll: HTMLElement, areaId: string): boolean {
+  const tab = [...scroll.querySelectorAll<HTMLElement>("[data-area-id]")].find(
+    (el) => el.dataset.areaId === areaId,
+  );
+  if (!tab) {
+    return false;
+  }
+  const row = scroll.getBoundingClientRect();
+  const at = tab.getBoundingClientRect();
+  if (at.left >= row.left - 1 && at.right <= row.right + 1) {
+    return false;
+  }
+  tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+  return true;
+}
+
+/** When revealAreaTabWhenSettled first looks, and how long the row must then stay still. */
+export const REVEAL_AFTER_MS = 450;
+export const REVEAL_STILL_MS = 100;
+
+/**
+ * revealAreaTab once the tab row has settled (review 2026-12-23, finding 2): 450 ms after the tab was made, and only if
+ * the row's scrollLeft is the same in two reads 100 ms apart, so it never cuts into the bar's own smooth scroll.
+ * `wanted` is asked before each step: the caller's look part still on, the tab still the active one.
+ */
+export function revealAreaTabWhenSettled(
+  getScroll: () => HTMLElement | null,
+  areaId: string,
+  wanted: () => boolean,
+): void {
+  if (!wanted()) {
+    return;
+  }
+  window.setTimeout(() => {
+    const scroll = getScroll();
+    if (!scroll || !wanted()) {
+      return;
+    }
+    const first = scroll.scrollLeft;
+    window.setTimeout(() => {
+      if (wanted() && getScroll() === scroll && scroll.scrollLeft === first) {
+        revealAreaTab(scroll, areaId);
+      }
+    }, REVEAL_STILL_MS);
+  }, REVEAL_AFTER_MS);
 }

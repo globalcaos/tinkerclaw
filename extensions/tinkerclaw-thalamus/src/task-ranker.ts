@@ -8,7 +8,8 @@
 //
 // IT NEVER FORCES ANYTHING. The ranking is advice; the agent decides what to use.
 
-import { readFileSync } from "node:fs";
+import { closeSync, openSync, readSync, statSync } from "node:fs";
+import { StringDecoder } from "node:string_decoder";
 import {
   capResult,
   createRecall,
@@ -44,10 +45,27 @@ export type TaskRankerDeps = {
 
 /** The text of a card's file, bounded; undefined when it cannot be read (a plugin card points at a folder). */
 export const readCardFile = (path: string): string | undefined => {
+  let fd: number | undefined;
   try {
-    return readFileSync(path, "utf8").slice(0, MAX_CARD_BYTES);
+    fd = openSync(path, "r");
+    const start = Buffer.alloc(MAX_CARD_BYTES);
+    const read = readSync(fd, start, 0, MAX_CARD_BYTES, 0);
+    return new StringDecoder("utf8").write(start.subarray(0, read)); // leaves out a character cut at the end
   } catch {
     return undefined;
+  } finally {
+    if (fd !== undefined) {
+      closeSync(fd);
+    }
+  }
+};
+
+/** When a card's file last changed; 0 for one that cannot be asked. */
+const changedAt = (path: string): number => {
+  try {
+    return statSync(path).mtimeMs;
+  } catch {
+    return 0;
   }
 };
 
@@ -57,10 +75,12 @@ export function createTaskRanker(d: TaskRankerDeps) {
     | { sig: string; docs: Map<string, RecallDoc>; recall: ReturnType<typeof createRecall> }
     | undefined;
 
-  /** The catalogue, rebuilt only when a card is added, removed or reworded. */
+  /** The catalogue, rebuilt only when a card is added, removed or reworded, or its file (the headings) changes. */
   const catalogue = () => {
     const cards = d.cards();
-    const sig = cards.map((c) => `${c.id}@${c.version}`).join("|");
+    const sig = cards
+      .map((c) => `${c.id}@${c.version}:${c.path ? changedAt(c.path) : 0}`)
+      .join("|");
     if (built?.sig === sig) return built;
     const list = docsFromCards(cards, read);
     const docs = new Map<string, RecallDoc>(list.map((d) => [d.id, d]));

@@ -63,6 +63,11 @@ describe("frontmatter", () => {
     ]);
   });
 
+  it("an apostrophe inside a word opens no quote, and a byte-order mark hides no block", () => {
+    const fm = parseFrontmatter("\uFEFF---\ntags: [owner's notes, calendar, 'a, b']\n---\n");
+    expect(fm.tags).toEqual(["owner's notes", "calendar", "a, b"]);
+  });
+
   it("returns nothing when there is no block", () => {
     expect(parseFrontmatter("# just a heading")).toEqual({});
     expect(parseFrontmatter("")).toEqual({});
@@ -114,6 +119,14 @@ describe("seeding from the registry", () => {
     ).toBe("ghost");
   });
 
+  it("an empty trigger list falls back on the tags", () => {
+    const [l] = listingWithText(
+      [{ kind: "recipe", name: "r", path: "x" }],
+      () => "---\ntriggers: []\ntags: [travel, booking]\n---\n",
+    );
+    expect(l.triggers).toEqual(["travel", "booking"]);
+  });
+
   it("caps the triggers of a recipe", () => {
     const tags = Array.from({ length: 40 }, (_, i) => `"t${i}"`).join(", ");
     const [l] = listingWithText(
@@ -133,6 +146,19 @@ describe("seeding a plugin", () => {
     ).toBe('Digital thing that "quotes" and works.');
     expect(manifestDescription("{}")).toBeUndefined();
     expect(manifestDescription(undefined)).toBeUndefined();
+  });
+
+  it("takes the plugin's own description, never a setting's, however far into the file it stands", () => {
+    const configSchema = {
+      properties: { a: { description: "One setting." } },
+      pad: "x".repeat(9000),
+    };
+    const of = (o: object) => {
+      const path = write("plugins/p/openclaw.plugin.json", JSON.stringify(o));
+      return listingWithText([{ kind: "plugin", name: "p", path }])[0].description;
+    };
+    expect(of({ id: "p", configSchema })).toBeUndefined();
+    expect(of({ id: "p", configSchema, description: "Does a thing." })).toBe("Does a thing.");
   });
 
   it("makes a plugin card named by the plugin id, with its manifest as the path", () => {

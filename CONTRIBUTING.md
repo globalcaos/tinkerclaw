@@ -1,3 +1,13 @@
+# Contributing to TinkerClaw
+
+1. Clone the repository: `git clone https://github.com/globalcaos/tinkerclaw.git`
+2. Make the change on a branch, with your own agent if you like. The [change-request skill](skills/tinkerclaw-change-request/SKILL.md) walks an agent through it.
+3. Push your branch to your fork and open a pull request against `develop` at [globalcaos/tinkerclaw](https://github.com/globalcaos/tinkerclaw). Issues are closed, so use a pull request even for small changes.
+
+When we merge a pull request, its commits keep their author.
+
+TinkerClaw began as a fork of OpenClaw. The rest of this file is the upstream OpenClaw guide, kept for reference: its links and maintainers are OpenClaw's, not ours.
+
 # Contributing to OpenClaw
 
 Welcome to the lobster tank! 🦞

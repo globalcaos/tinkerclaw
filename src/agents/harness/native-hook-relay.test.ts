@@ -325,6 +325,49 @@ describe("native hook relay registry", () => {
     ).rejects.toThrow("JSON-compatible");
   });
 
+  it("does not apply an in-flight hook result to a replacement turn", async () => {
+    const params = { provider: "codex", sessionId: "s", runId: "r", relayIdKey: "s" } as const;
+    const old = registerNativeHookRelay(params);
+    const call = invokeNativeHookRelay({
+      provider: "codex",
+      relayId: old.relayId,
+      event: "pre_tool_use",
+      rawPayload: { tool_name: "Bash", tool_input: { command: "pwd" } },
+    });
+    const next = registerNativeHookRelay({ ...params, runId: "next" });
+    await expect(call).rejects.toThrow("no longer active");
+    expect(next.renew()).toBe(true);
+  });
+
+  it("cannot revive an orphan at the lease boundary, even with an unaborted signal", () => {
+    vi.useFakeTimers();
+    const relay = registerNativeHookRelay({
+      provider: "codex",
+      sessionId: "s",
+      runId: "r",
+      signal: new AbortController().signal,
+    });
+    vi.advanceTimersByTime(30 * 60_000);
+    expect(relay.renew()).toBe(false);
+    expect(__testing.getNativeHookRelayRegistrationForTests(relay.relayId)).toBeUndefined();
+  });
+
+  it("revokes on abort, including an abort before registration", () => {
+    const controller = new AbortController();
+    const params = {
+      provider: "codex",
+      sessionId: "s",
+      runId: "r",
+      signal: controller.signal,
+    } as const;
+    const relay = registerNativeHookRelay(params);
+    controller.abort();
+    expect(__testing.getNativeHookRelayRegistrationForTests(relay.relayId)).toBeUndefined();
+    expect(relay.renew()).toBe(false);
+    const late = registerNativeHookRelay(params);
+    expect(__testing.getNativeHookRelayRegistrationForTests(late.relayId)).toBeUndefined();
+  });
+
   it("rejects expired relay ids", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-24T12:00:00Z"));
@@ -408,7 +451,7 @@ describe("native hook relay registry", () => {
     expect(beforeToolCall).toHaveBeenCalledWith(
       expect.objectContaining({
         toolName: "exec",
-        params: { command: "rm -rf dist" },
+        params: { command: "rm -rf dist", nativeCwd: "/repo" },
         runId: "run-1",
         toolCallId: "native-call-1",
       }),
@@ -421,6 +464,38 @@ describe("native hook relay registry", () => {
         toolCallId: "native-call-1",
       }),
     );
+  });
+
+  it("gives a Codex shell call its folder as nativeCwd, keeping its own cwd and workdir", async () => {
+    const beforeToolCall = vi.fn(async (..._args: unknown[]) => undefined);
+    initializeGlobalHookRunner(
+      createMockPluginRegistry([{ hookName: "before_tool_call", handler: beforeToolCall }]),
+    );
+    const relay = registerNativeHookRelay({
+      provider: "codex",
+      sessionId: "session-1",
+      runId: "run-1",
+      allowedEvents: ["pre_tool_use"],
+    });
+    const call = (tool_name: string, tool_input: Record<string, unknown>) =>
+      invokeNativeHookRelay({
+        provider: "codex",
+        relayId: relay.relayId,
+        event: "pre_tool_use",
+        rawPayload: { hook_event_name: "PreToolUse", cwd: "/repo", tool_name, tool_input },
+      });
+
+    await call("exec_command", { cmd: ["node", "a.mjs"], workdir: "sub" });
+    await call("Bash", { command: "ls", cwd: "/elsewhere" });
+    await call("mcp__shell__run_command", { command: "ls" });
+
+    expect(
+      beforeToolCall.mock.calls.map(([event]) => (event as { params: unknown }).params),
+    ).toEqual([
+      { cmd: ["node", "a.mjs"], workdir: "sub", nativeCwd: "/repo" },
+      { command: "ls", cwd: "/elsewhere" },
+      { command: "ls" },
+    ]);
   });
 
   it("does not rewrite Codex native tool input when before_tool_call adjusts params", async () => {

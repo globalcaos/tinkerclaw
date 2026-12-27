@@ -16,6 +16,9 @@
  * answer; the *output* responds to the inputs (proven by spawn-budget.test.ts).
  * Do not collapse this to a literal — that would re-introduce a frozen MAX_SPAWNS
  * (the exact J16 anti-pattern).
+ *
+ * FORK 2026-12-22: it has no production caller. The runner used to send this number of
+ * units to every worker as its limit of TOKENS.
  */
 
 import { emitEvent } from "openclaw/plugin-sdk/fork-telemetry";

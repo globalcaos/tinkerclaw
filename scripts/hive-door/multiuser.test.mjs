@@ -324,6 +324,7 @@ describe("multi-user door", () => {
       ["GET", "/tinker/api/media?path=/home/x/a.png"],
       ["POST", "/tinker/api/save-file"],
       ["POST", "/tinker/api/jarvis-mute"],
+      ["GET", "/tinker/api/csp-report"],
       ["GET", "/tinker/api/jarvis-voice/latest"],
       ["POST", "/tinker/api/jarvis-voice/away"],
       ["GET", "/tinker/api/context-anatomy/recent"],
@@ -357,6 +358,7 @@ describe("multi-user door", () => {
       ["GET", "/tinker/api/ui-state"],
       ["POST", "/tinker/api/ui-state"],
       ["GET", "/tinker/api/jarvis-mute"],
+      ["POST", "/tinker/api/csp-report"],
       ["GET", `/tinker/api/context-anatomy/${own}?limit=10`],
       ["GET", `/tinker/api/context-anatomy/${own}/latest`],
     ];

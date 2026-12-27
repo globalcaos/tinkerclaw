@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { evaluateRules, AEGIS_RULES } from "../src/rules.js";
@@ -20,9 +20,11 @@ const LIST = ["own-files", "jsonl"].join(".");
 
 const HOOK = join(__dirname, "..", "hooks", "hard-rules.mjs");
 const dir = mkdtempSync(join(tmpdir(), "aegis-own-"));
-// Everything under /tmp is scratch to the hook, so the targets live outside it.
-mkdirSync(join(homedir(), ".cache"), { recursive: true });
-const work = mkdtempSync(join(homedir(), ".cache", "aegis-own-files-"));
+// Everything under /tmp is scratch to the hook, so the targets live outside it. FORK 2026-12-23: under the home folder
+// of the account, because the suite's own home (test/test-env.ts, homedir()) is under /tmp itself.
+const cache = join(userInfo().homedir, ".cache");
+mkdirSync(cache, { recursive: true });
+const work = mkdtempSync(join(cache, "aegis-own-files-"));
 const policy = join(dir, "policy.json");
 writeFileSync(
   policy,

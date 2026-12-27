@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { TestRunner, type RunnerTestSuite, vi } from "vitest";
+import { TestRunner, type RunnerTestFile, vi } from "vitest";
 
 type EvaluatedModuleNode = {
   promise?: unknown;
@@ -70,15 +70,18 @@ export default class OpenClawNonIsolatedRunner extends TestRunner {
     }
   }
 
-  override async onAfterRunSuite(suite: RunnerTestSuite) {
-    await super.onAfterRunSuite(suite);
-    if (this.config.isolate || !("filepath" in suite) || typeof suite.filepath !== "string") {
+  // Vitest calls startTests once per file, so this runs after every file. onAfterRunSuite does not:
+  // vitest skips it for a file whose tests are all skipped and for one that fails to load, and the
+  // next file on that worker then ran against the modules (and missing mocks) left behind.
+  override onAfterRunFiles(files: RunnerTestFile[]) {
+    super.onAfterRunFiles();
+    if (this.config.isolate) {
       return;
     }
 
     const orderLogPath = process.env.OPENCLAW_VITEST_FILE_ORDER_LOG?.trim();
     if (orderLogPath) {
-      fs.appendFileSync(orderLogPath, `END ${suite.filepath}\n`);
+      fs.appendFileSync(orderLogPath, files.map((file) => `END ${file.filepath}\n`).join(""));
     }
 
     // Mirror the missing cleanup from Vitest isolate mode so shared workers do

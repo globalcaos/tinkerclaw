@@ -5,6 +5,9 @@
   "license": "Apache-2.0",
   "files": [
     "index.ts",
+    "src/claude-accounts.ts",
+    "src/codex-subscription.ts",
+    "src/grok-credits.ts",
     "src/tracker.ts",
     "dist/",
     "openclaw.plugin.json",

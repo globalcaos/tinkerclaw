@@ -1,4 +1,5 @@
 import type { EventEmitter } from "node:events";
+import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -43,13 +44,9 @@ vi.mock("node:child_process", async (importOriginal) => {
       write: () => true,
       end: () => undefined,
     });
-  const spawn = (
-    file: string,
-    args: string[],
-    options?: import("node:child_process").SpawnOptions,
-  ) => {
+  const spawn = (file: string, args: string[]) => {
     if (file !== "systemd-run") {
-      return actual.spawn(file, args, options ?? {});
+      throw new Error(`this test starts no real program, and the worker asked for ${file}`);
     }
     harness.spawns.push({ file, args });
     return Object.assign(new Emitter(), {
@@ -76,6 +73,8 @@ vi.mock("./prompt-loader.js", async (importOriginal) => ({
 
 const { ClaudeCodeWorker, setWorkerMcpMode } = await import("./worker.js");
 const mcp = await import("./worker-mcp.js");
+const { setSystemdUnitAnswerForTest } = await import("./systemd-run.js");
+const { workersRoot } = await import("./worker-transport.js");
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = path.resolve(here, "..", "bin", "tc-rpc.mjs");
@@ -113,18 +112,29 @@ afterAll(async () => {
 });
 
 const saved = new Map<string, string | undefined>();
+let runtimeDir: string;
 beforeEach(() => {
+  runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "tc-mcp-spawn-"));
   harness.spawns.length = 0;
   harness.info.length = 0;
   listStatus = 200;
   setWorkerMcpMode("http");
-  for (const k of ["OPENCLAW_GATEWAY_URL", "OPENCLAW_GATEWAY_TOKEN", "TINKERCLAW_TC_RPC_BIN"]) {
+  for (const k of [
+    "OPENCLAW_GATEWAY_URL",
+    "OPENCLAW_GATEWAY_TOKEN",
+    "TINKERCLAW_TC_RPC_BIN",
+    "XDG_RUNTIME_DIR",
+  ]) {
     if (!saved.has(k)) {
       saved.set(k, process.env[k]);
     }
     delete process.env[k];
   }
+  process.env.XDG_RUNTIME_DIR = runtimeDir;
+  setSystemdUnitAnswerForTest(true); // the systemd start, whatever machine runs the test
   return () => {
+    setSystemdUnitAnswerForTest(null);
+    fs.rmSync(runtimeDir, { recursive: true, force: true });
     for (const [k, v] of saved) {
       if (v === undefined) {
         delete process.env[k];
@@ -149,6 +159,12 @@ async function spawnArgs(extra: { toolsOff?: boolean } = {}): Promise<string[]> 
 const setenv = (args: string[], key: string) =>
   args.find((a) => a.startsWith(`--setenv=${key}=`))?.slice(`--setenv=${key}=`.length);
 
+/** A credential of the one worker started, which its unit reads from a file. */
+const secret = (key: string) => {
+  const [dir] = fs.readdirSync(workersRoot());
+  return fs.readFileSync(path.join(workersRoot(), dir, `secret.${key}`), "utf8");
+};
+
 describe("a chat worker's MCP wiring", () => {
   it("names the gateway's jarvis route and gets its own token when the route is ready", async () => {
     mcp.configureWorkerEndpoint({ port, authMode: "token", token: SHARED });
@@ -160,7 +176,8 @@ describe("a chat worker's MCP wiring", () => {
     expect(JSON.parse(args[at + 1] ?? "{}").mcpServers.jarvis.url).toBe(
       `http://127.0.0.1:${port}${mcp.JARVIS_MCP_PATH}`,
     );
-    const token = setenv(args, "TC_MCP_TOKEN") ?? "";
+    const token = secret("TC_MCP_TOKEN");
+    expect(args.join("\n")).not.toContain(token);
     expect(mcp.verifyWorkerToken(mcp.deriveWorkerTokenKey(SHARED), token)).toBe("agent:main:main");
     expect(setenv(args, "TC_RPC_URL")).toBe(`http://127.0.0.1:${port}${mcp.WORKER_RPC_PATH}`);
     // The plan-call client is on without the gateway's token in the worker.

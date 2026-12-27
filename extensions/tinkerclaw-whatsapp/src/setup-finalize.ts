@@ -1,9 +1,7 @@
-import path from "node:path";
 import {
   DEFAULT_ACCOUNT_ID,
   normalizeAllowFromEntries,
   normalizeE164,
-  pathExists,
   splitSetupEntries,
   type DmPolicy,
   type OpenClawConfig,
@@ -15,6 +13,7 @@ import {
   resolveWhatsAppAccount,
   resolveWhatsAppAuthDir,
 } from "./accounts.js";
+import { readWebAuthState } from "./auth-store.js";
 import { whatsappSetupAdapter } from "./setup-core.js";
 
 type SetupPrompter = Parameters<NonNullable<ChannelSetupWizard["finalize"]>>[0]["prompter"];
@@ -157,8 +156,7 @@ export async function detectWhatsAppLinked(
   accountId: string,
 ): Promise<boolean> {
   const { authDir } = resolveWhatsAppAuthDir({ cfg, accountId });
-  const credsPath = path.join(authDir, "creds.json");
-  return await pathExists(credsPath);
+  return (await readWebAuthState(authDir)) === "linked";
 }
 
 async function promptWhatsAppOwnerAllowFrom(params: {

@@ -1,7 +1,8 @@
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { PlanStore } from "./plan-store.js";
 
 describe("PlanStore", () => {
@@ -160,5 +161,134 @@ describe("PlanStore", () => {
       `---\nschema: prefrontal-plan/1.0\nsessionKey: s\nrunId: r\nintent: ${v}\nstarted: x\nupdated: x\nstatus: in_progress\ncurrentStep: 0\n---\n\n## Plan\n\n- [ ] **0. A**\n`;
     expect(parsePlanMd(head("plain words")).intent).toBe("plain words");
     expect(parsePlanMd(head("'single quoted'")).intent).toBe("single quoted");
+  });
+
+  const plan = (sessionKey: string, intent = `plan of ${sessionKey}`, runId = "r1") => ({
+    sessionKey,
+    intent,
+    runId,
+    steps: [{ title: "A" }],
+  });
+
+  it("keeps one plan per session when the keys differ only in a replaced character", async () => {
+    const keys = ["s:a", "s__a", "s_:a", "s:+34", "s:_34", "s:@34", `s:${"x".repeat(300)}`];
+    for (const k of keys) {
+      await store.set(plan(k));
+    }
+    for (const k of keys) {
+      expect((await store.get(k))?.intent).toBe(`plan of ${k}`);
+    }
+    // Archived under the same run id, they stay apart too.
+    const archived = new Set<string>();
+    for (const k of keys) {
+      archived.add((await store.close({ sessionKey: k, status: "done" })).archivedTo);
+    }
+    expect(archived.size).toBe(keys.length);
+  });
+
+  it("finds a plan saved under the old shared name, for its own session only", async () => {
+    const [mine, other] = ["agent:main:chat:+34600000000", "agent:main:chat:_34600000000"];
+    await store.set(plan(mine));
+    const old = path.join(dir, "agent__main__chat___34600000000.md");
+    fs.renameSync(store.filePathPublic(mine), old);
+
+    expect(await store.get(other)).toBeNull();
+    expect((await store.get(mine))?.intent).toBe(`plan of ${mine}`);
+
+    // A new plan replaces it: the old one must not come back once that is closed.
+    fs.renameSync(store.filePathPublic(mine), old);
+    await store.set(plan(mine, "the next plan"));
+    await store.close({ sessionKey: mine, status: "done" });
+    expect(await store.get(mine)).toBeNull();
+  });
+
+  it("archives inside the archive folder whatever the run id says", async () => {
+    await store.set(plan("agent:main:main", "x", "a/../../../../escaped"));
+    const { archivedTo } = await store.close({ sessionKey: "agent:main:main", status: "done" });
+    expect(path.dirname(path.dirname(archivedTo))).toBe(path.join(dir, "archive"));
+    expect(fs.readdirSync(path.dirname(archivedTo))).toEqual([path.basename(archivedTo)]);
+    expect(fs.readFileSync(archivedTo, "utf-8")).toContain("status: done");
+  });
+
+  it("keeps the live plan when its file cannot be read for a moment", async () => {
+    await store.set(plan("agent:main:main"));
+    const read = vi
+      .spyOn(fsp, "readFile")
+      .mockRejectedValueOnce(Object.assign(new Error("too many open files"), { code: "EMFILE" }));
+    try {
+      await expect(store.get("agent:main:main")).rejects.toThrow("too many open files");
+    } finally {
+      read.mockRestore();
+    }
+    expect((await store.get("agent:main:main"))?.status).toBe("in_progress");
+  });
+
+  it("sets a damaged file aside", async () => {
+    fs.writeFileSync(store.filePathPublic("agent:main:main"), "not a plan");
+    expect(await store.get("agent:main:main")).toBeNull();
+    expect(fs.readdirSync(dir)).toEqual([expect.stringContaining(".broken-")]);
+  });
+
+  it("unlessActive writes only over no plan or a finished one", async () => {
+    const key = "agent:main:main";
+    const setIfIdle = (intent: string) => store.set({ ...plan(key, intent), unlessActive: true });
+    const both = await Promise.all([setIfIdle("first"), setIfIdle("second")]);
+    const kept = both.filter((p) => p !== null);
+    expect(kept).toHaveLength(1);
+    expect((await store.get(key))?.intent).toBe(kept[0].intent);
+
+    await store.setStatus(key, "blocked-awaiting-input");
+    expect(await setIfIdle("third")).toBeNull();
+    expect((await store.get(key))?.intent).toBe(kept[0].intent);
+
+    await store.setStatus(key, "done");
+    expect((await setIfIdle("fourth"))?.intent).toBe("fourth");
+  });
+
+  describe("writers that arrive together", () => {
+    const sessionKey = "agent:main:main";
+    const titles = ["A", "B", "C", "D", "E", "F", "G", "H"];
+    const done = (stepIndex: number) =>
+      ({
+        sessionKey,
+        stepIndex,
+        status: "done",
+        note: `note ${titles[stepIndex]}`,
+        artifact: `artifact ${titles[stepIndex]}`,
+      }) as const;
+
+    beforeEach(async () => {
+      await store.set({
+        sessionKey,
+        intent: "fan out",
+        runId: "r1",
+        steps: titles.map((title) => ({ title })),
+      });
+    });
+
+    it("keeps the status, note and artifact of every step of a parallel group", async () => {
+      await Promise.all(titles.map((_, i) => store.step(done(i))));
+      const plan = await store.get(sessionKey);
+      expect(plan!.steps.map((s) => [s.status, s.note, s.artifact])).toEqual(
+        titles.map((t) => ["done", `note ${t}`, `artifact ${t}`]),
+      );
+    });
+
+    it("keeps a step reported through another store on the same folder", async () => {
+      // Stands in for a second process: it shares the lock file, not this store's queue.
+      const other = new PlanStore({ rootDir: dir });
+      await Promise.all([store.step(done(0)), other.step(done(1))]);
+      const plan = await store.get(sessionKey);
+      expect(plan!.steps.slice(0, 2).map((s) => s.status)).toEqual(["done", "done"]);
+    });
+
+    it("archives a step reported just before the close, and the plan stays closed", async () => {
+      const [, closed] = await Promise.all([
+        store.step(done(0)),
+        store.close({ sessionKey, status: "done" }),
+      ]);
+      expect(fs.readFileSync(closed.archivedTo, "utf-8")).toContain("note A");
+      expect(await store.get(sessionKey)).toBeNull();
+    });
   });
 });

@@ -75,6 +75,34 @@ describe("WhatsAppConnectionController", () => {
     expect(controller.getActiveListener()).toBeNull();
   });
 
+  it("gives up a connection that is still opening when monitoring stops", async () => {
+    const abort = new AbortController();
+    const stoppable = new WhatsAppConnectionController({
+      accountId: "stoppable",
+      authDir: "/tmp/wa-auth",
+      verbose: false,
+      keepAlive: true,
+      heartbeatSeconds: 30,
+      messageTimeoutMs: 60_000,
+      watchdogCheckMs: 5_000,
+      reconnectPolicy: { initialMs: 250, maxMs: 1_000, factor: 2, jitter: 0, maxAttempts: 5 },
+      abortSignal: abort.signal,
+    });
+    const sock = { ws: { close: vi.fn() } };
+    const createListener = vi.fn();
+    createWaSocketMock.mockResolvedValueOnce(sock as never);
+    waitForWaConnectionMock.mockReturnValueOnce(new Promise(() => {}));
+
+    const opening = stoppable.openConnection({ connectionId: "conn-stop", createListener });
+    await vi.waitFor(() => expect(waitForWaConnectionMock).toHaveBeenCalled());
+    abort.abort();
+
+    await expect(opening).rejects.toThrow("stopped while connecting");
+    expect(createListener).not.toHaveBeenCalled();
+    expect(sock.ws.close).toHaveBeenCalledOnce();
+    expect(stoppable.socketRef.current).toBeNull();
+  }, 5_000);
+
   it("lets createWaSocket own the auth barrier before opening a socket", async () => {
     const callOrder: string[] = [];
     createWaSocketMock.mockImplementationOnce(async () => {

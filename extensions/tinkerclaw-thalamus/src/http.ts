@@ -68,6 +68,18 @@ function readBody(req: IncomingMessage, limit = MAX_BODY_BYTES): Promise<string 
   });
 }
 
+/** The body as a JSON object, or undefined when it is anything else. */
+function jsonObject(raw: string): Record<string, unknown> | undefined {
+  try {
+    const v: unknown = JSON.parse(raw);
+    return typeof v === "object" && v !== null && !Array.isArray(v)
+      ? (v as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function createShortlistHandler(
   rt: ShortlistRuntime,
   token: () => string,
@@ -89,10 +101,8 @@ export function createShortlistHandler(
       send(res, 413, {});
       return true;
     }
-    let body: Record<string, unknown>;
-    try {
-      body = JSON.parse(raw) as Record<string, unknown>;
-    } catch {
+    const body = jsonObject(raw);
+    if (!body) {
       send(res, 400, { error: "json" });
       return true;
     }
@@ -162,10 +172,8 @@ export function createDigestHandler(
       send(res, 413, {});
       return true;
     }
-    let body: Record<string, unknown>;
-    try {
-      body = JSON.parse(raw) as Record<string, unknown>;
-    } catch {
+    const body = jsonObject(raw);
+    if (!body) {
       send(res, 400, { error: "json" });
       return true;
     }

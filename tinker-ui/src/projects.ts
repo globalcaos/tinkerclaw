@@ -2,6 +2,7 @@
 // its icon and a phrase in the box, the window with its instructions (project-window.ts), and a line that offers a new chat
 // when one gets long. app.ts starts it only on an install that switched it on; without it nothing here runs.
 // Its styles are styles/projects.css.
+import { lookSlots } from "./look-integrations.js";
 import { openProjectWindow } from "./project-window.js";
 import { filesRow } from "./projects-files.js";
 import {
@@ -27,6 +28,13 @@ export type ProjectsPage = {
   saveTabs: () => void;
   /** Draws the tab bar again. */
   renderTabs: () => void;
+  /** 2026-12-15 (look detail "Projects first"): the list in alphabetical order. Default: the sheet's order. */
+  alphabetical?: () => boolean;
+  /**
+   * 2026-12-15 (look detail "Projects first"): puts the project's open tab on screen, if it has one, and says so. A row
+   * of the list then opens that one instead of a second chat of the same project.
+   */
+  reopen?: (project: Project) => boolean;
 };
 
 export type Projects = {
@@ -36,6 +44,8 @@ export type Projects = {
   refresh: (tab: ProjectTab | undefined, messages: () => number) => void;
   /** The attribute that gives a tab's icon its line drawing in a color theme; "" for a chat of no project. */
   iconAttribute: (tab: ProjectTab) => string;
+  /** Draws the list again, after a change of its order. */
+  redraw: () => void;
 };
 
 export function startProjects(setting: ProjectsSetting, page: ProjectsPage): Projects {
@@ -87,13 +97,32 @@ export function startProjects(setting: ProjectsSetting, page: ProjectsPage): Pro
     icon.className = "project-icon";
     icon.dataset.projectIcon = project.icon;
     icon.setAttribute("aria-hidden", "true");
-    icon.textContent = projectEmoji(project);
+    // look part lineIcons: a part may draw the icon (look-integrations.ts slot `iconFor`); else the project's sign.
+    const drawn = lookSlots.iconFor.decide({
+      kind: "project",
+      name: project.name,
+      icon: project.icon,
+    });
+    if (drawn === undefined) {
+      icon.textContent = projectEmoji(project);
+    } else {
+      icon.innerHTML = drawn;
+    }
     const name = document.createElement("span");
     name.className = "project-name";
     name.textContent = project.name;
     open.append(icon, name);
     open.addEventListener("click", () => {
       show(false);
+      // look part projectTabs: a part may open or choose the project's tab itself.
+      if (lookSlots.projectOpen.decide({ project })) {
+        showChat();
+        return;
+      }
+      if (page.reopen?.(project)) {
+        showChat();
+        return;
+      }
       openChat(project);
     });
     const edit = document.createElement("button");
@@ -104,12 +133,20 @@ export function startProjects(setting: ProjectsSetting, page: ProjectsPage): Pro
       '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="7"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9L7 7M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"/></svg>';
     edit.title = t("Instructions");
     edit.setAttribute("aria-label", `${t("Instructions")} · ${project.name}`);
-    edit.addEventListener("click", () => openProjectWindow(project.name, { text: t, ask }));
+    const openInstructions = () => openProjectWindow(project.name, { text: t, ask });
+    edit.addEventListener("click", () => {
+      // look part projectEdit: a part may show its own menu (rename, instructions) in place of the window.
+      if (!lookSlots.projectMenu.decide({ project, anchor: edit, openInstructions })) {
+        openInstructions();
+      }
+    });
     el.append(open, edit);
     return el;
   }
 
   function fill(): void {
+    // Drawn again with the list: the reader may have switched the language since (2026-12-22).
+    list.setAttribute("aria-label", t("Projects"));
     const title = document.createElement("p");
     title.textContent = t(
       failed
@@ -120,7 +157,15 @@ export function startProjects(setting: ProjectsSetting, page: ProjectsPage): Pro
     );
     // "My files" goes right under the heading, above every project.
     const files = setting.files ? [filesRow(setting.files, t, () => show(false))] : [];
-    list.replaceChildren(title, ...files, ...projects.map(row));
+    const shown = page.alphabetical?.()
+      ? projects.toSorted((a, b) =>
+          a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
+        )
+      : projects;
+    const rows = shown.map((project) => ({ el: row(project), project }));
+    list.replaceChildren(title, ...files, ...rows.map((r) => r.el));
+    // look part projectEdit, lineIcons: what a part adds to the list (a New project row, icons).
+    lookSlots.projectRow.paint({ list, rows, close: () => show(false), reload: () => void load() });
   }
 
   async function load(): Promise<void> {
@@ -155,6 +200,12 @@ export function startProjects(setting: ProjectsSetting, page: ProjectsPage): Pro
     }
     show(false);
     fill();
+    // look part: the list is drawn again from scratch when one of its parts goes on or off.
+    lookSlots.projectRow.ready(fill);
+    lookSlots.iconFor.ready(() => {
+      fill();
+      page.renderTabs();
+    });
     chat.after(toggle, list);
     toggle.addEventListener("click", () => {
       show(list.hidden !== false);
@@ -232,6 +283,7 @@ export function startProjects(setting: ProjectsSetting, page: ProjectsPage): Pro
   return {
     mount,
     refresh,
+    redraw: fill,
     iconAttribute: (tab) => {
       const project = projectOfTab(tab, projects);
       // Only a name of the set goes into the page: the mark comes from a file.

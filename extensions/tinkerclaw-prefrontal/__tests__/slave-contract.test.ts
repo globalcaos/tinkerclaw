@@ -43,6 +43,22 @@ describe("chainRoleOf", () => {
       partnerKey: "agent:main:tinker:closeds",
     });
   });
+  it("passes over an empty key, on the tab or in the chain", () => {
+    const desk = (liveKey: string, savedKey: string) => ({
+      tabs: [
+        { id: "m", sessionKey: "tinker:master" },
+        { id: "s", sessionKey: liveKey },
+      ],
+      choices: {
+        "loop:chains": JSON.stringify([{ master: "m", slave: "s", slaveKey: savedKey }]),
+      },
+    });
+    expect(chainRoleOf(desk("", "tinker:slave"), "tinker:master")).toEqual({
+      role: "master",
+      partnerKey: "agent:main:tinker:slave",
+    });
+    expect(chainRoleOf(desk(" ", ""), "tinker:master")).toBeUndefined();
+  });
   it("is undefined for an unchained chat or a corrupt list", () => {
     expect(chainRoleOf(state, "agent:main:main")).toBeUndefined();
     expect(chainRoleOf({ choices: { "loop:chains": "not json" } }, "x")).toBeUndefined();

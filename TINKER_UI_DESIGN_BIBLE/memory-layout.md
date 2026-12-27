@@ -323,14 +323,14 @@ flowchart TD
 
 ## Engram + compaction state
 
-- `consolidation-state.json` — top-level pointer for the memory consolidation engine (engram pointer-mode, `compaction.pointerMode`). (Lives under `workspace/memory/`; a per-session copy also lives at the ENGRAM root — see next section.)
+- `consolidation-state.json` — the last run of the nightly memory-consolidation routine: its time, the inputs and the counts (`crons/memory-consolidation/routine.md` of the tinker-bridge, step 9). (Lives under `workspace/memory/`; at the ENGRAM root the nightly job keeps one file of the same name with a map of all sessions — see next section.)
 - See J1 (ENGRAM) and J14 (MNEMOSYNE) for the full memory-engine theory.
 
 ## ENGRAM root — `~/.openclaw/engram/` (OSS-harness stores)
 
-A SECOND private memory tree, distinct from `workspace/memory/`. Root resolves to `join(process.env.HOME ?? OPENCLAW_HOME, ".openclaw", "engram")` (see `src/agents/embedded-agent-runner/extensions.ts:159` for the inline-runtime branch; `engramRoot(baseDir?)` in `src/fork/skill-rpc.ts` + `src/cron/jobs/engram-consolidate.ts` use the same default with an `OPENCLAW_HOME` override for tests). Pre-existing contents: `events/`, `embeddings/`, `engram-fts.db`, `artifacts/`, `reflections/`, daily `YYYY-MM-DD.jsonl` event logs, and a per-session `consolidation-state.json`. The OSS-harness upgrades (commit 06f8647fdc, on top of 70ad58e45d) add the stores below. This tree is PRIVATE — never symlinked into the public fork.
+A SECOND private memory tree, distinct from `workspace/memory/`. Root resolves to `join(process.env.HOME ?? "~", ".openclaw", "engram")` in the inline-runtime branch (`src/agents/embedded-agent-runner/extensions.ts:190`), and to `join(process.env.OPENCLAW_HOME ?? homedir(), ".openclaw", "engram")` in `engramRoot(baseDir?)` (`src/fork/skill-rpc.ts`, `src/cron/jobs/engram-consolidate.ts`; tests pass `baseDir`): with `OPENCLAW_HOME` set the two differ. Pre-existing contents: `events/`, `embeddings/`, `engram-fts.db`, `artifacts/`, `reflections/`, daily `YYYY-MM-DD.jsonl` metrics logs, and one `consolidation-state.json` (a map from session key to its state: `lastConsolidatedEventId`, `lastConsolidatedAt` (the pass start), `episodeCount`, and since 2026-12-26 the optional `lastConsolidatedMarker`, the inode and byte range of that event's line, so the next pass reads only the bytes after it; `src/memory/engram/consolidation-tail.ts`). The OSS-harness upgrades (commit 06f8647fdc, on top of 70ad58e45d) add the stores below. This tree is PRIVATE — never symlinked into the public fork.
 
-Convention shared by these stores: **atomic write = write-temp-then-rename** (`feedback_atomic_store_writes`) for whole-file JSON; **append-only JSONL** for per-event logs; **defensive read** (missing/corrupt → empty, never throw); **never-delete** for the versioned knowledge stores (supersession marks `deprecated`, body stays readable + recoverable). The single highest-leverage WRITER here is the `engram-consolidate` cron (04:00 daily, code-only descriptor — see crons.md); RPC handlers (`fork.skill.*`, `fork.curiosity.*`) are the live read/write surface.
+Convention shared by these stores: **atomic write = write-temp-then-rename** (`feedback_atomic_store_writes`) for whole-file JSON (not yet in `recipe-archive/` and `reconciliation-ledger.json`, which still write in place); **append-only JSONL** for per-event logs; **defensive read** (a missing file reads as empty, and so does a corrupt whole-file JSON; the JSONL readers of `event-store.ts`, `link-index.ts` and `metrics.ts` throw on a corrupt line, that of `reflections/` skips it); **never-delete** for the versioned knowledge stores (supersession marks `deprecated`, body stays readable + recoverable). The single highest-leverage WRITER here is the `engram-consolidate` cron (04:00 daily, code-only descriptor — see crons.md); RPC handlers (`fork.skill.*`, `fork.curiosity.*`) are the live read/write surface.
 
 ### `recipe-archive/` — U1 recipe-evolution versioned store (J5 + J13)
 
@@ -343,7 +343,7 @@ Convention shared by these stores: **atomic write = write-temp-then-rename** (`f
 
 ### `skill-library/` — U6 Voyager skill-library-as-code (J5 + J2)
 
-- **Writer:** `createSkillLibrary()` in `src/memory/engram/skill-library.ts`. PRODUCER: `skill-extraction.ts` (structured-procedure `Skill`, optional `verifiedCode`) injected into the `engram-consolidate` cron; `skill-invocation.ts` records outcomes back. RPC: `fork.skill.search` / `fork.skill.recordOutcome` (`src/fork/skill-rpc.ts`).
+- **Writer:** `createSkillLibrary()` in `src/memory/engram/skill-library.ts`. PRODUCERS: `defaultSkillExtractor` in the `engram-consolidate` cron, with no LLM, and the deposit RPC `fork.skill.put`, the only one that can carry the optional `verifiedCode` (the `Skill` type is in `src/memory/storage/types.ts`, the gate in `skill-extraction.ts`); `skill-invocation.ts` records outcomes back. RPC: `fork.skill.search` / `fork.skill.recordOutcome` / `fork.skill.put` (`src/fork/skill-rpc.ts`).
 - **Reader:** embed-ranked search (an injected `EmbedFn` embeds the query + all live skill texts in ONE batch, cosine-ranked) with a token-overlap keyword fallback when no `EmbedFn` is wired.
 - **Layout:** `library.json` (`{ skillId -> SkillLibraryIndexEntry }`) + `skill-<skillId>/v<n>.json` (full `Skill` body per version). Whole-file writes go temp-then-`renameSync` (atomic).
 - **Retention:** NEVER deletes — `deprecate()` marks obsolete while `read()` still returns the body. Re-extraction of a same-named skill bumps `version`; a near-identical skill (Jaccard > 0.8, `SKILL_DEDUP_JACCARD`) merges `sourceEpisodeIds` rather than duplicating (library-bloat mitigation).
@@ -351,7 +351,7 @@ Convention shared by these stores: **atomic write = write-temp-then-rename** (`f
 
 ### `links/<sessionKey>.jsonl` — U9 A-MEM Zettelkasten link index (J3)
 
-- **Writer:** `createLinkIndex()` in `src/memory/engram/link-index.ts` (same JSONL-append + in-memory-cache pattern as `event-store.ts`). PRODUCER: `setLinkBuilderRuntime` registered at the session-setup site `src/agents/embedded-agent-runner/extensions.ts:179` (beside `setIngestionRuntime`); `extractAndIndex()` fires fire-and-forget in `attempt-hooks.ts` `onTurnComplete`, parsing `[[wikilink]]` + entity refs via `mention-parser.ts`.
+- **Writer:** `createLinkIndex()` in `src/memory/engram/link-index.ts` (same JSONL-append + in-memory-cache pattern as `event-store.ts`). PRODUCER: `setLinkBuilderRuntime` registered at the session-setup site `src/agents/embedded-agent-runner/extensions.ts:208` (beside `setIngestionRuntime`, `:200`); `extractAndIndex()` fires fire-and-forget in `attempt-hooks.ts` `onTurnComplete`, parsing `[[wikilink]]` + entity refs via `mention-parser.ts`.
 - **Reader:** `getBacklinks(targetKey)` — 1-hop backlink expansion folded into `retrieval-runtime.ts`. `resolveTargets(eventStore)` late-binds normalized mention keys to concrete event ids (a target may be mentioned before the note it names exists).
 - **Layout:** `links/<sessionKey>.jsonl` — append-only `LinkRecord` rows (`{ id, sourceId, targetKey, mentionText, kind, createdAt }`); two in-memory `Map`s (`forward` / `backward`) rebuilt from the JSONL on first read.
 - **Atomic-write:** `appendFileSync` (single append); never a blind whole-file overwrite.
@@ -375,7 +375,7 @@ Convention shared by these stores: **atomic write = write-temp-then-rename** (`f
 
 ### `reconciliation-ledger.json` — U8 Mem0 write-reconciliation ledger (J1)
 
-- **Writer:** `createReconciliationLedger({ filePath })` in `src/memory/engram/reconciliation-ledger.ts`; the `engram-consolidate` cron passes `filePath: join(baseDir, "reconciliation-ledger.json")`. `reconciler.decide()` (`reconciliation.ts`, ADD/UPDATE/DELETE/NONE) runs in the ingestion append hot-path; `reconcileWindow` runs in consolidation.
+- **Writer:** `createReconciliationLedger({ filePath })` in `src/memory/engram/reconciliation-ledger.ts`; the `engram-consolidate` cron passes `filePath: join(baseDir, "reconciliation-ledger.json")`. `reconciler.decideSync()` (`reconciliation.ts`, ADD or NONE only) runs in the ingestion append hot-path; `reconcileWindow` runs in consolidation.
 - **Layout:** `{ entries: Record<eventId, LedgerEntry>, tail: LedgerEntry[] }` — UPDATE/DELETE take effect as _logical_ supersede/tombstone rows (one per fact-key, latest wins) + a bounded rolling tail of raw decisions. The underlying event JSONL is NEVER physically mutated (append-only audit plane).
 - **Atomic-write:** whole-file `writeFileSync(JSON.stringify(...))` (a future hot path should move to temp-then-rename if it leaves consolidation-only writes); `filePath` absent ⇒ in-memory only.
 - **DARK-LAUNCHED:** gated behind `ENGRAM_RECONCILE` (default OFF → default reconciler is always-ADD = today's behavior, no ledger written). On-disk absent until the flag is set and the cron runs.
@@ -405,15 +405,15 @@ Convention shared by these stores: **atomic write = write-temp-then-rename** (`f
 ### The nightly lesson pass — a repeated correction climbs a four-rung ladder, **watch by default** (FORK 2026-10-25)
 
 - **Input:** Thalamus's correction capture (`extensions/tinkerclaw-thalamus/src/correction-capture.ts`) keeps each class it finds in table `corrections` of `thalamus.sqlite`, with the owner's words redacted and capped at 240 characters. `lessons.mode: off` keeps none. The `j.correction` event row is unchanged.
-- **The pass:** `thalamus.lessons.run` (`src/lesson-sleep.ts` reads, `src/lesson-ladder.ts` decides, pure). Lesson = class, or class + named card. Rungs: 0 nowhere, 1 saved note (`lessons.noteDirs`), 2 task notes (`lessons.taskDirs`), 3 always-read (`lessons.alwaysRead`), 4 drafted check. The rung is read from disk every night, never trusted from the ledger. Causes and repairs: not loaded (rung < 3) → the rule line where it is read; contradicted (an opposing line on rung 2-3) → strike or scope it, always the owner's; vague (no directive, or a hedge) → the concrete line beside it. Only in view + clear + unopposed + a slip after the always-read files last changed → rung 4: a draft in `<dataDir>/lessons/checks/` with the slips as must-catch cases, built later as an amygdala question that starts watch-only (shadow + `earned`). A deleted draft is a decline and is not redrafted.
+- **The pass:** `thalamus.lessons.run` (`src/lesson-sleep.ts` reads, `src/lesson-ladder.ts` decides, pure). Lesson = class, or class + named card. Rungs: 0 nowhere, 1 saved note (`lessons.noteDirs`), 2 task notes (`lessons.taskDirs`), 3 always-read (`lessons.alwaysRead`), 4 drafted check. The rung is read from disk every night, never trusted from the ledger. Causes and repairs: not loaded (rung < 3) → the rule line where it is read; contradicted (an opposing line on rung 2-3) → strike or scope it, always the owner's; vague (no directive, or a hedge) → the concrete line beside it. Only in view + clear + unopposed + a slip after the always-read files last changed (one from before such a change counts only when each file that changed since had also changed after an earlier slip, as the memory index does every evening, and the clear lines of the rule in it still stand, those of `MEMORY.md` aside: `cleanLines`, `changedAfterSlip` in the ledger; on the first night that the rule is clear and unopposed, a skill that changed after the slip makes it wait too, and so does the removal of the file that held the opposing line: `opposedIn`) → rung 4: a draft in `<dataDir>/lessons/checks/` with the slips as must-catch cases, built later as an amygdala question that starts watch-only (shadow + `earned`). A deleted draft is a decline and is not redrafted.
 - **What it may change:** `watch` writes only `<dataDir>/lessons/` (ledger, reports, drafts). `apply` also appends a rule line under `## Lessons from the nightly pass` in `lessons.target` (default the workspace AGENTS.md); it never strikes or rewrites a line. The same asymmetry in amygdala: `learn.autoLoosen` defaults to false, so every loosening of a question waits as an owner card (`src/learn/changes.ts`).
 - **Schedule:** none of its own. The bundled sleep routine (`extensions/tinkerclaw-tinker-bridge/crons/memory-consolidation/routine.md`, step 8a) calls it and copies its `## Lessons` section into the one morning report.
 
 ### Forget — one fact out of every store, with a receipt, **preview by default** (FORK 2026-10-25)
 
 - **Door:** tool `forget` (owner, unsandboxed, optional: `tools.alsoAllow`) and gateway method `memory.forget` (`operator.admin`), both in `extensions/tinkerclaw-forget`. Two calls: a preview finds every copy and writes nothing; in `mode: apply` it returns a one-time confirm code (15 min, memory only, bound to the fact) and the second call redacts.
-- **Places (the receipt's rows):** notes (workspace `*.md`, `memory/`, `memorySearch.extraPaths`, auto-memory, `~/.claude/projects/*/memory`, `<stateDir>/memory`); old versions (`archive/`, `.bak`, transcript checkpoint/reset/deleted copies, redacted; git history and remotes, counted with `git log -S`, never rewritten); search index (engram transcript index: `forgetFile` with `secure_delete` + re-read + `compact`; memory-core: `sync`, then a full rebuild if a search still finds it; any other binary store that still holds it is out of reach); summaries (`.dreams/`, consolidation logs, `<stateDir>/wiki`, engram packs/reflections/artifacts); chat record (gateway transcripts, engram events, Claude Code transcripts and `history.jsonl`, swept again 1 and 10 min after an apply); backups (`backupDirs` text redacted, archives and `remoteCopies` out of reach); the provider, always out of reach.
-- **Redaction:** each copy → `[forgotten YYYY-MM-DD]`, byte-exact elsewhere, JSONL kept valid, temp file + one rename, restarted if the file moved meanwhile; no backup copy. Receipts in `<stateDir>/data/forget/` name files and counts, never the fact or its hash.
+- **Places (the receipt's rows):** notes (workspace `*.md`, `memory/`, `memorySearch.extraPaths`, `extraRoots`, auto-memory, `~/.claude/projects/*/memory`, `<stateDir>/memory`; a folder the owner names is swept whole, also when it is the workspace or lies above it, but of `agents/` only the sessions, never an agent's logins, unless the folder named lies inside `agents/`); old versions (`archive/`, `.bak`, transcript checkpoint/reset/deleted copies, redacted; git history and remotes, counted with `git log -S`, never rewritten); search index (engram transcript index: `forgetFile` with `secure_delete` + re-read + `compact`; memory-core: `sync`, then a full rebuild if a search still finds it; any other binary store that still holds it is out of reach); summaries (`.dreams/`, consolidation logs, `<stateDir>/wiki`, engram packs/reflections/artifacts); chat record (gateway transcripts, engram events, Claude Code transcripts and `history.jsonl`, swept again 1 and 10 min after an apply); backups (`backupDirs` text redacted, archives and `remoteCopies` out of reach); the provider, always out of reach.
+- **Redaction:** each copy → `[forgotten YYYY-MM-DD]`, byte-exact elsewhere, JSONL kept valid, temp file + one rename, restarted if the file moved meanwhile; no backup copy. A file it cannot write whole, or with one line over 64 MB, stays as it was and its row says failed (2026-12-22). A temp file that a killed gateway left behind is cleaned like any other file. Receipts in `<stateDir>/data/forget/` name files and counts, never the fact or its hash: a file or folder named after the fact is listed as out of reach (nothing renames it), with the fact taken out of its name. A receipt that cannot be saved is handed back with that line, and the later passes run all the same.
 - **Not seen:** paraphrases (it matches the fact as written, plus up to 5 variants), anything outside the swept folders (the receipt lists them), channel archives such as the WhatsApp history database, logs and the journal.
 
 ## Retention and eviction
@@ -437,16 +437,16 @@ Two different mechanisms, routinely confused:
 | `persona_state`                                                                     | **NO** — `NON_EVICTABLE_KINDS` | —                                          |
 | `system_event`                                                                      | **NO** — `NON_EVICTABLE_KINDS` | —                                          |
 
-`NON_EVICTABLE_KINDS` is exactly `{compaction_marker, persona_state, system_event}` (`src/memory/engram/event-types.ts:57`, re-confirmed unchanged at HEAD `e57d22f5fcf`); the priority column is `EVICTION_PRIORITY` (`pointer-compaction.ts:17`). Two further overrides in `isEvictable` (`pointer-compaction.ts:62`) beat priority entirely: an event whose `turnId` falls in the **hot tail** (the `budgets.hotTailTurns` newest turns, `:172`) is never evicted, and neither is an event whose `metadata.tags` includes `"constraint"` (`:69`).
+`NON_EVICTABLE_KINDS` is exactly `{compaction_marker, persona_state, system_event}` (`src/memory/engram/event-types.ts:62`); the priority column is `EVICTION_PRIORITY` (`pointer-compaction.ts:17`). Two further overrides in `isEvictable` (`pointer-compaction.ts:62`) beat priority entirely: an event whose `turnId` falls in the **hot tail** (the `budgets.hotTailTurns` newest turns, `:172`) is never evicted, and neither is an event whose `metadata.tags` includes `"constraint"` (`:69`).
 
-**Token accounting:** `estimateTokens(text) = Math.ceil(text.length / 4)` (`src/memory/engram/event-store.ts:52`), stamped onto `MemoryEvent.tokens` at ingest (`ingestion.ts:179`) and summed by `estimateCacheTokens` (`pointer-compaction.ts:53`), plus a flat `MARKER_TOKEN_ESTIMATE = 40` per marker (`:48`). It is a HEURISTIC, not billing — never report it as measured token usage.
+**Token accounting:** `estimateTokens(text) = Math.ceil(text.length / 4)` (`src/memory/engram/event-store.ts:61`), stamped onto `MemoryEvent.tokens` at ingest (`ingestion.ts:239`) and summed by `estimateCacheTokens` (`pointer-compaction.ts:53`), plus a flat `MARKER_TOKEN_ESTIMATE = 40` per marker (`:48`). It is a HEURISTIC, not billing — never report it as measured token usage.
 
 ```mermaid
 flowchart TD
   S["pointerCompact · pointer-compaction.ts:161<br/>target = budgets.ctx minus budgets.headroom"]
   C{"cache tokens over target?"}
   DONE["stop"]
-  V["chooseVictimBlock · :79<br/>oldest contiguous run of EVICTABLE events,<br/>scored by priority times tokens"]
+  V["chooseVictimBlock · :79<br/>the contiguous run of EVICTABLE events<br/>with the highest sum of priority times tokens<br/>(the oldest one only on a tie)"]
   K["NOT evictable · isEvictable :62<br/>NON_EVICTABLE_KINDS · hot-tail turnId · tag constraint"]
   P["read every victim back from the event store · :182<br/>else throw Compaction invariant violated · :184"]
   M["createTimeRangeMarker, splice events out of the cache<br/>mergeMarkers when over markerSoftCap · :204"]
@@ -467,7 +467,7 @@ flowchart TD
 The diagram above is the engram `ContextCache` engine. What the embedded runner runs on the model's real message list is separate:
 
 - **Junk-first** (`evictOldToolResults`, `src/fork/attempt-hooks.ts`, called from `run/attempt.ts` before each prompt; on by default, `ENGRAM_TOOL_EVICTION=0` turns it off). Past 80% of the window, old tool results (outside the last 3 user turns, over 200 tokens) are swapped, oldest first, for a marker until the desk is under 60%. Only `agent.state.messages` changes; every toolCallId pairing is kept and the transcript is not edited.
-- **The marker** (`src/memory/engram/eviction-marker.ts`) quotes the result's exact first and last lines and names its toolCallId. It renders the same bytes for the same result, so the prompt-cache prefix moves once per eviction.
+- **The marker** (`src/memory/engram/eviction-marker.ts`) quotes the start of the result's first non-empty line and the end of its last one, word for word (80 characters at most each, `MARKER_QUOTE_CHARS`), and names its toolCallId. It renders the same bytes for the same result, so the prompt-cache prefix moves once per eviction.
 - **The way back**: `recall({id})` (total-recall plugin, via `findTranscriptItem` in `src/memory/engram/transcript-item.ts`) reads the caller's own transcript and returns the whole result, paged by `offset`/`length`. The record is the transcript, so nothing is copied to a second store.
 - **Pointer compaction** manifests also quote the user's first and last words in the range and give the transcript path and first kept entry id. The **EVICT button** leaves a hidden `custom_message` (`openclaw.evicted-turns`) where it cut, quoting the dropped user words and naming the `.bak` archive.
 - **Not covered**: CLI lanes (claude-code, cli backends) own their context, so none of this reaches them.
@@ -547,7 +547,7 @@ That readback is `readVectorTableDims()` (`:238`) and it is called **twice**, de
 
 | tree                                          | files declaring `VECTOR_TABLE`                                                                         | reached from                                                                                                                    |
 | --------------------------------------------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
-| `src/memory/` (fork core)                     | `manager.ts:43`, `manager-sync-ops.ts:73`, `manager-embedding-ops.ts:34`, `storage/sqlite-store.ts:15` | `src/fork/memory-rpc.ts:40` → `src/memory/search-manager.js` — the `fork.memory.search` RPC                                     |
+| `src/memory/` (fork core)                     | `manager.ts:49`, `manager-sync-ops.ts:75`, `manager-embedding-ops.ts:44`, `storage/sqlite-store.ts:15` | `src/fork/memory-rpc.ts:41` → `src/memory/search-manager.js` — the `fork.memory.search` RPC                                     |
 | `extensions/memory-core/src/memory/` (plugin) | `manager.ts:61`, `manager-sync-ops.ts:71`, `manager-embedding-ops.ts:48`                               | `extensions/memory-core/index.ts:14` → `src/runtime-provider.ts:3` → `./memory/index.js` — the `memory_search` tool and the CLI |
 
 Upstream `cab4a192534` (2026-03-26, "move memory engine into memory plugin") moved the engine into the plugin; the fork's core copy is still on the live path for its own RPC, so **both trees run**. The 2026-08-04 verify-the-shape work landed **only in `src/memory/`**. The plugin twin still stands at `a33cc632002`: it sets `this.vector.dims = dimensions` unconditionally after the CREATE (`extensions/memory-core/src/memory/manager-sync-ops.ts:289`) and swallows a failed drop into `log.debug` (`:315`). **A fix to one copy leaves the other path unfixed** — and note that the 2026-06-23 `verify:` in this file's frontmatter asserts against the PLUGIN copy, so it stays green on the unfixed one; the three `VECTOR CONTRACT` gates beside it assert the copy that was actually repaired.
@@ -597,8 +597,9 @@ verify:
 4. The thalamus chat index is rebuilt only when the catalogue's path or mtime moved (`extensions/tinkerclaw-thalamus/src/pointer-sources.ts`). The mtime is the newer of the database and its `-wal`.
 5. A tool schema goes through redaction and the secret detector once (`src/trajectory/runtime.ts`), remembered by object and by JSON text, with a 1,000-entry ceiling.
 6. A tinker-bridge run's buffered tool events are dropped 30 min after its stream ended, if no drain took them and nothing was recorded since (`extensions/tinkerclaw-tinker-bridge/src/tool-buffer.ts`, armed from the stream's `finally`).
+7. A run opens a transcript of 8 MiB or more through `openSessionManagerForRun` (`src/sessions/transcript-open-incremental.ts`, s20, 2026-12-25): the parse yields every 12 ms, and the parsed prefix is cached by inode, size and a SHA-256 of every prefix byte, so the next open parses only appended bytes. Each run gets its own copy of the entries. The cache is bounded by `OPENCLAW_TRANSCRIPT_OPEN_CACHE_MB` (transcript bytes, default 512, `0` = off; the Pi runs 300 from the gateway drop-in `transcript-cache.conf`), least recently used first. One idle timer is armed for the oldest entry and is never reset on use; it drops only entries unused for 30 min, then re-arms. The heap holds about 1.8x the transcript bytes.
 
-The registry copy, the attribution memo and the schema memo report on `diag.caches` (`subagents.runs-json`, `usage-attribution.memo`, `trajectory.tool-schemas`). A dropped tool buffer logs `[tinker-bridge-tool] dropped N buffered tool events`.
+The registry copy, the attribution memo and the schema memo report on `diag.caches` (`subagents.runs-json`, `usage-attribution.memo`, `trajectory.tool-schemas`, `transcript-open.parsed-prefix`). A dropped tool buffer logs `[tinker-bridge-tool] dropped N buffered tool events`.
 
 **Alternatives rejected.**
 
@@ -772,9 +773,11 @@ read, never the length of a transcript or the number of chats touched since the 
   the same way.
 
 **Choice.** Budgets are shares of the heap limit, with the old fixed numbers kept as ceilings:
-index rows 3 % (at most 256 MiB, env `OPENCLAW_TRANSCRIPT_INDEX_MAX_BYTES`), index structure 1 %
+index rows 8 % (at most 768 MiB, env `OPENCLAW_TRANSCRIPT_INDEX_MAX_BYTES`; 3 % and 256 MiB until 2026-12-22,
+bug `transcript-rows-reread-churn`: the open tabs polled ~440 MB of transcripts and re-read whole ones
+on nearly every poll), index structure 1 %
 (at most 96 MiB, about 256 B a line plus 16 KB an index), Claude CLI rows 1.5 % (at most 128 MiB,
-env `OPENCLAW_CLAUDE_CLI_CACHE_MAX_BYTES`); 16 MiB floor. On the Pi (8,240 MB limit): 247 MB, 82 MB
+env `OPENCLAW_CLAUDE_CLI_CACHE_MAX_BYTES`); 16 MiB floor. On the Pi (8,240 MB limit): 659 MB, 82 MB
 and 124 MB. Idle windows: 10 min (rows), 60 min (index structure). Every release is logged
 (`gateway/transcript-index`, `gateway/transcript-read-cache`, `gateway/claude-cli-transcripts`) and
 counted in the `diag.caches` rows.
@@ -797,14 +800,23 @@ entry's seq in the index structure at ingest, and project only from the last tur
 the requested window; `readSessionMessageCount` then answers a miss from that seq too, where today a
 miss after an append still pays the whole-branch projection (no whole-file read).
 
-**pi `SessionManager.open` (whole-file `loadEntriesFromFile`) reached per turn or per append**, none
-in this lane's files: `src/agents/embedded-agent-runner/run/attempt.ts:1430` (every embedded turn),
-`src/gateway/server-methods/chat-transcript-inject.ts:105` (every injected message),
-`src/gateway/server-methods/chat.ts:1061` and `:1654`, `src/agents/cli-runner/session-history.ts:165`,
-`src/gateway/restart-notice.ts:97`, `extensions/codex/src/app-server/run-attempt.ts:207` and
-`:1136`, `event-projector.ts:765`, `transcript-mirror.ts:32`. In this lane only the legacy loader
+**The whole transcript file is still parsed per turn or per append** in these places, none in this
+lane's files (line numbers of 2026-12-22). Once, through `openSessionManagerOnce` instead of pi's two
+parses: `src/agents/embedded-agent-runner/run/attempt.ts:1459` (every embedded turn),
+`src/gateway/server-methods/chat.ts:1093`, `src/agents/cli-runner/session-history.ts:166`,
+`extensions/codex/src/app-server/run-attempt.ts:223` and `:1271`, `event-projector.ts:765`. Through pi's
+`SessionManager.open` (`loadEntriesFromFile`): `src/gateway/restart-notice.ts:103`,
+`src/agents/command/attempt-execution.ts:122` (every turn of an ACP agent, and of a CLI runner that the
+`agent` command starts) and `src/agents/command/cli-compaction.ts:205` (the same turns of a CLI runner)
+always, and `src/gateway/server-methods/chat-transcript-inject.ts:126` (an injected message),
+`chat.ts:1698`, `src/config/sessions/transcript.ts:317` (the copy of a delivered message) and
+codex `transcript-mirror.ts:79` only when the append at the end of the file
+(`appendTranscriptEntriesAtTail`) cannot prove its place. In this lane only the legacy loader
 (`session-utils.fs.ts`, a file with a fidelity gap) opens pi; the live Pi logged 0 legacy fallbacks in
-24 h.
+24 h. Changed the same day (§ "Gateway RAM: the megachat root transcript", below): the appends
+(`chat-transcript-inject.ts`, `chat.ts`, `transcript-mirror.ts`) read the ends of the file and open pi
+only as a fallback, the reads go through `openSessionManagerOnce` (one parse), and of this list only
+`restart-notice.ts` still calls pi's open each time.
 
 **Measured.**
 Live Pi, `events.sqlite`, 24 h before the change: 3,824 index builds labelled `first`
@@ -851,7 +863,8 @@ cost per turn and their RAM must not grow with their transcript.
   (`[total-recall] session memory dropped ...`, `transcript index closed ...`).
 - diag.caches rows: `engram.event-stores`, `engram.store-content-index`,
   `total-recall.session-memory`, `total-recall.transcript-indexes` (bytes are estimates).
-- A forget (epoch move) still clears every total-recall entry at once.
+- A forget (epoch move) still clears every total-recall entry at once. A pack or bank section saved
+  before it is not read again, and a refresh it overtakes writes nothing (2026-12-22).
 
 **Choice.** RAM is a cache over the record (J1 §1.5): the file is the one copy, the index is small,
 reads go by address. The bounds are derived: the idle window is the pack's own freshness rule (a

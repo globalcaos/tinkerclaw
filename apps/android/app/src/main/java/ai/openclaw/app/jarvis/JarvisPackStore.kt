@@ -11,7 +11,7 @@ import java.util.Base64
 import java.util.Locale
 import java.util.zip.ZipInputStream
 
-// FORK 2026-10-23 (plan "phone app self-update", layer 2; the architect 17:45 "Build it"). The content pack:
+// FORK 2026-10-23 (plan "phone app self-update", layer 2; approved by the owner). The content pack:
 // a zip the Pi signs (ed25519) and the phone door publishes next to the APK. This file is the part
 // with no Android in it, so the JVM unit tests cover it: check the pointer, the size, the sha256 and
 // the signature against the key baked into the APK, unpack under strict limits, switch atomically,

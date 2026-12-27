@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { JsonFileReadError } from "../../infra/json-files.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { normalizeSessionDeliveryFields } from "../../utils/delivery-context.shared.js";
 import { getFileStatSnapshot } from "../cache-utils.js";
@@ -15,6 +16,7 @@ import { normalizeStoreSessionKey } from "./store-entry.js";
 import {
   installSessionStoreLazyFields,
   markSessionStoreUnion,
+  markSessionStoreUnread,
   recordColdFileState,
   recordReportRefs,
   resolveColdStorePath,
@@ -126,13 +128,18 @@ export function loadSessionStore(
   // change around its hot read retries, so it never misses an entry that is moving between them.
   const coldPath = resolveColdStorePath(storePath);
   let cold: LoadedColdFile | undefined;
+  // FORK 2026-12-23: a file that is there but could not be read or parsed is not an empty one.
+  let coldUnread = false;
+  let hotError: JsonFileReadError | undefined;
   for (let coldAttempt = 0; coldAttempt < MAX_COLD_CONSISTENCY_ATTEMPTS; coldAttempt += 1) {
     const coldStatBefore = statColdFile(coldPath);
     cold = coldStatBefore
       ? readColdFile(storePath, coldPath, coldStatBefore, opts.skipCache === true)
       : undefined;
+    coldUnread = coldStatBefore !== undefined && cold?.raw === undefined;
     store = {};
     serializedFromDisk = undefined;
+    hotError = undefined;
     for (let attempt = 0; attempt < maxReadAttempts; attempt += 1) {
       try {
         const raw = fs.readFileSync(storePath, "utf-8");
@@ -148,10 +155,14 @@ export function loadSessionStore(
         fileStat = getFileStatSnapshot(storePath) ?? fileStat;
         mtimeMs = fileStat?.mtimeMs;
         break;
-      } catch {
+      } catch (err) {
         if (attempt < maxReadAttempts - 1) {
           Atomics.wait(retryBuf!, 0, 0, 50);
           continue;
+        }
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          const reason = err instanceof SyntaxError ? "parse" : "read";
+          hotError = new JsonFileReadError(storePath, reason, err);
         }
       }
     }
@@ -228,6 +239,13 @@ export function loadSessionStore(
     }
   }
 
+  if (hotError || coldUnread) {
+    // Not cached: the mtime and size of a healthy file would vouch for a store without its chats.
+    return markSessionStoreUnread(opts.clone === false ? store : cloneSessionStore(store), {
+      hotError,
+    });
+  }
+
   if (!opts.skipCache && isSessionStoreCacheEnabled()) {
     writeSessionStoreCache({
       storePath,
@@ -251,6 +269,7 @@ const MAX_COLD_CONSISTENCY_ATTEMPTS = 3;
 
 type LoadedColdFile = {
   stat: ColdFileStat;
+  /** Undefined when the file is not valid JSON: `entries` is empty, what it holds is not known. */
   raw: string | undefined;
   /** Migrated, normalised entries with lazy fields. Shared (read-only) when from the cache. */
   entries: Record<string, SessionEntry>;
@@ -269,13 +288,12 @@ function readColdFile(
   stat: ColdFileStat,
   fresh: boolean,
 ): LoadedColdFile | undefined {
-  if (!fresh) {
-    const cached = readColdParseCache(coldPath) as LoadedColdFile | undefined;
-    if (cached && sameColdStat(cached.stat, stat)) {
-      return cached;
-    }
+  const cached = readColdParseCache(coldPath) as LoadedColdFile | undefined;
+  // A file that is not valid JSON has no entries to share: read, and warned about, once.
+  if (cached && (!fresh || cached.raw === undefined) && sameColdStat(cached.stat, stat)) {
+    return cached;
   }
-  let raw: string;
+  let raw: string | undefined;
   try {
     raw = fs.readFileSync(coldPath, "utf-8");
   } catch {
@@ -288,7 +306,8 @@ function readColdFile(
       entries = parsed;
     }
   } catch {
-    log.warn("cold session store file is not valid JSON; reading it as empty", { coldPath });
+    raw = undefined;
+    log.warn("cold session store file is not valid JSON; leaving it as it is", { coldPath });
   }
   const reportRefs = new Set<string>();
   installSessionStoreLazyFields({
@@ -300,7 +319,7 @@ function readColdFile(
   normalizeSessionStore(entries);
   hydrateSessionStoreSkillsSnapshots({ storePath, store: entries });
   const loaded: LoadedColdFile = { stat, raw, entries, reportRefs };
-  if (!fresh) {
+  if (!fresh || raw === undefined) {
     writeColdParseCache(coldPath, loaded);
   }
   return loaded;

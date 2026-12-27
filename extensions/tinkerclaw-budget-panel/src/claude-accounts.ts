@@ -1,10 +1,10 @@
-// FORK 2026-11-14 (the architect, 00:18): the MODELS panel shows BOTH Claude subscriptions. Each Claude
+// FORK 2026-11-14: the MODELS panel shows BOTH Claude subscriptions. Each Claude
 // row's bars split in two halves: the top half is the account the Pi uses now (in auto mode, the
 // one whose week resets first), the lower half the other one, kept in reserve for a switch or a
 // 5-hour limit. The hover lists both (00:19).
 //
 // WHERE THE RESERVE'S NUMBERS COME FROM. No extra call to Anthropic. The seat keeper
-// (~/.openclaw/workspace/scripts/claude-seat-vault.py, unit claude-seat-keep) already reads every
+// (an external seat-keeper process, if one runs) already reads every
 // account's week from a one-word call every 30 minutes and keeps it in
 // ~/.config/claude-seats/readings.json; reading the usage page with a second login while a burner
 // runs on that account gets the burner HTTP 429 (recipe claude-seats). A model's own weekly cap
@@ -16,9 +16,19 @@
 //      account in use when it was filed (the keeper's switch.log).
 // An install with no keeper has no vault folder: no reserve, and the panel draws as before.
 
-import { mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "fs";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { get as httpsGet } from "node:https";
 import { homedir } from "os";
-import { dirname, join } from "path";
+import { join } from "path";
+import { withFileLock } from "openclaw/plugin-sdk/file-lock";
 
 export type UsageWin = { utilization: number; resets_at: string | null };
 
@@ -36,6 +46,8 @@ export type KeeperReading = {
   resetsAt?: number;
   status?: string;
   at?: number;
+  lastError?: string;
+  errorAt?: number;
   /** A keeper that also keeps the 5-hour window writes it here (absent when none is open). */
   fiveHour?: { utilization?: number; resetsAt?: number; status?: string };
   /** Claude Code's overage fields from the same rate-limit line (keeper, since 2026-12-12). */
@@ -44,7 +56,10 @@ export type KeeperReading = {
 
 export type StoredReport = { limits: AccountLimits; fetchedAt: number };
 
-/** One entry of Thalamus' cooling file; only `model:<family>` keys are read here. */
+/**
+ * One entry of Thalamus' cooling file; only `model:<family>` keys are read here, with or without
+ * the account that hit the limit (`model:<family>@<account>`).
+ */
 export type CoolingEntry = { until?: number; since?: number; detail?: string };
 
 export type ClaudeReserve = {
@@ -52,13 +67,18 @@ export type ClaudeReserve = {
   label: string;
   limits: AccountLimits;
   /** Where each figure comes from and how old it is, printed after its percentage on the hover. */
-  notes: { five_hour?: string; seven_day?: string; scoped?: Record<string, string> };
+  notes: {
+    five_hour?: string;
+    seven_day?: string;
+    seven_day_sonnet?: string;
+    scoped?: Record<string, string>;
+  };
 };
 
 export const VAULT_DIR = join(homedir(), ".config", "claude-seats");
 
 /**
- * "owner@gmail.com" → "gmail"; "owner@acme.ai" → "acme". When another of `accounts` would get the
+ * "owner at gmail.com" → "gmail"; "owner at acme.ai" → "acme". When another of `accounts` would get the
  * same label (two Gmail logins, 2026-12-02), the part before the @ names it instead.
  */
 export function accountLabel(email: string, accounts: readonly string[] = []): string {
@@ -165,7 +185,11 @@ export function buildReserves(
   const others = input.accounts.filter((a) => a !== live);
   const resetOf = (a: string): number => {
     const r = input.readings[a]?.resetsAt;
-    return typeof r === "number" && r * 1000 > now ? r : Number.POSITIVE_INFINITY;
+    if (typeof r === "number" && r * 1000 > now) {
+      return r * 1000;
+    }
+    const stored = Date.parse(input.reports[a]?.limits?.seven_day?.resets_at ?? "");
+    return stored > now ? stored : Number.POSITIVE_INFINITY;
   };
   const order = (a: string, b: string): number => {
     const [ra, rb] = [resetOf(a), resetOf(b)];
@@ -205,6 +229,7 @@ export function knownLimits(
     }
     if (alive(l.seven_day_sonnet, now)) {
       limits.seven_day_sonnet = l.seven_day_sonnet;
+      notes.seven_day_sonnet = asOf;
     }
     for (const [family, w] of Object.entries(l.scoped ?? {})) {
       if (alive(w, now)) {
@@ -214,24 +239,39 @@ export function knownLimits(
     }
   }
 
-  // 2. The keeper's reading of the week (and 5-hour window, when it keeps one) is newer than any
-  // stored report. A reading from before its reset counts as a fresh week, as in the keeper.
-  const kr = input.readings[account];
+  // 2. The keeper's reading of the week (and 5-hour window, when it keeps one), unless the report
+  // above is the newer one (FORK 2026-12-22). O4 (2026-12-17): a reading from before its reset is NOT
+  // a fresh week. Its 0 % was derived, never read, and the page draws it as verified room; the week is
+  // unknown until a reading taken after the reset arrives, and a stored report of the old week goes
+  // with it.
+  // A report fetched after the reading keeps the windows it gives: its week, and its 5-hour window
+  // also when it has no week.
+  const reading = input.readings[account];
+  const older = limits.seven_day && (reading?.at ?? Infinity) * 1000 <= (report?.fetchedAt ?? 0);
+  const kr = older ? undefined : reading;
+  const passed = typeof kr?.resetsAt === "number" && kr.resetsAt * 1000 <= now;
   if (kr && typeof kr.utilization === "number") {
-    const passed = typeof kr.resetsAt === "number" && kr.resetsAt * 1000 <= now;
-    limits.seven_day = {
-      utilization: passed ? 0 : Math.round(kr.utilization * 100),
-      resets_at: passed || typeof kr.resetsAt !== "number" ? null : isoOfSeconds(kr.resetsAt),
-    };
-    if (typeof kr.at === "number") {
-      notes.seven_day = `read ${stamp(kr.at * 1000, now)}`;
+    const reportIsNewer = !!report && typeof kr.at === "number" && kr.at * 1000 < report.fetchedAt;
+    if (passed) {
+      delete limits.seven_day;
+      delete notes.seven_day;
+    } else {
+      limits.seven_day = {
+        utilization: Math.round(kr.utilization * 100),
+        resets_at: typeof kr.resetsAt !== "number" ? null : isoOfSeconds(kr.resetsAt),
+      };
+      if (typeof kr.at === "number") {
+        notes.seven_day = `read ${stamp(kr.at * 1000, now)}`;
+      }
     }
+    // The two windows run apart: this one can still be open when the week has ended.
     const fh = kr.fiveHour;
     if (
       fh &&
       typeof fh.utilization === "number" &&
       typeof fh.resetsAt === "number" &&
-      fh.resetsAt * 1000 > now
+      fh.resetsAt * 1000 > now &&
+      (!reportIsNewer || !limits.five_hour)
     ) {
       limits.five_hour = {
         utilization: Math.round(fh.utilization * 100),
@@ -255,7 +295,7 @@ export function knownLimits(
     if (liveAccountAt(input.switchLog, entry.since) !== account) {
       continue;
     }
-    const family = key.slice("model:".length);
+    const family = key.slice("model:".length).split("@")[0];
     (limits.scoped ??= {})[family] = {
       utilization: 100,
       resets_at: new Date(entry.until).toISOString(),
@@ -263,7 +303,7 @@ export function knownLimits(
     (notes.scoped ??= {})[family] = `limit hit ${stamp(entry.since, now)}`;
   }
 
-  if (!limits.five_hour && !limits.seven_day && !limits.scoped) {
+  if (!limits.five_hour && !limits.seven_day && !limits.seven_day_sonnet && !limits.scoped) {
     return undefined;
   }
   return { limits, notes };
@@ -281,7 +321,9 @@ function readJsonCached<T>(file: string, fallback: T): T {
     if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
       return hit.value as T;
     }
-    const value = JSON.parse(readFileSync(file, "utf8")) as T;
+    const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+    // `null` or a bare number parses too, and a caller looking a key up in `null` would throw.
+    const value = parsed && typeof parsed === "object" ? (parsed as T) : fallback;
     fileCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, value });
     return value;
   } catch {
@@ -317,8 +359,223 @@ export function accountOfToken(
   return readLiveAccount(join(home, ".claude.json"));
 }
 
+// ── O4 (2026-12-17): the LLM vault's health is the source of the readings ──────────────────────
+// Since the vault went live (12-17 14:00) the seat keeper no longer reads any week, so readings.json
+// is frozen. With a vault client set up, the readings come from the vault's public /v1/health
+// (the primary vault host first, then its backup): each seat label is matched to an e-mail folder here, and only
+// a reading the vault took AFTER that seat's last weekly reset is kept. No answer = no readings
+// (unknown), never the frozen file.
+//
+// 2026-12-19: this is also the claude-code seat reader's evidence (index.ts). The frozen file's rows
+// were all 53 h old, so `readKeeperReading(account) ?? <vault>` always took the stale row, dropped it
+// as too old, and Thalamus held code with the seat at 0 %. Health rows carry reset times and the
+// extra-usage flag, so a seat with room reads "available" without the panel's own usage fetch.
+
+/** Under vitest only a client file the test names counts, never the operator's. */
+export const VAULT_CLIENT_FILE = process.env.VITEST
+  ? ""
+  : join(homedir(), ".config", "llm-vault", "client.json");
+/** Ask the vault at most this often; an answer older than VAULT_HEALTH_MAX_AGE_MS is no source. */
+const VAULT_HEALTH_TTL_MS = 60_000;
+const VAULT_HEALTH_MAX_AGE_MS = 5 * 60_000;
+
+export type VaultHealthRow = {
+  provider?: string;
+  seat?: string;
+  ok?: boolean;
+  refreshBlocked?: boolean;
+  weekPct?: number | null;
+  fivePct?: number | null;
+  observedAt?: string | null;
+  weekResetsAt?: string | null;
+  fiveResetsAt?: string | null;
+  unpaid?: boolean;
+  extraUsageEnabled?: boolean | null;
+  extraUsagePayable?: boolean | null;
+};
+
+export type VaultHealth = {
+  node?: string;
+  logins?: VaultHealthRow[];
+  claude?: { mode?: string; pinned?: string | null; current?: string | null };
+};
+
+/** The vault's public label of a Claude seat; it never publishes the e-mail. */
+export function vaultSeatLabel(email: string): string {
+  return "seat-" + createHash("sha256").update(`claude:${email}`).digest("hex").slice(0, 8);
+}
+
+const isoToSeconds = (s: unknown): number | undefined => {
+  const t = typeof s === "string" ? Date.parse(s) : Number.NaN;
+  return Number.isFinite(t) ? Math.floor(t / 1000) : undefined;
+};
+
+/**
+ * The vault's Claude rows as keeper readings, keyed by e-mail. Pure. A row is left out when it has
+ * no reading time (a vault older than O4, or never read) or when its week reset has passed since
+ * the reading: health shows such a week as 0 %, and that 0 is derived, not read. Age is not judged
+ * here: `at` carries the reading time, the hover prints it, and admission applies its own limit.
+ * A seat the vault cannot serve (not ok, refresh blocked) is left out too: it is no room to admit.
+ */
+export function readingsFromVaultHealth(
+  health: VaultHealth | undefined,
+  accounts: readonly string[],
+  nowMs: number,
+): Record<string, KeeperReading> {
+  const byLabel = new Map(accounts.map((a) => [vaultSeatLabel(a), a]));
+  const out: Record<string, KeeperReading> = {};
+  for (const row of health?.logins ?? []) {
+    const account = row.provider === "claude" && row.seat ? byLabel.get(row.seat) : undefined;
+    const at = isoToSeconds(row.observedAt);
+    const resetsAt = isoToSeconds(row.weekResetsAt);
+    if (!account || at === undefined || resetsAt === undefined || typeof row.weekPct !== "number") {
+      continue;
+    }
+    if (row.ok === false || row.refreshBlocked) {
+      continue;
+    }
+    if (resetsAt * 1000 <= nowMs || at * 1000 > nowMs + 60_000) {
+      continue;
+    }
+    const reading: KeeperReading = {
+      utilization: row.weekPct / 100,
+      resetsAt,
+      at,
+      status: row.weekPct >= 100 ? "rejected" : "allowed",
+    };
+    const fiveAt = isoToSeconds(row.fiveResetsAt);
+    if (typeof row.fivePct === "number" && fiveAt !== undefined && fiveAt * 1000 > nowMs) {
+      reading.fiveHour = {
+        utilization: row.fivePct / 100,
+        resetsAt: fiveAt,
+        status: row.fivePct >= 100 ? "rejected" : "allowed",
+      };
+    }
+    if (row.extraUsageEnabled === false) {
+      // The same answer said extra usage is off: a full week stops, it does not run on paid overage.
+      reading.overage = { status: "rejected", disabledReason: "extra usage off", using: false };
+    }
+    if (row.extraUsageEnabled === true) {
+      // Enabled alone says nothing about a balance, a cap or a provider refusal.
+      if (row.extraUsagePayable === true) {
+        reading.overage = { status: "allowed" };
+      } else if (row.extraUsagePayable === false) {
+        reading.overage = { status: "rejected" };
+      } else {
+        reading.overage = { status: "enabled" }; // on, and nothing more is known
+      }
+    }
+    if (row.unpaid) {
+      // Billing refused the seat: a reached limit for admission, whatever its week reads.
+      reading.status = "rejected";
+      reading.lastError = "payment is past due (LLM vault usage read)";
+      reading.errorAt = at;
+    }
+    out[account] = reading;
+  }
+  return out;
+}
+
+/** GET /v1/health from the first endpoint of the vault client that answers; undefined if none. */
+export async function fetchVaultHealth(
+  clientFile = VAULT_CLIENT_FILE,
+  timeoutMs = 2500,
+): Promise<VaultHealth | undefined> {
+  let endpoints: Array<{ name?: string; url?: string; caFile?: string }> = [];
+  try {
+    const listed = JSON.parse(readFileSync(clientFile, "utf8"))?.endpoints ?? [];
+    if (!Array.isArray(listed)) {
+      throw new TypeError("endpoints is not a list");
+    }
+    endpoints = listed;
+  } catch (e) {
+    console.error("[budget-panel] vault client file not readable:", e);
+    return undefined;
+  }
+  for (const ep of endpoints) {
+    const url = String(ep?.url ?? "").replace(/\/+$/, "");
+    if (!url) {
+      continue;
+    }
+    try {
+      const ca = ep.caFile ? readFileSync(ep.caFile.replace(/^~(?=\/)/, homedir())) : undefined;
+      const body = await new Promise<string>((resolve, reject) => {
+        const req = httpsGet(`${url}/v1/health`, { ca, timeout: timeoutMs }, (res) => {
+          if (res.statusCode !== 200) {
+            res.resume();
+            reject(new Error(`HTTP ${res.statusCode}`));
+            return;
+          }
+          let text = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk: string) => {
+            text += chunk;
+            if (text.length > 1 << 20) {
+              req.destroy(new Error("health answer too large"));
+            }
+          });
+          res.on("end", () => resolve(text));
+          // A connection that breaks off mid-answer ends neither the answer nor the request.
+          res.on("error", reject);
+        });
+        req.on("timeout", () => req.destroy(new Error("timeout")));
+        req.on("error", reject);
+      });
+      const health = JSON.parse(body) as VaultHealth;
+      if (Array.isArray(health?.logins)) {
+        return health;
+      }
+    } catch (e) {
+      console.error(`[budget-panel] vault health from ${ep?.name ?? url} failed:`, e);
+    }
+  }
+  return undefined;
+}
+
+let vaultHealthCache: { atMs: number; health: VaultHealth } | undefined;
+let vaultHealthAskedMs = Number.NEGATIVE_INFINITY;
+
+/** Sets the cached health (tests, or a caller that fetched it itself). */
+export function primeVaultHealth(health: VaultHealth | undefined, atMs = Date.now()): void {
+  vaultHealthCache = health ? { atMs, health } : undefined;
+  vaultHealthAskedMs = atMs;
+}
+
+/** Asks the vault now and waits: right after a start the first snapshot must already hold every seat. */
+export async function refreshVaultHealth(clientFile = VAULT_CLIENT_FILE): Promise<void> {
+  if (!existsSync(clientFile)) {
+    return;
+  }
+  const health = await fetchVaultHealth(clientFile);
+  if (health) {
+    primeVaultHealth(health);
+  }
+}
+
+/** The last health answer while it is young enough; asks again in the background once a minute. */
+export function cachedVaultHealth(
+  nowMs = Date.now(),
+  clientFile = VAULT_CLIENT_FILE,
+): VaultHealth | undefined {
+  if (nowMs - vaultHealthAskedMs >= VAULT_HEALTH_TTL_MS) {
+    vaultHealthAskedMs = nowMs;
+    void fetchVaultHealth(clientFile).then((health) => {
+      if (health) {
+        vaultHealthCache = { atMs: Date.now(), health };
+      }
+    });
+  }
+  return vaultHealthCache && nowMs - vaultHealthCache.atMs < VAULT_HEALTH_MAX_AGE_MS
+    ? vaultHealthCache.health
+    : undefined;
+}
+
 /** The keeper's vault: its accounts (one folder per e-mail), their week readings, its switch log. */
-export function readVault(dir = VAULT_DIR): {
+export function readVault(
+  dir = VAULT_DIR,
+  vaultClient = VAULT_CLIENT_FILE,
+  nowMs = Date.now(),
+): {
   accounts: string[];
   readings: Record<string, KeeperReading>;
   switchLog: string;
@@ -331,7 +588,9 @@ export function readVault(dir = VAULT_DIR): {
   } catch {
     return { accounts: [], readings: {}, switchLog: "" };
   }
-  const readings = readJsonCached<Record<string, KeeperReading>>(join(dir, "readings.json"), {});
+  const readings = existsSync(vaultClient)
+    ? readingsFromVaultHealth(cachedVaultHealth(nowMs, vaultClient), accounts, nowMs)
+    : readJsonCached<Record<string, KeeperReading>>(join(dir, "readings.json"), {});
   let switchLog = "";
   try {
     switchLog = readFileSync(join(dir, "switch.log"), "utf8");
@@ -341,8 +600,48 @@ export function readVault(dir = VAULT_DIR): {
   return { accounts, readings, switchLog };
 }
 
-/** One account's reading in the keeper's readings.json, without the vault's other files. */
-export function readKeeperReading(account: string, dir = VAULT_DIR): KeeperReading | undefined {
+/** Every Claude seat with its own windows, for UsageSnapshot.providers.anthropic.accounts. A seat with no reading is left out. */
+export function snapshotSeats(
+  vault: { accounts: readonly string[]; readings: Record<string, KeeperReading> },
+  nowMs: number,
+  maxAgeMs: number,
+) {
+  return vault.accounts.flatMap((account) => {
+    const r = vault.readings[account];
+    if (
+      typeof r?.utilization !== "number" ||
+      r.lastError ||
+      r.at === undefined ||
+      r.at * 1000 > nowMs ||
+      nowMs - r.at * 1000 > maxAgeMs ||
+      !r.resetsAt ||
+      r.resetsAt * 1000 <= nowMs
+    ) {
+      return [];
+    }
+    return [
+      {
+        label: accountLabel(account, vault.accounts),
+        sevenDayUtilization: r.utilization * 100,
+        fiveHourUtilization: (r.fiveHour?.utilization ?? 0) * 100,
+        sevenDayResetAt: r.resetsAt === undefined ? undefined : r.resetsAt * 1000,
+        fiveHourResetAt:
+          r.fiveHour?.resetsAt === undefined ? undefined : r.fiveHour.resetsAt * 1000,
+      },
+    ];
+  });
+}
+
+/** One account's reading: from the LLM vault when its client is set up, else the keeper's readings.json. */
+export function readKeeperReading(
+  account: string,
+  dir = VAULT_DIR,
+  vaultClient = VAULT_CLIENT_FILE,
+  nowMs = Date.now(),
+): KeeperReading | undefined {
+  if (existsSync(vaultClient)) {
+    return readVault(dir, vaultClient, nowMs).readings[account];
+  }
   return readJsonCached<Record<string, KeeperReading>>(join(dir, "readings.json"), {})[account];
 }
 
@@ -375,19 +674,20 @@ export function vaultSeatEvidence(
       windows: Array<{ usedPercent: number; resetAtMs: number | undefined }>;
     }
   | undefined {
-  if (
-    !reading ||
-    typeof reading.utilization !== "number" ||
-    typeof reading.resetsAt !== "number" ||
-    typeof reading.at !== "number"
-  ) {
+  if (!reading || typeof reading.utilization !== "number" || typeof reading.at !== "number") {
     return undefined;
   }
   const fetchedAtMs = reading.at * 1000;
   if (fetchedAtMs > nowMs || nowMs - fetchedAtMs > maxAgeMs) {
     return undefined;
   }
-  const five = reading.fiveHour;
+  const over = (resetsAt: number | undefined) =>
+    typeof resetsAt === "number" && resetsAt * 1000 <= nowMs;
+  if (over(reading.resetsAt)) {
+    return undefined; // Read in the week that has ended: nothing is known of this one.
+  }
+  // A 5-hour window past its reset is over, and its limit with it (see claudeSeatWindows).
+  const five = over(reading.fiveHour?.resetsAt) ? undefined : reading.fiveHour;
   const windows: Array<{ usedPercent: number; resetAtMs: number | undefined }> = [];
   // Shortest window first, as claudeSeatWindows orders them.
   if (five && typeof five.utilization === "number") {
@@ -396,7 +696,10 @@ export function vaultSeatEvidence(
       resetAtMs: typeof five.resetsAt === "number" ? five.resetsAt * 1000 : undefined,
     });
   }
-  windows.push({ usedPercent: reading.utilization * 100, resetAtMs: reading.resetsAt * 1000 });
+  windows.push({
+    usedPercent: reading.utilization * 100,
+    resetAtMs: typeof reading.resetsAt === "number" ? reading.resetsAt * 1000 : undefined,
+  });
   const overage = reading.overage;
   return {
     route: "claude-cli",
@@ -407,6 +710,87 @@ export function vaultSeatEvidence(
     limitReached: reading.status === "rejected" || five?.status === "rejected",
     windows,
   };
+}
+
+type SeatFigures = Omit<NonNullable<ReturnType<typeof vaultSeatEvidence>>, "limitReached"> & {
+  limitReached?: boolean;
+  extraUsage?: "available" | "exhausted";
+};
+
+/**
+ * The live seat's evidence: the panel's own usage report or the vault's row, whichever was read
+ * later. A report is up to 32 min old, and a seat can fill up in that time.
+ *
+ * With the owner's grant for extra usage (`approved`), a refusal the keeper met after its reading is
+ * the later word. A row that says nothing about extra usage leaves the report's "off" standing: that
+ * is a setting of the account, not a figure that moves with use.
+ */
+export function claudeSeatEvidence(input: {
+  report: SeatFigures | undefined;
+  vault: SeatFigures | undefined;
+  reading: KeeperReading | undefined;
+  approved: boolean;
+}): SeatFigures | undefined {
+  const { report, vault, reading, approved } = input;
+  const vaultAt = Math.max(vault?.fetchedAtMs ?? 0, approved ? (reading?.errorAt ?? 0) * 1000 : 0);
+  if (!vault || (report && vaultAt <= report.fetchedAtMs)) {
+    return report;
+  }
+  return {
+    ...vault,
+    fetchedAtMs: vaultAt,
+    overageDisabled:
+      vault.overageDisabled || (!reading?.overage && report?.overageDisabled === true),
+    extraUsage: approved ? claudeKeeperExtraUsage(reading) : undefined,
+  };
+}
+
+/** A separate, non-credential operator grant for exactly one live Claude Code seat. */
+export function claudeExtraUsageApproved(account: string, stateDir: string): boolean {
+  return (
+    readJsonCached<{ account?: string }>(join(stateDir, "claude-auto-extra-usage.json"), {})
+      ?.account === account
+  );
+}
+
+export function claudeKeeperExtraUsage(reading: KeeperReading | undefined) {
+  if (!reading) {
+    return;
+  }
+  if (reading.lastError && (reading.errorAt ?? 0) >= (reading.at ?? 0)) {
+    return "exhausted";
+  }
+  if (reading.overage?.status === "rejected") {
+    return "exhausted";
+  }
+  if (reading.overage?.status === "allowed") {
+    // Switched on and payable. Whether a turn is billed is the windows' question (account-billing.ts).
+    return "available";
+  }
+}
+
+export function claudeReportExtraUsage(
+  extra: Record<string, unknown> | undefined,
+): "available" | "exhausted" | undefined {
+  if (extra?.is_enabled !== true) {
+    return extra?.is_enabled === false ? "exhausted" : undefined;
+  }
+  const used = extra.used_credits;
+  const cap = extra.monthly_limit;
+  if (typeof cap === "number" && typeof used === "number" && used >= cap) {
+    return "exhausted";
+  }
+  // The provider answers "yes"/"no" (read 2026-12-21); booleans were assumed here before.
+  const pays = extra.credits_can_pay;
+  if (pays === false || pays === "no" || extra.disabled_reason) {
+    return "exhausted";
+  }
+  if (
+    (pays === true || pays === "yes") &&
+    (cap === null || (typeof cap === "number" && typeof used === "number" && used < cap))
+  ) {
+    return "available";
+  }
 }
 
 /** Thalamus' cooling file (same default and override as src/infra/thalamus-cooling.ts). */
@@ -421,31 +805,47 @@ export function readReports(file: string): Record<string, StoredReport> {
   return readJsonCached<Record<string, StoredReport>>(file, {});
 }
 
+/** A write takes a few milliseconds: another process gets about a second, a lock left behind ten. */
+const REPORT_LOCK = {
+  retries: { retries: 20, factor: 1.2, minTimeout: 10, maxTimeout: 100, randomize: true },
+  stale: 10_000,
+};
+
 /**
  * Keeps the newest usage report per account, so an account moved to reserve keeps what was last
  * known of it (above all its own Fable cap). Written through a temp file and a rename; a failed
- * write only costs the reserve its last-known figures.
+ * write only costs the reserve its last-known figures. The file is read again under its lock, so a
+ * second gateway on the same folder does not lose the account the first one stored.
  */
-export function rememberReport(
+export async function rememberReport(
   file: string,
   email: string,
   limits: AccountLimits | undefined,
   fetchedAt: number,
-): void {
+): Promise<void> {
   if (!limits) {
     return;
   }
-  try {
+  /** What is stored, or undefined when this account's report there is as new. */
+  const olderReports = () => {
     const all = { ...readReports(file) };
-    const prev = all[email];
-    if (prev && prev.fetchedAt >= fetchedAt) {
+    return all[email] && all[email].fetchedAt >= fetchedAt ? undefined : all;
+  };
+  try {
+    if (!olderReports()) {
       return;
     }
-    all[email] = { limits, fetchedAt };
-    mkdirSync(dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(all, null, 2) + "\n");
-    renameSync(tmp, file);
+    await withFileLock(file, REPORT_LOCK, async () => {
+      fileCache.delete(file); // two writes in one millisecond can leave the same time and size
+      const all = olderReports();
+      if (!all) {
+        return;
+      }
+      all[email] = { limits, fetchedAt };
+      const tmp = `${file}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify(all, null, 2) + "\n");
+      renameSync(tmp, file);
+    });
   } catch {
     // see the doc comment
   }
@@ -456,13 +856,23 @@ export function rememberReport(
  * 5-hour window is open because nothing ran in it) has no usage and is not a reading to distrust, so it
  * is skipped; the 7-day window must be there, or the seat stays unverified. (2026-12-11: an idle
  * `five_hour: null` became NaN and made every Claude model "unverified", so Auto refused every turn.)
+ *
+ * A 5-hour window whose reset time has passed is skipped the same way: it has already reset and
+ * nothing has run in it since. (2026-12-21 00:00: the usage API kept answering `five_hour` 100 %
+ * "resets 23:00Z" after 23:00Z, so the seat read "unverified", Thalamus held every code turn, and
+ * with no code running the window never reopened to correct itself. The vault saw no 5-hour use.)
+ * The 7-day window is never dropped: one past its reset still leaves the seat unverified.
  */
 export function claudeSeatWindows(
   data: Record<string, any> | null | undefined,
   isoToMs: (s: unknown) => number | undefined,
+  nowMs = Date.now(),
 ): Array<{ usedPercent: number; resetAtMs: number | undefined }> {
   if (!data || typeof data.seven_day?.utilization !== "number") return [];
-  return [data.five_hour, data.seven_day]
+  const fiveResetMs = isoToMs(data.five_hour?.resets_at);
+  const fiveExpired =
+    fiveResetMs !== undefined && Number.isFinite(fiveResetMs) && fiveResetMs <= nowMs;
+  return [fiveExpired ? null : data.five_hour, data.seven_day]
     .filter((w) => w && typeof w === "object")
     .map((w) => ({
       usedPercent: typeof w.utilization === "number" ? w.utilization : Number.NaN,

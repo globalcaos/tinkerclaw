@@ -1,0 +1,166 @@
+/* The left column's parts of the look (2026-12-22, from Zen's page, INVENTORY rows 12, 15-17, 20-22): barPages,
+   projectEdit, assistantsPop, controlInSettings. Every rule hangs from the part's body class (look-parts.ts), so with all
+   of them off this file changes nothing. Colours come only from the page's variables. */
+
+/* ── barPages (row 12): Recipes, Token spend and Secrets stay in the bar of the simple layout and of Projects first;
+   "More" goes. The id in :is() lifts these over look.css's hiding rules. ── */
+body.look-part-bar-pages:is(.look-simple, .look-projects):not(.phone)
+  .sidebar
+  > :is([data-tab="recipes"], [data-tab="token-burner"], #nav-secrets) {
+  display: flex;
+}
+body.look-part-bar-pages:not(.phone) .sidebar > #look-more {
+  display: none;
+}
+/* With "More" gone, the simple layout would leave no way to My assistants: it stays in the bar too. */
+body.look-part-bar-pages.look-simple:not(.phone)
+  .sidebar
+  > :is(#nav-more, .nav-more)
+  > [data-tab="agents"] {
+  display: flex;
+}
+/* Row 13: the gold mark follows what is open. While the projects list is open from its button, the mark is on
+   Projects and leaves the view behind it; it comes back when the list closes. In Projects first that button is
+   hidden, and the mark on My assistants while its window is open comes from assistantsPop below. */
+body.look-part-bar-pages:not(.phone) #projects-btn[aria-expanded="true"] {
+  background: var(--surface2);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+body.look-part-bar-pages:not(.phone)
+  .sidebar:has(#projects-btn[aria-expanded="true"])
+  .nav-btn.nav-active {
+  background: none;
+  box-shadow: none;
+}
+
+/* ── projectEdit (rows 15-17): the "＋ New project" row, the name box, Rename in the project window, the short note ── */
+body.look-part-project-edit .look-new-project .project-icon {
+  color: var(--muted);
+}
+body.look-part-project-edit .look-name-input {
+  flex: 1;
+  min-width: 0;
+  margin: 2px 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+body.look-part-project-edit .look-name-input:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+body.look-part-project-edit .look-project-rename {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+}
+body.look-part-project-edit .look-project-rename > button {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+body.look-part-project-edit .look-project-rename > button:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+body.look-part-project-edit #look-project-note {
+  position: fixed;
+  z-index: 90;
+  bottom: 16px;
+  left: 60px;
+  max-width: 360px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.25);
+}
+
+/* ── assistantsPop (rows 20, 21): My assistants in a small fixed window where the projects list opens ── */
+body.look-part-assistants-pop #look-assistants-pop {
+  position: fixed;
+  z-index: 80;
+  top: 82px;
+  left: 48px;
+  width: 300px;
+  max-height: calc(100vh - 94px);
+  padding: 0 0 6px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.25);
+}
+/* On the phone the side bar is a drawer: the window spans the screen, less a margin, instead of standing beside it. */
+body.look-part-assistants-pop.phone #look-assistants-pop {
+  right: 8px;
+  left: 8px;
+  width: auto;
+}
+body.look-part-assistants-pop #look-assistants-pop > h2 {
+  position: sticky;
+  top: 0;
+  margin: 0;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 13px;
+  font-weight: 600;
+}
+body.look-part-assistants-pop #look-assistants-pop > p {
+  margin: 10px 12px 2px;
+  color: var(--muted);
+  font-size: 11px;
+}
+body.look-part-assistants-pop #look-assistants-pop > button {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 12px;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+body.look-part-assistants-pop #look-assistants-pop > button:is(:hover, :focus-visible) {
+  background: var(--border);
+}
+body.look-part-assistants-pop #look-assistants-pop small {
+  color: var(--muted);
+}
+/* The gold mark is on My assistants while its window is open, and on nothing else. */
+body.look-part-assistants-pop:not(.phone)
+  .sidebar:has([data-tab="agents"][aria-expanded="true"])
+  .nav-btn.nav-active:not([data-tab="agents"]) {
+  background: none;
+  box-shadow: none;
+}
+body.look-part-assistants-pop:not(.phone) .sidebar [data-tab="agents"][aria-expanded="true"] {
+  background: var(--surface2);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+/* Row 21: the Agents view shows only My assistants, not the technical list under it. */
+body.look-part-assistants-pop #look-assistants ~ * {
+  display: none !important;
+}
+
+/* ── controlInSettings (row 22): no handle on the control panel's rim; the ⚙ card opens it ── */
+body.look-part-control-in-settings:not(.phone) #rim-exec {
+  display: none !important;
+}

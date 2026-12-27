@@ -4,7 +4,7 @@ _Why this chapter came with your prompt: his prompt says he did not see, receive
 something. v4 chapter 10 (the delivery channel is in scope, 2026-08-26, after a completed 304-page
 build reached him as a wall of thinking with no answer attached)._
 
-"done?", "I don't see an answer", "just thinking", bubbles fused together, a duplicated or missing
+"done?", a report that no answer is visible, "just thinking", bubbles fused together, a duplicated or missing
 reply: that is a defect report about the channel, and this reflection owns it. Answering the
 original question again while stepping over the delivery failure fixes nothing; the next turn is
 lost the same way.
@@ -41,6 +41,12 @@ enough that guessing is never justified.
    echoing your own query back. Absent from `#messages` while present in steps 1–2 is the
    signature of **persisted-but-not-painted**.
 
+For a **broken document link**, inspect the action in that exact rendered answer, not just the
+filename. Check its target against the requested version. A local file control is not a link a
+colleague can use. Verify opening on the intended device separately from recipient access.
+(2026-12-15: a PDF `file://` link and a `MEDIA:` line were visible as plain text. The retry
+verified the bytes on the gateway, not an open in the reader.)
+
 ### Before trusting "already fixed"
 
 - [ ] Establish all three: the commit is an ancestor of HEAD, the symbol is in the BUILT bundle,
@@ -60,7 +66,7 @@ tinker-bridge while the session ran on cc-bridge.
 
 ### Auto-detect the class without him naming it
 
-- A long thinking/tool loop with no answer bubble, then "I did not see any answer" / "try again" /
+- A long thinking/tool loop with no answer bubble, then a report that no answer appeared / "try again" /
   "done?": treat as **persisted-or-on-disk, not painted**. Reload-first line, then the answer from
   the artifact, then the autopsy.
 - Fused thinking bubbles: the same event from the other side. When the stream stops mid-turn the

@@ -46,11 +46,14 @@ import {
   dismissCard,
   findCard,
   markSeen,
+  minionHubOf,
+  minionJobChats,
   noteDiscussed,
   openNeedSet,
   restoreCard,
   runningJobChats,
   taskCardsDirFor,
+  undoClear,
 } from "./task-cards.mjs";
 
 const MAX_BODY = 4 * 1024;
@@ -65,6 +68,8 @@ export const TASKS_ROUTES = Object.freeze([
   "/api/tasks/restore",
   "/api/tasks/discussed",
   "/api/tasks/reminder",
+  // FORK 2026-12-22 (docket clearing): Undo on a line of "Cleared for you" puts the card back as it was.
+  "/api/tasks/undo-clear",
 ]);
 
 const isObj = (x) => typeof x === "object" && x !== null && !Array.isArray(x);
@@ -144,6 +149,25 @@ export function bookAreas(desk) {
 }
 
 /** An area's domains file, read: { domains: [{id, name, color}], lanes: {ticket key: family id} }, or null. */
+/**
+ * FORK 2026-12-18 (topic blocks, owner 17:01) — an area's topic map, the backfill of the history written before the
+ * butler marked his answers: { map: { "oc:<row id>": "<card id>" } }, keyed by the row that opened an exchange
+ * (history-reconcile.ts historyRowIdentity). Anything else in the file, or a bad entry, is left out; no map: null.
+ */
+export function parseTopics(doc) {
+  const map = own(doc, "map");
+  if (!isObj(map)) {
+    return null;
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(map)) {
+    if (/^oc:[\w-]{1,64}$/.test(k) && typeof v === "string" && /^t-[0-9a-z]{4,24}$/.test(v)) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
 export function parseDomains(doc) {
   if (!isObj(doc) || !Array.isArray(doc.domains)) {
     return null;
@@ -169,7 +193,7 @@ export function parseDomains(doc) {
  *   sessionsFile: one sessions.json for every agent (tests); else <home>/.openclaw/agents/<agent>/sessions/
  *   sessions.json, the agent from `agent:<agent>:…`. `parses` counts the sessions.json parses (tests).
  */
-export function createLiveness({ home, sessionsFile, longjobRoot } = {}) {
+export function createLiveness({ home, sessionsFile, longjobRoot, minionJobs } = {}) {
   const homeDir = () => home ?? os.homedir();
   const jobRoot = () =>
     longjobRoot ??
@@ -177,7 +201,26 @@ export function createLiveness({ home, sessionsFile, longjobRoot } = {}) {
     path.join(homeDir(), ".openclaw", "canvas", "documents");
   const files = new Map(); // file -> { checkedAt, mtimeMs, size, rows }
   let jobs = { at: -Infinity, set: new Set() };
-  const self = { parses: 0, at };
+  // FORK 2026-12-20 (stuck sweep): the chats with a minion job in flight count as running a job, like a longjob. The
+  // hub is asked in the background at most every JOBS_EVERY_MS; at() uses the last answer, refresh() waits for one.
+  const minionOf = minionJobs ?? (() => minionJobChats(minionHubOf(process.env, homeDir())));
+  let minion = { at: -Infinity, set: new Set(), pending: null };
+  function refresh(now = Date.now()) {
+    if (minion.pending) {
+      return minion.pending;
+    }
+    if (now - minion.at < JOBS_EVERY_MS && now >= minion.at) {
+      return Promise.resolve();
+    }
+    const done = (set) => {
+      minion = { at: now, set: set instanceof Set ? set : minion.set, pending: null };
+    };
+    minion.pending = Promise.resolve()
+      .then(minionOf)
+      .then(done, () => done(null));
+    return minion.pending;
+  }
+  const self = { parses: 0, at, refresh };
 
   function rowsOf(file, now) {
     const hit = files.get(file);
@@ -211,7 +254,9 @@ export function createLiveness({ home, sessionsFile, longjobRoot } = {}) {
     if (now - jobs.at >= JOBS_EVERY_MS || now < jobs.at) {
       jobs = { at: now, set: runningJobChats(jobRoot(), now) };
     }
+    void refresh(now);
     const jobSet = jobs.set;
+    const minionSet = minion.set;
     return (ticketKey) => {
       const raw = typeof ticketKey === "string" ? ticketKey.trim() : "";
       if (!raw) {
@@ -226,7 +271,7 @@ export function createLiveness({ home, sessionsFile, longjobRoot } = {}) {
           : null);
       const rows = file ? rowsOf(file, now) : null;
       const row = rows ? (own(rows, key) ?? own(rows, key.toLowerCase())) : undefined;
-      const job = jobSet.has(key);
+      const job = jobSet.has(key) || minionSet.has(key);
       const children = (file && files.get(file)?.parents?.has(key)) === true;
       if (!isObj(row)) {
         return { busy: children ? true : null, lastAt: null, job, pin: "" };
@@ -239,7 +284,12 @@ export function createLiveness({ home, sessionsFile, longjobRoot } = {}) {
       const model = typeof row.modelOverride === "string" ? row.modelOverride.trim() : "";
       const provider = typeof row.providerOverride === "string" ? row.providerOverride.trim() : "";
       const pin = model ? (provider ? `${provider}/${model}` : model) : "";
-      return { busy, lastAt, job, pin };
+      // FORK 2026-12-22 (docket round 2): the chat's own name, without the four-letter key tail its label ends with,
+      // so a step whose worker has no title shows that name, never "worker mxx0sr12".
+      const named = typeof row.label === "string" ? row.label.trim() : "";
+      const tail = ` ${key.slice(-4)}`;
+      const label = named.endsWith(tail) ? named.slice(0, -tail.length).trim() : named;
+      return { busy, lastAt, job, pin, ...(label ? { label } : {}) };
     };
   }
 
@@ -273,7 +323,7 @@ const statusOf = (why) =>
 /**
  * The routes and pushes, the same shape as createPendingApi.
  *   deskFileForSeat(seat) -> the desk file (null seat = the owner's), or null when a seat is required (hive);
- *   seatOf(req) -> the seat or null; log(line). home, sessionsFile, longjobRoot, domainsDir: for tests.
+ *   seatOf(req) -> the seat or null; log(line). home, sessionsFile, longjobRoot, domainsDir, topicsDir: for tests.
  */
 export function createTasksApi({
   deskFileForSeat,
@@ -283,6 +333,7 @@ export function createTasksApi({
   longjobRoot,
   sessionsFile,
   domainsDir,
+  topicsDir,
   pollMs = 5_000,
   debounceMs = 150,
 }) {
@@ -293,6 +344,9 @@ export function createTasksApi({
   const readDomains = fileCache(parseDomains);
   const domainsRoot = () =>
     domainsDir ?? path.join(home ?? os.homedir(), ".openclaw", "data", "megachat-gantt-domains");
+  const readTopics = fileCache(parseTopics);
+  const topicsRoot = () =>
+    topicsDir ?? path.join(home ?? os.homedir(), ".openclaw", "data", "megachat-topics");
   const deskOfSeat = (seat) => deskFileForSeat(seat ?? null);
   const EVENT = `event: tasks\ndata: ${JSON.stringify({ changed: true })}\n\n`;
 
@@ -317,7 +371,48 @@ export function createTasksApi({
     // An area the list does not hold (or a malformed id) gives no cards.
     const areas = areasFor(desk, dir);
     const openNeeds = openNeedSet(pendingDirFor(desk));
-    return boardFeed({ dir, areas, area, now, live: liveness.at(now), familiesOf, openNeeds });
+    // FORK 2026-12-22 (docket clearing): the page also gets the cleared cards (its "Cleared for you" fold).
+    const out = boardFeed({
+      dir,
+      areas,
+      area,
+      now,
+      live: liveness.at(now),
+      familiesOf,
+      openNeeds,
+      withCleared: true,
+    });
+    // FORK 2026-12-22 (docket round 2): a step's worker with no title (or only its session key) takes the chat's
+    // label, so the page never prints a bare key.
+    const live = liveness.at(now);
+    for (const c of out.cards) {
+      for (const s of c.steps ?? []) {
+        const t = s.ticket;
+        if (t && (!t.title || t.title.startsWith("agent:"))) {
+          const label = live(t.key).label;
+          if (label) {
+            s.ticket = { ...t, title: label };
+          }
+        }
+      }
+    }
+    // A joined card's old exchanges belong to the card it went into.
+    const into = new Map(
+      out.cards.filter((c) => c.cleared?.outcome === "joined").map((c) => [c.id, c.cleared.into]),
+    );
+    // FORK 2026-12-18 (topic blocks): each shown area's topic map (parseTopics), so the page groups the old history too.
+    const topics = {};
+    for (const a of areas) {
+      if (isAreaId(a.id) && (area === "all" || a.id === area)) {
+        const m = readTopics(path.join(topicsRoot(), `${a.id}.json`));
+        if (m && Object.keys(m).length) {
+          topics[a.id] = into.size
+            ? Object.fromEntries(Object.entries(m).map(([row, id]) => [row, into.get(id) ?? id]))
+            : m;
+        }
+      }
+    }
+    return Object.keys(topics).length ? { ...out, topics } : out;
   }
 
   function push(dir) {
@@ -413,19 +508,31 @@ export function createTasksApi({
     if (typeof id !== "string" || !ID_RE.test(id) || !stepOk) {
       return sendJson(res, 400, { ok: false, why: "bad-body" });
     }
-    const found = findCard(dir, id);
+    // An Undo names the cleared card itself; the other acts land on the card a joined id went into.
+    const found = findCard(dir, id, { follow: what !== "undo-clear" });
     if (!found) {
       return sendJson(res, 404, { ok: false, why: "no-such" });
     }
     const now = Date.now();
+    const target = found.card.id;
     const r =
-      what === "dismiss"
-        ? dismissCard(dir, found.area, id, now)
-        : what === "restore"
-          ? restoreCard(dir, found.area, id, now)
-          : noteDiscussed(dir, found.area, id, step ?? null, now);
+      what === "undo-clear"
+        ? undoClear(dir, found.area, id, now)
+        : what === "dismiss"
+          ? dismissCard(dir, found.area, target, now)
+          : what === "restore"
+            ? restoreCard(dir, found.area, target, now)
+            : noteDiscussed(dir, found.area, target, step ?? null, now);
     if (!r.ok) {
       return sendJson(res, statusOf(r.why), { ok: false, why: r.why });
+    }
+    if (what === "undo-clear") {
+      try {
+        fs.appendFileSync(
+          path.join(dir, "_clearing-log.jsonl"),
+          `${JSON.stringify({ at: now, area: found.area, act: "undo", id, by: "page" })}\n`,
+        );
+      } catch {}
     }
     watch(dir);
     const n = push(dir);

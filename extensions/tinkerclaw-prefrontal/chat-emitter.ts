@@ -13,7 +13,7 @@
 import type { PrefrontalNode } from "./topology.js";
 
 interface ChatEvent {
-  type: "spawned" | "ended" | "stuck" | "phase";
+  type: "spawned" | "ended" | "stuck";
   label: string;
   model?: string;
   provider?: string;
@@ -29,6 +29,7 @@ export class ChatEmitter {
   private maxIntervalMs: number;
   private currentIntervalMs: number;
   private emitFn: (markdown: string) => void;
+  private destroyed = false;
 
   constructor(opts: {
     minIntervalMs: number;
@@ -79,7 +80,7 @@ export class ChatEmitter {
   }
 
   private scheduleFlush(): void {
-    if (this.timer) {
+    if (this.timer || this.destroyed) {
       return;
     }
     const elapsed = Date.now() - this.lastEmitAt;
@@ -96,44 +97,36 @@ export class ChatEmitter {
       return;
     }
 
-    const events = this.pendingEvents.splice(0);
-    const lines: string[] = ["**Prefrontal Update**"];
-
-    const spawned = events.filter((e) => e.type === "spawned");
-    const ended = events.filter((e) => e.type === "ended");
-    const stuck = events.filter((e) => e.type === "stuck");
-
-    if (spawned.length) {
-      lines.push("");
-      for (const e of spawned) {
-        const modelTag = e.model ? ` (${e.model})` : "";
-        lines.push(`▸ **${e.label}** started${modelTag}`);
+    // In the order of arrival: an agent that was stuck and then finished must not end as stuck.
+    const lines = this.pendingEvents.splice(0).map((e) => {
+      if (e.type === "spawned") {
+        return `▸ **${e.label}** started${e.model ? ` (${e.model})` : ""}`;
       }
-    }
-    if (ended.length) {
-      lines.push("");
-      for (const e of ended) {
-        const outcomeTag = e.outcome ? ` — ${e.outcome}` : "";
-        lines.push(`✓ **${e.label}** finished${outcomeTag}`);
-      }
-    }
-    if (stuck.length) {
-      lines.push("");
-      for (const e of stuck) {
-        lines.push(`⚠ **${e.label}** appears stuck`);
-      }
-    }
-
-    this.emitFn(lines.join("\n"));
+      return e.type === "ended"
+        ? `✓ **${e.label}** finished${e.outcome ? ` — ${e.outcome}` : ""}`
+        : `⚠ **${e.label}** appears stuck`;
+    });
+    this.emitFn(["**Prefrontal Update**", "", ...lines].join("\n"));
     this.lastEmitAt = Date.now();
 
     this.currentIntervalMs = Math.min(this.currentIntervalMs * 1.5, this.maxIntervalMs);
   }
 
+  /** A gateway that starts again in the same process: the emitter speaks again. */
+  resume(): void {
+    this.destroyed = false;
+  }
+
+  /** Sends what is queued, then goes quiet until `resume`. */
   destroy(): void {
+    if (this.destroyed) {
+      return;
+    }
+    this.destroyed = true;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    this.flush();
   }
 }

@@ -11,6 +11,9 @@
 </head>
 <body>
   <iframe id="reader" title="PDF reader"></iframe>
+  <!-- 2026-12-24 (phone offline): the Tinker page keeps a copy of the chats on this phone too (tinker-ui
+       public/tinker-sw.js); from the app's offline card this is the way to them until the app opens them itself. -->
+  <a id="chats" href="/tinker/">💬 Chats (offline copy)</a>
   <script src="offline-shell.js" type="module"></script>
 </body>
 </html>

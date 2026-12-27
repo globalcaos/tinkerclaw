@@ -356,7 +356,7 @@ export const whatsappPlugin: ChannelPlugin<ResolvedWhatsAppAccount> = {
         );
       }
 
-      throw new Error(`Action ${action} is not supported for provider ${meta.id}.`);
+      throw new Error(`Action ${action} is not supported for provider whatsapp.`);
     },
   },
   outbound: {
@@ -395,8 +395,8 @@ export const whatsappPlugin: ChannelPlugin<ResolvedWhatsAppAccount> = {
         return { ok: false, reason: "whatsapp-not-linked" };
       }
       const listenerActive = deps?.hasActiveWebListener
-        ? deps.hasActiveWebListener()
-        : Boolean((await loadWhatsAppChannelRuntime()).getActiveWebListener());
+        ? deps.hasActiveWebListener(account.accountId)
+        : Boolean((await loadWhatsAppChannelRuntime()).getActiveWebListener(account.accountId));
       if (!listenerActive) {
         return { ok: false, reason: "whatsapp-not-running" };
       }
@@ -467,7 +467,7 @@ export const whatsappPlugin: ChannelPlugin<ResolvedWhatsAppAccount> = {
         accountId: account.accountId,
         name: account.name,
         enabled: account.enabled,
-        configured: true,
+        configured: linked, // resolveAccountState reads this as "linked" / "not linked"
         linked,
         running: runtime?.running ?? false,
         connected: runtime?.connected ?? false,

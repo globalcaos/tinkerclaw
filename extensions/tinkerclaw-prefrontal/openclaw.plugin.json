@@ -91,7 +91,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Directories a hook script must live under, symlinks resolved. Default: ~/.openclaw/hooks. Scripts outside these roots, and scripts that are group- or world-writable, are refused."
+            "description": "Directories a hook script must live under, symlinks resolved. Default: ~/.openclaw/hooks. Scripts outside these roots, and scripts that are group- or world-writable or in a folder that is, are refused."
           },
           "before_tool": {
             "type": "array",

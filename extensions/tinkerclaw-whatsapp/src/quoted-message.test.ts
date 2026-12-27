@@ -70,6 +70,17 @@ describe("quoted message metadata cache", () => {
     });
   });
 
+  it("keeps every other message when a cached one is stored again in a full cache", () => {
+    const chat = "15551230000@s.whatsapp.net";
+    for (let i = 0; i < 500; i += 1) {
+      cacheInboundMessageMeta("account-f", chat, `full-${i}`, { body: `text ${i}` });
+    }
+    cacheInboundMessageMeta("account-f", chat, "full-499", { body: "text 499, again" });
+
+    expect(lookupInboundMessageMeta("account-f", chat, "full-0")?.body).toBe("text 0");
+    expect(lookupInboundMessageMeta("account-f", chat, "full-499")?.body).toBe("text 499, again");
+  });
+
   it("does not recover metadata from another chat when the target conversation differs", () => {
     cacheInboundMessageMeta("account-d", "120363400000000000@g.us", "msg-3", {
       participant: "111@s.whatsapp.net",

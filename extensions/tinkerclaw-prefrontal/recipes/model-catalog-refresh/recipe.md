@@ -80,9 +80,9 @@ A model needs **BOTH halves** to be plottable — a measured AA index (y) and a 
 provider id + price (x) — and **neither may be inferred**. One half missing means the
 model is REPORTED, not plotted.
 
-**Coverage: no model is left out (the architect, 2026-10-13).** _"The ai analysis post is for the whole
-humanity to see, so no model should be left out. All models, without exception, should show in
-tinkerclaw as well. … Even if we had no api, I want to know there is a new model in town anyway."_
+**Coverage: no model is left out (2026-10-13).** The AI analysis post is public, so
+every model is listed, without exception, in the post and in tinkerclaw, even one with no API
+route: a new model is shown as soon as it exists.
 
 - **Scope:** every one of the **top 50 base rows** on today's AA table (`effort == null`), ranked
   by index. Ordinal on purpose, so an AA rescale cannot shrink it. Each must be on the public
@@ -92,7 +92,7 @@ tinkerclaw as well. … Even if we had no api, I want to know there is a new mod
 - **The route never decides inclusion.** "We do not route through that provider", "the key has
   no credit", "OpenRouter is not active" are ROUTING facts. They decide the billing label, never
   whether the model appears. The OpenRouter key exists; activating a model is one card payment.
-- **Route order (rewritten 2026-11-18, the architect):** subscription seat → a direct API key we hold
+- **Route order (rewritten 2026-11-18):** subscription seat → a direct API key we hold
   (Google via `GEMINI_API_KEY`, xAI; list the provider's own model endpoint, do not assume) → for
   OPEN-WEIGHT models only, DeepInfra, then OpenRouter (metered). GPT goes only through OpenAI (the
   ChatGPT seat or the OpenAI API), never a reseller. A closed model with no first-party route of
@@ -100,7 +100,7 @@ tinkerclaw as well. … Even if we had no api, I want to know there is a new mod
   `hugging_face_id` is set, or `open_weights.py` (model-rank-refresh skill) finds DeepInfra's repo:
   the exact one, or a same-org repo with a size, precision or `-RL` suffix. A bare Hugging Face 401 is
   not proof of closed (MiMo-V2.6-Pro lives as …-RL); Qwen3.8 Max has no repo at all.
-- **One version per model name (the architect 2026-11-13, 2026-11-18):** the picker, SMART and MORE MODELS
+- **One version per model name (2026-11-13, 2026-11-18):** the picker, SMART and MORE MODELS
   show only the newest version of each name (`latestOfFamily`, greyed chips included). Never add an
   older version of a name we carry or list; `catalog_gap.py` tags it `OLDER`, a closed reseller
   listing `CLOSED`. Older versions already in config stay there (jobs that name one keep running).
@@ -111,7 +111,7 @@ tinkerclaw as well. … Even if we had no api, I want to know there is a new mod
 - **Where an unsellable model lives (built 2026-10-13, picker rule corrected 2026-11-04):** `tinker-ui/src/panels/aa-unrouted-models.ts`
   (`AA_UNROUTED_MODELS`). It feeds the dossier rows and the chart's "not plotted" note, and stays out of
   `AA_INTELLIGENCE_INDEX` (a dot source: no cost row draws at the false default 2.58). It does **not** stay out of the picker.
-  the architect 2026-10-13 and again 2026-11-03 21:13 / 21:17: every scored model belongs in the picker, even with no route; grey it, and on hover say why (not served yet, or which site to open, with a link). Hiding it so "the picker would not offer a model that fails" is the opposite of that order — it is what 2026-11-04 01:02 called doing. Code: `e26bc11ecedf` (greyed chips). Add the unrouted dossier entry as before, and drop it the day a seller exists and the model is onboarded for real. A model OpenRouter lists under a different name
+  The owner's rule (2026-10-13, repeated 2026-11-03): every scored model belongs in the picker, even with no route; grey it, and on hover say why (not served yet, or which site to open, with a link). Hiding it so "the picker would not offer a model that fails" is the opposite of that order — it is what 2026-11-04 01:02 called doing. Code: `e26bc11ecedf` (greyed chips). Add the unrouted dossier entry as before, and drop it the day a seller exists and the model is onboarded for real. A model OpenRouter lists under a different name
   ("Step 5 Preview" for AA's "step-5") is not matched without proof. A family with no `SC_DOSSIER_RULES`
   rule gets a row reading "no dossier entry yet", and the report names it; do not invent graded cells.
 - **Every new arrival leads the FOUND line**, plotted or not: name, score, vendor, seller, price.
@@ -175,7 +175,7 @@ number off by more than ~20% is a gap this run closes, not a note.
 - Walk AA in score order. **Tie-break equal scores by version recency, then lower price.**
   AA often gives a point-release the same score as its predecessor; a naive stable sort
   then parks the newer model BELOW the old one, which reads as "3.6 is dumber than 3.5".
-- A configured model AA no longer scores keeps its entry and drifts to the bottom. the architect
+- A configured model AA no longer scores keeps its entry and drifts to the bottom. The owner
   prunes; this job does not.
 - A **provisional** placement (configured before AA scored it) is a deliberate state, not
   drift: when AA catches up, AA wins and overwrites it; until then leave it and report it
@@ -189,7 +189,7 @@ number off by more than ~20% is a gap this run closes, not a note.
 Add from ANY reachable provider, subscription or metered. Adding a model is not spending
 money — nothing bills until something routes to it, and a model absent from the panel
 cannot be compared, which is the whole point of tracking the field. What the report owes
-the architect is the **cost, prominently**, not a request for permission.
+The owner is the **cost, prominently**, not a request for permission.
 
 For each new model, run **[`model-onboard`](../model-onboard/recipe.md)** rather than
 re-deriving its steps here. That recipe owns the part that keeps going wrong: resolving the
@@ -305,7 +305,7 @@ and, for each addition, its **cost and its billing route** — subscription or c
 - **2026-08-15** — one writer, three readers: the config was current, the chart was weeks
   stale. → Step 5.
 - **2026-08-15** — xAI was demoted as an "unsupported provider" for two weeks, so Grok 4.6
-  (would rank 4) went undetected until the architect spotted it by hand. Subscription-billed
+  (would rank 4) went undetected until the owner spotted it by hand. Subscription-billed
   providers are not unsupported. → Step 4.
 - **2026-08-08** — the Layer-1 report was required only in the coordinator's trigger message,
   never in the brief the subagent executed, so five of nine skipped it. → Step 6.

@@ -1,5 +1,5 @@
 /**
- * THALAMUS — the present turn, and nothing else (the architect, 2026-10-01).
+ * THALAMUS — the present turn, and nothing else (2026-10-01).
  *
  * "The thalamus panel gives too much information right now, let's simplify it all. It should only contain information
  * about the present turn's model/effort decisions. I want to know the models/efforts involved, and if a different

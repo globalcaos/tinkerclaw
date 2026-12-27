@@ -180,7 +180,7 @@ function width(P, column) {
   const room = 0.0012 * (Number.isFinite(column) ? column : lo); // ~0.6 pt on a page column
   if (hi === Infinity) return Math.max(lo + room, Number.isFinite(column) ? column : lo);
   // The column wins unless a line is longer than it, or it misses the bound by more than measuring noise: the
-  // bound comes from summed advances, and a column 0.5 pt over it sent four book paragraphs to a width 13 pt
+  // bound comes from summed advances, and a column 0.5 pt over it sent four of a book's paragraphs to a width 13 pt
   // too narrow, every line breaking early (2026-11-15). A quote's box is ~30 pt narrower, well past that.
   let w = column >= lo - 0.5 && column < hi + P.fs * 0.35 ? column : (lo + hi) / 2;
   // Keep clear of both bounds where there is room: a printed line that filled the column to 0.09 pt (ch02 p.2)
@@ -336,7 +336,7 @@ function layout(n) {
 }
 let laidOut = 0;
 // The editor's words as wide as the print's. At a small screen size Chromium sets a line ~0.16 % narrower than
-// the print did at its own size (the book's ch02, 2026-11-15: 0.02 % at 13.5 px), enough to pull a word up a line
+// the print did at its own size (a book's ch02, 2026-11-15: 0.02 % at 13.5 px), enough to pull a word up a line
 // and shift every word after it; and the error differs line to line, so a printed line that filled the column to
 // 0.09 pt still broke elsewhere with one figure for the whole paragraph. Measured once, before any typing: the
 // words of each printed line, here and on one line, against that line in print; the difference goes over its

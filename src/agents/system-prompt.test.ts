@@ -744,6 +744,16 @@ describe("buildAgentSystemPrompt", () => {
     expect(prompt).not.toContain("Default: do not narrate routine, low-risk tool calls");
   });
 
+  it("asks a lean local model for a sentence before every tool call and keeps the approval rules", () => {
+    const lean = buildAgentSystemPrompt({ workspaceDir: "/tmp/openclaw", narrateToolCalls: true });
+    expect(lean).toContain("Before every tool call, write one short plain sentence");
+    expect(lean).not.toContain("Default: do not narrate routine, low-risk tool calls");
+    expect(lean).toContain("Never execute /approve through exec");
+    const usual = buildAgentSystemPrompt({ workspaceDir: "/tmp/openclaw" });
+    expect(usual).toContain("Default: do not narrate routine, low-risk tool calls");
+    expect(usual).not.toContain("Before every tool call, write one short plain sentence");
+  });
+
   it("includes inline button style guidance when runtime supports inline buttons", () => {
     const prompt = buildAgentSystemPrompt({
       workspaceDir: "/tmp/openclaw",

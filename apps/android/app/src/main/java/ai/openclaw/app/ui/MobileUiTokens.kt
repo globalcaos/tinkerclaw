@@ -72,7 +72,7 @@ internal fun lightMobileColors() =
     chipBorderError = Color(0xFFF3C8C8),
   )
 
-// 2026-10-20 (the architect): the native screens (⚙ settings and the stock tabs) wear Tinker's dark wood,
+// 2026-10-20: the native screens (⚙ settings and the stock tabs) wear Tinker's dark wood,
 // cream text and brass accent, like the rest of the Jarvis app.
 internal fun woodMobileColors() =
   darkMobileColors().copy(

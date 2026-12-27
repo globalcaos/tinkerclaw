@@ -1,7 +1,7 @@
 // Where the viewer is mounted. On the desktop it is served at the root (http://127.0.0.1:18820/viewer/…);
 // on the phone it comes through Tinker under /pdf/ (tinker-prod-ui proxies /pdf/* to this server), so
 // every call to the server and every file path carries that prefix (2026-10-21).
-export const BASE = location.pathname.replace(/\/viewer\/web\/[^/]*$/, "");
+export const BASE = new URL(import.meta.url).pathname.replace(/\/viewer\/web\/[^/]*$/, "");
 
 // A file URL as the server knows it: its path with the mount prefix taken off ("/papers/…").
 export function served(url) {

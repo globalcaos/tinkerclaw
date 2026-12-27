@@ -1,26 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
-import {
-  buildKitStatusEnvelope,
-  buildKitCompletionMessage,
-  surfaceKitOutcome,
-} from "../long-run-surface.js";
+import { buildKitCompletionMessage, surfaceKitOutcome } from "../long-run-surface.js";
 import { seedPlanFromPrompt } from "../recipe-matcher.js";
-
-describe("buildKitStatusEnvelope", () => {
-  it("produces a non-fatal busy envelope string prefixed with __ERR_ENV__:", () => {
-    const s = buildKitStatusEnvelope({
-      kitRef: "globalcaos/adversarial-verify",
-      done: 2,
-      total: 4,
-    });
-    expect(s.startsWith("__ERR_ENV__:")).toBe(true);
-    const env = JSON.parse(s.slice("__ERR_ENV__:".length));
-    expect(env.fatal).toBe(false);
-    expect(env.category).toBe("busy");
-    expect(env.headline).toContain("adversarial-verify");
-    expect(env.headline).toContain("2/4");
-  });
-});
 
 describe("buildKitCompletionMessage", () => {
   it("prefixes the matcher-guard sentinel and summarizes results", () => {
@@ -40,7 +20,7 @@ describe("buildKitCompletionMessage", () => {
 });
 
 describe("surfaceKitOutcome", () => {
-  it("injects a chip then a deliver:false completion turn via callGateway", async () => {
+  it("starts one deliver:false completion turn, and announces no finished kit as running", async () => {
     const calls: Array<{ method: string; params: any }> = [];
     const fakeCall = vi.fn(async ({ method, params }: any) => {
       calls.push({ method, params });
@@ -55,12 +35,10 @@ describe("surfaceKitOutcome", () => {
       },
       { callGateway: fakeCall },
     );
-    expect(calls[0].method).toBe("chat.inject");
-    expect(calls[0].params.message.startsWith("__ERR_ENV__:")).toBe(true);
-    expect(calls[1].method).toBe("agent");
-    expect(calls[1].params.deliver).toBe(false);
-    expect(typeof calls[1].params.idempotencyKey).toBe("string");
-    expect(calls[1].params.message.startsWith("__KIT_DONE__")).toBe(true);
+    expect(calls.map((c) => c.method)).toEqual(["agent"]);
+    expect(calls[0].params.deliver).toBe(false);
+    expect(typeof calls[0].params.idempotencyKey).toBe("string");
+    expect(calls[0].params.message.startsWith("__KIT_DONE__")).toBe(true);
   });
 });
 
@@ -94,6 +72,8 @@ describe("seedPlanFromPrompt __KIT_DONE__ guard", () => {
     );
     const result = await seedPlanFromPrompt(d);
     expect(result.seeded).toBe(false);
+    // The reason tells the guard from the empty catalog, which seeds nothing either.
+    expect(result.skipped).toBe("kit-completion");
     expect(setCalls.length).toBe(0);
   });
 
@@ -101,6 +81,7 @@ describe("seedPlanFromPrompt __KIT_DONE__ guard", () => {
     const { deps: d, setCalls } = deps("   __KIT_DONE__ Kit x aborted.");
     const result = await seedPlanFromPrompt(d);
     expect(result.seeded).toBe(false);
+    expect(result.skipped).toBe("kit-completion");
     expect(setCalls.length).toBe(0);
   });
 });

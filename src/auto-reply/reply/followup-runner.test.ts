@@ -5,6 +5,7 @@ import { DELIVERY_NO_REPLY_RUNTIME_CONTRACT } from "openclaw/plugin-sdk/agent-ru
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../../config/config.js";
 import type { SessionEntry } from "../../config/sessions/types.js";
+import { getAgentRunContext } from "../../infra/agent-events.js";
 import type { FollowupRun, QueueSettings } from "./queue.js";
 
 const runEmbeddedPiAgentMock = vi.fn();
@@ -499,8 +500,10 @@ describe("createFollowupRunner runtime config", () => {
       defaultModel: "openai/gpt-5.4",
     });
 
+    const answerTo = { channel: "telegram", to: "telegram:999" };
     await runner(
       createQueuedRun({
+        answerTo,
         run: {
           config: sourceConfig,
           provider: "openai",
@@ -512,9 +515,12 @@ describe("createFollowupRunner runtime config", () => {
     const call = runEmbeddedPiAgentMock.mock.calls.at(-1)?.[0] as
       | {
           config?: unknown;
+          runId?: string;
         }
       | undefined;
     expect(call?.config).toBe(runtimeConfig);
+    // FORK 2026-12-22 (bug-log `phone-answer-lost-at-restart`): the run context has the queued prompt's address.
+    expect(getAgentRunContext(call?.runId ?? "")?.answerTo).toEqual(answerTo);
   });
 
   it("resolves queued embedded followups before preflight helpers read config", async () => {

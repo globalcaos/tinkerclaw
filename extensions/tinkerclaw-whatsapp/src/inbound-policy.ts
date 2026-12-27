@@ -64,6 +64,28 @@ function isNormalizedSenderAllowed(allowEntries: string[], sender?: string | nul
   return normalizedEntrySet.has(normalizedSender);
 }
 
+const LID_JID_RE = /^(\d+)(?::\d+)?@(lid|hosted\.lid)$/;
+
+/**
+ * FORK 2026-10-13: a DM delivered on a LID now carries the sender's resolved
+ * +E.164 in `from`, so a contact listed in allowFrom by number passes the
+ * normal check. A contact listed ONLY by their LID ("<lid>@lid") would not:
+ * normalizeE164 turns that entry into a fake "+<lid digits>". This matches the
+ * sender's LID (the chat of a DM, the participant of a group) against entries
+ * written literally as LIDs (device suffix ignored). It never matches a phone
+ * entry, so it adds no one beyond the list.
+ */
+export function isSenderLidListed(allowEntries: string[], senderJid?: string | null): boolean {
+  const sender = typeof senderJid === "string" ? LID_JID_RE.exec(senderJid.trim()) : null;
+  if (!sender) {
+    return false;
+  }
+  return allowEntries.some((entry) => {
+    const listed = typeof entry === "string" ? LID_JID_RE.exec(entry.trim()) : null;
+    return listed !== null && listed[1] === sender[1];
+  });
+}
+
 function buildResolvedWhatsAppGroupConfig(params: {
   groupPolicy: GroupPolicy;
   groups: ResolvedWhatsAppAccount["groups"];
@@ -163,6 +185,8 @@ export async function resolveWhatsAppCommandAuthorized(params: {
   const sender = getSenderIdentity(params.msg);
   const dmSender = sender.e164 ?? params.msg.from ?? "";
   const groupSender = sender.e164 ?? "";
+  // Same rule as checkInboundAccessControl: a sender listed only by LID counts as listed.
+  const senderLid = isGroup ? sender.lid : params.msg.fromMe ? null : params.msg.chatId;
   const normalizedSender = normalizeE164(isGroup ? groupSender : dmSender);
   if (!normalizedSender) {
     return false;
@@ -185,9 +209,10 @@ export async function resolveWhatsAppCommandAuthorized(params: {
     groupAllowFrom: policy.groupAllowFrom,
     storeAllowFrom,
     isSenderAllowed: (allowEntries) =>
-      isGroup
+      (isGroup
         ? policy.isGroupSenderAllowed(allowEntries, groupSender)
-        : policy.isDmSenderAllowed(allowEntries, dmSender),
+        : policy.isDmSenderAllowed(allowEntries, dmSender)) ||
+      isSenderLidListed(allowEntries, senderLid),
     command: {
       useAccessGroups,
       allowTextCommands: true,

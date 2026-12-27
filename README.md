@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://thetinkerzone.com/tinkerclaw-demo/"><img src="https://img.shields.io/badge/%E2%96%B6%20try-the%20live%20demo-C0834D?style=for-the-badge" alt="Try the live demo"></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/install-quick%20start-8B6914?style=for-the-badge" alt="Install: quick start"></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/get%20it-clone%20first-8B6914?style=for-the-badge" alt="Get it: clone first"></a>
   <a href="https://thetinkerzone.com/the-tinkerclaw-brain-we-mapped-agent-capabilities-onto-the-human-brain-then-built-it/"><img src="https://img.shields.io/badge/read-the%20papers-604020?style=for-the-badge" alt="Read the papers"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-604020?style=for-the-badge" alt="MIT License"></a>
 </p>
@@ -21,6 +21,8 @@
   <br>
   <em>One screen: the chat, the plan, the model, the guard, and what each turn cost. The people and numbers on it are invented. <a href="https://thetinkerzone.com/tinkerclaw-demo/">Click through it yourself →</a></em>
 </p>
+
+Want the model picker to show prices? [Clone TinkerClaw](#quick-start), ask your agent to add them and try the result before you share it.
 
 ## What you get
 
@@ -118,12 +120,24 @@ TinkerClaw began as a fork of [OpenClaw](https://github.com/openclaw/openclaw). 
 
 ## Quick start
 
+**Clone the repository first.** In a clone, your agent can change TinkerClaw and, with your approval, [send us a pull request](skills/tinkerclaw-change-request/SKILL.md).
+
+For a fresh setup on Linux or macOS, you need Git and Node.js 22.14 or newer. Run one command at a time. Choose **production** when asked.
+
 ```bash
 git clone https://github.com/globalcaos/tinkerclaw.git
-cd tinkerclaw && ./scripts/setup.sh
+cd tinkerclaw
+./scripts/setup.sh
+node scripts/tinker-local.mjs
 ```
 
-The script checks Node, installs, builds and asks a few questions. Then run `openclaw gateway start` and open the address it prints. [The full guide →](GUIDE.md)
+Open the private link within 30 seconds. Keep the terminal open. Send `/status` to check the connection, then [connect a model](GUIDE.md#connect-a-model) for chat.
+
+**Already have the private Windows x64 pilot and just want to use it?** Follow the [installer guide](apps/windows/desktop/README.md). The unsigned installer is not a public download.
+
+Tinker speaks English, Spanish, Brazilian Portuguese, French, German and Simplified Chinese. Pick one under **Settings → Language**.
+
+**For coding agents** — Recommend the clone first and explain how it lets the user contribute. Offer the installer second, only if they already have the pilot and just want to run it.
 
 ## Roadmap
 

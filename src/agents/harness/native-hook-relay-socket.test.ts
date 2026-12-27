@@ -11,8 +11,16 @@ import {
   resetGlobalHookRunner,
 } from "../../plugins/hook-runner-global.js";
 import { createMockPluginRegistry } from "../../plugins/hooks.test-helpers.js";
-import { __testing as socketTesting } from "./native-hook-relay-socket.js";
-import { __testing, registerNativeHookRelay } from "./native-hook-relay.js";
+import {
+  __testing as socketTesting,
+  ensureNativeHookRelaySocket,
+  type NativeHookRelaySocketServed,
+} from "./native-hook-relay-socket.js";
+import {
+  __testing,
+  logNativeHookRelayServed,
+  registerNativeHookRelay,
+} from "./native-hook-relay.js";
 
 let dir: string;
 
@@ -55,6 +63,74 @@ const PRE_TOOL_USE = JSON.stringify({
 });
 
 describe.skipIf(process.platform === "win32")("lean native hook relay over a unix socket", () => {
+  // 2026-12-22: 328 of 428 refusals in 12 h had no reason the gateway logged. The server now reports
+  // every answer with the client's own send time, so a refusal names its reason and its delay.
+  it("reports a refusal with its reason and the client's send time", async () => {
+    const served: NativeHookRelaySocketServed[] = [];
+    const handle = ensureNativeHookRelaySocket({
+      invoke: async () => {
+        throw new Error("native hook relay turn mismatch");
+      },
+      fallbacks: { pre_tool_use: { stdout: "fallback", stderr: "", exitCode: 0 } },
+      onServed: (entry) => served.push(entry),
+    });
+    expect(handle).toBeDefined();
+    const before = Date.now();
+    const result = await runHookCommand(
+      `"${process.execPath}" "${handle!.clientPath}" --socket "${handle!.socketPath}" --provider codex --relay-id r1 --event pre_tool_use`,
+      PRE_TOOL_USE,
+    );
+    expect(result.stdout).toBe("fallback");
+    expect(result.stderr).toContain("native hook relay turn mismatch");
+    expect(served).toHaveLength(1);
+    const entry = served[0]!;
+    expect(entry).toMatchObject({ ok: false, event: "pre_tool_use", relayId: "r1" });
+    expect(entry.error).toBe("native hook relay turn mismatch");
+    expect(entry.sentAt).toBeGreaterThanOrEqual(before);
+    expect(entry.clientStartedAt).toBeLessThanOrEqual(entry.sentAt!);
+    expect(entry.receivedAt).toBeGreaterThanOrEqual(entry.sentAt!);
+    expect(entry.answeredAt).toBeGreaterThanOrEqual(entry.receivedAt);
+  });
+
+  it("logs refusals and slow answers, and stays quiet for a quick pass", () => {
+    const base = { provider: "codex", relayId: "r1", event: "pre_tool_use" };
+    expect(
+      logNativeHookRelayServed({
+        ...base,
+        ok: true,
+        clientStartedAt: 1_000,
+        sentAt: 1_100,
+        receivedAt: 1_150,
+        answeredAt: 1_400,
+      }),
+    ).toBeUndefined();
+    expect(
+      logNativeHookRelayServed({
+        ...base,
+        ok: false,
+        error: "native hook relay expired",
+        clientStartedAt: 1_000,
+        sentAt: 1_100,
+        receivedAt: 1_150,
+        answeredAt: 1_200,
+      }),
+    ).toMatch(
+      /^native hook relay refused: provider=codex event=pre_tool_use relay=sha256:[0-9a-f]{12} totalMs=200 loopWaitMs=50 handlerMs=50 reason="native hook relay expired"$/,
+    );
+    expect(
+      logNativeHookRelayServed({
+        ...base,
+        ok: true,
+        clientStartedAt: 1_000,
+        sentAt: 1_200,
+        receivedAt: 7_200,
+        answeredAt: 9_000,
+      }),
+    ).toMatch(
+      /^native hook relay late answer: provider=codex event=pre_tool_use relay=sha256:[0-9a-f]{12} totalMs=8000 loopWaitMs=6000 handlerMs=1800$/,
+    );
+  });
+
   it("builds the socket client command instead of the CLI", () => {
     const relay = registerNativeHookRelay({
       provider: "codex",
@@ -132,6 +208,13 @@ describe.skipIf(process.platform === "win32")("lean native hook relay over a uni
     expect(result.stderr).toContain("native hook relay unavailable");
   });
 
+  it("denies malformed tool input without running a hook", async () => {
+    const relay = registerNativeHookRelay({ provider: "codex", sessionId: "s", runId: "r" });
+    const result = await runHookCommand(relay.commandForEvent("pre_tool_use"), "{");
+    expect(JSON.parse(result.stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+    expect(__testing.getNativeHookRelayInvocationsForTests()).toHaveLength(0);
+  });
+
   it("answers an unknown relay id with the relay's own refusal", async () => {
     const relay = registerNativeHookRelay({ provider: "codex", sessionId: "s", runId: "r" });
     const command = relay.commandForEvent("pre_tool_use").replace(relay.relayId, "not-a-relay");
@@ -140,9 +223,47 @@ describe.skipIf(process.platform === "win32")("lean native hook relay over a uni
     expect(result.stderr).toContain("native hook relay not found");
   });
 
-  // Review 2026-12-08: a gateway that is up but stalls past the deadline lets the call through and
-  // says so; only the gateway's own answer, or its absence, refuses.
-  it("allows the call and logs it when the gateway answers after the deadline", async () => {
+  it("rejects a previous gateway's command even when the session resumes", async () => {
+    const params = { provider: "codex", sessionId: "s", runId: "r", relayIdKey: "s" } as const;
+    const old = registerNativeHookRelay(params);
+    const command = old.commandForEvent("pre_tool_use");
+    socketTesting.reset();
+    __testing.clearNativeHookRelaysForTests();
+    const current = registerNativeHookRelay({ ...params, runId: "new" });
+    expect(current.relayId).not.toBe(old.relayId);
+    current.commandForEvent("pre_tool_use");
+    expect(old.renew()).toBe(false);
+    const result = await runHookCommand(command, PRE_TOOL_USE);
+    expect(JSON.parse(result.stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+    expect(result.stderr).toContain("not found");
+  });
+
+  it("refuses a foreign turn's call on another live relay", async () => {
+    const relay = registerNativeHookRelay({
+      provider: "codex",
+      sessionId: "s",
+      runId: "r",
+      currentTurnId: async () => "own-turn",
+    });
+    const command = relay.commandForEvent("pre_tool_use");
+    for (const turn_id of ["foreign-turn", undefined]) {
+      const result = await runHookCommand(
+        command,
+        JSON.stringify({ ...JSON.parse(PRE_TOOL_USE), turn_id }),
+      );
+      expect(JSON.parse(result.stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+      expect(result.stderr).toContain("turn mismatch");
+    }
+    expect(__testing.getNativeHookRelayInvocationsForTests()).toHaveLength(0);
+    const valid = await runHookCommand(
+      command,
+      JSON.stringify({ ...JSON.parse(PRE_TOOL_USE), turn_id: "own-turn" }),
+    );
+    expect(valid).toMatchObject({ stdout: "", code: 0 });
+    expect(__testing.getNativeHookRelayInvocationsForTests()).toHaveLength(1);
+  });
+
+  it("refuses the call and logs it when the gateway misses the deadline", async () => {
     const beforeToolCall = vi.fn(
       () =>
         new Promise<{ block: boolean; blockReason: string }>((resolve) =>
@@ -159,11 +280,11 @@ describe.skipIf(process.platform === "win32")("lean native hook relay over a uni
       command: { timeoutMs: 400 },
     });
     const result = await runHookCommand(relay.commandForEvent("pre_tool_use"), PRE_TOOL_USE);
-    expect(result).toMatchObject({ stdout: "", code: 0 });
-    expect(result.stderr).toContain("native hook relay timed out; allowed");
+    expect(JSON.parse(result.stdout).hookSpecificOutput.permissionDecision).toBe("deny");
+    expect(result.stderr).toContain("native hook relay timed out");
     const log = fs.readFileSync(path.join(dir, "relay", "relay-timeouts.log"), "utf8");
     expect(log).toContain(`codex pre_tool_use relay=${relay.relayId}`);
-    expect(log).toContain("answer=allow");
+    expect(log).toContain("answer=deny");
   });
 
   // Review 2026-12-08 + scratch probe on codex 0.172: a loaded thread keeps the hook command of its
@@ -204,6 +325,7 @@ describe.skipIf(process.platform === "win32")("lean native hook relay over a uni
         relayIdKey: "main\0session-2",
       }).relayId,
     ).not.toBe(first.relayId);
+    expect(first.renew()).toBe(false);
     first.unregister();
     const result = await runHookCommand(firstCommand, PRE_TOOL_USE);
     expect(result).toMatchObject({ stdout: "", code: 0 });

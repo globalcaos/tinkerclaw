@@ -1,4 +1,4 @@
-// Comments save as they are typed (2026-10-23 18:30). the architect lost a long comment when the Jarvis app
+// Comments save as they are typed (2026-10-23 18:30). The owner lost a long comment when the Jarvis app
 // restarted with the box open. As a phone: type without pressing anything and the text must reach the
 // SAVED FILE; the button reads Done; kill the page mid-sentence (no beforeunload, like an app restart)
 // and the reopened viewer must offer the whole text back; Done after an edit saves it too.

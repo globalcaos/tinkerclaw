@@ -104,6 +104,7 @@ describe("resultText", () => {
       }),
     ).toBe("a\nb");
     expect(resultText("plain")).toBe("plain");
+    expect(resultText({ content: "tool failed: no such file" })).toBe("tool failed: no such file");
     expect(resultText({ details: {} })).toBe("");
     expect(resultText(undefined)).toBe("");
   });
@@ -175,6 +176,24 @@ describe("the worker provider (design D5)", () => {
       outputTokens: 3,
     });
     expect(t.store.listSubagentCalls({ session: "s1" })).toHaveLength(1);
+  });
+
+  it("keeps the output of every sub-agent call, however many run at once", async () => {
+    const t = make({ mode: "shadow" });
+    await t.rt.start();
+    const note = getWorkerProvider()!.noteSubagentCall!;
+    const agents = Array.from({ length: 300 }, (_, i) => ({
+      sessionKey: "s1",
+      parentToolUseId: `toolu_${i}`,
+    }));
+    for (const a of agents) {
+      note({ ...a, phase: "start", t: 1000 });
+    }
+    for (const a of agents) {
+      note({ ...a, phase: "end", t: 1005, outputTokens: 9 });
+    }
+    const rows = t.store.listSubagentCalls({ session: "s1", limit: 1000 });
+    expect(rows.filter((r) => r.output === 9)).toHaveLength(300);
   });
 
   const offer = () => ({

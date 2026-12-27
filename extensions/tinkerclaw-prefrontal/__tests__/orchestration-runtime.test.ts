@@ -15,6 +15,22 @@ describe("agent()", () => {
     expect(spawned).toEqual(["hello"]);
     expect(out).toBe("done:hello");
   });
+
+  it("takes a schema with the same $id in every call", async () => {
+    const rt = createOrchestrationRuntime({
+      spawn: async () => ({ finalText: '```json\n{"n": 1}\n```' }),
+    });
+    const schema = (type: string) => ({
+      $id: "result",
+      type: "object",
+      properties: { n: { type } },
+      required: ["n"],
+    });
+    expect(await rt.agent("first", { schema: schema("number") })).toEqual({ n: 1 });
+    expect(await rt.agent("second", { schema: schema("number") })).toEqual({ n: 1 });
+    // Each call is held to the schema it brought, not to the first one with that name.
+    await expect(rt.agent("third", { schema: schema("string") })).rejects.toThrow(/must be string/);
+  });
 });
 
 describe("parallel()", () => {
@@ -56,16 +72,21 @@ describe("parallel()", () => {
 
 describe("pipeline()", () => {
   it("runs each item through all stages without a barrier", async () => {
-    const order: string[] = [];
     const rt = createOrchestrationRuntime({ spawn: async (p) => ({ finalText: p }) });
+    let secondItemDone: () => void;
+    const held = new Promise<void>((resolve) => (secondItemDone = resolve));
     const out = await rt.pipeline(
       [1, 2],
       async (n) => {
-        order.push(`s1:${n as number}`);
+        if (n === 1) {
+          await held; // the first item leaves stage one only after the second has been through both
+        }
         return (n as number) * 10;
       },
       async (n) => {
-        order.push(`s2:${n as number}`);
+        if (n === 20) {
+          secondItemDone();
+        }
         return (n as number) + 1;
       },
     );
@@ -163,6 +184,30 @@ describe("agent({ schema })", () => {
     expect(n).toBe(2); // one re-dispatch (1 required field → J16 budget of 1)
   });
 
+  it("corrects the form of a reply without doing the task again", async () => {
+    const prompts: string[] = [];
+    const replies = ["Created draft 41.\n{bad", '{"id":"41","title":"T"}', '{"id":41,"title":"T"}'];
+    const rt = createOrchestrationRuntime({
+      spawn: async (p) => {
+        prompts.push(p);
+        return { finalText: replies[prompts.length - 1] };
+      },
+    });
+    const out = await rt.agent("Create a draft post and report its id.", {
+      schema: {
+        type: "object",
+        required: ["id", "title"], // two required fields earn two corrections
+        properties: { id: { type: "number" }, title: { type: "string" } },
+      },
+    });
+    expect(out).toEqual({ id: 41, title: "T" });
+    expect(prompts).toHaveLength(3);
+    for (const correction of prompts.slice(1)) {
+      expect(correction).toContain("Created draft 41.");
+      expect(correction).not.toContain("Create a draft post");
+    }
+  });
+
   it("throws a classified error when output never validates within the budget", async () => {
     const rt = createOrchestrationRuntime({
       spawn: async () => ({ finalText: "{still bad" }),
@@ -203,6 +248,18 @@ describe("maxInFlight (the gateway's subagent limits)", () => {
     );
     expect(res.map((r) => (r.ok ? r.value : null))).toEqual(items.map((x) => `v:${x}`));
     expect(t.peak()).toBeLessThanOrEqual(2);
+  });
+
+  it("holds for everything a script starts side by side, not for each call alone", async () => {
+    const t = tracker();
+    const rt = createOrchestrationRuntime({ spawn: t.spawn, maxInFlight: 1 });
+    await Promise.all([
+      rt.parallel([() => rt.agent("a"), () => rt.agent("b")]),
+      rt.parallel([() => rt.agent("c")]),
+      rt.pipeline(["d"], (_prev, item) => rt.agent(item)),
+      rt.agent("e"),
+    ]);
+    expect(t.peak()).toBe(1);
   });
 
   it("parallel() never runs more than maxInFlight thunks at once", async () => {

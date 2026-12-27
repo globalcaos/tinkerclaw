@@ -18,6 +18,7 @@ import { isPayPerTokenModel } from "openclaw/plugin-sdk/fork-thalamus";
  * overseer-runtime.ts / curiosity-interestingness.ts carry the SAME latent bug
  * (bare callGateway spawn with no scopes) — they just haven't been exercised yet.
  */
+import type { callGateway } from "openclaw/plugin-sdk/testing";
 import { createOrchestrationRuntime, type AgentOpts } from "./orchestration-runtime.js";
 import { classifyError } from "./recipe-types.js";
 
@@ -34,10 +35,11 @@ export type CallGateway = <T>(args: {
    * loopback must request operator.admin explicitly (mirrors how
    * scripts/openclaw-spawn-subagent.mjs authorizes its spawn).
    */
-  scopes?: string[];
+  scopes?: Scopes;
 }) => Promise<T>;
 
-const ADMIN_SCOPES = ["operator.admin"];
+type Scopes = Parameters<typeof callGateway>[0]["scopes"];
+const ADMIN_SCOPES: Scopes = ["operator.admin"];
 
 /**
  * Default leaf model for orchestration fan-out (used when a unit omits {model}).
@@ -132,7 +134,9 @@ export function lastAssistantError(messages: unknown): string {
     if (m?.role !== "assistant") {
       continue;
     }
-    if (m.stopReason !== "error" && m.model !== "<synthetic>") {
+    // The tinker bridge ends a refused turn as an ordinary message with an error envelope at its end. (2026-12-21)
+    const envelope = /__ERR_ENV__:\{.*\}\s*$/s.test(extractLastAssistantText([m]));
+    if (m.stopReason !== "error" && m.model !== "<synthetic>" && !envelope) {
       return "";
     }
     return (m.errorMessage || extractLastAssistantText([m]) || "provider error").trim();
@@ -242,7 +246,8 @@ export async function spawnTextVia(
   // A requester with agents.defaults.subagents.maxChildrenPerAgent active children gets its next spawn
   // REFUSED, not queued (src/agents/subagent-spawn.ts). A sibling unit or another fan-out on the same
   // parent frees a slot within minutes, so wait for one inside the unit's own budget instead of failing
-  // the unit. Any other spawn error still throws at once. (2026-10-09)
+  // the unit. Any other spawn error still throws at once, and so does a wait that would outlast the budget:
+  // nobody waits for a child that starts after it. (2026-10-09)
   type SpawnAck = { ok?: boolean; childSessionKey?: string; runId?: string; note?: string };
   const spawnDeadline = Date.now() + runTimeoutSeconds * 1000;
   let spawned: SpawnAck | undefined;
@@ -267,10 +272,11 @@ export async function spawnTextVia(
       break;
     } catch (err) {
       const message = String((err as Error)?.message ?? err);
-      if (!/max active children/i.test(message) || Date.now() >= spawnDeadline) {
+      const nextTry = Date.now() + spawnRetryDelayMs;
+      if (!/max active children/i.test(message) || nextTry >= spawnDeadline) {
         throw err;
       }
-      await new Promise((resolve) => setTimeout(resolve, spawnRetryDelayMs));
+      await pause(spawnRetryDelayMs);
     }
   }
   const spawn = spawned;
@@ -278,25 +284,90 @@ export async function spawnTextVia(
     throw new Error(`orchestration spawn failed: ${spawn?.note ?? "no childSessionKey/runId"}`);
   }
   const { childSessionKey, runId } = spawn;
-  const wait = await callGateway<{
-    status?: "ok" | "timeout" | "error" | "exhausted";
-    error?: string;
-    stopReason?: string;
-  }>({
-    method: "agent.wait",
-    params: { runId, timeoutMs: runTimeoutSeconds * 1000 },
-    timeoutMs: runTimeoutSeconds * 1000 + 5_000,
-    scopes: ADMIN_SCOPES,
-  });
-  if (wait?.status === "error") {
-    throw new Error(`orchestration run errored: ${wait.error ?? "?"}`);
-  }
+  const wait = await waitForRun(callGateway, runId, runTimeoutSeconds * 1000);
   // A timeout must NOT silently return '' — chaining that empty string into a
   // downstream agent(prev) call would spawn a taskless orphan subagent. Throw so
   // parallel/pipeline null-isolation drops this leg to null instead of poisoning
   // the next stage with an empty task.
   if (wait?.status === "timeout") {
     throw new Error(`orchestration run timed out after ${runTimeoutSeconds}s`);
+  }
+  return replyOfEndedRun(callGateway, childSessionKey, wait);
+}
+
+interface RunWait {
+  status?: "ok" | "timeout" | "error" | "exhausted";
+  error?: string;
+  stopReason?: string;
+  endedAt?: number;
+  yielded?: boolean;
+}
+
+/** Ask the gateway how a run ended; the answer comes when it has ended, or after `timeoutMs` with status "timeout". */
+function waitForRun(callGateway: CallGateway, runId: string, timeoutMs: number) {
+  return callGateway<RunWait | undefined>({
+    method: "agent.wait",
+    params: { runId, timeoutMs },
+    timeoutMs: timeoutMs + 5_000,
+    scopes: ADMIN_SCOPES,
+  });
+}
+
+/**
+ * FORK 2026-12-22: the final text of a child that was spawned before; throws when it failed, left none, or needs longer
+ * than `timeoutMs`. A broken connection says nothing about the child, so the wait goes on after one. A child that yielded
+ * waits for agents of its own, and its text up to then is no result.
+ */
+export async function waitForReply(
+  callGateway: CallGateway,
+  child: { runId: string; childSessionKey: string },
+  timeoutMs: number,
+  pauseMs = 2_000,
+): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  let lost = "";
+  for (;;) {
+    const left = deadline - Date.now();
+    if (left <= 0) {
+      throw new Error(`no answer within ${Math.round(timeoutMs / 60_000)} minutes${lost}`);
+    }
+    const wait = await waitForRun(callGateway, child.runId, left).catch((err: unknown) => {
+      lost = `; the last look at the run failed: ${(err as Error).message}`;
+      return undefined;
+    });
+    if (wait?.status === "timeout" && wait.endedAt !== undefined) {
+      throw new Error(CUT_OFF);
+    }
+    if (wait && wait.status !== "timeout" && !wait.yielded) {
+      return replyOfEndedRun(callGateway, child.childSessionKey, wait, TRANSCRIPT_LAG_MS, pauseMs);
+    }
+    await pause(pauseMs);
+  }
+}
+
+const CUT_OFF = "the run was cut off before its end";
+
+/** The end of a run can be known before its last message is in the chat's history. */
+const TRANSCRIPT_LAG_MS = 10_000;
+
+const LOOKS = 5;
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * The final assistant text of a child whose run has ended; throws when the run failed or left none. It looks again for
+ * `lagMs` while there is no text yet, and up to LOOKS times when the look itself fails: the work is done, and a failed
+ * look must not throw it away. A run that a limit or a person cut off ends as "ok" too: only its last message says so.
+ */
+async function replyOfEndedRun(
+  callGateway: CallGateway,
+  childSessionKey: string,
+  wait: RunWait | undefined,
+  lagMs = 0,
+  pauseMs = 2_000,
+): Promise<string> {
+  if (wait?.status === "error") {
+    throw new Error(`orchestration run errored: ${wait.error ?? "?"}`);
   }
   // SS5b budget arm: a subagent that exhausted its token/dispatch budget must
   // surface as a CLASSIFIED 'budget-exceeded' (a hard, non-recoverable limit —
@@ -308,19 +379,47 @@ export async function spawnTextVia(
   if (wait && (wait.status === "exhausted" || wait.stopReason === "budget-exhausted")) {
     throw classifyError("budget-exceeded", "subagent exhausted its budget");
   }
-  const hist = await callGateway<{ messages?: unknown }>({
-    method: "chat.history",
-    params: { sessionKey: childSessionKey, limit: 30 },
-    timeoutMs: 10_000,
-    scopes: ADMIN_SCOPES,
-  });
-  const providerError = lastAssistantError(hist?.messages);
-  if (providerError) {
-    throw new Error(
-      `orchestration run ended in a provider error, not an answer: ${providerError.slice(0, 200)}`,
-    );
+  const lookUntil = Date.now() + lagMs;
+  for (let failed = 0; ; ) {
+    let hist: { messages?: unknown } | undefined;
+    try {
+      hist = await callGateway<{ messages?: unknown }>({
+        method: "chat.history",
+        params: { sessionKey: childSessionKey, limit: 30 },
+        timeoutMs: 10_000,
+        scopes: ADMIN_SCOPES,
+      });
+    } catch (err) {
+      if (++failed === LOOKS) {
+        throw err;
+      }
+      await pause(pauseMs);
+      continue;
+    }
+    const providerError = lastAssistantError(hist?.messages);
+    if (providerError) {
+      throw new Error(
+        `orchestration run ended in a provider error, not an answer: ${providerError.slice(0, 200)}`,
+      );
+    }
+    const messages = Array.isArray(hist?.messages) ? (hist.messages as HistoryMessage[]) : [];
+    const stopReason = messages.findLast((m) => m?.role === "assistant")?.stopReason;
+    if (stopReason === "aborted") {
+      throw new Error(CUT_OFF);
+    }
+    // What stands beside a tool call is a remark on the way; the answer comes after the tool's result.
+    const answer = stopReason === "toolUse" ? "" : extractLastAssistantText(messages);
+    if (answer) {
+      return answer;
+    }
+    if (Date.now() >= lookUntil) {
+      // The same as a timeout: an empty text must not reach the next stage as a finished unit.
+      throw new Error(
+        "orchestration run ended without an answer: its last message is no final text",
+      );
+    }
+    await pause(500);
   }
-  return extractLastAssistantText(hist?.messages);
 }
 
 /**

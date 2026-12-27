@@ -6,6 +6,8 @@ import type { FractalGateRow } from "../../infra/fractal/gate-log.js";
 import {
   BRIDGE_BACKGROUND_TASKS_SLOT,
   createFractalHandlers,
+  FRACTAL_ARC_LOG_MAX_MESSAGES,
+  fractalArcLogLine,
   fractalClientLogLine,
   fractalGateReviewOn,
 } from "./fractal.js";
@@ -209,6 +211,94 @@ describe("fractal.clientLog (2026-10-25)", () => {
   });
 });
 
+describe("fractal.clientLog arc record (2026-12-17, mega-chat subjects)", () => {
+  const arcFire = {
+    decision: "fire",
+    subject: "t-aaaa1",
+    rowsRead: 400,
+    messages: [
+      { key: "e2f66158", role: "owner" },
+      { key: "c1", role: "tool" },
+      { key: "final:afb1bcb3", role: "assistant" },
+    ],
+  };
+
+  it("a fire writes the [fractal-arc] line naming every message, beside the usual fired line", async () => {
+    const lines: string[] = [];
+    const arcLines: string[] = [];
+    const h = createFractalHandlers({
+      clientLog: (l) => lines.push(l),
+      arcLog: (l) => arcLines.push(l),
+    });
+    const [ok] = await call(h, "fractal.clientLog", {
+      decision: "fired",
+      sessionKey: "agent:main:tinker:root1",
+      parentRunId: "wake-agent:main:tinker:tk-1797540481114",
+      longjobs: 0,
+      background: 0,
+      pageId: "a1b2c3d4",
+      why: "subject-final",
+      arc: arcFire,
+    });
+    expect(ok).toBe(true);
+    expect(arcLines).toEqual([
+      "session=agent:main:tinker:root1 run=wake-agent:main:tinker:tk-1797540481114 subject=t-aaaa1" +
+        " decision=fire messages=3 keys=e2f66158..final:afb1bcb3 rows=400 page=a1b2c3d4" +
+        " msgs=e2f66158:owner,c1:tool,final:afb1bcb3:assistant",
+    ]);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^fired session=agent:main:tinker:root1 /);
+  });
+
+  it("a skip is an arc record alone: accepted, one arc line, no client decision", async () => {
+    const lines: string[] = [];
+    const arcLines: string[] = [];
+    const h = createFractalHandlers({
+      clientLog: (l) => lines.push(l),
+      arcLog: (l) => arcLines.push(l),
+    });
+    const [ok, result] = await call(h, "fractal.clientLog", {
+      sessionKey: "agent:main:tinker:root1",
+      parentRunId: "afb1bcb3",
+      pageId: "p",
+      arc: { decision: "skip-interim", subject: "t-aaaa1", messages: [] },
+    });
+    expect(ok).toBe(true);
+    expect(result).toEqual({ ok: true });
+    expect(lines).toEqual([]);
+    expect(arcLines).toEqual([
+      "session=agent:main:tinker:root1 run=afb1bcb3 subject=t-aaaa1 decision=skip-interim messages=0 keys=- rows=? page=p",
+    ]);
+    expect(
+      fractalArcLogLine({ sessionKey: "s", parentRunId: "r", arc: { decision: "skip-unmarked" } }),
+    ).toBe("session=s run=r subject=- decision=skip-unmarked messages=0 keys=- rows=? page=?");
+  });
+
+  it("names at most FRACTAL_ARC_LOG_MAX_MESSAGES messages and counts the rest", () => {
+    const messages = Array.from({ length: FRACTAL_ARC_LOG_MAX_MESSAGES + 5 }, (_, i) => ({
+      key: `k${i}`,
+      role: "result",
+    }));
+    const line = fractalArcLogLine({
+      sessionKey: "s",
+      parentRunId: "r",
+      arc: { decision: "fire", messages },
+    });
+    expect(line).toContain(
+      `messages=${FRACTAL_ARC_LOG_MAX_MESSAGES + 5} keys=k0..k${FRACTAL_ARC_LOG_MAX_MESSAGES + 4}`,
+    );
+    expect(line).toMatch(/,\+5more$/);
+  });
+
+  it("refuses an unknown arc decision with no client decision, and writes nothing", async () => {
+    const arcLines: string[] = [];
+    const h = createFractalHandlers({ clientLog: () => {}, arcLog: (l) => arcLines.push(l) });
+    const [ok] = await call(h, "fractal.clientLog", { arc: { decision: "maybe" } });
+    expect(ok).toBe(false);
+    expect(arcLines).toEqual([]);
+  });
+});
+
 describe("fractal decision record and fractal.promptStates (2026-12-13)", () => {
   it("records a page decision with the runs it covers, and answers each prompt's state from it", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "fractal-decisions-"));
@@ -312,5 +402,23 @@ describe("ccBridge.backgroundTasks (2026-10-25)", () => {
   it("refuses a call with no session", async () => {
     const [ok] = await call(createFractalHandlers(), "ccBridge.backgroundTasks", {});
     expect(ok).toBe(false);
+  });
+});
+
+describe("fractal.overlays (2026-12-26)", () => {
+  it("answers the install's sections, {} with no reader, and {} when the reader throws", async () => {
+    const own = createFractalHandlers({ overlays: () => ({ "lab-wiki": "## Own\n" }) });
+    const [ok, body] = await call(own, "fractal.overlays", {});
+    expect(ok).toBe(true);
+    expect(body).toEqual({ overlays: { "lab-wiki": "## Own\n" } });
+    expect((await call(createFractalHandlers(), "fractal.overlays", {}))[1]).toEqual({
+      overlays: {},
+    });
+    const broken = createFractalHandlers({
+      overlays: () => {
+        throw new Error("EACCES");
+      },
+    });
+    expect((await call(broken, "fractal.overlays", {}))[1]).toEqual({ overlays: {} });
   });
 });

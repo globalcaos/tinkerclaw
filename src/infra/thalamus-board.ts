@@ -17,7 +17,7 @@ import { relCostLookup } from "../shared/rel-cost-table.js";
 import type { ThalamusBoardLike } from "../shared/thalamus-board-like.js";
 import { thalamusCandidates } from "../shared/thalamus-candidates.js";
 import { frontierRungsFor, THALAMUS_DEFAULT_BIAS_IDX } from "../shared/thalamus-frontier.js";
-import { THALAMUS_ROLE_PAIRS } from "../shared/thalamus-role-routing.js";
+import { mayUseClaudeExtra, rolePair } from "../shared/thalamus-role-routing.js";
 import { readOrcaBias } from "./orca-bias-store.js";
 import { thalamusBillingForKey } from "./thalamus-billing.js";
 import {
@@ -26,6 +26,7 @@ import {
   thalamusSuggestionFor,
 } from "./thalamus-board-build.js";
 import { readThalamusCooling } from "./thalamus-cooling.js";
+import { outlooksFrom } from "./thalamus-outlook.js";
 import { getUsageSnapshot } from "./usage-snapshot-store.js";
 
 export type ThalamusBoard = ThalamusBoardLike;
@@ -56,27 +57,36 @@ export function readThalamusBoard(
     ),
   });
 
-  // The same suggestion and the same cooling store the per-turn router reads (the architect, 2026-10-02).
+  // The same suggestion and the same cooling store the per-turn router reads (2026-10-02).
   const cooled = readThalamusCooling({ nowMs });
   return {
     rungs: parts.rungs,
     roleRungs: (role) =>
-      THALAMUS_ROLE_PAIRS[role].flatMap((key) => {
+      rolePair(role).flatMap((key) => {
         const model = catalog[key];
         const billing = billingForKey(key);
-        if (!model || billing.kind !== "subscription" || billing.availability !== "available")
+        // A Claude model whose week is spent stays a candidate on today's paid extra usage, flagged so that it ranks
+        // after every model with subscription room (2026-12-21), as on the chat path.
+        const onExtra = mayUseClaudeExtra(key) && billing.extraUsageUntilMs !== undefined;
+        if (
+          !model ||
+          billing.kind !== "subscription" ||
+          (billing.availability !== "available" && !onExtra)
+        )
           return [];
         const cost = relCostLookup(key);
         if (cost === undefined) return [];
         return frontierRungsFor(key, model.intelligenceIndex, cost).map((r) => ({
           ...r,
           headroom: billing.headroom,
+          ...(onExtra ? { extraUsage: true } : {}),
         }));
       }),
     ...(parts.secondOpinionRungs.length > 0
       ? { secondOpinionRungs: parts.secondOpinionRungs }
       : {}),
     supplies: parts.supplies,
+    outlooks: outlooksFrom(snapshot, nowMs, parts.supplies),
     contextWindowFor: parts.contextWindowFor,
     dialIdx,
     ...(suggestion ? { suggestion } : {}),

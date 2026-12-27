@@ -180,20 +180,25 @@ export function buildPhasePrompt(
   }
 }
 
-/** "unacceptable", "not accept", "cannot really accept": a refusal that contains "accept". */
-const REFUSED_ACCEPT = /\bunaccept\w*|(?:\b(?:not|never|cannot)|n['’]t)\s+(?:\w+\s+)?accept\w*/g;
+/**
+ * "unacceptable", "not accept", "cannot really accept": a refusal that contains "accept".
+ * FORK 2026-12-24: a contraction counts as a whole, since what was left of it hid the vote, and so do the
+ * longer refusals, such as "unable to accept". Only words of such a phrase may stand in between: "not
+ * opposed to accepting" is no refusal.
+ */
+const REFUSED_ACCEPT =
+  /\bunaccept\w*|\b(?:not|never|cannot|unable|\w+n['’]t)\s+(?:(?:able|willing|ready|prepared|going|in a position|in good conscience|think|believe|that|i|we|can|could|should|would|to|be)\s+)*(?:\w+\s+)?accept\w*/g;
 
-export function normalizeVote(text: string): "accept" | "reject" | "amend" {
-  // A failed call is not a vote for the synthesis. "amend" keeps it out of the accept rate
-  // without counting as a rejection.
-  if (isDropout(text)) return "amend";
-  // First explicit keyword wins, which is the vote line when the model kept to the prompt.
+export function normalizeVote(text: string): "accept" | "reject" | "amend" | null {
+  // A failed call is not a vote.
+  if (isDropout(text)) return null;
+  // First explicit keyword wins, which is the vote line when the model kept to the prompt. A noun
+  // ("the amendment", "two rejections") is talk about votes: it counts only when no vote word does.
   // Default accept (consensus-biased; matches prior createSimulatedParticipant behavior
   // where ratify always returned "accept").
-  const vote = text
-    .toLowerCase()
-    .replace(REFUSED_ACCEPT, "reject")
-    .match(/\b(accept|reject|amend)/);
+  const said = text.toLowerCase().replace(REFUSED_ACCEPT, "reject");
+  const vote =
+    said.match(/\b(accept|reject|amend)(?:s|ed|ing)?\b/) ?? said.match(/\b(accept|reject|amend)/);
   return (vote?.[1] as "accept" | "reject" | "amend" | undefined) ?? "accept";
 }
 

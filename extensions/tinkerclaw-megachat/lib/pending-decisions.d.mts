@@ -19,3 +19,13 @@ export declare function addItem(
   input: unknown,
   now: number,
 ): { ok: boolean; why?: string };
+/** FORK 2026-12-17 (clear-carry.ts): an area's items, and the open ones in panel order. */
+export interface PendingItem {
+  id: string;
+  title: string;
+  state: string;
+  before?: string | null;
+  at?: string;
+}
+export declare function readArea(dir: string, areaId: string): { v: 1; items: PendingItem[] };
+export declare function sortOpen(items: PendingItem[]): PendingItem[];

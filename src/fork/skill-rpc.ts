@@ -235,7 +235,7 @@ export const forkSkillHandlers: GatewayRequestHandlers = {
   // SS3 — deposit a composed/promoted skill into the never-delete library. This is
   // the genuine flywheel gap: lib.put exists but was unexposed, so "deposit a
   // reusable skill" was unimplementable via RPC. Caller-driven (compose /
-  // consolidation call it). Deposit gate (the architect delegated, bible-principled):
+  // consolidation call it). Deposit gate (the owner delegated, bible-principled):
   //  - fail-closed on a malformed skill (no silent failure);
   //  - reversible for free (never-delete archive; dedup/version-bump on a same name);
   //  - overwrite guard: a curated/promoted seed is not auto-clobbered (allowReplace);

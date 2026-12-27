@@ -77,6 +77,29 @@ export const DEFAULT_PREFRONTAL_CONFIG: PrefrontalConfig = {
   },
 };
 
+/** Positive, and not longer than a timer can wait: setInterval turns a longer delay into 1 ms. */
+const isUsableNumber = (value: number) => value > 0 && value <= 2 ** 31 - 1;
+
+/**
+ * FORK 2026-12-22: the defaults, then the documented keys at the top level of the plugin's config, then its nested
+ * `prefrontal` object (older set-ups). A value of the wrong type or an unusable number is ignored.
+ */
+export function resolvePrefrontalConfig(pluginConfig: Record<string, unknown>): PrefrontalConfig {
+  const resolved: Record<string, unknown> = { ...DEFAULT_PREFRONTAL_CONFIG };
+  for (const source of [pluginConfig, pluginConfig.prefrontal]) {
+    for (const [key, fallback] of Object.entries(DEFAULT_PREFRONTAL_CONFIG)) {
+      const value = (source as Record<string, unknown> | null | undefined)?.[key];
+      if (value === null || typeof value !== typeof fallback) {
+        continue;
+      }
+      if (typeof value !== "number" || isUsableNumber(value)) {
+        resolved[key] = value;
+      }
+    }
+  }
+  return resolved as unknown as PrefrontalConfig;
+}
+
 export function extractProvider(model: string): string {
   const slash = model.indexOf("/");
   return slash > 0 ? model.slice(0, slash) : "unknown";

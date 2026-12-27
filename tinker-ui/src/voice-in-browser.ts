@@ -1,6 +1,13 @@
 import fx from "../../apps/android/app/src/thirdParty/assets/pack/voice-fx.json";
 import { encodeWav16, jarvisChain, parseWav16, SCRIPT_FX } from "./voice-chain.js";
-import { voiceError } from "./voice-log.js";
+import {
+  envelopeOf,
+  envelopeOfUrl,
+  voiceEnvelope,
+  voiceStarted,
+  voiceStopped,
+} from "./voice-level.js";
+import { type VoiceClearReason, voiceError, voiceMedia } from "./voice-log.js";
 import {
   type BrowserVoiceSetting,
   lineLang,
@@ -30,7 +37,7 @@ type JarvisNativeTts = {
   stopSpeaking?: () => void;
 };
 
-// FORK 2026-12-01 (the architect: a stop button that cuts the voice at once, and a pause): whatever is
+// FORK 2026-12-01 (the owner: a stop button that cuts the voice at once, and a pause): whatever is
 // speaking now registers how to silence itself here; stopVoiceNow() ends it and its promise resolves.
 let current: { stop: () => void } | null = null;
 let stopEpoch = 0;
@@ -88,7 +95,7 @@ if (typeof window !== "undefined") {
 let audioCtx: AudioContext | null = null;
 const LEAD_IN_S = 0.25;
 
-async function playPhoneWav(b64: string): Promise<void> {
+async function playPhoneWav(b64: string, guard?: AutomaticPlayback): Promise<void> {
   audioCtx ??= new AudioContext();
   const ctx = audioCtx;
   const epoch = stopEpoch;
@@ -109,6 +116,7 @@ async function playPhoneWav(b64: string): Promise<void> {
   const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
   const src = ctx.createBufferSource();
   src.buffer = await ctx.decodeAudioData(bytes.buffer);
+  if (epoch !== stopEpoch || guard?.canStart() === false) return;
   // 2026-11-22: the device's volume setting.
   const level = ctx.createGain();
   level.gain.value = getVoiceVolume();
@@ -122,14 +130,23 @@ async function playPhoneWav(b64: string): Promise<void> {
         src.onended?.(new Event("ended"));
       }
     });
+    // 2026-11-28 (the first syllable was lost): a waking output eats the first
+    // ~100-300 ms, so the voice starts a quarter second after the context runs.
+    const startAt = ctx.currentTime + LEAD_IN_S;
+    // 2026-12-22: the figure's lips follow this line's loudness.
+    const buf = src.buffer as AudioBuffer;
+    const lips = voiceStarted(
+      () => ctx.currentTime - startAt,
+      envelopeOf(buf.getChannelData(0), buf.sampleRate),
+    );
     src.onended = () => {
       dropStop(h);
       unfollow();
+      voiceStopped(lips);
       resolve();
     };
-    // 2026-11-28 (the first syllable was lost): a waking output eats the first
-    // ~100-300 ms, so the voice starts a quarter second after the context runs.
-    src.start(ctx.currentTime + LEAD_IN_S);
+    src.start(startAt);
+    guard?.started();
     notePath("phone");
   });
 }
@@ -139,7 +156,7 @@ function speechMs(text: string): number {
   return 1500 + (text.length / 15) * 1000;
 }
 
-// FORK 2026-12-01 (the architect: ← and → make the voice slower or faster). This device's speed for the browser voice, kept
+// FORK 2026-12-01 (the owner: ← and → make the voice slower or faster). This device's speed for the browser voice, kept
 // in localStorage; the line playing now follows a change at once. The pitch stays (preservesPitch).
 const RATE_KEY = "tinker.voiceRate";
 export const VOICE_RATE_MIN = 0.5;
@@ -193,7 +210,7 @@ export function setVoiceRate(r: number): number {
   return voiceRate;
 }
 
-/** FORK 2026-12-01 (the architect: space pauses, and play goes on where it stopped). True while a line is held. */
+/** FORK 2026-12-01 (the owner: space pauses, and play goes on where it stopped). True while a line is held. */
 export function voicePaused(): boolean {
   return paused;
 }
@@ -252,13 +269,24 @@ export function resumeVoiceNow(backSec = 0.7): boolean {
 
 /**
  * Plays a wav and resolves when it has finished (or failed), so the next line waits for it. `followRate`: a
- * selection read aloud plays at his speed; a purple line plays at normal speed (the architect, 2026-12-01).
+ * selection read aloud plays at his speed; a purple line plays at normal speed (2026-12-01).
  */
 /** A finished line made in this page is a blob URL (in-page Piper); any other URL is the Pi's wav. */
 function viaOfUrl(url: string): "piper" | "pi" {
   return url.startsWith("blob:") ? "piper" : "pi";
 }
-export function playAudioToEnd(url: string, followRate = false): Promise<void> {
+type AutomaticPlayback = {
+  canStart: () => boolean;
+  started: () => void;
+  lineId?: string;
+};
+
+export function playAudioToEnd(
+  url: string,
+  followRate = false,
+  guard?: AutomaticPlayback,
+): Promise<void> {
+  if (guard?.canStart() === false) return Promise.resolve();
   return new Promise<void>((resolve) => {
     const a = new Audio(url);
     a.preservesPitch = true;
@@ -271,18 +299,48 @@ export function playAudioToEnd(url: string, followRate = false): Promise<void> {
     a.volume = getVoiceVolume();
     notePath("page");
     const unfollow = onVoiceVolume((v) => (a.volume = v));
+    // 2026-12-22: the figure's lips follow this line's loudness (a held line reads as a pause).
+    const localEnvelope = guestEnvelopes.get(url);
+    const lips = voiceStarted(() => (a.paused ? -1 : a.currentTime), localEnvelope);
+    if (!localEnvelope) {
+      void envelopeOfUrl(url).then((env) => env && voiceEnvelope(lips, env));
+    }
+    const logMedia = (event: string) => {
+      if (guard?.lineId) voiceMedia(viaOfUrl(url), guard.lineId, event, a);
+    };
     const h = holdStop(() => {
+      logMedia("stopped");
       a.pause();
       done();
     });
     const done = () => {
       dropStop(h);
       unfollow();
+      voiceStopped(lips);
       if (playing === a) playing = null;
       resolve();
     };
-    a.onended = done;
-    a.onerror = done;
+    if (guard) {
+      a.onplaying = () => {
+        if (playing !== a) return;
+        if (guard.canStart()) {
+          a.onplaying = null;
+          logMedia("playing");
+          guard.started();
+        } else {
+          a.pause();
+          done();
+        }
+      };
+    }
+    a.onended = () => {
+      logMedia("ended");
+      done();
+    };
+    a.onerror = () => {
+      logMedia("media-error");
+      done();
+    };
     // When held, the Resume button starts playback.
     if (!held) {
       void a.play().catch((err) => {
@@ -334,6 +392,7 @@ export async function speakWithBrowserVoice(
   text: string,
   followRate = false,
   lang?: string,
+  guard?: AutomaticPlayback,
 ): Promise<void> {
   const synth = speechOf();
   const setting = browserVoice;
@@ -343,7 +402,7 @@ export async function speakWithBrowserVoice(
   if (!words) return;
   const epoch = stopEpoch;
   await voicesReady(synth);
-  if (epoch !== stopEpoch) return; // stopped while the voices loaded
+  if (epoch !== stopEpoch || guard?.canStart() === false) return;
   const line = speakLine(synth, words, {
     voice: (localOnly) =>
       pickVoice(synth.getVoices(), base, setting, { chosen: chosenVoices(), localOnly })?.voice ??
@@ -351,6 +410,8 @@ export async function speakWithBrowserVoice(
     lang: base,
     rate: () => (followRate ? voiceRate : 1),
     volume: getVoiceVolume,
+    canSpeak: guard?.canStart,
+    onStart: guard?.started,
   });
   speech = line;
   speechFollows = followRate;
@@ -367,7 +428,12 @@ export async function speakWithBrowserVoice(
  * Speaks `text` as Jarvis with the phone's GBD voice. Resolves when the line has been spoken; false when not in
  * the app, GBD is not there, or the Pi sent no text (a non-English line: play the wav, which has the right voice).
  */
-export function speakOnPhone(text: string | null): Promise<void> | false {
+export function speakOnPhone(
+  text: string | null,
+  guard?: AutomaticPlayback,
+): Promise<void> | false {
+  const epoch = stopEpoch;
+  const valid = () => epoch === stopEpoch && guard?.canStart() !== false;
   const n = nativeTts();
   if (!n || !text) return false;
   if (gbdName === undefined) {
@@ -378,6 +444,8 @@ export function speakOnPhone(text: string | null): Promise<void> | false {
   const wait = (ms: number) =>
     new Promise<void>((r) => {
       const t = setTimeout(end, ms);
+      const t0 = performance.now();
+      const lips = voiceStarted(() => (performance.now() - t0) / 1000); // no sound to measure: the rhythm
       const h = holdStop(() => {
         n.stopSpeaking?.();
         clearTimeout(t);
@@ -385,25 +453,28 @@ export function speakOnPhone(text: string | null): Promise<void> | false {
       });
       function end() {
         dropStop(h);
+        voiceStopped(lips);
         r();
       }
     });
   const fallback = () => {
+    if (!valid()) return Promise.resolve();
     notePath("phone", "native speech requested");
+    guard?.started();
     n.speak?.(`jarvis-${Date.now()}`, text, String(SPEED), `voice:${gbdName}`); // no synth: plain GBD, faster
     return wait(speechMs(text));
   };
   const audio = renderOnPhone(text);
   if (!audio) return fallback();
   notePath("phone", "waiting for native synthesis");
-  return audio.then((b64) =>
-    b64
-      ? playPhoneWav(b64).catch((err) => {
-          voiceError("phone", text.length, "[voice-in-browser] phone wav playback failed", err);
-          return fallback();
-        })
-      : fallback(),
-  );
+  return audio.then((b64) => {
+    if (!valid()) return;
+    if (!b64) return fallback();
+    return playPhoneWav(b64, guard).catch((err) => {
+      voiceError("phone", text.length, "[voice-in-browser] phone wav playback failed", err);
+      return fallback();
+    });
+  });
 }
 
 // 2026-11-28 (the line is known when the turn ends, so it is not rendered at play time): the phone renders a
@@ -452,6 +523,9 @@ let guest: Worker | null = null;
 let guestSeq = 0;
 const guestWait = new Map<number, (wav: ArrayBuffer | null) => void>();
 const guestLen = new Map<number, number>(); // id -> text length, for the failure log
+// The worker already supplied the samples. Keep their loudness curve for exactly
+// as long as the corresponding playback URL, including replays.
+const guestEnvelopes = new Map<string, Float32Array>();
 const guestRendered = new Map<string, Promise<string | null>>(); // text -> blob URL of the finished line
 const KEEP_LINES = 30;
 /** Keep the newest finished lines; a dropped line's blob URL is released. */
@@ -462,12 +536,13 @@ function keepNewest<T>(cache: Map<string, Promise<T>>, urlOf: (line: T) => strin
     void line.then((l) => {
       const url = urlOf(l);
       if (url?.startsWith("blob:")) {
+        guestEnvelopes.delete(url);
         URL.revokeObjectURL(url);
       }
     });
   }
 }
-// FORK 2026-12-14 (the architect: the read-aloud voice stops after a couple of minutes and stop, play, refresh do nothing).
+// FORK 2026-12-14 (the owner: the read-aloud voice stops after a couple of minutes and stop, play, refresh do nothing).
 // The worker's WebAssembly can abort; after that it answers every line with an error ("null function", "memory
 // access out of bounds") or not at all, and this page kept it: every later paragraph failed until the tab closed.
 // A worker that fails, crashes or hangs is now ended and dropped, so the next line (or Stop, then Play) starts a
@@ -535,7 +610,9 @@ function chainHere(raw: ArrayBuffer): string {
     pitch: SCRIPT_FX.asetrate / pcm.rate,
     tempo: SCRIPT_FX.atempo,
   });
-  return URL.createObjectURL(new Blob([encodeWav16(line, pcm.rate)], { type: "audio/wav" }));
+  const url = URL.createObjectURL(new Blob([encodeWav16(line, pcm.rate)], { type: "audio/wav" }));
+  guestEnvelopes.set(url, envelopeOf(line, pcm.rate));
+  return url;
 }
 async function jarvisChainOnPi(raw: ArrayBuffer | null): Promise<string | null> {
   if (!raw) return null;
@@ -602,13 +679,18 @@ export function speakInBrowser(
   text: string | null,
   fallback: () => Promise<unknown>,
   waitMs = 8000,
+  guard?: AutomaticPlayback,
 ): Promise<unknown> {
   const audio = text ? renderInBrowser(text) : null;
   if (!audio) return whileMaking(fallback());
   const epoch = stopEpoch;
   return whileMaking(
     within(audio, waitMs).then((url) =>
-      epoch !== stopEpoch ? undefined : url && url !== LATE ? playAudioToEnd(url) : fallback(),
+      epoch !== stopEpoch || guard?.canStart() === false
+        ? undefined
+        : url && url !== LATE
+          ? playAudioToEnd(url, false, guard)
+          : fallback(),
     ),
   );
 }
@@ -665,7 +747,13 @@ export async function speakText(text: string, live: () => boolean = () => true):
 // FORK 2026-12-06: a QUIET chat (the page's `quietOpen`: a butler ticket) does not wait for him. When it is
 // opened, every line it had waiting is marked heard unread, and only what arrives while it stays open is read.
 
-export type VoiceLine = { id: string; session: string; text: string; heard: boolean };
+export type VoiceLine = {
+  id: string;
+  session: string;
+  text: string;
+  caption?: string;
+  heard: boolean;
+};
 
 /** A chat's key without the agent prefix: "agent:main:tinker:x" and "tinker:x" are the same chat. */
 export function chatTail(key: string): string {
@@ -766,7 +854,9 @@ export function startVoicePolling(opts: {
   /** text = the line's words when the server has them (2026-10-22, the phone app speaks them). */
   // 2026-10-27: two voice triggers could speak at the same time. A play that returns a promise is
   // awaited before the next poll, so a new line waits for the one still speaking.
-  play?: (url: string, text: string | null) => unknown;
+  play?: (url: string, text: string | null, guard?: AutomaticPlayback) => unknown;
+  /** Require a uniquely identified, rendered reply on the exact foreground mega-chat. */
+  strictLine?: (line: VoiceLine) => boolean;
   /** The chat on screen. */
   activeSession: () => string;
   /** Page on screen and focused (default: visible and document.hasFocus()). */
@@ -774,7 +864,9 @@ export function startVoicePolling(opts: {
   /** Tell the Pi these lines were said here. A reply with `already` names lines another device said first. */
   markHeard?: (ids: string[]) => unknown;
   /** A line is being read now (null: reading stopped). The page highlights it. */
-  onLine?: (line: VoiceLine | null) => void;
+  /** A line went on the air (line) or left it (null, with why it left: voice-log.ts VoiceClearReason). */
+  onLine?: (line: VoiceLine | null, why?: VoiceClearReason) => void;
+  onPending?: (pending: boolean) => void;
   /** Fetch a waiting line's audio ahead of time, so a tab switch speaks at once. */
   prefetch?: (url: string, line: VoiceLine) => void;
   intervalMs?: number;
@@ -791,7 +883,7 @@ export function startVoicePolling(opts: {
   /** 2026-12-06: true = this chat's waiting lines are not read when it is opened (marked heard, as ⏹ does). */
   quietOpen?: (session: string) => boolean;
   /**
-   * FORK 2026-12-13 (the architect: an automatic line starts only when he is active on Tinker): someone at this device
+   * FORK 2026-12-13 (the owner: an automatic line starts only when he is active on Tinker): someone at this device
    * (voice-presence.ts). Given, a line starts only while presence is fresh, never while he types, and presence is
    * checked again just before it plays; the `away` switch no longer speaks to an empty room. Lines written while nobody
    * was here are skipped on this device (backlogLines), the open chat's newest current one excepted. Left out, the
@@ -802,7 +894,11 @@ export function startVoicePolling(opts: {
   const fetchImpl =
     opts.fetchImpl ??
     ((u: string) => fetch(u, { credentials: "same-origin", signal: AbortSignal.timeout(10_000) }));
-  const play = opts.play ?? ((u: string) => playAudioToEnd(u));
+  const play =
+    opts.play ??
+    ((u: string, _text: string | null, guard?: AutomaticPlayback) =>
+      playAudioToEnd(u, false, guard));
+  const strictLine = opts.strictLine;
   const focused =
     opts.focused ?? (() => document.visibilityState === "visible" && document.hasFocus());
   const markHeard =
@@ -817,11 +913,14 @@ export function startVoicePolling(opts: {
         .then((r) => (r.ok ? r.json() : null))
         .catch((err) => voiceError("queue", null, "[voice-in-browser] heard mark failed", err)));
   const enabled = opts.enabled ?? (() => true);
-  const away = opts.away ?? (() => false);
+  const away = strictLine ? () => false : (opts.away ?? (() => false));
   const blocked = opts.blocked ?? (() => false);
   const presence = opts.presence;
   /** FORK 2026-12-13: someone is at this device now (always true for a queue given no presence). */
   const present = () => !presence || presence.fresh();
+  const eligible = (session: string) => !!session && focused() && present();
+  let endPlayback: (() => void) | undefined;
+  let checkPlayback: ReturnType<typeof setInterval> | undefined;
   nativeTts()?.voices?.();
   const done = new Set<string>(); // said on this page, whatever the Pi answers next
   const fetched = new Set<string>(); // prefetch asked for these already
@@ -835,7 +934,7 @@ export function startVoicePolling(opts: {
   let seenSession = "";
   let seenFocused = false;
   let reading: VoiceLine[] = [];
-  // FORK 2026-12-01 (the architect: a line cut by a tab change is read again from its start when he comes back). The
+  // FORK 2026-12-01 (the owner: a line cut by a tab change is read again from its start when he comes back). The
   // chat a pass reads, the line on the air, and per chat the line that was cut (claimed already, so it is
   // played without a new claim).
   let readingSession = "";
@@ -847,13 +946,21 @@ export function startVoicePolling(opts: {
   const droppedUntil = new Map<string, number>();
   const urlOf = (l: VoiceLine) => `${opts.base}/api/jarvis-voice/${l.id}`;
   /** End the pass in progress now; the line on the air is kept to be read again from its start. */
-  const interrupt = () => {
-    if (nowLine) {
+  const interrupt = (why: VoiceClearReason) => {
+    if (nowLine && !strictLine) {
       cut.set(chatTail(readingSession), nowLine);
       cutAt.set(chatTail(readingSession), Date.now());
     }
     gen++;
     stopVoiceNow();
+    if (strictLine) {
+      clearInterval(checkPlayback);
+      readingSession = "";
+      nowLine = null;
+      endPlayback?.();
+      opts.onPending?.(false);
+      opts.onLine?.(null, why);
+    }
   };
   const sleep = async (ms: number, myGen: number) => {
     for (let left = ms; left > 0 && gen === myGen && !stopped; left -= 100) {
@@ -866,7 +973,7 @@ export function startVoicePolling(opts: {
     const body = (await r.json()) as { lines?: VoiceLine[] };
     list = { lines: Array.isArray(body.lines) ? body.lines : [], at: Date.now() };
     for (const l of list.lines) {
-      if (l.heard || fetched.has(l.id) || !opts.prefetch) continue;
+      if (strictLine || l.heard || fetched.has(l.id) || !opts.prefetch) continue;
       fetched.add(l.id);
       opts.prefetch(urlOf(l), l);
     }
@@ -875,10 +982,16 @@ export function startVoicePolling(opts: {
     const session = opts.activeSession();
     const f = focused();
     if (session !== seenSession || (f && !seenFocused)) openedAt = Date.now();
+    // FORK 2026-12-25 (proposed): presence gates the START of a line only. A line on the air stops when he opens
+    // another chat or leaves the page, never because 30 s passed without a touch: sitting still and listening is
+    // not leaving (a phone line was cut 3.9 s into 10.6 s, its start near the end of his presence window).
+    if (strictLine && readingSession && (session !== readingSession || !focused())) {
+      interrupt(session !== readingSession ? "chat" : "hidden");
+    }
     // FORK 2026-12-06: a quiet chat opened (a change of chat, or the page's first look; never a focus coming back):
     // what it had waiting, the line cut when he left it included, is dropped. The `late` block of tick() marks it
     // heard; a line written after this moment is read. Once per opening: seenSession is the chat from here on.
-    if (session !== seenSession && session && opts.quietOpen?.(session)) {
+    if (!strictLine && session !== seenSession && session && opts.quietOpen?.(session)) {
       droppedUntil.set(chatTail(session), openedAt);
       cut.delete(chatTail(session));
     }
@@ -890,7 +1003,7 @@ export function startVoicePolling(opts: {
     if (busy) {
       again ||= nudged;
       // He went to another chat while this one was being read: the voice stops now, not at the line's end.
-      if (readingSession && opts.activeSession() !== readingSession) interrupt();
+      if (readingSession && opts.activeSession() !== readingSession) interrupt("chat");
       return;
     }
     busy = true;
@@ -923,8 +1036,11 @@ export function startVoicePolling(opts: {
         opts.activeSession() === session &&
         (focused() || away()) &&
         present();
-      const ready = enabled() && !blocked() && (focused() || away()) && present();
-      if (presence && ready) {
+      const ready =
+        enabled() &&
+        !blocked() &&
+        (strictLine ? eligible(session) : (focused() || away()) && present());
+      if (!strictLine && presence && ready) {
         // FORK 2026-12-13: back after an absence (or a page just opened): what was written while nobody was here
         // is not read now. Skipped on this device only; a device where he was present still claims and reads it.
         backlogLines(list?.lines ?? [], {
@@ -957,7 +1073,15 @@ export function startVoicePolling(opts: {
             away: away(),
             now: Date.now(),
             done,
-          }).filter((l) => l.id !== resumed?.id)
+          }).filter(
+            (l) =>
+              l.id !== resumed?.id &&
+              (!strictLine ||
+                (l.session === session &&
+                  lineTime(l) >= openedAt &&
+                  (!presence || lineTime(l) >= presence.presentSince()) &&
+                  lineTime(l) > (droppedUntil.get(chatTail(session)) ?? 0))),
+          )
         : [];
       if (resumed) queue.unshift(resumed);
       // He has just opened the chat: give him a moment before the first line.
@@ -974,6 +1098,7 @@ export function startVoicePolling(opts: {
           if (!here()) break;
         }
         if (!(await typingPause())) break; // FORK 2026-12-13: never start while he types; not claimed yet
+        if (strictLine && !strictLine(line)) continue;
         if (line !== resumed) {
           done.add(line.id);
           // The heard mark claims the line: a device that said it first answers `already`. Five seconds at
@@ -983,6 +1108,10 @@ export function startVoicePolling(opts: {
             5000,
           )) as { already?: unknown } | null | typeof LATE;
           const already = claim === LATE ? undefined : claim?.already;
+          if (strictLine && !Array.isArray(already)) {
+            voiceError("queue", null, "[voice] automatic claim unconfirmed", line.id);
+            continue;
+          }
           if (Array.isArray(already) && already.includes(line.id)) continue;
           if (!here()) break;
         }
@@ -991,14 +1120,40 @@ export function startVoicePolling(opts: {
         cut.delete(chatTail(session));
         cutAt.delete(chatTail(session));
         nowLine = line;
-        shown = true;
-        opts.onLine?.(line);
+        let lit = false; // of this line; `shown` is of the pass
+        const started = () => {
+          if (lit) return;
+          lit = shown = true;
+          opts.onLine?.(line);
+        };
+        const guard = strictLine
+          ? {
+              canStart: () => here() && !presence?.typing() && strictLine(line),
+              started,
+              lineId: line.id,
+            }
+          : undefined;
+        if (guard?.canStart() === false) {
+          nowLine = null;
+          continue;
+        }
+        if (!strictLine) started();
+        const ended = strictLine ? new Promise<void>((resolve) => (endPlayback = resolve)) : null;
         read++;
-        const p = play(urlOf(line), line.text || null);
+        if (strictLine) {
+          opts.onPending?.(true);
+          checkPlayback = setInterval(watch, 100);
+        }
+        let failed = false; // the player rejected: the clear says error, not ended
+        let capped = false;
+        const p = play(urlOf(line), line.text || null, guard);
         if (p instanceof Promise) {
           // Capped, so a player that never ends cannot silence every later line; a player past the cap is cut.
           const capMs = 30_000 + (line.text?.length ?? 0) * 150;
-          const settled = p.catch(() => undefined);
+          const played = p.catch(() => {
+            failed = true;
+          });
+          const settled = ended ? Promise.race([played, ended]) : played;
           // A line he paused is not overdue: the cap starts again while it is held.
           while ((await within(settled, capMs)) === LATE) {
             if (paused) continue;
@@ -1008,19 +1163,29 @@ export function startVoicePolling(opts: {
               "[voice-in-browser] a line played past its cap and was cut",
               line.id,
             );
+            capped = true;
             stopVoiceNow();
             break;
           }
         }
+        clearInterval(checkPlayback);
+        if (strictLine) opts.onPending?.(false);
+        endPlayback = undefined;
         nowLine = null;
+        if (strictLine && shown) {
+          shown = false;
+          opts.onLine?.(null, capped ? "cap" : failed ? "error" : "ended");
+        }
       }
     } catch (err) {
       voiceError("queue", null, "[voice-in-browser] poll failed", err);
     } finally {
+      clearInterval(checkPlayback);
+      if (strictLine) opts.onPending?.(false);
       reading = [];
       readingSession = "";
       nowLine = null;
-      if (shown) opts.onLine?.(null);
+      if (shown) opts.onLine?.(null, "error");
     }
     busy = false;
     if (again && !stopped) {
@@ -1035,7 +1200,7 @@ export function startVoicePolling(opts: {
   const unsubPresence = presence?.onChange(() => void tick(true));
   stopQueue = () => {
     gen++;
-    // FORK 2026-12-01 (the architect: ⏹ on a spoken line = do not read me the rest). Every waiting line of this chat
+    // FORK 2026-12-01 (the owner: ⏹ on a spoken line = do not read me the rest). Every waiting line of this chat
     // is dropped, on every device: those of the pass and those that arrived after it began.
     const tail = chatTail(readingSession || opts.activeSession());
     const ids = [
@@ -1045,26 +1210,43 @@ export function startVoicePolling(opts: {
         .map((l) => l.id),
     ].filter((id, i, all) => !done.has(id) && all.indexOf(id) === i);
     ids.forEach((id) => done.add(id));
-    if (ids.length) void Promise.resolve(markHeard(ids)).catch(() => undefined);
+    if (!strictLine && ids.length) void Promise.resolve(markHeard(ids)).catch(() => undefined);
+    endPlayback?.();
+    opts.onPending?.(false);
     droppedUntil.set(tail, Date.now());
     cut.delete(tail);
     cutAt.delete(tail);
     reading = [];
     nowLine = null;
     stopVoiceNow();
-    opts.onLine?.(null);
+    opts.onLine?.(null, "stopped");
   };
   holdQueue = () => {
-    if (busy && nowLine) interrupt();
+    if (busy && nowLine) interrupt("held");
+  };
+  const leave = () => {
+    if (strictLine) {
+      seenFocused = false;
+      if (readingSession) interrupt("hidden");
+    }
   };
   if (typeof window !== "undefined") {
     window.addEventListener("focus", nudgeVoice);
+    window.addEventListener("blur", leave);
+    window.addEventListener("pagehide", leave);
     document.addEventListener("visibilitychange", nudgeVoice);
   }
   void tick();
   return () => {
     stopped = true;
     if (timer) clearTimeout(timer);
+    if (typeof window !== "undefined") {
+      window.removeEventListener("focus", nudgeVoice);
+      window.removeEventListener("blur", leave);
+      window.removeEventListener("pagehide", leave);
+      document.removeEventListener("visibilitychange", nudgeVoice);
+    }
+    leave();
     unsubPresence?.();
     kick = null;
     stopQueue = null;

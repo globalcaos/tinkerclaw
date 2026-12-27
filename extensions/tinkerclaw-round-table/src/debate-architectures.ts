@@ -10,6 +10,10 @@ import type { DebateParticipant, DebateCost, DebateConfig } from "./raac-protoco
 import {
   runDebate,
   DEFAULT_DEBATE_CONFIG,
+  decidingRound,
+  isDropout,
+  mergeAnswers,
+  synthesizerFirst,
   totalDebateCost,
   estimatePhaseCost,
 } from "./raac-protocol.js";
@@ -20,6 +24,8 @@ export interface ArchitectureResult {
   architecture: ArchitectureType;
   task: string;
   output: string;
+  /** What each participant answered, by model id. */
+  proposals: Record<string, string>;
   costs: DebateCost[];
   totalEstimatedCost: number;
   rounds: number;
@@ -57,22 +63,15 @@ export async function fanOut(
     }),
   );
 
-  // Synthesis by first participant (or designated synthesizer)
-  const synthesizer = participants.find((p) => p.role === "synthesizer") ?? participants[0];
-  const output = await synthesizer.synthesize(proposals, [], []);
-  const synthInput = estimateTokens(proposals.join(""));
-  costs.push({
-    phase: "synthesize",
-    model: synthesizer.modelId,
-    inputTokens: synthInput,
-    outputTokens: estimateTokens(output),
-    estimatedCost: estimatePhaseCost(synthesizer.profile, synthInput, estimateTokens(output)),
-  });
+  // Synthesis by the designated synthesizer, or by the first participant that answered
+  const live = participants.filter((_p, i) => !isDropout(proposals[i]));
+  const output = await mergeAnswers(synthesizerFirst(live), { proposals }, costs);
 
   return {
     architecture: "fan-out",
     task,
     output,
+    proposals: Object.fromEntries(participants.map((p, i) => [p.modelId, proposals[i]])),
     costs,
     totalEstimatedCost: totalDebateCost(costs),
     rounds: 1,
@@ -89,12 +88,17 @@ export async function sequential(
 ): Promise<ArchitectureResult> {
   const costs: DebateCost[] = [];
   const responses: string[] = [];
+  const proposals: Record<string, string> = {};
 
   for (const p of participants) {
     const context = responses.length > 0 ? `Prior responses:\n${responses.join("\n---\n")}` : "";
     const fullTask = context ? `${task}\n\n${context}` : task;
     const response = await p.propose(fullTask, p.role);
-    responses.push(response);
+    proposals[p.modelId] = response;
+    // A model that is down said nothing: the others do not read its error text, and it has not the last word.
+    if (!isDropout(response)) {
+      responses.push(response);
+    }
     costs.push({
       phase: "propose-sequential",
       model: p.modelId,
@@ -112,7 +116,8 @@ export async function sequential(
   return {
     architecture: "sequential",
     task,
-    output: responses[responses.length - 1],
+    output: responses[responses.length - 1] ?? "",
+    proposals,
     costs,
     totalEstimatedCost: totalDebateCost(costs),
     rounds: participants.length,
@@ -147,19 +152,21 @@ export async function moderatedTribunal(
       estimateTokens(framing),
     ),
   });
+  // Without its moderator the panel gets the question as it was asked.
+  const question = isDropout(framing) ? task : framing;
 
   // Panelists respond in parallel
   const responses = await Promise.all(
     panelists.map(async (p) => {
-      const response = await p.propose(framing, p.role);
+      const response = await p.propose(question, p.role);
       costs.push({
         phase: "respond",
         model: p.modelId,
-        inputTokens: estimateTokens(framing),
+        inputTokens: estimateTokens(question),
         outputTokens: estimateTokens(response),
         estimatedCost: estimatePhaseCost(
           p.profile,
-          estimateTokens(framing),
+          estimateTokens(question),
           estimateTokens(response),
         ),
       });
@@ -167,21 +174,16 @@ export async function moderatedTribunal(
     }),
   );
 
-  // Moderator synthesizes
-  const output = await moderator.synthesize(responses, [], []);
-  const synthInput = estimateTokens(responses.join(""));
-  costs.push({
-    phase: "synthesize",
-    model: moderator.modelId,
-    inputTokens: synthInput,
-    outputTokens: estimateTokens(output),
-    estimatedCost: estimatePhaseCost(moderator.profile, synthInput, estimateTokens(output)),
-  });
+  // Moderator synthesizes, or the first panelist that answered
+  const live = panelists.filter((_p, i) => !isDropout(responses[i]));
+  const mergers = isDropout(framing) ? live : [moderator, ...live];
+  const output = await mergeAnswers(mergers, { proposals: responses }, costs);
 
   return {
     architecture: "moderated-tribunal",
     task,
     output,
+    proposals: Object.fromEntries(panelists.map((p, i) => [p.modelId, responses[i]])),
     costs,
     totalEstimatedCost: totalDebateCost(costs),
     rounds: 1,
@@ -201,6 +203,7 @@ export async function fullSynapse(
     architecture: "full-synapse",
     task,
     output: result.finalSynthesis,
+    proposals: decidingRound(result.rounds)?.proposals ?? {},
     costs: result.totalCosts,
     totalEstimatedCost: result.totalEstimatedCost,
     rounds: result.rounds.length,

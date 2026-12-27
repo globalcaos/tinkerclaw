@@ -1,8 +1,16 @@
 import { describe, it, expect } from "vitest";
+import { seatRelCost } from "../../../src/shared/rel-cost-table";
 // The GENERATED AA tables, through the panel re-export the chart itself imports
 // (smart-cost-chart.ts:61). Extensionless, like this file's other local imports.
 import { AA_EFFORT_INDEX, aaEstimateAt, aaScoreAt } from "./aa-effort-index";
-import { EEG_EFFORT_MULT, eegRelCost } from "./eeg-trace";
+import {
+  EEG_CLAUDE_SHADES,
+  EEG_EFFORT_MULT,
+  EEG_PROVIDER_COLORS,
+  eegProviderPaint,
+  eegRelCost,
+} from "./eeg-trace";
+import { getProviderLogoSvg, getRoutedLogoSvg } from "./provider-logos";
 import {
   renderSmartCostChart,
   scClampView,
@@ -41,6 +49,7 @@ import {
   scWaypointHud,
   scWaypointTag,
 } from "./smart-cost-chart";
+import { scFactsFor } from "./smart-model-dossier";
 
 // ─── 2026-09-05: AA REBASED THE INTELLIGENCE INDEX, AND THIS FILE HELD THE OLD SCALE ───
 // Overnight AA rescaled its nine-eval composite and every scored model fell 15-25%
@@ -85,6 +94,32 @@ const model = (over: Partial<ScModel> & { id: string }): ScModel => ({
   ...over,
 });
 
+it("plots Ling and Kimi at metered prices and keeps the separate Astra 6.3 API ladder", () => {
+  for (const [id, price, ctx, mark] of [
+    ["deepinfra/inclusionAI/Ling-3.3-flash", 0.9, 262_144, "#1677FF"],
+    ["openrouter/moonshotai/kimi-k3.2-flash", 1.2, 1_048_576, "#07B2FE"],
+  ] as const) {
+    const provider = id.split("/")[0]!;
+    expect(eegRelCost(id)).toBe(price);
+    expect(scDefaultCtx(id)).toBe(ctx);
+    expect(scFactsFor(id)?.price?.[1]).toBe(price);
+    expect(getRoutedLogoSvg(id, provider)).toContain(mark);
+    expect(eegProviderPaint(provider, id).stroke).not.toBe(EEG_PROVIDER_COLORS.unknown);
+    const m = model({ id, provider, relCost: price, ctx });
+    expect(scApiPointsFor(m)).toEqual([]);
+    const points = scPointsFor(m);
+    expect(new Set(points.map((x) => x.cost)).size).toBe(points.length);
+    expect(points.filter((x) => x.measured).map((x) => x.lvl)).toEqual(
+      provider === "deepinfra" ? [] : ["max"],
+    );
+  }
+  const id = "openai-codex/gpt-6.3-astra";
+  const m = model({ id, provider: "openai-codex", relCost: eegRelCost(id) });
+  expect(scApiPrice(id)).toBe(40);
+  expect(scApiPointsFor(m).map((x) => x.smart)).toEqual(scPointsFor(m).map((x) => x.smart));
+  expect(scApiPointsFor(m)).toHaveLength(5);
+});
+
 describe("smart-cost chart — scales", () => {
   it("cost maps logarithmically: 10× the cost moves the same distance as 10× again", () => {
     const s = scComputeScales([model({ id: "a", relCost: 1 }), model({ id: "b", relCost: 10 })]);
@@ -113,8 +148,64 @@ describe("smart-cost chart — scales", () => {
 });
 
 describe("smart-cost chart — vendor ladder ∩ AA score, nothing invented", () => {
-  // the architect 2026-08-27: find how many thinking efforts each model has, find a
+  // The owner 2026-08-27: find how many thinking efforts each model has, find a
   // public source for how smart each effort is, then attribute. Do not invent.
+
+  it("shows Opus 5.6 on the Claude seat with five measured API and plan points", () => {
+    const id = "claude-code/claude-opus-5-6";
+    const m = model({ id, relCost: eegRelCost(id) });
+    expect(eegProviderPaint(m.provider, id).stroke).toBe(EEG_PROVIDER_COLORS.anthropic);
+    expect(getRoutedLogoSvg(id, m.provider)).toBe(getProviderLogoSvg("claude-code"));
+    expect(m.relCost).toBe(seatRelCost("anthropic", 20));
+    expect(scApiPrice(id)).toBe(20);
+    expect(scDefaultCtx(id)).toBe(1_000_000);
+    expect(scFactsFor(id)).toMatchObject({ price: [4, 20], ctx: 1_000_000 });
+    const circles = scPointsFor(m);
+    const triangles = scApiPointsFor(m);
+    expect(circles.map((p) => p.lvl)).toEqual(AA_LADDER_5);
+    expect(new Set(circles.map((p) => p.cost)).size).toBe(5);
+    expect(triangles).toHaveLength(5);
+    for (const [i, p] of circles.entries()) {
+      expect(p.measured).toBe(true);
+      expect(p.smart).toBe(aaScoreAt(id, p.lvl));
+      expect(triangles[i]).toMatchObject({ lvl: p.lvl, smart: p.smart, measured: true });
+      expect(triangles[i].cost / p.cost).toBeCloseTo(20 / m.relCost);
+    }
+  });
+
+  it("uses the listed context, price and vendor for Savant 1.5", () => {
+    const id = "openrouter/subquadratic/subq-savant-1.5";
+    expect(eegRelCost(id)).toBe(0.25);
+    expect(scDefaultCtx(id)).toBe(4_194_304);
+    expect(scFactsFor(id)).toMatchObject({ price: [0.05, 0.25], ctx: 4_194_304 });
+    expect(getRoutedLogoSvg(id, "openrouter")).toBe(getProviderLogoSvg("subquadratic"));
+    expect(getRoutedLogoSvg(id, "openrouter")).toContain("#FFE237");
+    expect(scApiPointsFor(model({ id, provider: "openrouter", relCost: eegRelCost(id) }))).toEqual(
+      [],
+    );
+  });
+
+  it("shows Sonnet 5.6 on the Claude seat with five measured API and plan points", () => {
+    const id = "claude-code/claude-sonnet-5-6";
+    const m = model({ id, relCost: eegRelCost(id) });
+    expect(eegProviderPaint(m.provider, id).stroke).toBe(EEG_CLAUDE_SHADES.sonnet);
+    expect(getRoutedLogoSvg(id, m.provider)).toBe(getProviderLogoSvg("claude-code"));
+    expect(m.relCost).toBe(seatRelCost("anthropic", 10));
+    expect(scApiPrice(id)).toBe(10);
+    expect(scDefaultCtx(id)).toBe(1_000_000);
+    expect(scFactsFor(id)).toMatchObject({ price: [2, 10], ctx: 1_000_000 });
+    const circles = scPointsFor(m);
+    const triangles = scApiPointsFor(m);
+    expect(circles.map((p) => p.lvl)).toEqual(AA_LADDER_5);
+    expect(new Set(circles.map((p) => p.cost)).size).toBe(5);
+    expect(triangles).toHaveLength(5);
+    for (const [i, p] of circles.entries()) {
+      expect(p.measured).toBe(true);
+      expect(p.smart).toBe(aaScoreAt(id, p.lvl));
+      expect(triangles[i]).toMatchObject({ lvl: p.lvl, smart: p.smart, measured: true });
+      expect(triangles[i].cost / p.cost).toBeCloseTo(10 / m.relCost);
+    }
+  });
 
   it("plots Opus 5 at AA's five named efforts, not a flattened headline", () => {
     // `index` is a fixture INPUT — the pre-rescale headline, kept because every rung here
@@ -289,7 +380,7 @@ describe("smart-cost chart — vendor ladder ∩ AA score, nothing invented", ()
   });
 });
 
-describe("smart-cost chart — tokens per task (the architect 2026-08-06 #2)", () => {
+describe("smart-cost chart — tokens per task (2026-08-06 #2)", () => {
   it("opus-5 base is the OckBench anchor: high=6,745 tokens", () => {
     expect(scTokensPerTask("claude-code/claude-opus-5", "high")).toBeCloseTo(6745, -1);
   });
@@ -364,7 +455,7 @@ describe("smart-cost chart — honesty + edges", () => {
   });
 });
 
-describe("smart-cost chart — full-catalog labels (the architect 2026-08-06 #3)", () => {
+describe("smart-cost chart — full-catalog labels (2026-08-06 #3)", () => {
   it("labelled models get a text label; unlabelled live only in their tooltip", () => {
     const svg = renderSmartCostChart([
       model({ id: "p/a", name: "Alpha", labeled: true }),
@@ -397,7 +488,7 @@ describe("smart-cost chart — full-catalog labels (the architect 2026-08-06 #3)
   });
 });
 
-describe("prepaid utilisation slider (the architect 2026-08-28)", () => {
+describe("prepaid utilisation slider (2026-08-28)", () => {
   it("home cost is the 75% quota convention; 100% is cheaper, list is dearer", () => {
     expect(SC_PLAN_UTIL).toBe(0.75);
     expect(scCostAtUtil(0.2232, 0.75)).toBeCloseTo(0.2232, 6);
@@ -449,7 +540,7 @@ describe("prepaid utilisation slider (the architect 2026-08-28)", () => {
   });
 });
 
-describe("smart-cost chart — linear ↔ log axis (the architect 2026-08-06 #4)", () => {
+describe("smart-cost chart — linear ↔ log axis (2026-08-06 #4)", () => {
   it("linear ticks start at 0, use nice 1/2/5 steps, cover the domain", () => {
     const ticks = scLinearTicks(48);
     expect(ticks[0]).toBe(0);
@@ -500,7 +591,7 @@ describe("smart-cost chart — linear ↔ log axis (the architect 2026-08-06 #4)
   });
 });
 
-describe("smart-cost chart — full-catalog bounds (the architect 2026-08-06 #5)", () => {
+describe("smart-cost chart — full-catalog bounds (2026-08-06 #5)", () => {
   // The real reachable catalog: ~40 families across the whole index range.
   // However many models are plotted, every dot and every task-mode landing
   // must stay inside the plot — that is what lets the card fit the window.
@@ -694,7 +785,7 @@ describe("pan/zoom view clamp", () => {
   });
 });
 
-// FORK 2026-08-24 (the architect): REVERSES the 2026-08-06 #10 fold. Copilot charges its
+// FORK 2026-08-24: REVERSES the 2026-08-06 #10 fold. Copilot charges its
 // own published rate, so folding its dot into the vendor's showed the cheaper of
 // two routes and answered "what does this cost?" with a price you cannot pay on
 // the route you are looking at. Every route now keeps its own dot; a dashed
@@ -904,7 +995,7 @@ describe("labels ride the zoom (labels move toward their dot on zoom-in)", () =>
   });
 });
 
-// ─── API-price triangles (the architect 2026-08-27) ───
+// ─── API-price triangles (2026-08-27) ───
 // The overlay exists because the x axis mixes two BASES: an amortized subscription
 // price for the models we hold a plan for, and a metered list price for everything
 // else. These tests pin the three things that make the overlay honest rather than

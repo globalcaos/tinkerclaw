@@ -29,7 +29,14 @@ import type { ReadInput, RoutingReader, TaskReadResult } from "./routing-reader.
 export type ProviderRead =
   | { kind: "task"; result: TaskReadResult }
   | { kind: "step"; step: StepRead }
-  | { kind: "outcome"; outcome: OutcomeRead; sessionKey: string; turnId: string };
+  | {
+      kind: "outcome";
+      outcome: OutcomeRead;
+      sessionKey: string;
+      turnId: string;
+      /** When it was asked. The answer takes a second or two, and the chat's next run may have begun by then. */
+      askedAt: number;
+    };
 
 export type ProviderDeps = {
   reader: RoutingReader;
@@ -50,6 +57,7 @@ const label = (q: { id: string }, name: string, purpose: string): ProviderQuesti
 export function createRoutingProvider(d: ProviderDeps): RoutingReadProvider {
   // The option set a task question was asked with, needed to read its answers back.
   const pending = new Map<string, EnhancementQuestions | undefined>();
+  const outcomeAskedAt = new Map<string, number>();
   const keep = d.keep ?? 64;
 
   const inputOf = (v: RoutingSituationView): ReadInput => ({
@@ -72,13 +80,26 @@ export function createRoutingProvider(d: ProviderDeps): RoutingReadProvider {
         return built.questions.map((q) => label(q, q.id, "routing read"));
       }
       if (!d.reader.gate(input).allowed) return [];
+      if (seam !== "pre-tool") {
+        outcomeAskedAt.set(v.id, input.ts);
+        while (outcomeAskedAt.size > keep) {
+          outcomeAskedAt.delete(outcomeAskedAt.keys().next().value as string);
+        }
+      }
       const qs = seam === "pre-tool" ? d.reader.stepQuestions() : d.reader.outcomeQuestions();
       return qs.map((q) => label(q, q.id, "routing read"));
     },
 
     observe(seam: RoutingSeam, v: RoutingSituationView, verdicts: JevVerdict[]): void {
       const input = inputOf(v);
-      const env = { id: v.id, ts: input.ts, sessionKey: v.sessionKey, callIndex: 0 };
+      const env = {
+        id: v.id,
+        ts: input.ts,
+        sessionKey: v.sessionKey,
+        callIndex: 0,
+        // The configured floor, as the task read uses it: without it these two reads fell back to the default one.
+        floor: d.reader.confidenceFloor,
+      };
       if (seam === "prompt") {
         const enh = pending.get(v.id);
         pending.delete(v.id);
@@ -86,11 +107,14 @@ export function createRoutingProvider(d: ProviderDeps): RoutingReadProvider {
       } else if (seam === "pre-tool") {
         d.onRead({ kind: "step", step: stepReadFromVerdicts(env, verdicts) });
       } else {
+        const askedAt = outcomeAskedAt.get(v.id) ?? input.ts;
+        outcomeAskedAt.delete(v.id);
         d.onRead({
           kind: "outcome",
           outcome: outcomeReadFromVerdicts(env, verdicts),
           sessionKey: v.sessionKey,
           turnId: v.turnId,
+          askedAt,
         });
       }
     },

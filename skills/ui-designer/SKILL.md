@@ -15,6 +15,8 @@ better method found in the wild. Add it to Failures overcome with the date.
 
 ## The rule above taste
 
+**Fixed banners and stacked questions:** test several long entries at phone and laptop sizes. Tap the last action and the first page control below it without forcing clicks. Refuse once, check the message is readable, retry, then reload. Use synthetic data for actions with side effects.
+
 **Live presentation:** run `scripts/check-viewport.mjs` on the unmodified HTML at 1280×620 and 1280×720. Check the opening and busiest states. The whole diagram, labels and inspector must fit together without scrolling or clipping. Open the PNGs at actual size and read adjacent values.
 
 **When compacting a view:** compare the old and new opening screens. Keep each primary action visible by name beside the values it changes. For a panel, add `--open 'Network parameters' --expect '#c-w'` with the actual button text and field. Edit a value and check its effect. A generic Settings button or a shortcut alone does not count.
@@ -86,6 +88,8 @@ Scale it to the job. A colour tweak skips 3 and 4; a new mark runs every step.
   and the `-open.png` before editing the field separately. The check does not change its value.
 
 ## Failures overcome
+
+- 2026-12-15: Handler tests passed while three fixed questions put the last Dismiss below a 320×568 screen and covered a separate Dismiss on the page. `node apps/zen-mail/guard_browser.mjs` exercises both controls without a live account.
 
 - 2026-12-14: The output pane fit while an inner panel hid the final coordinate by 70 px.
   The check also expected tab-only panes on the opening screen. Require them with `--on-hash`

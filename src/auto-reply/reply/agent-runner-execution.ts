@@ -32,6 +32,10 @@ import {
 import { isLikelyExecutionAckPrompt } from "../../agents/embedded-agent-runner/run/incomplete-turn.js";
 import { runEmbeddedPiAgent } from "../../agents/embedded-agent.js";
 import { LiveSessionModelSwitchError } from "../../agents/live-model-switch-error.js";
+import {
+  isLocalModelHostDownError,
+  LOCAL_MODEL_HOST_DOWN_COPY,
+} from "../../agents/local-model-host.js";
 import { runWithModelFallback, isFallbackSummaryError } from "../../agents/model-fallback.js";
 import {
   isCliRuntimeAlias,
@@ -63,6 +67,7 @@ import {
   normalizeOptionalString,
   readStringValue,
 } from "../../shared/string-coerce.js";
+import { fallbackThinkLevel } from "../../shared/thalamus-role-routing.js";
 import { sanitizeForLog } from "../../terminal/ansi.js";
 import {
   isMarkdownCapableMessageChannel,
@@ -478,8 +483,8 @@ function buildExternalRunFailureReply(
 }
 
 const CONTEXT_OVERFLOW_RESET_HINT =
-  "\n\nTo prevent this, increase your compaction buffer by setting " +
-  "`agents.defaults.compaction.reserveTokensFloor` to 20000 or higher in your config.";
+  "\n\nBefore switching a long conversation to a model with a smaller context window, " +
+  "start a separate chat for that model.";
 
 type ModelRefLike = {
   provider: string;
@@ -624,6 +629,10 @@ function resolveHeartbeatBleedHint(params: {
   );
 }
 
+function isSparkQwen4(provider?: string, model?: string): boolean {
+  return provider === "spark-ollama" && model === "qwen4:35b-a3b";
+}
+
 export function buildContextOverflowRecoveryText(params: {
   duringCompaction?: boolean;
   cfg: FollowupRun["run"]["config"];
@@ -632,6 +641,12 @@ export function buildContextOverflowRecoveryText(params: {
   primaryModel?: string;
   activeSessionEntry?: SessionEntry;
 }): string {
+  if (isSparkQwen4(params.primaryProvider, params.primaryModel)) {
+    return (
+      "This chat is too long for the Spark model after compaction. " +
+      "Start a new chat for Spark, or switch this chat to a model with a larger context window."
+    );
+  }
   const prefix = params.duringCompaction
     ? "⚠️ Context limit exceeded during compaction. I've reset our conversation to start fresh - please try again."
     : "⚠️ Context limit exceeded. I've reset our conversation to start fresh - please try again.";
@@ -906,6 +921,10 @@ export async function runAgentTurnWithFallback(params: {
   replyMediaContext?: ReplyMediaContext;
 }): Promise<AgentRunLoopResult> {
   const TRANSIENT_HTTP_RETRY_DELAY_MS = 2_500;
+  const preserveSparkHistory = isSparkQwen4(
+    params.followupRun.run.provider,
+    params.followupRun.run.model,
+  );
   let didLogHeartbeatStrip = false;
   let autoCompactionCount = 0;
   // Track payloads sent directly (not via pipeline) during tool flush to avoid duplicates.
@@ -983,6 +1002,7 @@ export async function runAgentTurnWithFallback(params: {
       verboseLevel: params.resolvedVerboseLevel,
       isHeartbeat: params.isHeartbeat,
       isControlUiVisible: shouldSurfaceToControlUi,
+      answerTo: params.followupRun.answerTo,
     });
   }
   let runResult: Awaited<ReturnType<typeof runEmbeddedPiAgent>>;
@@ -1259,6 +1279,9 @@ export async function runAgentTurnWithFallback(params: {
               data: {
                 phase: "start",
                 startedAt,
+                // FORK 2026-12-25 (bug-log `resume-on-another-model`): the session stores what a run started on.
+                model,
+                modelProvider: provider,
               },
             });
             const cliSessionBinding = getCliSessionBinding(
@@ -1284,6 +1307,7 @@ export async function runAgentTurnWithFallback(params: {
                   sessionKey: params.sessionKey,
                   agentId: params.followupRun.run.agentId,
                   trigger: params.isHeartbeat ? "heartbeat" : "user",
+                  inputProvenance: params.followupRun.run.inputProvenance,
                   sessionFile: params.followupRun.run.sessionFile,
                   workspaceDir: params.followupRun.run.workspaceDir,
                   config: runtimeConfig,
@@ -1291,7 +1315,12 @@ export async function runAgentTurnWithFallback(params: {
                   transcriptPrompt: params.transcriptCommandBody,
                   provider: cliExecutionProvider,
                   model,
-                  thinkLevel: params.followupRun.run.thinkLevel,
+                  thinkLevel: fallbackThinkLevel({
+                    thinkSource: params.followupRun.run.thinkSource,
+                    thinkLevel: params.followupRun.run.thinkLevel,
+                    primaryKey: `${params.followupRun.run.provider}/${params.followupRun.run.model}`,
+                    key: `${provider}/${model}`,
+                  }),
                   timeoutMs: params.followupRun.run.timeoutMs,
                   runId,
                   extraSystemPrompt: params.followupRun.run.extraSystemPrompt,
@@ -1338,6 +1367,8 @@ export async function runAgentTurnWithFallback(params: {
                   stream: "lifecycle",
                   data: {
                     phase: "end",
+                    // FORK 2026-12-23: a gateway that is on its way out stores every end without this as cut.
+                    ...(cliText ? { answered: true } : {}),
                     startedAt,
                     endedAt: Date.now(),
                   },
@@ -1706,13 +1737,14 @@ export async function runAgentTurnWithFallback(params: {
         : [];
 
       // Some embedded runs surface context overflow as an error payload instead of throwing.
-      // Treat those as a session-level failure and auto-recover by starting a fresh session.
+      // Keep Spark chats attached to their transcript and explain how to continue.
       const embeddedError = runResult.meta?.error;
       if (
         embeddedError &&
         isContextOverflowError(embeddedError.message) &&
         !didResetAfterCompactionFailure &&
-        (await params.resetSessionAfterCompactionFailure(embeddedError.message))
+        (preserveSparkHistory ||
+          (await params.resetSessionAfterCompactionFailure(embeddedError.message)))
       ) {
         didResetAfterCompactionFailure = true;
         params.replyOperation?.fail("run_failed", embeddedError);
@@ -1850,7 +1882,7 @@ export async function runAgentTurnWithFallback(params: {
         };
       }
 
-      // FORK 2026-09-03 (the architect pressed Stop; the chat answered "⚠️ Agent failed
+      // FORK 2026-09-03 (the owner pressed Stop; the chat answered "⚠️ Agent failed
       // before reply: LLM request timed out.", transcript 12a0e0c4). The runner
       // stamps USER_ABORT_FAILOVER_CODE on an externally-aborted run. A Stop is
       // NOT a failure, so it must not take the funnel below:
@@ -1875,9 +1907,9 @@ export async function runAgentTurnWithFallback(params: {
       }
 
       if (
-        isCompactionFailure &&
+        (isCompactionFailure || (preserveSparkHistory && isContextOverflow)) &&
         !didResetAfterCompactionFailure &&
-        (await params.resetSessionAfterCompactionFailure(message))
+        (preserveSparkHistory || (await params.resetSessionAfterCompactionFailure(message)))
       ) {
         didResetAfterCompactionFailure = true;
         params.replyOperation?.fail("run_failed", err);
@@ -1983,17 +2015,21 @@ export async function runAgentTurnWithFallback(params: {
       // it. This funnel is the single exit for ALL pre-reply failures, so marking
       // here closes the class, not the instance. Best-effort — awaited so the write
       // lands before the error payload returns, but it can never throw. failures.md M10.
-      await (
-        await import("../../fork/attempt-hooks.js")
-      ).markFailedOnSurfaceError({
-        sessionKey: params.sessionKey,
-        reason: message,
-        storePath: params.storePath,
-        // The provider failed; the user did not abort. Without this, body.ts
-        // prefixes the next turn with "aborted by the user … ask for
-        // clarification" and Jarvis opens the following turn confused.
-        abortedLastRun: false,
-      });
+      // FORK 2026-12-23 (bug-log `turn-after-a-stop-lost-at-restart`): a run that a Stop ended before it began comes here, too. The
+      // Stop has stored the chat, and what is `running` there by now is the next turn: that one was marked as failed.
+      if (!(params.replyOperation?.abortSignal ?? params.opts?.abortSignal)?.aborted) {
+        await (
+          await import("../../fork/attempt-hooks.js")
+        ).markFailedOnSurfaceError({
+          sessionKey: params.sessionKey,
+          reason: message,
+          storePath: params.storePath,
+          // The provider failed; the user did not abort. Without this, body.ts
+          // prefixes the next turn with "aborted by the user … ask for
+          // clarification" and Jarvis opens the following turn confused.
+          abortedLastRun: false,
+        });
+      }
       // Only classify as rate-limit when we have concrete evidence from the
       // underlying error. FallbackSummaryError messages embed per-attempt
       // reason labels like `(rate_limit)`, so string-matching the summary text
@@ -2097,9 +2133,11 @@ export async function runAgentTurnWithFallback(params: {
               ? "⚠️ Context overflow — prompt too large for this model. Try a shorter message or a larger-context model."
               : isRoleOrderingError
                 ? "⚠️ Message ordering conflict - please try again. If this persists, use /new to start a fresh session."
-                : shouldSurfaceToControlUi
-                  ? `⚠️ Agent failed before reply: ${trimmedMessage}.\nLogs: openclaw logs --follow`
-                  : (externalRunFailureReply?.text ?? GENERIC_EXTERNAL_RUN_FAILURE_TEXT);
+                : isLocalModelHostDownError(message) && shouldSurfaceToControlUi
+                  ? `⚠️ No reply: ${LOCAL_MODEL_HOST_DOWN_COPY}. This prompt is kept and runs again on the same model when that computer is back.`
+                  : shouldSurfaceToControlUi
+                    ? `⚠️ Agent failed before reply: ${trimmedMessage}.\nLogs: openclaw logs --follow`
+                    : (externalRunFailureReply?.text ?? GENERIC_EXTERNAL_RUN_FAILURE_TEXT);
       const userVisibleFallbackText = resolveExternalRunFailureTextForConversation({
         text: rateLimitRetryEnvelopeText ?? fallbackText,
         sessionCtx: params.sessionCtx,

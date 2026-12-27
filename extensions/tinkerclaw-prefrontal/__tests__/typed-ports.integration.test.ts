@@ -4,8 +4,8 @@
  * Drives runRecipe against a SCRIPTED mock PlanStore (the only way to settle a
  * step without a live gateway — the mock flips a row to `done` the moment it goes
  * in_progress, like recipe-runner-resume.test.ts, but with per-step scripted
- * notes so we can simulate a first-bad-then-good output that forces ONE schema
- * re-dispatch). Asserts: the typed edge binds downstream, a mismatch re-dispatches,
+ * notes so we can simulate a first-bad-then-good output that forces ONE
+ * correction). Asserts: the typed edge binds downstream, a mismatch is corrected,
  * the validated output persists, and a mis-wired recipe is rejected at seed.
  */
 import fs from "node:fs/promises";
@@ -141,15 +141,14 @@ describe("typed ports end-to-end", () => {
     await fs.rm(dir, { recursive: true, force: true });
   });
 
-  it("binds the typed edge and re-dispatches once on a bad first reply", async () => {
+  it("binds the typed edge and has a bad first reply corrected once", async () => {
     // step 0 (Produce): first in_progress yields an invalid output ({} — missing
-    // required `passed`), second yields a valid one → exactly one re-dispatch.
+    // required `passed`), second yields a valid one → exactly one correction.
     const store = makeScriptedStore({
       0: ["{}", '```json\n{"passed": true}\n```'],
       1: ["consumed"],
     });
     const tasksSeen: string[] = [];
-    let step1Calls = 0;
 
     const result = await runRecipe({
       kitRef: "globalcaos/typed-e2e",
@@ -159,21 +158,18 @@ describe("typed ports end-to-end", () => {
       ownRecipesDir: dir,
       _spawnStep: async (task: string) => {
         tasksSeen.push(task);
-        if (task.includes("Step 1/")) step1Calls++;
         return { ok: true as const, runId: "mock" };
       },
     });
 
     expect(result.ok).toBe(true);
-    // One re-dispatch ⇒ step 0 spawned at least twice.
-    expect(step1Calls).toBeGreaterThanOrEqual(2);
-
-    // The corrective re-dispatch prompt must reach the subagent's TASK (not just
-    // the plan note) — otherwise re-dispatch re-spawns blind and can't correct.
-    const correctiveTask = tasksSeen.find(
-      (t) => t.includes("Step 1/") && t.includes("did not satisfy the required schema"),
-    );
-    expect(correctiveTask).toBeDefined();
+    // The step's worker, the correction of its reply, and step 2. The correction gets
+    // the reply and what is wrong with it, not the task of the step.
+    expect(tasksSeen).toHaveLength(3);
+    expect(tasksSeen[0]).toContain("Report whether the build passed.");
+    expect(tasksSeen[1]).toContain("must have required property 'passed'");
+    expect(tasksSeen[1]).toContain("--- BEGIN REPLY ---\n{}\n--- END REPLY ---");
+    expect(tasksSeen[1]).not.toContain("Report whether the build passed.");
 
     // Step 2's task had the typed field bound (not the literal template).
     const step2Task = tasksSeen.find((t) => t.includes("Step 2/"));

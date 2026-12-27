@@ -1,7 +1,8 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   exitStatusToCodeSignal,
   FileChannel,
@@ -11,8 +12,11 @@ import {
   readUnitStates,
   readWorkerMeta,
   resolveBridgeTransport,
+  signalPipeUnit,
+  systemctlUser,
   thawUnit,
   type UnitCommand,
+  workersRoot,
   writeWorkerMeta,
 } from "./worker-transport.js";
 
@@ -166,6 +170,26 @@ describe("worker file transport", () => {
     expect(readWorkerMeta(dir)?.turn?.startOffset).toBe(42);
   });
 
+  // FORK 2026-12-22: without XDG_RUNTIME_DIR the workers' folder has a known name in the shared temp folder. Whoever makes
+  // it first can replace the FIFO and the output files in it.
+  it.each([
+    ["others can write to it", (root: string) => fs.chmodSync((fs.mkdirSync(root), root), 0o777)],
+    ["it is a link", (root: string) => fs.symlinkSync(fs.mkdtempSync(`${root}-`), root)],
+  ])("starts no worker in a workers' folder that is not private: %s", (_why, make) => {
+    vi.stubEnv("XDG_RUNTIME_DIR", "");
+    vi.stubEnv("TMPDIR", runtimeDir);
+    try {
+      fs.chmodSync(runtimeDir, 0o777); // as /tmp is
+      const root = workersRoot();
+      expect(path.dirname(root)).toBe(runtimeDir);
+      make(root);
+      expect(() => prepareWorkerDir("tinkerclaw-worker-aa")).toThrow(root);
+      expect(fs.readdirSync(root)).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("writes stdin into the FIFO, tails stdout, and exits only after the last line is read", async () => {
     const unit = "tinkerclaw-worker-t2";
     const dir = prepareWorkerDir(unit);
@@ -203,17 +227,197 @@ describe("worker file transport", () => {
     expect(fs.existsSync(dir)).toBe(false);
   });
 
-  it("thaws a frozen unit before killing it, and a detached one reports no exit", async () => {
-    const unit = "tinkerclaw-worker-t3";
+  // FORK 2026-12-22. A pipe holds 64 KiB: the end of a longer prompt waits in the gateway until the worker reads.
+  // Letting go of the worker dropped it, so the CLI had half a JSON line, and what came next was added to it.
+  it.each([1, 2])(
+    "hands the unread end of a long prompt to the next gateway (restarts before the worker reads: %i)",
+    async (restarts) => {
+      const unit = "tinkerclaw-worker-t6";
+      const dir = prepareWorkerDir(unit);
+      const { run } = fakeSystemctl();
+      // the worker's own end of the FIFO, which the unit's shell keeps open
+      const worker = fs.openSync(
+        path.join(dir, "in"),
+        fs.constants.O_RDWR | fs.constants.O_NONBLOCK,
+      );
+      try {
+        const prompt = `${JSON.stringify({ text: "añ€ ".repeat(40_000) })}\n`;
+        let ch = FileChannel.attach(unit, dir, 0, run);
+        ch.stdin.write(prompt);
+        for (let i = 0; i < restarts; i++) {
+          ch.detach();
+          ch = FileChannel.attach(unit, dir, 0, run);
+        }
+        channels.push(ch);
+        ch.stdin.write("next\n");
+
+        const got: Buffer[] = [];
+        const chunk = Buffer.alloc(65_536);
+        await waitFor(() => {
+          try {
+            for (;;) {
+              got.push(Buffer.from(chunk.subarray(0, fs.readSync(worker, chunk))));
+            }
+          } catch {
+            // EAGAIN: all of it read for now
+          }
+          return got.at(-1)?.toString().endsWith("next\n") === true;
+        });
+        const lines = Buffer.concat(got).toString().split("\n");
+        expect(lines.map((l) => l.length)).toEqual([prompt.length - 1, 4, 0]);
+        expect(lines[0] === prompt.slice(0, -1)).toBe(true);
+      } finally {
+        fs.closeSync(worker);
+      }
+    },
+  );
+
+  // FORK 2026-12-22 (bug id stop-lost-at-restart): a frozen cgroup holds back SIGTERM. Thawed for it, the worker goes on until the
+  // signal is there, with the tool call that a Stop was meant to prevent.
+  it("kills a frozen worker as it is, with the one signal a freeze does not hold back", async () => {
+    const unit = "tinkerclaw-worker-t9";
     const dir = prepareWorkerDir(unit);
-    const { calls, run } = fakeSystemctl();
+    const { calls, run } = systemdLostTrack("ActiveState=active\nFreezerState=frozen\n", []);
     const ch = FileChannel.attach(unit, dir, 0, run);
     channels.push(ch);
     ch.frozen = true;
-    expect(ch.kill("SIGTERM")).toBe(true);
+    ch.kill("SIGTERM");
     await waitFor(() => calls.some((c) => c[0] === "kill"));
-    expect(calls.filter((c) => c[0] !== "show").map((c) => c[0])).toEqual(["thaw", "kill"]);
-    expect(calls.find((c) => c[0] === "kill")).toEqual(["kill", "--signal=SIGTERM", unit]);
+    expect(calls).toEqual([["kill", "--signal=SIGKILL", unit]]);
+  });
+
+  // FORK 2026-12-23 (bug id stop-blocks-the-chat): SIGKILL takes its shell along, which writes the `exit`. Only the second unit check
+  // saw that it was gone, up to 20 s later, and the next prompt waited.
+  it.each([
+    ["was frozen", true, "SIGTERM"],
+    ["hung", false, "SIGKILL"],
+  ] as const)(
+    "a worker that %s and is killed whole has ended at once",
+    async (_how, frozen, signal) => {
+      const unit = "tinkerclaw-worker-t10";
+      const { run } = fakeUnits({ [unit]: "active" });
+      const ch = FileChannel.attach(unit, prepareWorkerDir(unit), 0, run);
+      channels.push(ch);
+      ch.frozen = frozen;
+      const ended = vi.fn();
+      ch.on("exit", ended);
+      ch.kill(signal);
+      await waitFor(() => ended.mock.calls.length > 0);
+      expect(ended).toHaveBeenCalledWith(null, null);
+    },
+  );
+
+  // FORK 2026-12-22 (bug id failed-stop-not-repeated): the pool has let go of the worker by then, so nobody else asks again.
+  it("asks again when systemd did not take the stop, until it did", async () => {
+    const unit = "tinkerclaw-worker-t8";
+    const sys = fakeUnits({ [unit]: "active" });
+    const kills: string[][] = [];
+    const ch = FileChannel.attach(unit, prepareWorkerDir(unit), 0, async (args) => {
+      if (args[0] !== "kill") {
+        return sys.run(args);
+      }
+      kills.push(args);
+      return { ok: kills.length === 3, stdout: "" };
+    });
+    channels.push(ch);
+    ch.kill("SIGTERM");
+    for (let i = 0; i < 5; i++) {
+      await FileChannel.checkUnits();
+      await new Promise((r) => setImmediate(r));
+    }
+    expect(kills).toEqual(Array(3).fill(["kill", "--signal=SIGTERM", unit]));
+  });
+
+  // FORK 2026-12-23 (bug-log `stop-does-not-reach-claude`): a Stop can come before systemd has the unit of a worker on pipes.
+  it("ends the client of a unit that is not there yet, and then the unit that came meanwhile", async () => {
+    const unit = "tinkerclaw-worker-t11";
+    const calls: string[][] = [];
+    const client = Object.assign(new EventEmitter(), { kill: vi.fn() });
+    await signalPipeUnit(unit, client, "SIGTERM", {
+      run: async (args) => {
+        calls.push(args);
+        return { ok: false, stdout: "" };
+      },
+    });
+    expect(client.kill.mock.calls).toEqual([["SIGTERM"]]);
+    expect(calls).toHaveLength(1);
+    client.emit("exit");
+    expect(calls).toEqual(Array(2).fill(["kill", "--signal=SIGTERM", unit]));
+  });
+
+  it("answers 'not ok' when systemctl cannot even be started, instead of throwing", async () => {
+    // a NUL byte in an argument is one of the ways node refuses to start a child at once
+    await expect(systemctlUser(["show", "bad\0unit"])).resolves.toEqual({ ok: false, stdout: "" });
+  });
+
+  // FORK 2026-12-22 (bug id prompt-rest-only-in-memory): a gateway that is killed lets go of nothing. The end of the prompt has
+  // to be on disk while it waits, or the CLI gets half a line and the next prompt behind it.
+  it("has the unread end of a long prompt on disk at every moment", async () => {
+    const unit = "tinkerclaw-worker-t8";
+    const dir = prepareWorkerDir(unit);
+    const rest = path.join(dir, "in.rest");
+    const worker = fs.openSync(path.join(dir, "in"), fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+    try {
+      const ch = FileChannel.attach(unit, dir, 0, fakeSystemctl().run);
+      channels.push(ch);
+      const text = `${"0123456789".repeat(20_000)}\n`;
+      const prompt = Buffer.from(text);
+      const chunk = Buffer.alloc(65_536);
+      ch.stdin.write(text);
+      let read = 0;
+      while (read < prompt.length) {
+        // what the pipe holds, and behind it what is on disk: together all the worker has not read
+        await waitFor(() => !fs.existsSync(rest) || fs.statSync(rest).size + read < prompt.length);
+        const waiting = fs.existsSync(rest) ? fs.readFileSync(rest) : Buffer.alloc(0);
+        const inPipe = prompt.length - read - waiting.length;
+        expect(inPipe).toBeGreaterThan(0);
+        expect(inPipe).toBeLessThanOrEqual(65_536);
+        expect(waiting.equals(prompt.subarray(read + inPipe))).toBe(true);
+        for (let taken = 0; taken < inPipe; ) {
+          taken += fs.readSync(worker, chunk);
+        }
+        read += inPipe;
+      }
+      expect(fs.existsSync(rest)).toBe(false);
+    } finally {
+      fs.closeSync(worker);
+    }
+  });
+
+  // FORK 2026-12-22: the unit runs before the gateway tails its files, and the tail of stderr began at the file's end.
+  // The CLI's "No conversation found with session ID" was lost there, and the dead id was tried again every time.
+  it("reads what a new worker wrote to stderr before its files were tailed", async () => {
+    const unit = "tinkerclaw-worker-t7";
+    const dir = prepareWorkerDir(unit);
+    const bin = path.join(runtimeDir, "bin");
+    fs.mkdirSync(bin);
+    fs.writeFileSync(
+      path.join(bin, "systemd-run"),
+      `#!/bin/sh\necho 'No conversation found with session ID: 0a1b' >> '${dir}/err'\n`,
+      { mode: 0o755 },
+    );
+    const ch = await FileChannel.spawn({
+      unit,
+      dir,
+      argv: [],
+      cwd: "/",
+      env: { PATH: `${bin}:/usr/bin:/bin` },
+      run: fakeSystemctl().run,
+    });
+    channels.push(ch);
+    let err = "";
+    ch.stderr.setEncoding("utf8");
+    ch.stderr.on("data", (c: string) => {
+      err += c;
+    });
+    await waitFor(() => err.includes("No conversation found with session ID: 0a1b"));
+  });
+
+  it("reports no exit once it is detached", async () => {
+    const unit = "tinkerclaw-worker-t3";
+    const dir = prepareWorkerDir(unit);
+    const ch = FileChannel.attach(unit, dir, 0, fakeSystemctl().run);
+    channels.push(ch);
 
     let exited = false;
     ch.on("exit", () => {
@@ -292,6 +496,30 @@ describe("worker file transport", () => {
     await new Promise((r) => setTimeout(r, 100));
     expect(exits).toEqual(["a"]);
   });
+
+  // FORK 2026-12-22: a CLI that needs more than two checks (20 s) to shut down is `deactivating`. Taken
+  // for gone, its folder went while it still wrote, and the pool started a second one on its session.
+  it("a unit that is still shutting down is not gone: its channel ends when the unit has ended", async () => {
+    const unit = "tinkerclaw-worker-slow";
+    const sys = fakeUnits({ [unit]: "deactivating" });
+    const dir = prepareWorkerDir(unit);
+    const channel = FileChannel.attach(unit, dir, 0, sys.run);
+    channels.push(channel);
+    const exits: string[] = [];
+    channel.on("exit", () => exits.push(unit));
+
+    for (let i = 0; i < 4; i++) {
+      await FileChannel.checkUnits();
+    }
+    await new Promise((r) => setTimeout(r, 600));
+    expect(exits).toEqual([]);
+    expect(fs.existsSync(dir)).toBe(true);
+
+    sys.states[unit] = "failed";
+    await FileChannel.checkUnits();
+    await FileChannel.checkUnits();
+    await waitFor(() => exits.length > 0);
+  });
 });
 
 // FORK 2026-10-18 (bible bug-log `freeze-stuck-freezing`): with the user's inotify budget spent,
@@ -361,7 +589,7 @@ describe("the kernel's freezer is the truth, systemd's FreezerState only a cache
     expect(await thawUnit("u", fine.run)).toBe(true);
   });
 
-  it("a channel whose thaw systemd refuses still thaws before the kill, so the signal lands", async () => {
+  it("a channel whose freeze systemd has lost track of is killed as it is, with no thaw to wait for", async () => {
     const unit = "tinkerclaw-worker-t4";
     const cg = fakeCgroup(unit, "1");
     const sys = systemdLostTrack(
@@ -373,7 +601,7 @@ describe("the kernel's freezer is the truth, systemd's FreezerState only a cache
     ch.frozen = true;
     expect(ch.kill("SIGTERM")).toBe(true);
     await waitFor(() => sys.calls.some((c) => c[0] === "kill"));
-    expect(freezeFile(cg)).toBe("0");
-    expect(ch.frozen).toBe(false);
+    expect(sys.calls.filter((c) => c[0] !== "show")).toEqual([["kill", "--signal=SIGKILL", unit]]);
+    expect(freezeFile(cg)).toBe("1");
   });
 });

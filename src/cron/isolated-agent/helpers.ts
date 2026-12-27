@@ -42,13 +42,58 @@ type NormalizedCronFailureSignal = CronFailureSignal & {
 };
 
 const CRON_DENIAL_EXACT_TOKENS = ["SYSTEM_RUN_DENIED", "INVALID_REQUEST"] as const;
-const CRON_DENIAL_CASE_INSENSITIVE_TOKENS = [
-  "approval cannot safely bind",
+const CRON_NARRATED_DENIAL_TOKENS = [
   "runtime denied",
   "could not run",
   "did not run",
   "was denied",
 ] as const;
+const CRON_DENIAL_CASE_INSENSITIVE_TOKENS = [
+  "approval cannot safely bind",
+  ...CRON_NARRATED_DENIAL_TOKENS,
+] as const;
+
+const NARRATED_DENIAL = `(?:${CRON_NARRATED_DENIAL_TOKENS.join("|")})`;
+// Never a failed run: no errors met, nothing refused, or a court ruling.
+const HARMLESS_DENIAL_RE =
+  /\bdid not run (?=(?:into|out of)\b)|\b(?:nothing|appeal|bail|parole) was denied\b/gi;
+
+// What follows is passed on from the news, mail or release notes, or from a page the run has read:
+// "Mail digest:", "Release notes for Lumen 2:". Without a colon it is the heading of a list.
+const PASSED_ON_RE = new RegExp(
+  [
+    String.raw`^[^\w\n]{0,8}(?:(?!(?:no|not|good|bad|great|sad)\b)[\w'’]+ ){0,3}`,
+    String.raw`(?:news|headlines|(?:e-?)?mails?|newsletter|changelog|release (?:digest|notes))`,
+    String.raw`(?: (?:digest|summary|roundup|highlights?))?(?:,? (?:[–—(-]|\d|for\b|from\b)[^:\n]{0,60})?`,
+    String.raw`(?::(?= |$)|[^\w\n]{0,8}$)`,
+    String.raw`|^I (?:checked|read) [^,\n]{0,60}\b(?:news|mail|newsletter|changelog|page|site), and(?= )`,
+  ].join(""),
+  "i",
+);
+const LIST_MARK_RE = /^(?:[-*•+]|\d{1,3}[.)]) /;
+const FIRST_SENTENCE_RE = /^.*?(?:[.!?;]["”'’)]? |$)/;
+
+// Even a passed-on sentence can be about this run. It counts as one when it has any of these. Broad
+// on purpose: a word too many only keeps a failure.
+const MAYBE_OWN_RE = new RegExp(
+  [
+    // Too short to tell, or a subject of one word: "the send was denied", "but it was denied". Not
+    // "the city could not run its night buses".
+    String.raw`^\s*(?:\S+\s+){0,5}\S*$`,
+    String.raw`(?:^|[:,(–—-]|\b(?:and|but|so|or|because|as)\b)[^\w"“'‘]{0,8}(?:(?:the|this|that|each|every|an?) )?(?:runtime denied|(?:\w+ )?(?:was denied|(?:could|did) not run)(?! (?:its|their)\b))`,
+    // The speaker, a technical detail, or what a run does, uses and delivers.
+    String.raw`(?<!["“'‘])\b(?:I|my|we|our)\b`,
+    "`|\\bhttp|\\b[45]\\d\\d\\b",
+    String.raw`\b(?:the|this|that|each|every|an?|first|second|third|last) (?:request|call|attempt)\b`,
+    String.raw`\b(?:command|script|tool|job|task|step|check|scan|backup|clean-?up|sync|export|import|upload|download|fetch|look-?up|search|quer(?:y|ie))(?:s|es|ed|ing)?\b`,
+    String.raw`\b(?:access|permission|credential|password|token|log-?in|account|server|host|file|folder|disk|drive|database|network|connection|sandbox|polic(?:y|ie)|proxy|api|browser|source|feed|shell|log|inbox|mailbox|attachment|link|digest|item|headline|message)s?\b`,
+    // A part, a program or an action: "the second page was denied", "sending the rest was denied".
+    String.raw`\b(?:half|one|page|part|plugin|section|site)s? ${NARRATED_DENIAL}`,
+    String.raw`\b(?:model|report|summary|test|update|\w{3,}(?:er|or|[ts]ion|ison)|(?:hourly|nightly|daily|weekly|scheduled) \w+)s?(?: (?:of|for|with|from|to) [^:,]{1,60}?)? (?:could|did) not run`,
+    String.raw`(?:^|[:,]|\b(?:and|but)\b)[^\w]{0,8}\w{3,}ing\b[^:]{0,120}was denied`,
+  ].join("|"),
+  "i",
+);
 
 export function detectCronDenialToken(text: string | undefined): string | undefined {
   const normalized = normalizeOptionalString(text);
@@ -69,16 +114,50 @@ export function detectCronDenialToken(text: string | undefined): string | undefi
   return undefined;
 }
 
+function dropNews(sentence: string): string {
+  return MAYBE_OWN_RE.test(sentence) ? sentence : "";
+}
+
+// For a bridge or CLI run the words of the answer can be the only sign of a failure. So a narrated
+// phrase counts, also in quotes, lists and tables. The exception is a sentence that the answer
+// passes on from a source it names, when nothing in it sounds like this run. Host markers count
+// anywhere.
+function detectCronAnswerDenialToken(text: string | undefined): string | undefined {
+  const token = detectCronDenialToken(text);
+  if (!text || (token && !CRON_NARRATED_DENIAL_TOKENS.some((narrated) => narrated === token))) {
+    return token;
+  }
+  const answer = text
+    .replace(/(?<=[^\n]{39}[^\r\n.:;!?])\r?\n(?=[a-z])/g, " ") // a hard-wrapped line
+    .replace(/\*(?=\S)|(?<=\S)\*|(?<!\w)_|_(?!\w)/g, "") // emphasis
+    .replace(HARMLESS_DENIAL_RE, "");
+  let isNewsList = false;
+  for (const line of answer.split("\n").map((raw) => raw.trim())) {
+    const found = PASSED_ON_RE.exec(line)?.[0];
+    const label = detectCronDenialToken(found) ? undefined : found; // "Mail digest for Monday did not run"
+    const mark = LIST_MARK_RE.exec(line)?.[0];
+    isNewsList = label === line || (isNewsList && (line === "" || mark !== undefined));
+    const lead = label ?? (isNewsList ? mark : undefined);
+    const own =
+      lead === undefined ? line : line.slice(lead.length).replace(FIRST_SENTENCE_RE, dropNews);
+    const denial = detectCronDenialToken(own);
+    if (denial) {
+      return denial;
+    }
+  }
+  return undefined;
+}
+
 function resolveCronDenialSignal(
-  fields: Array<{ field: string; text?: string | undefined }>,
+  fields: Array<{ field: string; text?: string | undefined; isError?: boolean | undefined }>,
 ): CronDenialSignal | undefined {
   const seen = new Set<string>();
-  for (const { field, text } of fields) {
+  for (const { field, text, isError } of fields) {
     if (seen.has(field)) {
       continue;
     }
     seen.add(field);
-    const token = detectCronDenialToken(text);
+    const token = isError ? detectCronDenialToken(text) : detectCronAnswerDenialToken(text);
     if (token) {
       return { token, field };
     }
@@ -328,6 +407,7 @@ export function resolveCronPayloadOutcome(params: {
     ...params.payloads.map((payload, index) => ({
       field: `payloads[${index}].text`,
       text: payload?.text,
+      isError: payload?.isError,
     })),
   ]);
   const failureSignal = normalizeCronFailureSignal(params.failureSignal);

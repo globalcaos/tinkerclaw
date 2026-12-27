@@ -1025,14 +1025,20 @@ export const usageHandlers: GatewayRequestHandlers = {
 // changes keep one call from holding the loop and keep repeat calls from redoing the work:
 // - an ANSWER from the last 60 s is served again to the same question (the in-flight join only
 //   covered calls that overlapped; a tab asking again right after got a full recompute);
-// - the transcript fold reads 256 KiB slices, not 1 MiB (one slice of JSON.parse stays near the
-//   50 ms the loop can spare on the loaded Pi), and the per-session loop yields every 20 ms;
-// - the per-file fold memo is large enough for the window it serves (session-cost-usage.ts).
+// - the transcript read and the per-session loop hold the event loop for 20 ms at a time;
+// - the per-file memo is large enough for the window it serves (session-cost-transcripts.ts).
+//
+// FORK 2026-12-23 (bug-log `sessions-usage-window-reread`) — the slices are bounded by time, not by
+// bytes. At 256 KiB each, every slice cost two loop turns whatever work it held, so the wall time of
+// a cold read was its bytes times the length of a turn. A read is now 4 MiB, and a file with at
+// most 256 KiB to read takes no turn at all.
+const SESSIONS_USAGE_YIELD_EVERY_MS = 20;
 const SESSIONS_USAGE_FOLD_SLICES = {
-  sliceBytes: 256 * 1024,
+  sliceBytes: 4 * 1024 * 1024,
+  sliceMs: SESSIONS_USAGE_YIELD_EVERY_MS,
+  syncBytes: 256 * 1024,
   runSlice: <T>(fn: () => T): T => runSyncSection("rpc", "sessions.usage (fold)", fn),
 };
-const SESSIONS_USAGE_YIELD_EVERY_MS = 20;
 const SESSIONS_USAGE_ANSWER_TTL_MS = 60_000;
 const SESSIONS_USAGE_ANSWER_MAX = 16;
 type RespondArgs = Parameters<RespondFn>;

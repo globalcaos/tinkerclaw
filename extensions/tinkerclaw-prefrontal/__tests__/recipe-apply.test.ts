@@ -3,7 +3,7 @@ import {
   applyMutationProposal,
   isApplyEnabled,
   isJarvisAuthored,
-  extractKitSpec,
+  extractJsonObject,
   buildRewritePrompt,
   buildStepRewritePrompt,
   type ApplyDeps,
@@ -40,15 +40,10 @@ tags: [demo]
 ### 1. Step one
 Do the thing.`;
 
-const VALID_SPEC = {
-  slug: "demo-recipe",
-  title: "Demo (improved)",
-  summary: "A demo recipe with a guard step",
-  tags: ["demo"],
-  steps: [
-    { title: "Verify preconditions", body: "Check inputs before acting." },
-    { title: "Do the thing", body: "Perform the action." },
-  ],
+const GUARD_STEP = {
+  before: 1,
+  title: "Verify preconditions",
+  body: "Check inputs before acting.",
 };
 
 const INPUT: ApplyProposalInput = {
@@ -80,12 +75,12 @@ function makeDeps(
       over.rewrite ??
       (async () => {
         calls.push("rewrite");
-        return JSON.stringify(VALID_SPEC);
+        return JSON.stringify(GUARD_STEP);
       }),
-    authorKit:
-      over.authorKit ??
+    write:
+      over.write ??
       (async () => {
-        calls.push("author");
+        calls.push("write");
         return { ok: true, note: "written" };
       }),
     log: over.log,
@@ -102,30 +97,34 @@ describe("isApplyEnabled", () => {
 });
 
 describe("isJarvisAuthored", () => {
+  it("does not take an example in the text for the author", () => {
+    expect(isJarvisAuthored(`${CURATED_KIT}\n\nauthoredBy: jarvis-1`)).toBe(false);
+  });
+
   it("detects jarvis-authored kits, protects curated", () => {
     expect(isJarvisAuthored(JARVIS_KIT)).toBe(true);
     expect(isJarvisAuthored(CURATED_KIT)).toBe(false);
-    expect(isJarvisAuthored('authoredBy: "jarvis-on-the-fly"')).toBe(true);
+    expect(isJarvisAuthored('---\nauthoredBy: "jarvis-on-the-fly"\n---\n')).toBe(true);
   });
 });
 
-describe("extractKitSpec", () => {
+describe("extractJsonObject", () => {
   it("parses a bare JSON object", () => {
-    expect(extractKitSpec(JSON.stringify(VALID_SPEC))).toMatchObject({ slug: "demo-recipe" });
+    expect(extractJsonObject(JSON.stringify(GUARD_STEP))).toEqual(GUARD_STEP);
   });
   it("parses JSON inside ```json fences", () => {
-    expect(extractKitSpec("```json\n" + JSON.stringify(VALID_SPEC) + "\n```")).toMatchObject({
-      slug: "demo-recipe",
-    });
+    expect(extractJsonObject("```json\n" + JSON.stringify(GUARD_STEP) + "\n```")).toEqual(
+      GUARD_STEP,
+    );
   });
   it("parses the first object even with surrounding prose + nested braces", () => {
-    const reply = `Here is the recipe:\n${JSON.stringify(VALID_SPEC)}\nDone!`;
-    expect(extractKitSpec(reply)).toMatchObject({ title: "Demo (improved)" });
+    const reply = `Here is the step:\n${JSON.stringify({ ...GUARD_STEP, body: "Use {x}" })}\nDone!`;
+    expect(extractJsonObject(reply)).toMatchObject({ body: "Use {x}" });
   });
   it("returns undefined for empty / non-JSON", () => {
-    expect(extractKitSpec(undefined)).toBeUndefined();
-    expect(extractKitSpec("no json here")).toBeUndefined();
-    expect(extractKitSpec("{ broken")).toBeUndefined();
+    expect(extractJsonObject(undefined)).toBeUndefined();
+    expect(extractJsonObject("no json here")).toBeUndefined();
+    expect(extractJsonObject("{ broken")).toBeUndefined();
   });
 });
 
@@ -136,6 +135,8 @@ describe("buildRewritePrompt", () => {
     expect(p).toContain("add a guard step");
     expect(p).toContain("CURRENT-RECIPE-TEXT");
     expect(p).toContain("ONLY a single JSON object");
+    expect(p).toContain('"before"');
+    expect(buildRewritePrompt("X", "tighten_criteria", "stricter")).toContain('"doneWhen"');
   });
 });
 
@@ -145,8 +146,8 @@ describe("applyMutationProposal", () => {
     const res = await applyMutationProposal(INPUT, deps);
     expect(res).toMatchObject({ applied: true, reason: "applied" });
     expect(res.archivePath).toBeTruthy();
-    // snapshot must precede author
-    expect(deps.calls.indexOf("snapshot")).toBeLessThan(deps.calls.indexOf("author"));
+    // snapshot must precede the write
+    expect(deps.calls.indexOf("snapshot")).toBeLessThan(deps.calls.indexOf("write"));
   });
 
   it("skips a missing recipe (no snapshot, no rewrite)", async () => {
@@ -163,7 +164,7 @@ describe("applyMutationProposal", () => {
     expect(res.reason).toBe("curated-skip");
     expect(deps.calls).not.toContain("snapshot");
     expect(deps.calls).not.toContain("rewrite");
-    expect(deps.calls).not.toContain("author");
+    expect(deps.calls).not.toContain("write");
   });
 
   it("keeps the original when the rewrite is empty (snapshot taken, no write)", async () => {
@@ -171,38 +172,68 @@ describe("applyMutationProposal", () => {
     const res = await applyMutationProposal(INPUT, deps);
     expect(res.reason).toBe("rewrite-empty");
     expect(deps.calls).toContain("snapshot");
-    expect(deps.calls).not.toContain("author");
+    expect(deps.calls).not.toContain("write");
   });
 
-  it("keeps the original when the rewrite is invalid (fails validateRecipeSpec)", async () => {
-    const deps = makeDeps({
-      rewrite: async () => JSON.stringify({ slug: "demo-recipe", title: "x" }),
-    });
+  it.each([
+    [{ title: "x" }, "the new step needs a title and a body"],
+    [{ title: "x", body: "return:" }, "the new step starts with a directive: return:"],
+    [{ title: "x", body: "Do.\n\n### 2. More\n\nAnd." }, "the new text changes the list of steps"],
+    [{ ...GUARD_STEP, before: 3 }, "the new step cannot stand at place 3 of 2"],
+  ])("keeps the original when the new step does not fit: %j", async (reply, error) => {
+    const deps = makeDeps({ rewrite: async () => JSON.stringify(reply) });
     const res = await applyMutationProposal(INPUT, deps);
-    expect(res.reason).toBe("rewrite-invalid");
-    expect(res.errors && res.errors.length).toBeTruthy();
-    expect(deps.calls).not.toContain("author");
+    expect(res).toMatchObject({ applied: false, reason: "rewrite-invalid", errors: [error] });
+    expect(deps.calls).not.toContain("write");
   });
 
-  it("reports author-rejected when the guarded write refuses", async () => {
-    const deps = makeDeps({ authorKit: async () => ({ ok: false, note: "curated kit" }) });
+  it("keeps the original when the recipe would fail validateRecipeSpec", async () => {
+    const text = JARVIS_KIT.replace("tags: [demo]", "tags: []");
+    const deps = makeDeps({ loadKitText: async () => ({ path: "/k", text }) });
+    const res = await applyMutationProposal(INPUT, deps);
+    expect(res).toMatchObject({
+      reason: "rewrite-invalid",
+      errors: ["tags must be a non-empty array"],
+    });
+    expect(deps.calls).not.toContain("write");
+  });
+
+  it("applies no other kind of change", async () => {
+    const deps = makeDeps();
+    const res = await applyMutationProposal({ ...INPUT, op: "remove_step" }, deps);
+    expect(res).toMatchObject({
+      reason: "rewrite-invalid",
+      errors: ['"remove_step" is not applied automatically'],
+    });
+    expect(deps.calls).not.toContain("rewrite");
+  });
+
+  it("reports author-rejected when the write refuses", async () => {
+    const deps = makeDeps({ write: async () => ({ ok: false, note: "changed meanwhile" }) });
     const res = await applyMutationProposal(INPUT, deps);
     expect(res.reason).toBe("author-rejected");
     expect(res.applied).toBe(false);
   });
 
-  it("forces the slug back to the proposal's recipeId (no identity fork)", async () => {
-    let written: { slug?: string } = {};
+  it("writes the loaded text with the change in it, whatever else the reply says", async () => {
+    let written: string[] = [];
     const deps = makeDeps({
-      rewrite: async () => JSON.stringify({ ...VALID_SPEC, slug: "hijacked-slug" }),
-      authorKit: async (spec) => {
-        written = spec;
+      rewrite: async () => JSON.stringify({ ...GUARD_STEP, slug: "hijacked-slug" }),
+      write: async (...args) => {
+        written = args;
         return { ok: true, note: "written" };
       },
     });
     const res = await applyMutationProposal(INPUT, deps);
     expect(res.applied).toBe(true);
-    expect(written.slug).toBe("demo-recipe");
+    expect(written).toEqual([
+      "/k/demo-recipe/kit.md",
+      JARVIS_KIT.replace(
+        "### 1. Step one",
+        "\n### 1. Verify preconditions\n\nCheck inputs before acting.\n\n### 2. Step one",
+      ),
+      JARVIS_KIT,
+    ]);
   });
 });
 
@@ -210,7 +241,7 @@ describe("applyMutationProposal", () => {
 // kit index must be dropped so the NEXT turn re-reads the rewritten recipe (else
 // the autonomous edit would only take effect after a process restart or an
 // unrelated dir-mtime change). recipe-apply owns this invalidation so it holds
-// regardless of which authorKit injection persisted the write.
+// regardless of which write injection persisted it.
 describe("applyMutationProposal — matcher cache invalidation", () => {
   beforeEach(() => invalidateSpy.mockClear());
   afterEach(() => invalidateSpy.mockClear());
@@ -239,7 +270,7 @@ describe("applyMutationProposal — matcher cache invalidation", () => {
   it("an author-rejected apply does NOT invalidate the cache (no spurious re-scan)", async () => {
     const res = await applyMutationProposal(
       INPUT,
-      makeDeps({ authorKit: async () => ({ ok: false, note: "rejected" }) }),
+      makeDeps({ write: async () => ({ ok: false, note: "rejected" }) }),
     );
     expect(res.applied).toBe(false);
     expect(invalidateSpy).not.toHaveBeenCalled();
@@ -309,9 +340,9 @@ describe("buildStepRewritePrompt", () => {
 describe("applyMutationProposal — rewrite_step_text branch", () => {
   function makeStepDeps(
     over: Partial<ApplyDeps> & { calls?: string[] } = {},
-  ): ApplyDeps & { calls: string[]; written: { spec?: unknown } } {
+  ): ApplyDeps & { calls: string[]; written: { text?: string } } {
     const calls = over.calls ?? [];
-    const written: { spec?: unknown } = {};
+    const written: { text?: string } = {};
     return {
       calls,
       written,
@@ -338,11 +369,11 @@ describe("applyMutationProposal — rewrite_step_text branch", () => {
               calls.push("rewriteStep");
               return IMPROVED_BODY;
             },
-      authorKit:
-        over.authorKit ??
-        (async (spec) => {
-          calls.push("author");
-          written.spec = spec;
+      write:
+        over.write ??
+        (async (_path, next) => {
+          calls.push("write");
+          written.text = next;
           return { ok: true, note: "written v1.2.1" };
         }),
       log: over.log,
@@ -353,15 +384,16 @@ describe("applyMutationProposal — rewrite_step_text branch", () => {
     const deps = makeStepDeps();
     const res = await applyMutationProposal(STEP_REWRITE_INPUT, deps);
     expect(res).toMatchObject({ applied: true, reason: "applied" });
-    expect(deps.calls.indexOf("snapshot")).toBeLessThan(deps.calls.indexOf("author"));
-    const spec = deps.written.spec as {
-      steps: Array<{ title: string; body: string }>;
-      slug: string;
-    };
-    expect(spec.slug).toBe("demo-recipe");
-    // step 0 (Setup) is untouched; step 1 (Act) carries the improved body.
-    expect(spec.steps[0].body).toContain("Prepare the inputs.");
-    expect(spec.steps[1].body).toBe(IMPROVED_BODY);
+    expect(deps.calls.indexOf("snapshot")).toBeLessThan(deps.calls.indexOf("write"));
+    expect(deps.written.text).toBe(JARVIS_TWO_STEP.replace("Do the flaky thing.", IMPROVED_BODY));
+  });
+
+  it("still sharpens a recipe whose title was written on two lines", async () => {
+    const text = JARVIS_TWO_STEP.replace(/^title:.*$/m, 'title: "Demo\\nrecipe"');
+    const deps = makeStepDeps({ loadKitText: async () => ({ path: "/k", text }) });
+    const res = await applyMutationProposal(STEP_REWRITE_INPUT, deps);
+    expect(res).toMatchObject({ applied: true });
+    expect(deps.written.text).toBe(text.replace("Do the flaky thing.", IMPROVED_BODY));
   });
 
   it("refuses a curated (non-jarvis) recipe before any rewrite or write", async () => {
@@ -372,7 +404,7 @@ describe("applyMutationProposal — rewrite_step_text branch", () => {
     expect(res.reason).toBe("curated-skip");
     expect(deps.calls).not.toContain("snapshot");
     expect(deps.calls).not.toContain("rewriteStep");
-    expect(deps.calls).not.toContain("author");
+    expect(deps.calls).not.toContain("write");
   });
 
   it("keeps the original when rewriteStep returns nothing (snapshot taken, no write)", async () => {
@@ -380,23 +412,177 @@ describe("applyMutationProposal — rewrite_step_text branch", () => {
     const res = await applyMutationProposal(STEP_REWRITE_INPUT, deps);
     expect(res.reason).toBe("rewrite-empty");
     expect(deps.calls).toContain("snapshot");
-    expect(deps.calls).not.toContain("author");
+    expect(deps.calls).not.toContain("write");
   });
 
   it("skips the branch (rewrite-empty) when no rewriteStep dep is wired", async () => {
     const deps = makeStepDeps({ rewriteStep: undefined });
     const res = await applyMutationProposal(STEP_REWRITE_INPUT, deps);
     expect(res.reason).toBe("rewrite-empty");
-    expect(deps.calls).not.toContain("author");
+    expect(deps.calls).not.toContain("write");
   });
 
-  it("keeps the original when the rewritten body is out of range (bad stepIndex)", async () => {
+  it("keeps the original when the step is out of range (bad stepIndex)", async () => {
     const deps = makeStepDeps();
     const res = await applyMutationProposal(
       { ...STEP_REWRITE_INPUT, payload: { stepIndex: 9 } },
       deps,
     );
     expect(res.reason).toBe("rewrite-invalid");
-    expect(deps.calls).not.toContain("author");
+    expect(deps.calls).not.toContain("write");
+  });
+
+  it("refuses a proposal about a step that stands elsewhere by now, before it asks the model", async () => {
+    const deps = makeStepDeps();
+    const res = await applyMutationProposal(
+      { ...STEP_REWRITE_INPUT, payload: { stepIndex: 0, stepTitle: "Act" } },
+      deps,
+    );
+    expect(res).toMatchObject({
+      reason: "rewrite-invalid",
+      errors: ['step 1 is "Setup" now, the proposal is about "Act"'],
+    });
+    expect(deps.calls).not.toContain("rewriteStep");
+  });
+
+  it.each([
+    [
+      "uses: another-recipe\n\nDo it.",
+      "the new text starts with a directive: uses: another-recipe",
+    ],
+    ["**Tools:** exec\n\nDo it.", "the new text starts with a directive: **Tools:** exec"],
+    ["Do it.\n\n### 3. And more\n\nMore.", "the new text changes the list of steps"],
+  ])("refuses a reply that is more than the words of the step: %j", async (reply, error) => {
+    const deps = makeStepDeps({ rewriteStep: async () => reply });
+    const res = await applyMutationProposal(STEP_REWRITE_INPUT, deps);
+    expect(res).toMatchObject({ reason: "rewrite-invalid", errors: [error] });
+    expect(deps.calls).not.toContain("write");
+  });
+});
+
+// A recipe as people keep them: per-step limits, composition, a schedule, a version that moved on, and a section after
+// the last step.
+const RICH_RECIPE = `---
+schema: "kit/1.0"
+slug: "demo-recipe"
+title: "Demo"
+summary: "A demo recipe"
+version: "2.3.4"
+owner: "globalcaos"
+authoredBy: jarvis-on-the-fly
+tags: [demo]
+params:
+  topic: { type: "string", required: true }
+---
+
+# Demo
+
+## Steps
+
+### 1. Gather
+
+uses: gather-sources
+
+**Done when:** three sources are listed
+
+Gather sources on {{topic}}.
+
+### 2. Act
+
+allow-tools: read, grep
+max-tokens: 2000
+
+**Tools:** read, grep
+**Done when:** the report names every file it read, and
+each claim has a line number
+
+Do the flaky thing.
+
+Then write the report.
+
+## Constraints
+
+- Never write outside the report.
+`;
+
+describe("applyMutationProposal: what a rewrite of one step may touch", () => {
+  const OLD_PROSE = "Do the flaky thing.\n\nThen write the report.";
+  const act = (over: Partial<ApplyProposalInput["payload"]> = {}): ApplyProposalInput => ({
+    ...STEP_REWRITE_INPUT,
+    payload: { stepIndex: 1, stepTitle: "Act", dominantKind: "timeout", ...over },
+  });
+  async function run(o: { text?: string; answer?: string; input?: ApplyProposalInput } = {}) {
+    const seen: { prose: string[]; written: Array<string | undefined> } = {
+      prose: [],
+      written: [],
+    };
+    const res = await applyMutationProposal(o.input ?? act(), {
+      loadKitText: async () => ({ path: "/k/recipe.md", text: o.text ?? RICH_RECIPE }),
+      snapshot: async () => "/archive/demo-recipe.md",
+      rewrite: async () => undefined,
+      rewriteStep: async (prose) => {
+        seen.prose.push(prose);
+        return o.answer ?? IMPROVED_BODY;
+      },
+      write: async (_path, next) => {
+        seen.written.push(next);
+        return { ok: true };
+      },
+    });
+    return { res, ...seen };
+  }
+
+  it("replaces the step's prose and keeps every other character of the recipe", async () => {
+    const { res, prose, written } = await run();
+    expect(res).toMatchObject({ applied: true, reason: "applied" });
+    expect(prose).toEqual([OLD_PROSE]);
+    expect(written).toEqual([RICH_RECIPE.replace(OLD_PROSE, IMPROVED_BODY)]);
+  });
+
+  it.each([
+    ["was renamed", RICH_RECIPE.replace("### 2. Act", "### 2. Report"), undefined],
+    ["holds only directives", RICH_RECIPE.replace(OLD_PROSE, ""), undefined],
+    ["comes back with a directive on top", RICH_RECIPE, `uses: other-recipe\n\n${IMPROVED_BODY}`],
+    ["comes back with a step of its own", RICH_RECIPE, `${IMPROVED_BODY}\n\n### 3. More\n\nx`],
+  ])("writes nothing when the step %s", async (_what, text, answer) => {
+    const { res, written } = await run({ text, answer });
+    expect(res).toMatchObject({ applied: false, reason: "rewrite-invalid" });
+    expect(res.errors?.length).toBe(1);
+    expect(written).toEqual([]);
+  });
+});
+
+describe("applyMutationProposal: a snapshot that fails", () => {
+  it("without a snapshot nothing is written, and the caller hears why", async () => {
+    const deps = makeDeps({
+      snapshot: async () => {
+        throw new Error("ENOSPC: no space left on device");
+      },
+    });
+    const res = await applyMutationProposal(INPUT, deps);
+    expect(res).toMatchObject({ applied: false, reason: "snapshot-failed" });
+    expect(res.errors?.[0]).toContain("ENOSPC");
+    expect(deps.calls).not.toContain("rewrite");
+    expect(deps.calls).not.toContain("write");
+  });
+});
+
+describe("isJarvisAuthored: only the frontmatter counts", () => {
+  const curated = (body: string) => `---\nslug: "guide"\nowner: "someone"\n---\n\n${body}`;
+  it.each([
+    ["an example in the text", curated("Mark yours like this:\n\nauthoredBy: jarvis-on-the-fly\n")],
+    ["an example in a code fence", curated("```yaml\nauthoredBy: jarvis\n```\n")],
+    [
+      "a mention in the summary",
+      '---\nslug: "guide"\nsummary: "how authoredBy: jarvis works"\n---\n\nx',
+    ],
+    ["a file without frontmatter", "# Guide\n\nauthoredBy: jarvis-on-the-fly\n"],
+  ])("%s does not make a curated recipe ours", (_what, text) => {
+    expect(isJarvisAuthored(text)).toBe(false);
+  });
+
+  it("the field in the frontmatter does, also with Windows line endings", () => {
+    expect(isJarvisAuthored(RICH_RECIPE)).toBe(true);
+    expect(isJarvisAuthored(RICH_RECIPE.replaceAll("\n", "\r\n"))).toBe(true);
   });
 });

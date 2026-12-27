@@ -120,7 +120,7 @@ Three consequences worth stating out loud, because each has cost a real incident
   `tinkerclaw-total-recall` are both FAILING to load on a missing `@sinclair/typebox`, per
   `topology.md`). And because the bundles are separate, cross-module state needs the `globalThis`
   mechanism below — a module-level `Map` is per-bundle and will silently split in two, which is how
-  `amygdala:nudge-write` went invisible in 2026-07 (`src/infra/instrument-liveness.ts:289`).
+  `amygdala:nudge-write` went invisible in 2026-07 (`src/infra/instrument-liveness.ts:105`).
 - **Tools do not round-trip through the gateway.** Anything that assumes it can observe a tool call
   by watching gateway RPCs is wrong.
 
@@ -235,18 +235,18 @@ observability trio.** Until it ships, one problem class has two disagreeing gate
 **V2 — one name, several derivations, none declaring which is canonical.** `estimateTokens` is the
 ledger's worst entry, and the count _understates_ it, because the copies do not share an input type:
 
-| Site                                  | Signature                       |
-| ------------------------------------- | ------------------------------- |
-| `src/agents/context-anatomy.ts:123`   | `estimateTokens(chars: number)` |
-| `src/memory/engram/event-store.ts:52` | `estimateTokens(text: string)`  |
-| `src/fork/deferred-tools.ts:36`       | `estimateTokens(tool: ToolDef)` |
+| Site                                      | Signature                       |
+| ----------------------------------------- | ------------------------------- |
+| `src/shared/anatomy-token-estimate.ts:13` | `estimateTokens(chars: number)` |
+| `src/memory/engram/event-store.ts:61`     | `estimateTokens(text: string)`  |
+| `src/fork/deferred-tools.ts:36`           | `estimateTokens(tool: ToolDef)` |
 
 Characters, text, and a tool definition under one name. "Collapse them" is therefore a semantics
 reconciliation, not a rename — and any collapse must land the `MetricProvenance` field at the same
 time, because none of them declares whether its output is estimated or measured (#20). The cheapest
-adjacent collapse is a live numeric disagreement not yet on the ledger: `estimateTokensFromChars` is
-`Math.ceil(Math.max(0, chars) / CHARS_PER_TOKEN_ESTIMATE)` at `src/utils/cjk-chars.ts:79` and
-`Math.max(1, Math.round(chars / CHARS_PER_TOKEN_ESTIMATE))` at `extensions/ollama/src/stream.ts:546`
+adjacent collapse is a live numeric disagreement, on the ledger with a cap of its own: `estimateTokensFromChars` is
+`Math.ceil(Math.max(0, chars) / CHARS_PER_TOKEN_ESTIMATE)` at `src/utils/cjk-chars.ts:80` and
+`Math.max(1, Math.round(chars / CHARS_PER_TOKEN_ESTIMATE))` at `extensions/ollama/src/stream.ts:551`
 — at `chars = 5`, with the estimate at 4, they return **2 and 1**.
 
 **V3 — a second route that skips the canonical derivation (the dangerous shape).** On 2026-08-03 a
@@ -303,12 +303,13 @@ into it.
 `extensions/memory-core/src/memory/mmr.ts` export the same nine symbols — `MMRItem`, `MMRConfig`,
 `DEFAULT_MMR_CONFIG`, `tokenize`, `jaccardSimilarity`, `textSimilarity`, `computeMMRScore`,
 `mmrRerank`, `applyMMRToHybridResults` — and the two files already differ (the extension copy added
-CJK unigram/bigram tokenization the core copy does not have). V1's shape at module scale, **not yet
-on the ledger**; add the row before the two rerankers start returning different orderings for the
-same query.
+CJK unigram/bigram tokenization the core copy does not have). V1's shape at module scale, **on the
+ledger since 2026-08-04** (`mmrRerank`, cap 3). Until the copies are one, the two rerankers can return
+different orderings for the same query.
 
 **Not a violation — do not "fix" these.** Extensions sharing the `src/` observability substrate is
-the _intended_ direction (see below); what is missing is the sanctioned crossing, not the sharing.
+the _intended_ direction (see below), and the sanctioned crossing for it exists since 2026-08-04
+(`openclaw/plugin-sdk/fork-instrumentation` and `agent-harness-runtime`, V1): share through it.
 The third `deliverWebReply`, in `extensions/whatsapp.disabled-hostver/`, is a KEEP-DORMANT upstream
 overlay that FOUNDATION requires (`FOUNDATION.md:133`, overlay-not-delete).
 `src/plugin-sdk/provider-config-overlay.ts` is a pure re-export, not a second mechanism. Recording

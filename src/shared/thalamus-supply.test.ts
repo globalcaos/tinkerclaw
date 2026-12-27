@@ -136,6 +136,23 @@ describe("supplyStateFrom — a supply is priced by its tightest constraint", ()
     expect(s.shadow).toBe(0);
   });
 
+  // FORK 2026-12-22: the snapshot is up to ten minutes old, and a report repeats an ended 5-hour window.
+  it("takes nothing from a window whose reset has passed, except that the supply has one", () => {
+    const ended = win("5-hour", 100, -60_000);
+    const s = supplyStateFrom("anthropic", [ended, win("7-day", 30, 3 * DAY)], NOW);
+    expect(s).toMatchObject({
+      spent: false,
+      binding: { label: "7-day" },
+      resetAtMs: NOW + 3 * DAY,
+    });
+    // A fan-out still reads from it that Claude has a short clock.
+    expect(s.windows.map((w) => w.lengthMs)).toEqual([5 * HOUR, 7 * DAY]);
+    const alone = supplyStateFrom("xai", [win("Weekly", 80, -60_000)], NOW);
+    expect(alone).toMatchObject({ spent: false, shadow: 0 });
+    expect(alone.binding).toBeUndefined();
+    expect(alone.resetAtMs).toBeUndefined();
+  });
+
   it("prices an empty snapshot at sticker instead of assuming headroom", () => {
     const s = supplyStateFrom("anthropic", undefined, NOW);
     expect(s.spent).toBe(false);

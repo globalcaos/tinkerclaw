@@ -71,6 +71,7 @@ const client = new JevClient({
 
 let lastVerdicts = [];
 const ask = async (s, qs, o) => {
+  lastVerdicts = []; // a request that fails has no answers of its own; the ones here are the previous case's
   if (spentEur >= EUR_CAP) {
     stopped = true;
     throw new Error("spend cap reached");
@@ -228,18 +229,17 @@ for (const c of ENH_TASKS) {
       break;
     }
     tag2();
+    // An entry without a fit was asked about too: Jev was silent, or below the floor.
     const top = withFit.entries[0];
-    if (top?.fit) {
-      rows.fit.push({
-        case: c.id,
-        card: top.cardId,
-        isBest: top.cardId === c.best,
-        want: c.fit,
-        got: top.fit.value,
-        conf: top.fit.conf,
-        source: top.fit.source,
-      });
-    }
+    rows.fit.push({
+      case: c.id,
+      card: top.cardId,
+      isBest: top.cardId === c.best,
+      want: c.fit,
+      got: top.fit?.value ?? null,
+      conf: top.fit?.conf ?? null,
+      source: top.fit?.source ?? "local",
+    });
   }
 }
 
@@ -333,8 +333,8 @@ const BUCKETS = [
   [">=0.95", (c) => c >= 0.95],
 ];
 
-function scoreRows(list) {
-  const rel = list.filter((r) => r.usedJev !== false);
+/** Over every case asked, the ones Jev never answered too: those fell back. */
+function scoreRows(rel) {
   const right = (r) => same(r.got, r.want);
   const rawRight = (r) => r.rawAnswer !== undefined && same(r.rawAnswer, r.want);
   const acted = rel.filter((r) => r.source === "jev");
@@ -420,7 +420,7 @@ const enhSummary = {
     bestEntryIsBest: pct(rows.fit.filter((r) => r.isBest).length, rows.fit.length),
     agree: pct(
       rows.fit.filter((r) => r.isBest && r.got === r.want).length,
-      rows.fit.filter((r) => r.isBest).length,
+      rows.fit.filter((r) => r.isBest && r.got !== null).length,
     ),
     actedOn: pct(rows.fit.filter((r) => r.source === "jev").length, rows.fit.length),
   },

@@ -45,7 +45,7 @@ type ExternalCliSyncProvider = {
   // CLI state must not replace or shadow it. Codex requires this to
   // avoid clobbering a locally refreshed token with stale CLI state.
   bootstrapOnly?: boolean;
-  // FORK 2026-11-28 (the architect): cliOwned providers keep ONE copy of the login,
+  // FORK 2026-11-28: cliOwned providers keep ONE copy of the login,
   // in the CLI's own file. The gateway always uses that copy, writes a
   // refreshed key back into it, and never keeps or refreshes a copy of its
   // own. Two refreshers on one refresh chain made OpenAI revoke the Codex
@@ -108,6 +108,20 @@ const EXTERNAL_CLI_SYNC_PROVIDERS: ExternalCliSyncProvider[] = [
     provider: "claude-cli",
     readCredentials: () => {
       const credential = readClaudeCliCredentialsCached({ ttlMs: EXTERNAL_CLI_SYNC_TTL_MS });
+      // FORK 2026-12-17: since the LLM vault (Oyster) renews the Claude login, the login file on a
+      // fetching host holds an access token with no refresh token, which parses as `token`. Dropping
+      // it left the profile on an expired copy, so the budget panel read no seat and Thalamus held
+      // every code unit as unverified. Carry it with an empty refresh: the gateway cannot renew it,
+      // the vault rewrites the file before it expires and the next read picks that up.
+      if (credential?.type === "token") {
+        return {
+          type: "oauth",
+          provider: "claude-cli",
+          access: credential.token,
+          refresh: "",
+          expires: credential.expires,
+        };
+      }
       if (credential?.type !== "oauth") {
         return null;
       }
@@ -222,6 +236,17 @@ export function resolveExternalCliAuthProfiles(
       // The CLI's file is the only copy: use it even over a usable-looking
       // local entry (a revoked key keeps its expiry date).
       profiles.push({ profileId: providerConfig.profileId, credential: creds });
+      continue;
+    }
+    // FORK 2026-12-18: a login with no refresh token on either side is the vault's (Oyster renews it
+    // and rewrites the CLI file). The gateway cannot renew it, so the file is its one owner: a new
+    // token there replaces the copy held here. Keeping the "still usable" old copy left the budget
+    // panel's usage report unmatched to the file after each vault renewal, so claude-code read as
+    // unverified and Thalamus held code units for hours while the seat had room.
+    if (existingOAuth && !existingOAuth.refresh && !creds.refresh) {
+      if (creds.access !== existingOAuth.access) {
+        profiles.push({ profileId: providerConfig.profileId, credential: creds });
+      }
       continue;
     }
     const localUsable = hasUsableOAuthCredential(existingOAuth, now);

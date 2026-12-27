@@ -10,7 +10,7 @@
 //     path with `setImmediate`;
 //   - it is HONEST about being local: reads come from local rules (`localTaskRead`, `localStepRead`), so every read
 //     is marked unsure and the decision is the cautious one. That is what a real conversation gets until Jev is
-//     switched on for real content (`jev.sendRealSituations`, the architect's call).
+//     switched on for real content (`jev.sendRealSituations`, the owner's call).
 // Enforcement of a per-call model change is not built in D1: the router has no way to return a replacement model.
 
 import {
@@ -68,7 +68,9 @@ export type ShadowDeps = {
   /** A cron run on `auto`: the model Thalamus picked by pace, kept, with the pace reason on the row. */
   autoPick?: (
     sessionKey: string | undefined,
-  ) => { reason: string; kind?: "cron-auto" | "pace-auto" } | undefined;
+  ) =>
+    | { reason: string; kind?: "cron-auto" | "pace-auto" | "code-opus" | "quota-share" }
+    | undefined;
   holder: LedgerHolder;
   feed: CacheFeed;
   store: () => ThalamusStore | undefined;
@@ -138,7 +140,9 @@ export function createShadowRouter(d: ShadowDeps): {
   const clock = d.clock ?? (() => performance.now());
 
   const boardNow = (nowMs: number): ThalamusBoardLike | undefined => {
-    if (!board || nowMs - board.at > BOARD_TTL_MS) board = { at: nowMs, value: d.board(nowMs) };
+    // "No board" is not kept: it is quick to ask, and one can appear at any moment.
+    if (!board?.value || nowMs - board.at > BOARD_TTL_MS)
+      board = { at: nowMs, value: d.board(nowMs) };
     return board.value;
   };
 
@@ -147,7 +151,8 @@ export function createShadowRouter(d: ShadowDeps): {
     agentId: string | undefined,
     nowMs: number,
   ): boolean => {
-    const k = sessionKey ?? "";
+    // The agent too: with one global session every agent's chat has the same key, in a store of its own.
+    const k = `${agentId ?? ""}\n${sessionKey ?? ""}`;
     const hit = picked.get(k);
     if (hit && nowMs - hit.at < BOARD_TTL_MS) return hit.value;
     const value = d.handPicked(sessionKey, agentId);
@@ -164,6 +169,14 @@ export function createShadowRouter(d: ShadowDeps): {
       if (cfg.mode === "off") return;
       const nowMs = d.now();
       const meta = call.meta;
+      // OFFLOAD v2: a call running as codex/<id> sits on the board as openai-codex/<id>.
+      const incumbentKey = toGptBoardKey(`${meta.provider}/${meta.model}`);
+      const conversationKey = meta.sessionKey ?? meta.runId;
+      // The cache feed must know which model this run is on before the call's usage arrives, board or no board: usage of
+      // a run it does not know is dropped, and the thread's warm cache with it.
+      d.feed.noteRun(meta.runId, { conversationKey, modelKey: incumbentKey });
+      // The same for the session's latest run: a run without a board must not leave its tool results to the run before.
+      d.runs?.ensure(meta.runId, meta.sessionKey);
       const b = boardNow(nowMs);
       if (!b) {
         stats.noBoard += 1;
@@ -183,7 +196,7 @@ export function createShadowRouter(d: ShadowDeps): {
             id: `task:${meta.runId}`,
             ts: nowMs,
             sessionKey: meta.sessionKey ?? meta.runId,
-            text: view.firstUserText,
+            text: view.requestText,
             trigger: meta.trigger,
             private: isPriv,
             floor,
@@ -201,8 +214,6 @@ export function createShadowRouter(d: ShadowDeps): {
         floor,
       });
 
-      // OFFLOAD v2: a call running as codex/<id> sits on the board as openai-codex/<id>.
-      const incumbentKey = toGptBoardKey(`${meta.provider}/${meta.model}`);
       const incumbentEffort =
         b.rungs.find((r) => r.key === incumbentKey && r.effort === meta.thinkLevel)?.effort ??
         b.rungs.find((r) => r.key === incumbentKey)?.effort ??
@@ -210,18 +221,19 @@ export function createShadowRouter(d: ShadowDeps): {
       const incumbentRung = b.rungs.find(
         (r) => r.key === incumbentKey && r.effort === incumbentEffort,
       );
-      const conversationKey = meta.sessionKey ?? meta.runId;
       const threadTokens = Math.max(1, view.estimatedTokens);
-      const handPicked = isPicked(meta.sessionKey, meta.agentId, nowMs);
-      const autoPicked = handPicked ? undefined : d.autoPick?.(meta.sessionKey);
+      // A code unit the code rule put on Opus (2026-12-17) is labelled by that rule, even when a pin sits on it.
+      const codeNote = d.autoPick?.(meta.sessionKey);
+      const handPicked =
+        codeNote?.kind === "code-opus" || codeNote?.kind === "quota-share"
+          ? false
+          : isPicked(meta.sessionKey, meta.agentId, nowMs);
+      const autoPicked = handPicked ? undefined : codeNote;
       const dialBar =
         thalamusRoute({ rungs: b.rungs, biasIdx: b.dialIdx, domain: run.task.kind.value })
           ?.target ??
         incumbentRung?.smart ??
         0;
-
-      // The cache feed must know which model this run is on before the call's usage arrives.
-      d.feed.noteRun(meta.runId, { conversationKey, modelKey: incumbentKey });
 
       const learnedNow = d.learned?.();
       const reservedAtStop = reservedReasonAtStop(b.dialIdx, b.suggestion);
@@ -254,7 +266,7 @@ export function createShadowRouter(d: ShadowDeps): {
         confidenceFloor: floor,
         ...(learnedNow?.strengthFor ? { strengthFor: learnedNow.strengthFor } : {}),
         ...(learnedNow?.refusals ? { refusals: learnedNow.refusals } : {}),
-        // The same suggestion and the same cooling store the per-turn router reads (the architect, 2026-10-02).
+        // The same suggestion and the same cooling store the per-turn router reads (2026-10-02).
         ...(b.suggestion ? { suggestion: b.suggestion } : {}),
         // The same reason the per-turn plan gives for opening the reserved set, so this record can name the stop.
         ...(reservedAtStop ? { reservedReason: reservedAtStop } : {}),
@@ -270,7 +282,7 @@ export function createShadowRouter(d: ShadowDeps): {
         // it was, so its record is what the policy alone would do.
         ...(cfg.mode === "enforce" ? { midThread: cfg.enforce.midThread } : {}),
       };
-      d.runs?.setBase(meta.runId, params, { sessionKey: meta.sessionKey, aim: view.firstUserText });
+      d.runs?.setBase(meta.runId, params, { sessionKey: meta.sessionKey, aim: view.requestText });
       const repeated = d.stuck?.repeated(meta.runId) ?? 0;
       const isStuck = repeated >= STUCK_AFTER_ERRORS;
       const decision = routeCallWithStuck(params, isStuck);

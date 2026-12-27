@@ -196,14 +196,19 @@
       "standIn": {
         "type": "object",
         "additionalProperties": false,
-        "description": "When Jev is on but does not answer a step before a tool call (breaker open, timeout, error) and one of the step's questions can stop it, a Claude model with no tools answers those questions for that one step. Only its sure answers count; anything else leaves the step on the path it takes without a judge. Never runs without a Jev token.",
+        "description": "When Jev is on but does not answer a step before a tool call (breaker open, timeout, error) and one of the step's questions can stop it, a model with no tools answers those questions for that one step: Luna first, then Grok, never Claude (owner, 2026-12-17 21:33). Only its sure answers count; anything else leaves the step on the path it takes without a judge. Never runs without a Jev token.",
         "properties": {
           "mode": { "type": "string", "enum": ["off", "on"], "default": "on" },
+          "models": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^(?!claude-code/)[^/]+/.+" },
+            "default": ["openai-codex/gpt-6-luna", "xai/grok-4.7"],
+            "description": "Routes tried in order under one shared clock (timeoutMs); each reads the same redacted state Jev would. Never a claude-code/ model."
+          },
           "model": {
             "type": "string",
-            "pattern": "^claude-code/",
-            "default": "claude-code/claude-sonnet-5-5",
-            "description": "A Claude model: it reads the same redacted state Jev would."
+            "pattern": "^(?!claude-code/)[^/]+/.+",
+            "description": "Older single-route form; models wins when both are set. Never a claude-code/ model."
           },
           "timeoutMs": { "type": "number", "default": 12000 },
           "hourlyCap": { "type": "number", "default": 30 }

@@ -42,7 +42,7 @@ const EXT = new Set([".ts", ".tsx", ".mjs", ".js", ".py"]);
 
 /** Exported/top-level declarations only — internals would drown the signal. */
 const PATTERNS = [
-  [/^export\s+(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/, "fn"],
+  [/^export\s+(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/, "fn"],
   [/^export\s+(?:default\s+)?class\s+([A-Za-z_$][\w$]*)/, "class"],
   [/^export\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*)/, "const"],
   [/^export\s+interface\s+([A-Za-z_$][\w$]*)/, "iface"],
@@ -160,7 +160,8 @@ Exported declarations plus top-level \`function\`/\`def\`/\`class\`; excludes \`
 node ~/src/tinkerclaw/scripts/build-symbol-map.mjs
 \`\`\`
 
-**What it does NOT cover.** Local (non-exported) helpers, symbols built by string concatenation,
+**What it does NOT cover.** Nested helpers, non-exported top-level constants and types (a non-exported
+top-level \`function\` is listed, as \`fn-local\`), symbols built by string concatenation,
 runtime-registered names, and anything in \`dist/\`. A miss here means fall back to a tree grep —
 but check the map first.
 

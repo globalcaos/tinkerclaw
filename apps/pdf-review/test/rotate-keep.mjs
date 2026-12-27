@@ -1,6 +1,6 @@
 // Turning the phone keeps the place and the zoom (2026-11-15). The text at the middle of the screen
 // stays there when the phone turns between landscape and portrait, and the pages do not jump.
-// A long throwaway document on a server this test starts itself, read as a phone (touch, 2.625 dpr, the flip phone's
+// A long throwaway document on a server this test starts itself, read as a phone (touch, 2.625 dpr, a foldable phone's
 // 411x922 upright and 922x381 sideways) and turned several times, on its own and inside a stand-in of Tinker's reader
 // layer (an iframe under a 40 px title bar, same origin, so phone.js hides the bar sideways). After each turn:
 //   K1 the zoom is the fit of the settled page area (↕ Scroll: its width; ⇆ Pages: the whole page), worked out here

@@ -33,7 +33,7 @@ const SPOOL_PATH = join(DATA_DIR, "hook-decisions.jsonl");
 const GRANTS_USED_PATH = join(DATA_DIR, "owner-grants-used.jsonl");
 
 /**
- * Owner grant (the architect, 2026-10-12): an enforced deny can be lifted for ONE exact
+ * Owner grant (2026-10-12): an enforced deny can be lifted for ONE exact
  * command, only by the owner's own typed words. The deny carries a challenge code
  * derived from rule id + exact command text; if the owner's latest typed chat
  * message says "allow <code>" (within GRANT_MAX_AGE_MS), the identical command
@@ -157,8 +157,8 @@ function recentOwnerMessages(transcriptPath, maxAgeMs) {
 }
 
 /**
- * Storing a secret the architect pasted (the architect, 2026-10-15 12:19, after a pasted Jira token was refused:
- * "the cat is already out of the box ... now just store it properly"). An APPEND to
+ * Storing a secret the owner pasted (2026-10-15, after a pasted Jira token was refused and the
+ * owner asked for it to be stored properly, since it was already in the chat). An APPEND to
  * ~/.openclaw/.env passes when every long value it writes was typed by the owner himself in the
  * last 30 minutes. Nothing stored is read, and the value is already his and in the chat. Any read
  * of .env in the same command, or any value he did not paste, keeps the normal gate.
@@ -300,7 +300,7 @@ function hasUnnegatedIntent(words, intentRe) {
     const before = words.slice(Math.max(0, m.index - 60), m.index);
     const sentence = before.split(/[.!?;\n]/).pop() || "";
     if (NEGATION_RE.test(sentence)) continue;
-    // "Tell me what we can delete" (the architect, 2026-10-13 11:32) asks for a list; it is not consent.
+    // A request to list what could be deleted (2026-10-13) asks for a list; it is not consent.
     if (QUESTION_RE.test(sentence)) continue;
     return true;
   }

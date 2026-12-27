@@ -1,5 +1,6 @@
 import type { ImageContent } from "@mariozechner/pi-ai";
 import type { PromptImageOrderEntry } from "../media/prompt-image-order.js";
+import type { DeliveryContext } from "../utils/delivery-context.types.js";
 import type { ReplyPayload } from "./reply-payload.js";
 import type { TypingController } from "./reply/typing.js";
 
@@ -175,6 +176,12 @@ export type GetReplyOptions = {
    * output private; visible channel output must come from the message tool.
    */
   sourceReplyDeliveryMode?: SourceReplyDeliveryMode;
+  /**
+   * FORK 2026-12-22 (lifecycles.md L4b, bug-log `phone-answer-lost-at-restart`): the chat on a channel to which the caller sends
+   * this run's answer by itself. Absent when it sends none (web chat, private group turn, send policy). It stays with the session
+   * while the run is under way, so that a run cut by a gateway restart is still answered there.
+   */
+  answerTo?: DeliveryContext;
   disableBlockStreaming?: boolean;
   /** Timeout for block reply delivery (ms). */
   blockReplyTimeoutMs?: number;
@@ -199,8 +206,10 @@ export type GetReplyOptions = {
    * `runPreparedReply` forwards the whole options object into `runReplyAgent`, so this threads
    * through unchanged; any future `Omit<GetReplyOptions, ...>` in the dispatch chain must NOT drop
    * it or the report dies silently.
+   *
+   * `steeredAs` comes with "steered": the words that the running turn is given for this prompt.
    */
-  onPromptDisposition?: (disposition: PromptDisposition) => void;
+  onPromptDisposition?: (disposition: PromptDisposition, steeredAs?: string) => void;
   /**
    * FORK 2026-12-11 (lifecycles.md "Prompts owed a reply (the ledger)"): the prompt was REFUSED before
    * any run started, for a reason that passes (today: no subscription model of the session's Thalamus
@@ -212,6 +221,13 @@ export type GetReplyOptions = {
    * Tinker page reads it.
    */
   onPromptRefused?: (refusal: PromptRefusal) => boolean | "again";
+  /**
+   * FORK 2026-12-24 (s17 review round 2, §4): the active run's follow-up queue did not take the prompt, and why
+   * (queue/enqueue.ts FollowupEnqueueRejection). No disposition is reported for it (the client reads none, as
+   * before). chat.send's prompt ledger keeps a refused prompt for a retry instead of reading the turn's empty end
+   * as an answer, and reads `already-queued` as backlogged. Not a PromptDisposition, for the same reason as above.
+   */
+  onPromptEnqueueRejected?: (reason: "already-queued" | "recent-duplicate" | "full") => void;
 };
 
 export type PromptRefusal = { reason: "no-capacity"; pair: string };

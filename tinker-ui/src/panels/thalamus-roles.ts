@@ -1,7 +1,7 @@
 /**
  * THALAMUS roles on the picker (full deploy, 2026-10-02).
  *
- * the architect's picks are SUGGESTIONS, one per dial stop: smart · default · budget. A stop holds a model and, since this
+ * The owner's picks are SUGGESTIONS, one per dial stop: smart · default · budget. A stop holds a model and, since this
  * build, an effort. The page draws the role as a letter, S, D or B, next to the model and next to the effort level the
  * role was assigned, and says on the dial what the stop's suggestion is. Everything here is PURE (no DOM, no network):
  * app.ts hands in what `prefrontal.thalamusDefaults` answered and a model-name formatter.

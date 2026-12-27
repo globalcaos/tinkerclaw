@@ -1,6 +1,6 @@
 #!/bin/bash
 # jarvis-pi-publish.sh: build the Jarvis Android app ON THE PI, publish it through the phone door, and
-# install it on the architect's phone if the app is on screen (step 4 never wakes a sleeping phone).
+# install it on the owner's phone if the app is on screen (step 4 never wakes a sleeping phone).
 #
 #   bash ~/src/tinkerclaw/apps/android/scripts/jarvis-pi-publish.sh "release notes" [source-root]
 #   JARVIS_BUILD_HOST=spark bash … "release notes"     Gradle runs on that machine, this one signs (step 2).
@@ -29,7 +29,7 @@ fi
 NOTES=${1:-update}
 SRC=${2:-$HOME/src/tinkerclaw}
 export PATH=$HOME/.jdks/jdk21/bin:$HOME/.nvm/versions/node/v22.23.1/bin:$PATH
-M=/tmp/jarvis/phone-app/mirror
+M=${JARVIS_SCRATCH:-/tmp/jarvis/phone-app}/mirror
 O=$M/apps/android/app/build/outputs/apk/thirdParty/release
 D=$HOME/.openclaw/data/phone-door/app
 OC="node $HOME/src/tinkerclaw/dist/index.js"
@@ -38,7 +38,9 @@ OC="node $HOME/src/tinkerclaw/dist/index.js"
 mkdir -p "$M/apps"
 # One build at a time: two chats sharing this mirror killed each other's Gradle (each run ends with
 # `gradlew --stop`), 2026-10-22, three failed builds. The second publish waits here.
-exec 9>"$M/.publish.lock"
+# Keep the private update manifest and the remote build mirror serialized across jobs.
+mkdir -p "$D"
+exec 9>"$D/.publish.lock"
 flock 9
 cd "$SRC/apps"
 rsync -a --delete \

@@ -1,91 +1,67 @@
 /**
- * Overlay read-precedence for prefrontal.recipe.read (Seam B).
- *
- * The RPC handler probes the OUT-OF-REPO overlay (~/.openclaw/recipes/<slug>/)
- * BEFORE the git-tracked ownRecipesDir, so a user's edited copy shadows the
- * default. We test the shared resolver `resolveRecipeOverlayDir()` (which keys
- * off OPENCLAW_HOME) plus the exact dual-read probe loop the handler runs,
- * deterministically against a tmpdir — without wiring the full RPC deps graph.
+ * Overlay read-precedence for prefrontal.recipe.read (Seam B): an edited copy under
+ * ~/.openclaw/recipes/<slug>/ shadows the git-tracked recipe with the same slug.
  */
 import * as fs from "node:fs";
-import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createRecipeRpcs } from "../recipe-rpcs.js";
 import { resolveRecipeOverlayDir } from "../recipe-runner.js";
+import { RecipeStore } from "../recipe-store.js";
 
-let tmpHome: string;
-let prevHome: string | undefined;
+let home: string;
+let shipped: string;
 
-beforeAll(() => {
-  prevHome = process.env.OPENCLAW_HOME;
-});
-afterAll(() => {
-  if (prevHome === undefined) {
-    delete process.env.OPENCLAW_HOME;
-  } else {
-    process.env.OPENCLAW_HOME = prevHome;
-  }
-});
 beforeEach(() => {
-  tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "recipe-overlay-home-"));
-  process.env.OPENCLAW_HOME = tmpHome;
+  home = fs.mkdtempSync(path.join(os.tmpdir(), "recipe-overlay-home-"));
+  shipped = path.join(home, "shipped");
+  vi.stubEnv("OPENCLAW_HOME", home);
+  put(shipped, "demo/recipe.md", "shipped");
 });
 afterEach(() => {
-  fs.rmSync(tmpHome, { recursive: true, force: true });
+  vi.unstubAllEnvs();
+  fs.rmSync(home, { recursive: true, force: true });
 });
 
-/**
- * Mirror of the handler's overlay-first dual-read probe so the test pins the
- * precedence behavior (recipe.md before kit.md, overlay dir resolved via the
- * shared resolver) rather than re-implementing path logic by hand.
- */
-async function probeOverlay(slug: string): Promise<string | null> {
-  for (const fname of ["recipe.md", "kit.md"]) {
-    try {
-      return await fsp.readFile(path.join(resolveRecipeOverlayDir(), slug, fname), "utf-8");
-    } catch {
-      // try next filename
-    }
-  }
-  return null;
+function put(dir: string, file: string, title: string): void {
+  fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+  const text = `---\nslug: demo\ntitle: ${title}\n---\n\n### 1. Do it\nNow.\n`;
+  fs.writeFileSync(path.join(dir, file), text);
+}
+
+/** The title of the recipe that the real call returns for the slug `demo`. */
+async function readTitle(): Promise<string> {
+  const sandbox = path.join(home, "installed");
+  const rpcs = createRecipeRpcs({
+    store: new RecipeStore({ rootDir: sandbox }),
+    baseUrl: "https://example.invalid",
+    apiKey: "none",
+    recipeInstallSandbox: sandbox,
+    ownRecipesDir: shipped,
+  });
+  const reply = await rpcs["prefrontal.recipe.read"]({ slug: "demo" });
+  return (reply as { recipe: { title: string } }).recipe.title;
 }
 
 describe("recipe.read overlay precedence (Seam B)", () => {
   it("resolveRecipeOverlayDir() points at <OPENCLAW_HOME>/recipes", () => {
-    expect(resolveRecipeOverlayDir()).toBe(path.join(tmpHome, "recipes"));
+    expect(resolveRecipeOverlayDir()).toBe(path.join(home, "recipes"));
   });
 
-  it("reads an overlay recipe.md dropped under the slug dir", async () => {
-    const slug = "demo-recipe";
-    const slugDir = path.join(resolveRecipeOverlayDir(), slug);
-    fs.mkdirSync(slugDir, { recursive: true });
-    fs.writeFileSync(path.join(slugDir, "recipe.md"), "# overlay copy\n", "utf-8");
-
-    const md = await probeOverlay(slug);
-    expect(md).toBe("# overlay copy\n");
+  it("reads the shipped recipe when there is no edited copy", async () => {
+    expect(await readTitle()).toBe("shipped");
   });
 
-  it("prefers recipe.md over kit.md when both exist in the overlay", async () => {
-    const slug = "dual-read";
-    const slugDir = path.join(resolveRecipeOverlayDir(), slug);
-    fs.mkdirSync(slugDir, { recursive: true });
-    fs.writeFileSync(path.join(slugDir, "recipe.md"), "canonical\n", "utf-8");
-    fs.writeFileSync(path.join(slugDir, "kit.md"), "legacy\n", "utf-8");
-
-    expect(await probeOverlay(slug)).toBe("canonical\n");
+  it("reads the edited copy instead of the shipped one", async () => {
+    put(resolveRecipeOverlayDir(), "demo/recipe.md", "edited");
+    expect(await readTitle()).toBe("edited");
   });
 
-  it("falls back to kit.md when only the legacy filename exists", async () => {
-    const slug = "legacy-only";
-    const slugDir = path.join(resolveRecipeOverlayDir(), slug);
-    fs.mkdirSync(slugDir, { recursive: true });
-    fs.writeFileSync(path.join(slugDir, "kit.md"), "legacy\n", "utf-8");
-
-    expect(await probeOverlay(slug)).toBe("legacy\n");
-  });
-
-  it("returns null (caller falls through to ownRecipesDir) when no overlay copy exists", async () => {
-    expect(await probeOverlay("absent-slug")).toBeNull();
+  it("prefers recipe.md over kit.md in the overlay", async () => {
+    put(resolveRecipeOverlayDir(), "demo/kit.md", "edited, old name");
+    expect(await readTitle()).toBe("edited, old name");
+    put(resolveRecipeOverlayDir(), "demo/recipe.md", "edited");
+    expect(await readTitle()).toBe("edited");
   });
 });

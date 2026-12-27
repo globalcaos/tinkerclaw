@@ -1,4 +1,4 @@
-// FORK 2026-06-14 (the architect): every external (http/https) link rendered from the
+// FORK 2026-06-14: every external (http/https) link rendered from the
 // Tinker UI must open in a NEW TAB. The UI is a single-page app — a same-tab
 // navigation to an external URL destroys the live session view (chat, panels,
 // in-flight runs, EEG). This installs a markdown-it `link_open` render rule that

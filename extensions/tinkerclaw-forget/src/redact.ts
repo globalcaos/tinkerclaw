@@ -12,9 +12,10 @@
  * There is no backup copy: a backup of a forgotten fact is one more copy of it.
  */
 
-import { constants as fsConstants } from "node:fs";
-import { chmod, open, readFile, rename, rm, stat } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { constants as fsConstants, renameSync, statSync } from "node:fs";
+import { chmod, open, readFile, realpath, rm, stat, type FileHandle } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { FactMatcher } from "./matcher.js";
 
@@ -22,7 +23,14 @@ const CHUNK_BYTES = 1 << 20;
 const SNIFF_BYTES = 8192;
 const MAX_ATTEMPTS = 3;
 const JSON_FILE_VALIDATE_MAX_BYTES = 64 << 20;
+/** The longest line held in memory. A file with a longer one that holds the fact is left as it is. */
+const MAX_LINE_BYTES = 64 << 20;
 const NEWLINE = Buffer.from("\n");
+/**
+ * The temp files of redactFile, today's names and those of before 2026-12-22. A gateway that is killed
+ * leaves the one it was writing beside the file, with every copy it had not cleaned yet.
+ */
+export const FORGET_TMP_RE = /\.forget-[0-9a-f]+\.tmp$/;
 
 export type FileKind = "text" | "binary";
 
@@ -142,30 +150,49 @@ function cleanLine(line: string, matcher: FactMatcher, token: string): string | 
   return matcher.scan.test(walked) ? null : walked;
 }
 
-type Pass = { outcome: RedactOutcome; tmp: string | null };
+/** One write may take fewer bytes than it was given (a disk that fills up): go on until all are in. */
+async function writeAll(fh: FileHandle, data: Buffer): Promise<void> {
+  let done = 0;
+  while (done < data.length) {
+    const { bytesWritten } = await fh.write(data, done, data.length - done);
+    if (bytesWritten === 0) {
+      throw new Error("the disk took no more bytes");
+    }
+    done += bytesWritten;
+  }
+}
 
+/** One read of the file; its clean copy goes to `tmp`, or nowhere when that is null. */
 async function onePass(
   path: string,
   matcher: FactMatcher,
   token: string,
-  dryRun: boolean,
-): Promise<Pass> {
+  tmp: string | null,
+): Promise<RedactOutcome> {
   const outcome: RedactOutcome = { lines: 0, copies: 0, unredacted: 0, wrote: false };
-  const src = await open(path, "r");
-  const tmp = dryRun ? null : join(dirname(path), `.${basename(path)}.forget-${process.pid}.tmp`);
-  const dst = tmp
-    ? await open(tmp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC, 0o600)
-    : null;
+  let dst: FileHandle | null = null;
   const queued: Buffer[] = [];
   let queuedBytes = 0;
   const flush = async () => {
     if (dst && queued.length > 0) {
-      await dst.write(Buffer.concat(queued));
+      await writeAll(dst, Buffer.concat(queued));
     }
     queued.length = 0;
     queuedBytes = 0;
   };
+  const src = await open(path, "r");
   try {
+    if (tmp) {
+      dst = await open(
+        tmp,
+        // A new file or none: never through a file or link that waits under this name.
+        fsConstants.O_WRONLY |
+          fsConstants.O_CREAT |
+          fsConstants.O_EXCL |
+          (fsConstants.O_NOFOLLOW ?? 0),
+        0o600,
+      );
+    }
     const buf = Buffer.alloc(CHUNK_BYTES);
     let pending: Buffer = Buffer.alloc(0);
     let pos = 0;
@@ -202,6 +229,9 @@ async function onePass(
         nl = data.indexOf(0x0a);
       }
       pending = Buffer.from(data);
+      if (pending.length > MAX_LINE_BYTES) {
+        throw new Error(`a line longer than ${MAX_LINE_BYTES >> 20} MB`);
+      }
       if (queuedBytes >= CHUNK_BYTES) {
         await flush();
       }
@@ -214,12 +244,13 @@ async function onePass(
     await src.close();
     await dst?.close();
   }
-  return { outcome, tmp };
+  return outcome;
 }
 
 /**
  * Redact every copy of the fact in one text file. `dryRun` counts and writes nothing. A file that
- * does not hold it is never rewritten.
+ * does not hold it is never rewritten. A link is followed: the file behind it is cleaned, and the
+ * link stays a link.
  */
 export async function redactFile(
   path: string,
@@ -227,33 +258,40 @@ export async function redactFile(
   token: string,
   opts: { dryRun: boolean },
 ): Promise<RedactOutcome> {
+  const file = await realpath(path); // a link stays a link: its target is rewritten
   for (let attempt = 1; ; attempt += 1) {
-    const before = await stat(path);
-    const { outcome, tmp } = await onePass(path, matcher, token, opts.dryRun || false);
-    if (!tmp) {
-      return outcome;
-    }
-    if (outcome.lines === 0 || outcome.lines === outcome.unredacted) {
-      await rm(tmp, { force: true });
-      return outcome;
-    }
-    if (path.endsWith(".json") && before.size <= JSON_FILE_VALIDATE_MAX_BYTES) {
-      const [was, now] = await Promise.all([readFile(path, "utf8"), readFile(tmp, "utf8")]);
-      if (parses(was) && !parses(now)) {
+    const before = await stat(file);
+    const tmp = opts.dryRun
+      ? null
+      : join(dirname(file), `.forget-${randomBytes(8).toString("hex")}.tmp`);
+    try {
+      const outcome = await onePass(file, matcher, token, tmp);
+      if (!tmp || outcome.lines === 0 || outcome.lines === outcome.unredacted) {
+        return outcome;
+      }
+      if (file.endsWith(".json") && before.size <= JSON_FILE_VALIDATE_MAX_BYTES) {
+        const [was, now] = await Promise.all([readFile(file, "utf8"), readFile(tmp, "utf8")]);
+        if (parses(was) && !parses(now)) {
+          return { ...outcome, unredacted: outcome.lines };
+        }
+      }
+      await chmod(tmp, before.mode & 0o7777);
+      // FORK 2026-12-24: the check and the swap run in one go. With an await between them, a turn that a live chat
+      // added there went away with the old file.
+      const after = statSync(file);
+      if (after.size !== before.size || after.mtimeMs !== before.mtimeMs) {
+        if (attempt >= MAX_ATTEMPTS) {
+          return { ...outcome, unredacted: outcome.lines };
+        }
+        continue;
+      }
+      renameSync(tmp, file);
+      return { ...outcome, wrote: true };
+    } finally {
+      // However this attempt ended, no copy of the file stays behind (a renamed one is gone already).
+      if (tmp) {
         await rm(tmp, { force: true });
-        return { ...outcome, unredacted: outcome.lines };
       }
     }
-    const after = await stat(path);
-    if (after.size !== before.size || after.mtimeMs !== before.mtimeMs) {
-      await rm(tmp, { force: true });
-      if (attempt >= MAX_ATTEMPTS) {
-        return { ...outcome, unredacted: outcome.lines };
-      }
-      continue;
-    }
-    await chmod(tmp, before.mode & 0o7777);
-    await rename(tmp, path);
-    return { ...outcome, wrote: true };
   }
 }

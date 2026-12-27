@@ -24,6 +24,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Rect
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Environment
 import android.os.SystemClock
@@ -104,7 +108,7 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.delay
 
-// FORK 2026-10-19 (the architect: phone app) — the Jarvis home: one long-lived WebView showing the Tinker
+// FORK 2026-10-19 (the owner: phone app) — the Jarvis home: one long-lived WebView showing the Tinker
 // page through the phone door, so the phone sees the laptop's tabs and chats. Fold/unfold and
 // rotation do not reload it (MainActivity handles those config changes itself), and switching to a
 // native screen only hides it.
@@ -113,16 +117,69 @@ import kotlinx.coroutines.delay
 internal val jarvisWoodDark = Color(0xFF1C140F)
 
 private const val TINKER_PATH = "/tinker/"
-private const val OFFLINE_RETRY_MS = 15_000L
+internal fun offlineRetryMs(misses: Int): Long =
+  ai.openclaw.app.jarvis.doorBackoffMs(15_000L, misses).coerceAtMost(60_000L)
+
+// Only app-owned, inline code runs here. Leaves the PDF reader intact; drops the old account's outbox and drafts.
+private const val RESET_COPIES = """
+<!doctype html><meta name="color-scheme" content="dark"><script>
+(async () => {
+  // A changed pairing: the previous account's drafts must not go out through the new door.
+  // Drafts too (tinker-draft*, tinker-outbox*): the old account's unsent text must not reappear in the composer.
+  const old = ["tinker-sessions-snapshot", "tinker-prompt-journal"];
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (k && (k.startsWith("tinker-draft") || k.startsWith("tinker-outbox"))) old.push(k);
+  }
+  for (const k of old) localStorage.removeItem(k);
+  // Each step on its own: a WebView that refuses one call on this data page must not block pairing.
+  try {
+    const regs = (await navigator.serviceWorker?.getRegistrations().catch(() => [])) ?? [];
+    for (const reg of regs) {
+      if (new URL(reg.scope).pathname.startsWith("/tinker/")) await reg.unregister().catch(() => false);
+    }
+  } catch (err) { console.warn("chat worker not unregistered", err); }
+  try {
+    for (const name of await caches.keys()) {
+      if (name.startsWith("tinker-shell-") || name === "tinker-data") await caches.delete(name);
+    }
+  } catch (err) { console.warn("chat caches not cleared", err); }
+  // A worker still alive can hold the database open: the delete is then queued, and IndexedDB runs it
+  // before any later open, so a blocked delete counts as done instead of hanging the reset.
+  await new Promise((ok, fail) => {
+    const r = indexedDB.deleteDatabase("tinker-offline");
+    r.onsuccess = ok;
+    r.onblocked = ok;
+    r.onerror = fail;
+  });
+  document.title = "chat-cache-cleared";
+})().catch(err => console.error("Chat cache reset failed", err));
+</script>
+"""
+
+private const val RECONNECT_SCRIPT = "window.__jarvisReconnectNow?.()"
+
+// Only a real answer may consume a notification. A reconnect keeps the current document and draft.
+internal enum class DoorLoad { Wait, OpenChat, OpenTap, Reconnect }
+
+internal fun doorLoad(online: Boolean, reader: Boolean, pending: Boolean, samePage: Boolean): DoorLoad =
+  when {
+    reader -> DoorLoad.Wait
+    online && pending -> DoorLoad.OpenTap
+    !samePage -> DoorLoad.OpenChat
+    online -> DoorLoad.Reconnect
+    else -> DoorLoad.Wait
+  }
 private const val BACK_SCRIPT = "window.__jarvisBack ? window.__jarvisBack() : false"
 
-// 2026-11-10 (the architect flies, wants to read and mark up PDFs with no connection): the PDF viewer's
+// 2026-11-10 (the owner flies, wants to read and mark up PDFs with no connection): the PDF viewer's
 // service worker serves this page with no network, but only on a secure (https) door, and only after
 // the viewer was opened there once while online. It hosts the viewer in a full-size iframe.
 private const val OFFLINE_READER_PATH = "/pdf/viewer/web/offline.html"
 
 internal sealed interface DoorState {
   data object Resolving : DoorState
+  data object Saved : DoorState
 
   data class Online(
     val origin: String,
@@ -169,10 +226,11 @@ internal fun TinkerScreen(
   modifier: Modifier = Modifier,
 ) {
   var generation by remember { mutableIntStateOf(0) }
+  val pairing by viewModel.jarvisPairGeneration.collectAsState()
   Box(modifier = modifier.fillMaxSize().background(jarvisWoodDark)) {
     Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
       // A crashed renderer leaves a dead WebView behind; a new generation builds a fresh one.
-      key(generation) {
+      key(generation, pairing) {
         TinkerWebHost(
           viewModel = viewModel,
           visible = visible,
@@ -196,14 +254,13 @@ private fun TinkerWebHost(
   val holder = remember { TinkerWebHolder() }
   val doorState = remember { mutableStateOf<DoorState>(DoorState.Resolving) }
   var retryKey by remember { mutableIntStateOf(0) }
+  var misses by remember { mutableIntStateOf(0) }
   var pageShown by remember { mutableStateOf(false) }
   val pairGeneration by viewModel.jarvisPairGeneration.collectAsState()
   val candidates by viewModel.jarvisDoorCandidates.collectAsState()
-  // The offline PDF reader lives on the first https door in the list (a service worker needs a
-  // secure origin); no https door, no reader button. Non-null while the reader is on screen.
   // 2026-11-10: the reader lives on this phone's own address (JarvisLocalDoor), a secure origin with no
   // door name to resolve. The https door it used before never answered on the real phone.
-  val readerDoor: String? = JarvisLocalDoor.ORIGIN
+  val readerDoor = JarvisLocalDoor.ORIGIN
   var readerOrigin by remember { mutableStateOf<String?>(null) }
 
   val fileChooser =
@@ -243,13 +300,14 @@ private fun TinkerWebHost(
             doorState.value =
               DoorState.Offline(
                 "The offline reader did not open. $description It works with no network only after a PDF " +
-                  "was opened once through the https door while online.",
+                  "was opened once in this app while online.",
               )
           } else {
             doorState.value = DoorState.Offline(description)
           }
         },
         onPageShown = { pageShown = true },
+        onReaderOpened = { readerOrigin = holder.origin },
         onRendererGone = onRendererGone,
       )
     }
@@ -267,7 +325,7 @@ private fun TinkerWebHost(
     }
   }
 
-  // Battery (the architect 2026-10-20): the foreground service keeps the process alive, so without this
+  // Battery (2026-10-20): the foreground service keeps the process alive, so without this
   // the whole Tinker page (20 s timers, socket, animations) kept running with the screen off.
   // The page re-syncs its tabs on visibility/focus, so a resume catches up on its own.
   val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
@@ -279,7 +337,7 @@ private fun TinkerWebHost(
             webView.resumeTimers()
             webView.onResume()
             // 2026-11-29: the offline retry rests while the activity is stopped, so try at once.
-            if (doorState.value is DoorState.Offline) retryKey += 1
+            if (doorState.value is DoorState.Offline || doorState.value is DoorState.Saved) retryKey += 1
           }
           androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
             webView.onPause()
@@ -292,53 +350,100 @@ private fun TinkerWebHost(
     onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
   }
 
-  // Find the door, hand the WebView the device cookie, load Tinker. Runs again on Retry, after a
-  // new pairing or an edit of the door list, and, while offline, every 15 s on its own.
-  LaunchedEffect(retryKey, pairGeneration, candidates) {
+  // VPN availability can change without a browser online event. Observe only while visible.
+  DisposableEffect(lifecycleOwner, webView, visible) {
+    val cm = context.getSystemService(ConnectivityManager::class.java)
+    val callback = object : ConnectivityManager.NetworkCallback() {
+      override fun onAvailable(network: Network) {
+        webView.post {
+          if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@post
+          when (doorState.value) {
+            is DoorState.Offline, DoorState.Saved -> retryKey += 1
+            is DoorState.Online -> if (holder.isTrustedPage()) webView.evaluateJavascript(RECONNECT_SCRIPT, null)
+            DoorState.Resolving -> Unit
+          }
+        }
+      }
+    }
+    val request = NetworkRequest.Builder().removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+      .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build()
+    var registered = false
+    val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+      if (event == androidx.lifecycle.Lifecycle.Event.ON_START && visible && !registered && cm != null) {
+        cm.registerNetworkCallback(request, callback)
+        registered = true
+      } else if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP && registered) {
+        registered = false
+        cm?.unregisterNetworkCallback(callback)
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose {
+      lifecycleOwner.lifecycle.removeObserver(observer)
+      if (registered) cm?.unregisterNetworkCallback(callback)
+    }
+  }
+
+  // On a changed pairing the previous WebView is gone. Clear only Tinker copies, before cookies,
+  // navigation or the native bridge. The persisted flag also covers a process stop during pairing.
+  var resetPending by remember { mutableStateOf(viewModel.needsChatCacheReset()) }
+  LaunchedEffect(resetPending, retryKey) {
+    if (!resetPending) return@LaunchedEffect
     doorState.value = DoorState.Resolving
+    webView.loadDataWithBaseURL(JarvisLocalDoor.ORIGIN + "/", RESET_COPIES, "text/html", "utf-8", null)
+    repeat(100) {
+      delay(100)
+      if (webView.title == "chat-cache-cleared") {
+        webView.clearHistory()
+        holder.clearHistoryPending = true
+        viewModel.chatCacheResetComplete()
+        resetPending = false
+        return@LaunchedEffect
+      }
+    }
+    doorState.value = DoorState.Offline("Could not clear previous chat copies. Retry to finish pairing.")
+  }
+
+  // A failed probe still permits a paired WebView to ask its own service worker for the page.
+  // Never send cookies or attach the bridge to a loopback port another app has taken: pointAt returns
+  // JarvisLocalDoor.ORIGIN only once THIS process has bound 127.0.0.1:18795 (null when the port is taken),
+  // and it is the same fixed origin the copy reset above runs on.
+  LaunchedEffect(retryKey, pairGeneration, candidates, resetPending) {
+    if (resetPending) return@LaunchedEffect
     val token = viewModel.jarvisDeviceToken()
     if (token == null) {
       doorState.value = DoorState.Offline("This phone is not paired with a door yet.")
       return@LaunchedEffect
     }
     val door = viewModel.resolveJarvisDoor()
-    if (door == null) {
-      val tried = viewModel.jarvisDoorCandidates.value.joinToString(", ")
-      doorState.value = DoorState.Offline("No door answered ($tried). Is Tailscale on?")
-      return@LaunchedEffect
-    }
-    JarvisDoor.installDeviceCookie(door, token)
-    // Pages load through the relay on this phone (a secure origin, so the PDF viewer keeps itself for
-    // offline use). The relay needs a plain http door; without one the door's own address is used.
-    val relayDoor =
-      if (door.startsWith("http://")) door
-      else viewModel.jarvisDoorCandidates.value.mapNotNull(::normalizeJarvisDoorOrigin).firstOrNull { it.startsWith("http://") }
+    val wasCard = doorState.value is DoorState.Offline
+    misses = if (door == null) misses + 1 else 0
+    val relayDoor = door?.takeIf { it.startsWith("http://") }
+      ?: candidates.mapNotNull(::normalizeJarvisDoorOrigin).firstOrNull { it.startsWith("http://") }
     val origin = relayDoor?.let { JarvisLocalDoor.pointAt(it) } ?: door
-    JarvisDoor.installDeviceCookie(origin, token)
-    // The door came back while the offline reader is up: loading Tinker now would throw the architect out
-    // of the PDF mid-comment. Mark the door online and leave page, origin and bridge alone; the
-    // viewer syncs by itself, and leaving the reader resolves the door again.
-    if (holder.reader) {
-      doorState.value = DoorState.Online(origin)
+    if (origin == null || (door == null && wasCard)) {
+      if (!wasCard) doorState.value = DoorState.Offline("No door answered. Is Tailscale on?")
       return@LaunchedEffect
     }
+    if (door != null && door != origin) JarvisDoor.installDeviceCookie(door, token)
+    val samePage = !wasCard && holder.loadedPairGeneration == pairGeneration &&
+      isSameJarvisOrigin(holder.currentUrl, origin)
+    doorState.value = if (door == null) DoorState.Saved else DoorState.Online(origin)
+    if (holder.reader) return@LaunchedEffect
+    if (!samePage || door != null) JarvisDoor.installDeviceCookie(origin, token)
     holder.origin = origin
     installDocumentStartScript(webView, holder, origin)
     installNativeBridge(webView, holder, origin)
-    doorState.value = DoorState.Online(origin)
-    val newPairing = holder.loadedPairGeneration != pairGeneration
-    // 2026-11-29: a tapped notification's page loads instead of Tinker, not after it: on a cold start the
-    // owner wants the card at once, and the chat page is heavy.
-    // One that waited more than 10 minutes for the door is dropped, and Tinker loads as usual.
-    val tapped = takeDoorPage()
-    if (tapped != null) {
-      holder.loadedPairGeneration = pairGeneration
-      loadDoorPage(webView, holder, origin, tapped)
-    } else if (retryKey > 0 || newPairing || !isSameJarvisOrigin(webView.url, origin)) {
-      holder.loadedPairGeneration = pairGeneration
-      // Set before loading: page scripts can call JarvisNative before onPageStarted arrives.
-      holder.currentUrl = "$origin$TINKER_PATH"
-      webView.loadUrl("$origin$TINKER_PATH")
+    val tapped = if (door == null) null else takeDoorPage()
+    holder.loadedPairGeneration = pairGeneration
+    when (doorLoad(door != null, holder.reader, tapped != null, samePage)) {
+      DoorLoad.OpenTap -> loadDoorPage(webView, holder, origin, requireNotNull(tapped))
+      DoorLoad.OpenChat -> {
+        holder.currentUrl = "$origin$TINKER_PATH"
+        webView.loadUrl("$origin$TINKER_PATH")
+      }
+      DoorLoad.Reconnect -> webView.evaluateJavascript(RECONNECT_SCRIPT, null)
+      DoorLoad.Wait -> Unit
     }
   }
   val state = doorState.value
@@ -385,9 +490,9 @@ private fun TinkerWebHost(
     }
   }
 
-  LaunchedEffect(state, lifecycleOwner) {
-    if (state is DoorState.Offline) {
-      retryWhileStarted(lifecycleOwner.lifecycle, OFFLINE_RETRY_MS) { retryKey += 1 }
+  LaunchedEffect(state, lifecycleOwner, misses, visible) {
+    if (visible && (state is DoorState.Offline || state is DoorState.Saved)) {
+      retryWhileStarted(lifecycleOwner.lifecycle, offlineRetryMs(misses)) { retryKey += 1 }
     }
   }
 
@@ -441,9 +546,9 @@ private fun TinkerWebHost(
   }
   SideEffect {
     holder.visible = visible
-    holder.online = state is DoorState.Online
+    holder.online = state is DoorState.Online || state is DoorState.Saved
     holder.leaveReader = ::leaveReader
-    holder.backCallback?.isEnabled = visible && (state is DoorState.Online || readerOrigin != null)
+    holder.backCallback?.isEnabled = visible && (holder.online || readerOrigin != null)
   }
 
   Box(modifier = Modifier.fillMaxSize()) {
@@ -471,7 +576,11 @@ private fun TinkerWebHost(
       OfflineCard(
         detail = state.detail,
         onRetry = { retryKey += 1 },
-        onReadOffline = readerDoor?.let { door -> { openReader(door) } },
+        onReadOffline = if (resetPending) null else ({
+          val relay = candidates.mapNotNull(::normalizeJarvisDoorOrigin).firstOrNull { it.startsWith("http://") }
+          if (relay != null && JarvisLocalDoor.pointAt(relay) != null) openReader(readerDoor)
+          else doorState.value = DoorState.Offline("The private reader address is unavailable.")
+        }),
         onOpenNative = onOpenNative,
         modifier = Modifier.align(Alignment.Center).padding(20.dp),
       )
@@ -583,6 +692,7 @@ private fun createTinkerWebView(
   onMainFrameError: (String) -> Unit,
   onPageShown: () -> Unit,
   onRendererGone: () -> Unit,
+  onReaderOpened: () -> Unit = {},
 ): WebView {
   // Remote debugging drives the logged-in page: only in a JARVIS_DEV build, never just because the
   // APK is debuggable.
@@ -638,6 +748,13 @@ private fun createTinkerWebView(
         favicon: android.graphics.Bitmap?,
       ) {
         holder.currentUrl = url
+        // 2026-12-24 (review): the offline strip's "Read offline" link opens the reader from the page itself.
+        // Mark it as the reader, so a door that comes back (or a waiting tap) does not throw him out of the PDF.
+        if (!holder.reader && holder.isTrustedPage() && Uri.parse(url).path?.startsWith(OFFLINE_READER_PATH) == true) {
+          holder.reader = true
+          holder.clearHistoryPending = true
+          onReaderOpened()
+        }
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) && holder.isTrustedPage()) {
           view.evaluateJavascript(jarvisDocumentStartScript(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE), null)
         }

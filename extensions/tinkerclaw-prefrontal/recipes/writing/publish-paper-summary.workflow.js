@@ -13,17 +13,39 @@ export const meta = {
 };
 
 const BASE = "~/Documents/AI_reports/Papers";
-const A =
-  typeof args === "string"
-    ? (() => {
-        try {
-          return JSON.parse(args);
-        } catch {
-          return {};
-        }
-      })()
-    : args || {};
-const FOLDERS = Array.isArray(A.folders) && A.folders.length ? A.folders : [];
+/** What is wrong with the arguments, if anything. Every job uploads a PDF and makes a post, so a wrong one starts none. */
+function refusal(given) {
+  if (typeof given !== "object" || Array.isArray(given)) {
+    return "args must be an object";
+  }
+  const unknown = Object.keys(given).filter((key) => key !== "folders");
+  if (unknown.length > 0) {
+    return `unknown argument ${unknown.join(", ")}`;
+  }
+  if (!Array.isArray(given.folders) || given.folders.length === 0) {
+    return "no folders given in args.folders";
+  }
+  const wrong = given.folders.filter((f) => typeof f !== "string" || !/^\w[\w.-]*$/.test(f));
+  return wrong.length > 0
+    ? `args.folders must hold folder names, not ${JSON.stringify(wrong)}`
+    : undefined;
+}
+
+// `args` can arrive as a real object OR a JSON string.
+let A = args || {};
+if (typeof A === "string") {
+  try {
+    A = JSON.parse(A) || {};
+  } catch {
+    return { error: "args is not readable JSON" };
+  }
+}
+const refused = refusal(A);
+if (refused) {
+  return { error: `${refused}. Use {"folders":["J2_instant_recall"]}.` };
+}
+// Each folder once: every job creates a new draft, so a name given twice would make two posts.
+const FOLDERS = [...new Set(A.folders)];
 
 const SCHEMA = {
   type: "object",
@@ -48,12 +70,12 @@ function pubPrompt(folder) {
 Replicate the PROVEN J1 "Total Recall" template EXACTLY in structure + style. Create it as a DRAFT (status:"draft") — NEVER publish. Self-contained: do NOT write "J-series" or reference sibling papers by number/codename-as-citation.
 
 == STEP 1 — read the paper ==
-Open the highest-version dated source \`${BASE}/${folder}/YYYY-MM-DD-*-vX.Y.md\` (compare the vX.Y in the names; a paper can be renamed between versions, e.g. J21 novelty-on-purpose v1.0 → stochastic-resonance v1.1, 2026-10-29). Extract: the TITLE (YAML frontmatter \`title:\`), the ABSTRACT (the \`## Abstract\` section), 2–3 of the STRONGEST concrete claims (prefer hard numbers), and the core idea in plain builder language.
+Open the manuscript with the highest version in \`${BASE}/${folder}/\`. Candidates are the dated \`YYYY-MM-DD-*-vX.Y.md\` files, with the version in the name, AND the undated \`<topic>.md\`, with the version in its header, title or footer; the undated one is often the current paper. Supporting files are not the paper: \`improvement_notes*\`, \`*-review*\`, \`*-critique*\`, \`*-references*\`, \`*-synthesis*\`, \`sota-*\`, \`diagram-*\`. A paper can be renamed between versions, e.g. J21 novelty-on-purpose v1.0 → stochastic-resonance v1.1, 2026-10-29. Extract: the TITLE (YAML frontmatter \`title:\`), the ABSTRACT (the \`## Abstract\` section), 2–3 of the STRONGEST concrete claims (prefer hard numbers), and the core idea in plain builder language.
 
 == STEP 2 — assets ==
-PDF = the PDF with the same basename as that .md. Render its first page to a cover:
+PDF = the one built from that version: same basename as a dated .md; for an undated .md, the PDF whose name ends in that version (\`*-vX.Y.pdf\`). If there is no PDF of that version, stop here and create nothing: return ok:false and name in notes the version to compile first. Never use the PDF of another version. Render its first page to a cover:
   pdftoppm -png -f 1 -l 1 -singlefile -r 150 "<pdf>" /tmp/${folder}-cover    (→ /tmp/${folder}-cover.png)
-MAIN image = the most representative figure in \`${BASE}/${folder}/images/*.png\` (an architecture/flow diagram if present).
+MAIN image = the most representative figure (an architecture/flow diagram if present) among those the manuscript refers to: \`![…](…)\`, a path relative to the folder, often \`images/<version>/<name>.png\`. A figure it does not refer to belongs to another version. Only if it refers to none, take one that lies in \`${BASE}/${folder}/images/\`.
 
 == STEP 3 — host the PDF via SFTP (REST PDF upload is WAF-blocked; <YYYY>/<MM> = today's year and month) ==
 If the session's safety hook answers "Held: send … show: user-request", stop and report it (2026-10-29: two identical holds on this scp although the publish was requested; a hold has no release path yet). Never reroute the upload around it.
@@ -89,9 +111,6 @@ GET the new draft (context=edit): confirm status=draft, the pdfUrl is in content
 }
 
 phase("Publish");
-if (!FOLDERS.length) {
-  return { error: "no folders given in args.folders" };
-}
 log(
   `Publishing ${FOLDERS.length} paper(s) as drafts, throttled in batches of 3 (avoids API rate-limits).`,
 );

@@ -53,6 +53,46 @@ describe("recipe-resolve-memory: parseMemoryHit (PURE + validate)", () => {
     expect(out).toEqual({ token: "first" });
   });
 
+  const region: Record<string, RecipeParamSpec> = { region: { type: "string" } };
+
+  it.each([
+    ["url", "base_url: https://other.example"],
+    ["name", "username: ana"],
+    ["port", "support: yes"],
+    ["region", "- backup_region: west"],
+    ["url", "the other url: https://other.example"],
+    ["region", "region:\nowner: ops"],
+    ["region", "- **region:** east"],
+    ["port", "port >= 1024"],
+    ["file", "file:///tmp/notes.txt"],
+    ["region", "user: which region: west"],
+    ["region", "owner: region: west"],
+  ])("takes no value for %s from %j", (name, snippet) => {
+    expect(parseMemoryHit(snippet, { [name]: { type: "string" } })).toEqual({});
+  });
+
+  it.each([
+    "  region: east",
+    "- region: east",
+    "* region: east",
+    "2. region: east",
+    "> region: east",
+    "> - region: east",
+    "region: east\r",
+    "backup_region: west\nregion:\n\nregion: east",
+    // the notes of a closed chat put the speaker in front of each message
+    "user: region: east",
+    "User: - region: east",
+    "assistant: region: east\nuser: thanks",
+  ])("takes the value of a name that starts its line: %j", (lines) => {
+    expect(parseMemoryHit(`notes\n${lines}\nowner: ops`, region)).toEqual({ region: "east" });
+  });
+
+  it("takes a dotted start for a cut only where the snippet starts", () => {
+    expect(parseMemoryHit("…region: east", region)).toEqual({ region: "east" });
+    expect(parseMemoryHit("notes\n...region: east", region)).toEqual({});
+  });
+
   it("DROPS an off-enum recalled value (validation backstop)", () => {
     const decls: Record<string, RecipeParamSpec> = {
       port: { type: "enum", enum: ["a", "b"] },
@@ -65,6 +105,14 @@ describe("recipe-resolve-memory: parseMemoryHit (PURE + validate)", () => {
     const decls: Record<string, RecipeParamSpec> = { n: { type: "number" } };
     expect(parseMemoryHit("n: not-a-number", decls)).toEqual({});
     expect(parseMemoryHit("n: 7", decls)).toEqual({ n: "7" });
+  });
+
+  it("DROPS a recalled number that its declaration does not allow", () => {
+    const decls: Record<string, RecipeParamSpec> = { n: { type: "integer", min: 10, max: 500 } };
+    expect(parseMemoryHit("n: 200", decls)).toEqual({ n: "200" });
+    for (const n of ["5000", "12.5", "all"]) {
+      expect(parseMemoryHit(`n: ${n}`, decls)).toEqual({});
+    }
   });
 
   it("never recalls a secret var even if present in the snippet (backstop)", () => {

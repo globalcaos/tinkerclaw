@@ -6,15 +6,15 @@
 //
 // WHAT IT IS FOR. The live router (thalamus-role-routing.ts, model-selection.ts) hands every role the bias row of the
 // mega-chat, and calls a subagent a worker or a slave by its spawn DEPTH. The owner's rule is different in two places:
-//   1. Workers do not inherit the root's row. A worker runs on the worker pair (Opus / Sol), an executor on the slave
-//      pair (Sonnet / Terra).
+//   1. Workers do not inherit the root's row. A worker runs on the worker pair, an executor on the slave pair (since
+//      2026-12-21 Astra with Opus, and Astra with Sonnet).
 //   2. Worker or executor is decided by RESPONSIBILITY, not depth: a durable owner of an objective (a ticket, a chain
 //      master, a spawn that will plan, verify or merge) is a worker; a scoped unit with a closed spec and a mechanical
 //      check (a file edit with a test, a lookup, a format) is an executor.
 // It also states, as data the trial can score: effort from two axes (complexity, verifiability), a delegation cost
 // estimate, the correction ladder, and when an independent review is worth its call.
 //
-// HOW IT WAS DERIVED. The pairs are the live ones (THALAMUS_ROLE_PAIRS), unchanged. The cold-start numbers are the
+// HOW IT WAS DERIVED. The pairs are the live ones (rolePair), unchanged. The cold-start numbers are the
 // REPORT's measurement of 2026-12-13 (subagent calls since 12-11 19:51). Every other number below is an ESTIMATE and is
 // labelled so; the 72 h shadow trial exists to replace them with measurements (lane L1's role ledger).
 //
@@ -24,7 +24,7 @@
 // PURE. No I/O, no clock, no config read. Task text is read only to classify its shape and is never returned.
 
 import { isManualOnlyThalamusModel } from "./thalamus-frontier.js";
-import { THALAMUS_ROLE_PAIRS, type ThalamusRole } from "./thalamus-role-routing.js";
+import { rolePair, type ThalamusRole } from "./thalamus-role-routing.js";
 import { supplyKind, supplyOfKey } from "./thalamus-supply.js";
 
 // ─── config guard ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -187,9 +187,7 @@ export function resolvePolicyRole(h: RoleHints): { role: PolicyRole | null; reas
 
 /** The live pair each policy role draws on. Owner = the mega-chat pair; executor = the live slave pair. */
 export function pairForPolicyRole(role: Exclude<PolicyRole, "cron">): readonly string[] {
-  return THALAMUS_ROLE_PAIRS[
-    role === "owner" ? "megachat" : role === "worker" ? "worker" : "slave"
-  ];
+  return rolePair(role === "owner" ? "megachat" : role === "worker" ? "worker" : "slave");
 }
 
 // ─── effort: complexity x verifiability ─────────────────────────────────────────────────────────────────────────────

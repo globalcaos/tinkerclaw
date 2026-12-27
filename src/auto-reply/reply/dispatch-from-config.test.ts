@@ -1,5 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import type { OpenClawConfig } from "../../config/config.js";
+import { buildErrorEnvelope } from "../../fork/error-envelope.js";
 import type { SessionBindingRecord } from "../../infra/outbound/session-binding-service.js";
 import type {
   AcpRuntime,
@@ -103,6 +104,9 @@ const sessionStoreMocks = vi.hoisted(() => ({
   loadSessionStore: vi.fn(() => ({})),
   resolveStorePath: vi.fn(() => "/tmp/mock-sessions.json"),
   resolveSessionStoreEntry: vi.fn(() => ({ existing: sessionStoreMocks.currentEntry })),
+}));
+const recoveryMocks = vi.hoisted(() => ({
+  letCutTurnGoFirst: vi.fn<(params: unknown) => Promise<void>>(async () => {}),
 }));
 const acpManagerRuntimeMocks = vi.hoisted(() => ({
   getAcpSessionManager: vi.fn(),
@@ -342,6 +346,7 @@ vi.mock("../../config/sessions/thread-info.js", () => ({
   parseSessionThreadInfoFast: (sessionKey: string | undefined) =>
     threadInfoMocks.parseSessionThreadInfo(sessionKey),
 }));
+vi.mock("../../agents/main-session-restart-recovery.js", () => recoveryMocks);
 vi.mock("./dispatch-from-config.runtime.js", () => ({
   createInternalHookEvent: internalHookMocks.createInternalHookEvent,
   loadSessionStore: sessionStoreMocks.loadSessionStore,
@@ -3764,6 +3769,74 @@ describe("dispatchReplyFromConfig", () => {
       expect.objectContaining({ assistantMessageIndex: 7 }),
     );
   });
+
+  describe("a failed turn's error envelope", () => {
+    const envelope = `__ERR_ENV__:${JSON.stringify(
+      buildErrorEnvelope({ code: "lane_busy", sessionKey: "agent:main:main" }),
+    )}`;
+    const line = "🔄 Previous run still shutting down";
+
+    it("reaches a chat channel as one plain line, in text and in speech", async () => {
+      setNoAbort();
+      const dispatcher = createDispatcher();
+      const ctx = buildTestCtx({ Provider: "whatsapp" });
+      const replyResolver = async () => ({ text: envelope }) satisfies ReplyPayload;
+
+      await dispatchReplyFromConfig({ ctx, cfg: emptyConfig, dispatcher, replyResolver });
+
+      expect(vi.mocked(dispatcher.sendFinalReply).mock.calls).toEqual([[{ text: line }]]);
+      expect(ttsMocks.maybeApplyTtsToPayload).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: "final", payload: { text: line } }),
+      );
+    });
+
+    it("is a plain line in previews, streamed blocks and tool results too", async () => {
+      setNoAbort();
+      const dispatcher = createDispatcher();
+      const ctx = buildTestCtx({ Provider: "whatsapp" });
+      const onPartialReply = vi.fn();
+      const onBlockReplyQueued = vi.fn();
+      const { setReplyPayloadMetadata } = await import("../types.js");
+      const replyResolver = async (
+        _ctx: MsgContext,
+        opts?: GetReplyOptions,
+      ): Promise<ReplyPayload | undefined> => {
+        await opts?.onPartialReply?.({ text: `Half an answer.${envelope}` });
+        await opts?.onBlockReply?.(
+          setReplyPayloadMetadata({ text: envelope }, { assistantMessageIndex: 7 }),
+        );
+        await opts?.onToolResult?.({ text: envelope });
+        return undefined;
+      };
+
+      await dispatchReplyFromConfig({
+        ctx,
+        cfg: emptyConfig,
+        dispatcher,
+        replyResolver,
+        replyOptions: { onPartialReply, onBlockReplyQueued },
+      });
+
+      expect(onPartialReply).toHaveBeenCalledWith({ text: `Half an answer.\n\n${line}` });
+      expect(onBlockReplyQueued).toHaveBeenCalledWith(
+        { text: line },
+        expect.objectContaining({ assistantMessageIndex: 7 }),
+      );
+      expect(vi.mocked(dispatcher.sendBlockReply).mock.calls).toEqual([[{ text: line }]]);
+      expect(vi.mocked(dispatcher.sendToolResult).mock.calls).toEqual([[{ text: line }]]);
+    });
+
+    it("stays whole for the control UI, which draws it as a card", async () => {
+      setNoAbort();
+      const dispatcher = createDispatcher();
+      const ctx = buildTestCtx({ Provider: "webchat", Surface: "webchat" });
+      const replyResolver = async () => ({ text: envelope }) satisfies ReplyPayload;
+
+      await dispatchReplyFromConfig({ ctx, cfg: emptyConfig, dispatcher, replyResolver });
+
+      expect(vi.mocked(dispatcher.sendFinalReply).mock.calls).toEqual([[{ text: envelope }]]);
+    });
+  });
 });
 
 describe("before_dispatch hook", () => {
@@ -4371,5 +4444,107 @@ describe("sendPolicy deny — suppress delivery, not processing (#53328)", () =>
     expect(dispatcher.sendFinalReply).toHaveBeenCalledWith(
       expect.objectContaining({ text: "final reply" }),
     );
+  });
+});
+
+// FORK 2026-12-22 (bug-log `phone-answer-lost-at-restart`): a run that a restart cuts is answered at this address later, so it may
+// only name the chat to which the answer goes by itself anyway.
+describe("the address a run brings along (answerTo)", () => {
+  beforeEach(() => {
+    resetInboundDedupe();
+    setNoAbort();
+    sessionStoreMocks.currentEntry = undefined;
+    hookMocks.runner.hasHooks.mockReturnValue(false);
+  });
+
+  const addressOf = async (
+    ctx: Partial<MsgContext>,
+    cfg: OpenClawConfig = emptyConfig,
+  ): Promise<GetReplyOptions["answerTo"]> => {
+    const replyResolver = vi.fn(async (_ctx: MsgContext, _opts?: GetReplyOptions) => undefined);
+    await dispatchReplyFromConfig({
+      ctx: buildTestCtx({ SessionKey: "agent:main:main", ...ctx }),
+      cfg,
+      dispatcher: createDispatcher(),
+      replyResolver,
+    });
+    expect(replyResolver).toHaveBeenCalledTimes(1);
+    return replyResolver.mock.calls[0]?.[1]?.answerTo;
+  };
+  const phone = { OriginatingChannel: "whatsapp", OriginatingTo: "+15550001111" } as const;
+
+  it("is the chat that wrote, or the one to which the answer is routed", async () => {
+    expect(await addressOf({ ...phone, AccountId: "work" })).toEqual({
+      channel: "whatsapp",
+      to: "+15550001111",
+      accountId: "work",
+    });
+    expect(
+      await addressOf({
+        Provider: "slack",
+        Surface: "slack",
+        OriginatingChannel: "telegram",
+        OriginatingTo: "telegram:999",
+        MessageThreadId: 42,
+      }),
+    ).toMatchObject({ channel: "telegram", to: "telegram:999", threadId: 42 });
+  });
+
+  it("is missing when nothing goes there by itself", async () => {
+    const page = { Provider: "webchat", Surface: "webchat" } as const;
+    expect(await addressOf({ ...page, ...phone })).toBeUndefined();
+    expect(await addressOf({ ...phone, ChatType: "group" })).toBeUndefined();
+    sessionStoreMocks.currentEntry = { sessionId: "s1", updatedAt: 0, sendPolicy: "deny" };
+    expect(await addressOf(phone)).toBeUndefined();
+  });
+
+  // bug-log `answer-to-somebody-else`
+  it("is what recovery is asked about before a prompt runs in a chat with a run under way", async () => {
+    recoveryMocks.letCutTurnGoFirst.mockClear();
+    sessionStoreMocks.currentEntry = { sessionId: "s1", updatedAt: 0, status: "done" };
+    await addressOf(phone);
+    expect(recoveryMocks.letCutTurnGoFirst).not.toHaveBeenCalled();
+
+    sessionStoreMocks.currentEntry = { sessionId: "s1", updatedAt: 0, status: "running" };
+    let goOn = () => {};
+    recoveryMocks.letCutTurnGoFirst.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        goOn = resolve;
+      }),
+    );
+    let ran = false;
+    const prompt = addressOf(phone).then(() => {
+      ran = true;
+    });
+    await vi.waitFor(() =>
+      expect(recoveryMocks.letCutTurnGoFirst).toHaveBeenCalledWith({
+        storePath: "/tmp/mock-sessions.json",
+        sessionKey: "agent:main:main",
+        answerTo: { channel: "whatsapp", to: "+15550001111" },
+      }),
+    );
+    expect(ran).toBe(false);
+    goOn();
+    await prompt;
+  });
+
+  it("is not needed any more when the prompt is stopped while it waits", async () => {
+    sessionStoreMocks.currentEntry = { sessionId: "s1", updatedAt: 0, status: "running" };
+    const stop = new AbortController();
+    recoveryMocks.letCutTurnGoFirst.mockImplementationOnce(async () => stop.abort());
+    const replyResolver = vi.fn(async () => ({ text: "an answer" }));
+    const dispatcher = createDispatcher();
+
+    const result = await dispatchReplyFromConfig({
+      ctx: buildTestCtx({ SessionKey: "agent:main:main", ...phone }),
+      cfg: emptyConfig,
+      dispatcher,
+      replyOptions: { abortSignal: stop.signal },
+      replyResolver,
+    });
+
+    expect(result.queuedFinal).toBe(false);
+    expect(replyResolver).not.toHaveBeenCalled();
+    expect(dispatcher.sendFinalReply).not.toHaveBeenCalled();
   });
 });

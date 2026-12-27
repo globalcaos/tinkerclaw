@@ -36,9 +36,11 @@ describe("SS2b parseMapIterDirective / parseFilterIterDirective", () => {
   it("parses a map: steps.<n>.out ref", () => {
     expect(parseMapIterDirective("map: steps.1.out.items")).toBe("steps.1.out.items");
     expect(parseMapIterDirective("map: steps.2.out")).toBe("steps.2.out");
+    expect(parseMapIterDirective("map: {{ steps.2.out }}")).toBe("steps.2.out");
   });
   it("parses a filter: steps.<n>.out ref", () => {
     expect(parseFilterIterDirective("filter: steps.1.out.items")).toBe("steps.1.out.items");
+    expect(parseFilterIterDirective("filter: {{steps.1.out.items}}")).toBe("steps.1.out.items");
   });
   it("treats a prose line as NOT a directive (prose-collision guard)", () => {
     expect(parseMapIterDirective("map: the files in src/ and tidy them")).toBeUndefined();

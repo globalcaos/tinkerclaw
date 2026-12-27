@@ -70,7 +70,12 @@ export function usageMarksForToolStart(
  * it a cc-bridge error envelope or an empty stop reaches the live chat as an ordinary answer and
  * the retry ladder takes it for a success.
  */
-export function liveFinalMessage(text: string, stopReason?: string): Record<string, unknown> {
+export function liveFinalMessage(
+  text: string,
+  stopReason?: string,
+  /** The outcome the run's last message carries beside its words, if any (the end event). */
+  known?: unknown,
+): Record<string, unknown> {
   const message: Record<string, unknown> = {
     role: "assistant",
     content: [{ type: "text", text }],
@@ -81,7 +86,11 @@ export function liveFinalMessage(text: string, stopReason?: string): Record<stri
   if (stopReason === "aborted") {
     return message;
   }
-  const outcome = classifyAssistantOutcome(stopReason ? { ...message, stopReason } : message);
+  const outcome = classifyAssistantOutcome({
+    ...message,
+    ...(stopReason ? { stopReason } : {}),
+    outcome: known,
+  });
   return outcome ? { ...message, outcome } : message;
 }
 
@@ -810,6 +819,7 @@ export function createAgentEventHandler({
               evtStopReason,
               evtErrorKind,
               preservedPartialText,
+              evt.data?.outcome,
             );
           }
         } else if (!(opts?.skipChatErrorFinal && lifecyclePhase === "error")) {
@@ -823,6 +833,7 @@ export function createAgentEventHandler({
             evtStopReason,
             evtErrorKind,
             preservedPartialText,
+            evt.data?.outcome,
           );
         }
       } else {
@@ -841,7 +852,11 @@ export function createAgentEventHandler({
     agentRunSeq.delete(clientRunId);
 
     if (sessionKey) {
-      void persistGatewaySessionLifecycleEvent({ sessionKey, event: evt }).catch(() => undefined);
+      void persistGatewaySessionLifecycleEvent({
+        sessionKey,
+        event: evt,
+        ...(isAborted ? { stopped: true } : {}),
+      }).catch(() => undefined);
       const sessionEventConnIds = sessionEventSubscribers.getAll();
       if (sessionEventConnIds.size > 0) {
         broadcastToConnIds(
@@ -1024,6 +1039,7 @@ export function createAgentEventHandler({
     stopReason?: string,
     errorKind?: ErrorKind,
     preservedPartialText?: string,
+    outcome?: unknown,
   ) => {
     const { text, shouldSuppressSilent } = resolveBufferedChatTextState(clientRunId, sourceRunId, {
       suppressLeadFragments: false,
@@ -1048,7 +1064,8 @@ export function createAgentEventHandler({
         seq,
         state: "final" as const,
         ...(stopReason && { stopReason }),
-        message: text && !shouldSuppressSilent ? liveFinalMessage(text, stopReason) : undefined,
+        message:
+          text && !shouldSuppressSilent ? liveFinalMessage(text, stopReason, outcome) : undefined,
       };
       // Suppress webchat broadcast for heartbeat runs when showOk is false
       if (!shouldHideHeartbeatChatOutput(clientRunId, sourceRunId)) {

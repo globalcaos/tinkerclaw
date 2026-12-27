@@ -101,15 +101,22 @@ export async function suggestTitleViaBridge({
   prompt,
   cfg,
   ladder = TITLE_SUGGEST_LADDER,
+  source = "unknown",
+  sessionKey = "",
 }: {
   prompt: string;
   cfg: OpenClawConfig;
   ladder?: readonly string[];
+  /** FORK 2026-12-18: the caller (`tab:first`, `tab:refresh`, …) and its chat, named in every outcome line. */
+  source?: string;
+  sessionKey?: string;
 }): Promise<string | null> {
+  const who = `source=${source}${sessionKey ? ` session=${sessionKey}` : ""}`;
+  const started = Date.now();
   // FORK 2026-11-29: a side run; it waits for the side-run governor's slot, and a dropped request has no title.
   const lease = await acquireSideRun({ kind: "title-suggest" });
   if (!lease) {
-    log.info("title suggestion skipped: the side-run governor dropped it");
+    log.info(`title suggestion skipped: the side-run governor dropped it (${who})`);
     return null;
   }
   let tempDir: string | null = null;
@@ -186,10 +193,17 @@ export async function suggestTitleViaBridge({
             .join(", "),
       );
     }
-    return extractTitleText(outcome.result);
+    const title = extractTitleText(outcome.result);
+    // Success was silent before 2026-12-18, so a missing name could not be told from a name never asked for.
+    log.info(
+      `title ${title ? "suggested" : "empty"} by ${outcome.provider}/${outcome.model} in ${Date.now() - started} ms (${who})`,
+    );
+    return title;
   } catch (err) {
     const message = err instanceof Error ? (err.stack ?? err.message) : String(err);
-    log.error(`Failed to suggest title (ladder ${ladder.join(" → ")} exhausted): ${message}`);
+    log.error(
+      `Failed to suggest title (ladder ${ladder.join(" → ")} exhausted; ${who}): ${message}`,
+    );
     return null;
   } finally {
     lease.release();

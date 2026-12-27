@@ -1,6 +1,12 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  enqueueCommandInLane,
+  markGatewayDraining,
+  resetCommandQueueStateForTest,
+} from "../process/command-queue.js";
+import { CommandLane } from "../process/lanes.js";
 import { CronService } from "./service.js";
 import { setupCronServiceSuite } from "./service.test-harness.js";
 import { resolveRestartRerunPath } from "./service/restart-rerun.js";
@@ -56,7 +62,24 @@ function decisionLines(): string[] {
     .filter((msg): msg is string => typeof msg === "string" && msg.startsWith("[cron] "));
 }
 
+/** Another job takes the only place of the cron lane, until it is let go. */
+function takeTheLane(): () => void {
+  let letGo = () => {};
+  void enqueueCommandInLane(
+    CommandLane.Cron,
+    () =>
+      new Promise<void>((resolve) => {
+        letGo = resolve;
+      }),
+  );
+  return () => letGo();
+}
+
 describe("CronService re-runs a run cut by a gateway restart", () => {
+  afterEach(() => {
+    resetCommandQueueStateForTest();
+  });
+
   it("runs the cut job once more after 90 s, and a second boot does not run it again", async () => {
     const { storePath } = await makeStorePath();
     await writeJobs(storePath, [
@@ -113,6 +136,57 @@ describe("CronService re-runs a run cut by a gateway restart", () => {
     await vi.advanceTimersByTimeAsync(90_000);
     await vi.waitFor(() => expect(ranTexts(second.enqueueSystemEvent)).toEqual(["run-owed"]));
     second.cron.stop();
+  });
+
+  it.each([
+    ["is killed", false],
+    ["goes down, and its place comes just then", true],
+  ])(
+    "a re-run that waits behind another job when the gateway %s is run at the next boot",
+    async (_when, placeComes) => {
+      const { storePath } = await makeStorePath();
+      await writeJobs(storePath, [
+        dailyJob("waits", { state: { runningAtMs: at("2025-12-13T16:30:00.000Z") } }),
+      ]);
+      const letGo = takeTheLane();
+      const first = boot(storePath);
+      await first.cron.start();
+      await vi.advanceTimersByTimeAsync(100_000);
+      if (placeComes) {
+        markGatewayDraining();
+        letGo();
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      first.cron.stop();
+      resetCommandQueueStateForTest(); // the process ends, and what waited in it
+      expect(first.enqueueSystemEvent).not.toHaveBeenCalled();
+
+      const second = boot(storePath);
+      await second.cron.start();
+      await vi.advanceTimersByTimeAsync(90_000);
+      await vi.waitFor(() => expect(ranTexts(second.enqueueSystemEvent)).toEqual(["run-waits"]));
+      second.cron.stop();
+    },
+  );
+
+  it("does not re-run a job that was run by hand while its re-run waited behind another one", async () => {
+    const { storePath } = await makeStorePath();
+    await writeJobs(storePath, [
+      dailyJob("waits", { state: { runningAtMs: at("2025-12-13T16:30:00.000Z") } }),
+    ]);
+    const letGo = takeTheLane();
+    const { cron, enqueueSystemEvent } = boot(storePath);
+    await cron.start();
+    await vi.advanceTimersByTimeAsync(100_000);
+    await cron.run("waits", "force");
+    letGo();
+    await vi.waitFor(() =>
+      expect(decisionLines()).toContain(
+        "[cron] waits was interrupted by the gateway restart: not run again (a run finished since the restart)",
+      ),
+    );
+    expect(ranTexts(enqueueSystemEvent)).toEqual(["run-waits"]);
+    cron.stop();
   });
 
   it("does not re-run when the next scheduled run is 10 minutes away or less", async () => {

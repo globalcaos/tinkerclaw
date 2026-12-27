@@ -3,8 +3,13 @@ import { channelRouteDedupeKey } from "../../../plugin-sdk/channel-route.js";
 import { normalizeOptionalString } from "../../../shared/string-coerce.js";
 import { applyQueueDropPolicy, shouldSkipQueueItem } from "../../../utils/queue-helpers.js";
 import { kickFollowupDrainIfIdle, rememberFollowupDrainCallback } from "./drain.js";
-import { getExistingFollowupQueue, getFollowupQueue } from "./state.js";
-import type { FollowupRun, QueueDedupeMode, QueueSettings } from "./types.js";
+import { getExistingFollowupQueue, getFollowupQueue, notifyFollowupItemsDropped } from "./state.js";
+import {
+  resolveFollowupRunPromptKeys,
+  type FollowupRun,
+  type QueueDedupeMode,
+  type QueueSettings,
+} from "./types.js";
 
 /**
  * Keep queued message-id dedupe shared across bundled chunks so redeliveries
@@ -56,6 +61,28 @@ function isRunAlreadyQueued(
   return items.some((item) => item.prompt === run.prompt && hasSameRouting(item));
 }
 
+/**
+ * FORK 2026-12-24 (s17 review round 3): an item in the queue holds this run's own key (its message id among the
+ * item's prompt keys), so that item's run ends the key. Chosen by key, not by routing or prompt text: chat.send marks
+ * an `already-queued` prompt backlogged, and only an item that names the key will ever end it.
+ */
+function holdsRunKey(run: FollowupRun, items: FollowupRun[]): boolean {
+  const key = normalizeOptionalString(run.messageId);
+  return (
+    key !== undefined && items.some((item) => resolveFollowupRunPromptKeys(item).includes(key))
+  );
+}
+
+/**
+ * FORK 2026-12-24 (s17 review round 2, §4): why an enqueue did not add the run. `already-queued`: an item in the
+ * queue holds the run's key and will answer it. `recent-duplicate`: the same message id was enqueued in the
+ * last five minutes and is not queued now (it already ran, or was dropped). `full`: the queue is full and its drop
+ * policy is `new`, so the run was discarded.
+ */
+export type FollowupEnqueueRejection = "already-queued" | "recent-duplicate" | "full";
+
+export type FollowupEnqueueResult = { ok: true } | { ok: false; reason: FollowupEnqueueRejection };
+
 export function enqueueFollowupRun(
   key: string,
   run: FollowupRun,
@@ -63,11 +90,39 @@ export function enqueueFollowupRun(
   dedupeMode: QueueDedupeMode = "message-id",
   runFollowup?: (run: FollowupRun) => Promise<void>,
   restartIfIdle = true,
+  /** FORK 2026-12-24 (s17): told why, when the run was not added. */
+  onRejected?: (reason: FollowupEnqueueRejection) => void,
 ): boolean {
+  const result = enqueueFollowupRunWithResult(
+    key,
+    run,
+    settings,
+    dedupeMode,
+    runFollowup,
+    restartIfIdle,
+  );
+  if (!result.ok) {
+    onRejected?.(result.reason);
+  }
+  return result.ok;
+}
+
+/** enqueueFollowupRun, with the reason a run was not added (FollowupEnqueueRejection). */
+export function enqueueFollowupRunWithResult(
+  key: string,
+  run: FollowupRun,
+  settings: QueueSettings,
+  dedupeMode: QueueDedupeMode = "message-id",
+  runFollowup?: (run: FollowupRun) => Promise<void>,
+  restartIfIdle = true,
+): FollowupEnqueueResult {
   const queue = getFollowupQueue(key, settings);
   const recentMessageIdKey = dedupeMode !== "none" ? buildRecentMessageIdKey(run, key) : undefined;
   if (recentMessageIdKey && RECENT_QUEUE_MESSAGE_IDS.peek(recentMessageIdKey)) {
-    return false;
+    return {
+      ok: false,
+      reason: holdsRunKey(run, queue.items) ? "already-queued" : "recent-duplicate",
+    };
   }
 
   const dedupe =
@@ -78,19 +133,25 @@ export function enqueueFollowupRun(
 
   // Deduplicate: skip if the same message is already queued.
   if (shouldSkipQueueItem({ item: run, items: queue.items, dedupe })) {
-    return false;
+    return { ok: false, reason: "already-queued" };
   }
 
   queue.lastEnqueuedAt = Date.now();
   queue.lastRun = run.run;
 
+  const before = queue.items.slice();
   const shouldEnqueue = applyQueueDropPolicy({
     queue,
     summarize: (item) => normalizeOptionalString(item.summaryLine) || item.prompt.trim(),
   });
   if (!shouldEnqueue) {
-    return false;
+    return { ok: false, reason: "full" };
   }
+  // The drop policy evicts in place. Whoever owns those prompts hears of it (state.ts onFollowupItemsDropped).
+  notifyFollowupItemsDropped(
+    key,
+    before.filter((item) => !queue.items.includes(item)),
+  );
 
   queue.items.push(run);
   if (recentMessageIdKey) {
@@ -105,7 +166,7 @@ export function enqueueFollowupRun(
   if (restartIfIdle && !queue.draining) {
     kickFollowupDrainIfIdle(key);
   }
-  return true;
+  return { ok: true };
 }
 
 export function getFollowupQueueDepth(key: string): number {

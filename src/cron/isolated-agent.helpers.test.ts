@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { resolveEmbeddedRunFailureSignal } from "../agents/embedded-agent-runner/failure-signal.js";
 import { detectCronDenialToken, resolveCronPayloadOutcome } from "./isolated-agent/helpers.js";
 
 describe("detectCronDenialToken", () => {
@@ -376,5 +377,199 @@ describe("resolveCronPayloadOutcome", () => {
 
     expect(result.hasFatalErrorPayload).toBe(true);
     expect(result.embeddedRunError).toBe("Exec failed before SYSTEM_RUN_DENIED could be retried");
+  });
+});
+
+describe("denial wording in cron answers", () => {
+  const ordinaryAnswers = [
+    "News digest: the merger request was denied by the court.",
+    "Mail digest: two ferries did not run because of fog.",
+    "News digest: the city could not run its night buses.",
+    "Release digest: the new runtime denied old plugin formats.",
+    'News digest: "We could not run the night service," the operator said.',
+    "I checked the harbor page, and two ferries did not run because of fog.",
+    "The appeal was denied.",
+    "Mail digest: your expense report was denied, a receipt is missing.",
+    "The backup did not run into any errors.",
+    "Copied 14 files, nothing was denied.",
+    "**News digest**\n- The council approved the budget.\n- The merger request was denied by the court.",
+    "📬 Mail digest (24 December)\n1. The landlord writes that the lift did not run over the weekend.\n2. Ana: dinner on Friday",
+    "Release notes for Lumen 2: themes that the runtime denied before now open again.",
+  ];
+
+  describe.each([
+    {
+      source: "assistant text",
+      toParams: (text: string) => ({ payloads: [{ text }] }),
+    },
+    {
+      source: "finalAssistantVisibleText",
+      toParams: (text: string) => ({
+        payloads: [{ text: "Working on it..." }],
+        finalAssistantVisibleText: text,
+        preferFinalAssistantVisibleText: true,
+      }),
+    },
+  ])("from $source", ({ toParams }) => {
+    it.each(ordinaryAnswers)("delivers an ordinary answer as a successful run: %s", (text) => {
+      const result = resolveCronPayloadOutcome(toParams(text));
+
+      expect(result.hasFatalErrorPayload).toBe(false);
+      expect(result.embeddedRunError).toBeUndefined();
+      expect(result.summary).toBe(text);
+      expect(result.outputText).toBe(text);
+      expect(result.deliveryPayloads).toEqual([{ text }]);
+    });
+
+    it("reads a wrapped line as one sentence", () => {
+      const text =
+        "Mail digest: after the storm on Tuesday night the two island ferries\ndid not run because of fog.";
+      const result = resolveCronPayloadOutcome(toParams(text));
+
+      expect(result.hasFatalErrorPayload).toBe(false);
+      expect(result.embeddedRunError).toBeUndefined();
+      expect(result.deliveryPayloads).toEqual([{ text }]);
+    });
+
+    it("reads short status lines one by one", () => {
+      const text =
+        "Nightly status for the home server, 24 December:\nbackup did not run\nmail check ok";
+      const result = resolveCronPayloadOutcome(toParams(text));
+
+      expect(result.hasFatalErrorPayload).toBe(true);
+      expect(result.embeddedRunError).toBe(
+        'cron classifier: denial token "did not run" detected in summary',
+      );
+      expect(result.deliveryPayloads).toEqual([{ text }]);
+    });
+
+    it.each([
+      ["could not run", "I could not run `df -h` on the backup disk."],
+      ["could not run", "Could not run the nightly export: the disk is full."],
+      ["could not run", "News digest: the appeal was denied. I could not run the mail check."],
+      ["could not run", "Error: could not run the requested script."],
+      ["could not run", "The agent could not run the backup script."],
+      ["could not run", "The mail sync (folder 3) could not run."],
+      ["could not run", "| Backup age | could not run |"],
+      ["did not run", "The command did not run to completion."],
+      ["did not run", "The nightly backup did not run."],
+      ["did not run", "The news digest did not run, two sources were down."],
+      ["was denied", "I tried to start the export, but it was denied."],
+      ["was denied", "I tried the export twice, but each attempt was denied."],
+      ["was denied", "`df -h` was denied."],
+      ["was denied", "The command was denied by the approval system."],
+      ["was denied", "The weather lookup was denied."],
+      ["was denied", "The request was denied by policy."],
+      ["runtime denied", "The runtime denied the operation."],
+    ])('keeps "%s" fatal when the run reports its own failure: %s', (token, text) => {
+      const result = resolveCronPayloadOutcome(toParams(text));
+
+      expect(result.hasFatalErrorPayload).toBe(true);
+      expect(result.embeddedRunError).toBe(
+        `cron classifier: denial token "${token}" detected in summary`,
+      );
+      expect(result.outputText).toBe(text);
+      expect(result.deliveryPayloads).toEqual([{ text }]);
+    });
+
+    // A bridge or CLI run may report no tool error, so its words can be the only sign of a failure.
+    it.each([
+      ["was denied", "The request to the tide service was denied with HTTP 403."],
+      ["was denied", "News digest: the request was denied (HTTP 429), so there are no headlines."],
+      ["was denied", "I asked for new mail, but the request was denied by the mail server."],
+      ["was denied", "Access to the photo album was denied. The slideshow is unchanged."],
+      ["was denied", "Moving the old archive was denied, so it is still in place."],
+      ["was denied", "**Backup**\n**Reason:** write permission on the drive was denied."],
+      ["was denied", "The last step, posting the chart, was denied by the channel settings."],
+      ["did not run", "## Export\n**Result:** did not run\n**Last good export:** Monday"],
+      ["did not run", "The nightly backup did **not** run."],
+      ["could not run", "The collector could not run after the update and stopped."],
+      ["could not run", 'The shell answered "could not run", so the chart is a day old.'],
+      ["runtime denied", 'The download ended with "runtime denied", so there is no chart today.'],
+      ["runtime denied", "Runtime denied both the upload and the second try."],
+      [
+        "did not run",
+        "**News digest**\n- The council approved the budget.\n- Weather: the lookup did not run",
+      ],
+      [
+        "was denied",
+        "**Mail digest**\n- Two newsletters\n- A parcel arrives on Friday\n\nMarking them as read was denied.",
+      ],
+      [
+        "could not run",
+        "News digest: the harbor festival moves to May.\n\n_The sports part is missing, its feed could not run._",
+      ],
+      [
+        "was denied",
+        "News digest: the festival moves to May. The evening edition of the paper was denied.",
+      ],
+      [
+        "did not run",
+        "**News digest**\n- The council approved the budget.\n\n**Home**\n- The upstairs sprinklers did not run last night because a valve was stuck.",
+      ],
+      ["did not run", "The mail digest for Thursday did not run."],
+      ["was denied", "Mail for the club was denied: the address is blocked."],
+      ["did not run", "News digest: the translation did not run, so two articles are in German."],
+      ["did not run", "Bad news: the nightly build did not run because the branch was locked."],
+      // No source named, so it may be this run's own job.
+      ["did not run", "The sprinklers did not run last night because a valve was stuck."],
+      ["was denied", "GitHub says the push was denied because the branch is protected."],
+    ])('keeps "%s" fatal when only the words report the failure: %s', (token, text) => {
+      const result = resolveCronPayloadOutcome(toParams(text));
+
+      expect(result.hasFatalErrorPayload).toBe(true);
+      expect(result.embeddedRunError).toBe(
+        `cron classifier: denial token "${token}" detected in summary`,
+      );
+      expect(result.outputText).toBe(text);
+      expect(result.deliveryPayloads).toEqual([{ text }]);
+    });
+
+    it.each(["SYSTEM_RUN_DENIED", "INVALID_REQUEST", "approval cannot safely bind"])(
+      "keeps the host marker %s fatal, also in a quote",
+      (marker) => {
+        const result = resolveCronPayloadOutcome(toParams(`Log digest: "${marker}" was logged.`));
+
+        expect(result.hasFatalErrorPayload).toBe(true);
+        expect(result.embeddedRunError).toBe(
+          `cron classifier: denial token "${marker}" detected in summary`,
+        );
+      },
+    );
+  });
+
+  it.each(ordinaryAnswers)(
+    "keeps the same words fatal in an error before a good answer: %s",
+    (text) => {
+      const result = resolveCronPayloadOutcome({
+        payloads: [{ text, isError: true }, { text: "All checks passed." }],
+      });
+
+      expect(result.hasFatalErrorPayload).toBe(true);
+      expect(result.embeddedRunError).toContain("detected in payloads[0].text");
+      expect(result.deliveryPayloads).toEqual([{ text: "All checks passed." }]);
+    },
+  );
+
+  it.each([
+    "SYSTEM_RUN_DENIED: approval required",
+    "exec denied: allowlist miss",
+    "exec denied: host=gateway security=deny",
+    "exec denied: Cron runs cannot wait for interactive exec approval.",
+    "UNAVAILABLE: SYSTEM_RUN_DISABLED: security=deny",
+  ])("does not let a good answer hide a refused command: %s", (error) => {
+    const result = resolveCronPayloadOutcome({
+      payloads: [{ text: "All checks passed." }],
+      failureSignal: resolveEmbeddedRunFailureSignal({
+        trigger: "cron",
+        lastToolError: { toolName: "exec", error },
+      }),
+      finalAssistantVisibleText: "All checks passed.",
+      preferFinalAssistantVisibleText: true,
+    });
+
+    expect(result.hasFatalErrorPayload).toBe(true);
+    expect(result.embeddedRunError).toContain(error);
+    expect(result.deliveryPayloads).toEqual([{ text: error, isError: true }]);
   });
 });

@@ -57,6 +57,48 @@ describe("side-run owner turns", () => {
     expect(sideRunSnapshot().ownerReading.map((r) => r.sessionKey)).toEqual(["agent:main:main"]);
   });
 
+  describe("a second message that arrives while the first turn still runs", () => {
+    const first = { sessionKey: "agent:main:main", runId: "r1", trigger: "user" };
+    const second = { ...first, runId: "r2" };
+    const preparing = () => sideRunSnapshot().ownerTurnsPreparing.map((o) => o.source);
+
+    function duringTheFirstTurn() {
+      const on = hooks();
+      on.before_model_resolve({}, first);
+      on.llm_input({}, first);
+      on.message_received({}, { sessionKey: first.sessionKey, channelId: "webchat" });
+      return on;
+    }
+
+    it("counts as being prepared when the first turn ends", () => {
+      const on = duringTheFirstTurn();
+      on.model_call_started({}, first); // the first turn goes on after a tool call
+      on.agent_end({}, first);
+      expect(preparing()).toEqual(["message_received"]);
+      on.before_model_resolve({}, second);
+      on.llm_input({}, second);
+      expect(preparing()).toEqual([]);
+      on.agent_end({}, second);
+      expect(preparing()).toEqual([]);
+      expect(sideRunSnapshot().ownerReading).toHaveLength(1);
+    });
+
+    it("keeps its mark when the end of the first turn is told late", () => {
+      const on = duringTheFirstTurn();
+      on.before_model_resolve({}, second);
+      on.agent_end({}, first);
+      expect(preparing()).toEqual(["before_model_resolve"]);
+    });
+
+    it("is not marked again once it has reached its model", () => {
+      const on = duringTheFirstTurn();
+      on.before_model_resolve({}, second);
+      on.llm_input({}, second);
+      on.agent_end({}, first);
+      expect(preparing()).toEqual([]);
+    });
+  });
+
   it("a side run asked for during an owner turn's preparation starts once the turn reaches its model", async () => {
     const on = hooks();
     on.before_model_resolve({}, { sessionKey: "agent:main:main", runId: "3f2a", trigger: "user" });

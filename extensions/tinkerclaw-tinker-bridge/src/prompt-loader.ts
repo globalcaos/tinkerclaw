@@ -94,34 +94,35 @@ function applySubstitutions(text: string, subs: Record<string, string>): string 
 }
 
 /**
+ * FORK 2026-12-22 (bug id `prompt-header-reached-the-model`): both fences are whole lines, with LF or CRLF, behind a byte
+ * order mark or not. The part between them is lazy (`??`), so an empty header ends at once and not at a later `---` of
+ * the text.
+ */
+const FRONTMATTER_RE = /^\uFEFF?---[ \t]*\r?\n(?:[\s\S]*?\r?\n)??---[ \t]*(?:\r?\n\s*|$)/;
+
+/**
  * Strip leading YAML frontmatter (delimited by `---` lines). The
  * frontmatter carries metadata for human readers and CLI tools
  * (default-version, override-target) but should not appear in the
  * system-prompt text the LLM sees.
  */
 function stripFrontmatter(text: string): string {
-  if (!text.startsWith("---\n")) {
-    return text;
-  }
-  const end = text.indexOf("\n---\n", 4);
-  if (end < 0) {
-    return text;
-  }
-  return text.slice(end + 5).replace(/^\s+/, "");
+  return text.replace(FRONTMATTER_RE, "");
 }
 
 export function loadPromptFile(opts: LoadPromptOptions): string {
   const candidates = resolveCandidates(opts);
   for (const candidate of candidates) {
     try {
-      const raw = fs.readFileSync(candidate, "utf8");
-      if (!raw.trim()) {
-        continue;
-      }
-      const stripped = stripFrontmatter(raw);
+      const stripped = stripFrontmatter(fs.readFileSync(candidate, "utf8"));
       const substituted = opts.substitutions
         ? applySubstitutions(stripped, opts.substitutions)
         : stripped;
+      // FORK 2026-12-22: asked of the text the model would get. A file with only a header is no override: it hid the
+      // shipped text, and callers took the two blank lines for a section.
+      if (!substituted.trim()) {
+        continue;
+      }
       // Prepend two blank lines so the block is visually separated from
       // whatever came before in the combined system prompt.
       return `\n\n${substituted.trimEnd()}`;

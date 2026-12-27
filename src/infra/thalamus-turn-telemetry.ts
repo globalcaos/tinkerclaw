@@ -17,8 +17,8 @@ import path from "node:path";
 //             fan-out was asked for. The stop's own effort stays visible as `suggestion.effort`.
 //   fallback  a model failed mid-turn and another took over: from, to, and the failure reason.
 //
-// WHY, as data, never prose the UI must parse (FORK 2026-10-02: the architect's picks are SUGGESTIONS, one per dial stop):
-//   kept          the model the architect suggested for this stop runs (at its effort).
+// WHY, as data, never prose the UI must parse (FORK 2026-10-02: The owner's picks are SUGGESTIONS, one per dial stop):
+//   kept          the model the owner suggested for this stop runs (at its effort).
 //   moved         it did not: another rung beat it for this task after the 10 % prior, or the job did not fit it
 //                 (context, allowlist). `suggestion.cause` says which; `gainPct` is the lead when it was a better rung.
 //   cooling       the suggested supply (or the one the open board would have used) hit a limit and is cooling until

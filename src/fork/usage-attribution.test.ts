@@ -8,8 +8,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  __setSubagentCacheFilesForTest,
   attributeSubagentUsage,
   attributeToolUsage,
   createUsageRegistry,
@@ -796,6 +797,61 @@ describe("subagent usage", () => {
     );
     expect(names(attributeSubagentUsage(dir, reg, opts()))).toContain("skill:bar:subagent:");
     expect(attributeSubagentUsage(path.join(tmp, "missing-dir"), reg, opts())).toEqual([]);
+  });
+
+  // FORK 2026-12-23 (bug-log `subagent-files-reread-whole`).
+  describe("keeps what it read of each agent's file", () => {
+    /** `folders` Workflow folders of `files` agent files each. */
+    const workflows = (name: string, folders: number, files: number) =>
+      Array.from({ length: folders }, (_, f) => {
+        const dir = path.join(projects(), `-w/sess/subagents/workflows/wf_${name}_${f}`);
+        for (let i = 0; i < files; i++) {
+          write(
+            path.join(dir, `agent-a${i}.jsonl`),
+            assistant(tmp, { type: "tool_use", id: "t", name: "Skill", input: { skill: "foo" } }),
+          );
+        }
+        return dir;
+      });
+    const opened = (run: () => void): number => {
+      const open = vi.spyOn(fs, "openSync");
+      try {
+        run();
+        return open.mock.calls.filter(([file]) => String(file).includes("/agent-a")).length;
+      } finally {
+        open.mockRestore();
+      }
+    };
+    const walk = (dirs: string[]) => {
+      for (const dir of dirs) {
+        expect(attributeSubagentUsage(dir, reg, opts()).map((m) => m.name)).toEqual(["foo"]);
+      }
+    };
+
+    it("for more files than one chat's Workflows write", () => {
+      const dirs = workflows("many", 5, 220);
+      expect(opened(() => walk(dirs))).toBe(1100);
+      expect(opened(() => walk(dirs))).toBe(0);
+      // An agent that is still writing: its new lines, and nothing of the others.
+      fs.appendFileSync(
+        path.join(dirs[0], "agent-a7.jsonl"),
+        assistant(tmp, { type: "tool_use", id: "t2", name: "Skill", input: { skill: "foo" } }),
+      );
+      expect(opened(() => walk(dirs))).toBe(1);
+    });
+
+    it("and lets the one read longest ago go when it is full", () => {
+      const [first, second, third] = workflows("few", 3, 2);
+      __setSubagentCacheFilesForTest(4);
+      try {
+        walk([first, second, first]);
+        expect(opened(() => walk([third]))).toBe(2); // the files of `second` leave for them
+        expect(opened(() => walk([first, third]))).toBe(0);
+        expect(opened(() => walk([second]))).toBe(2);
+      } finally {
+        __setSubagentCacheFilesForTest(undefined);
+      }
+    });
   });
 
   it("isUsageMark accepts via subagent", () => {

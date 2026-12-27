@@ -62,12 +62,13 @@ Host alias, the human's display name, and the classification rules live in the s
 ### 2. Collect and classify (read-only)
 
 ```
+mkdir -p /tmp/jarvis/<task>
 python3 assets/child-activity-report.py --host <ssh-alias> --since <YYYY-MM-DD> \
   --human-label "<Name>" --title "<Name> × <Child> — activity report" \
-  --rules <private rules.json> --out <report.html> --data /tmp/child-rows.json
+  --rules <private rules.json> --out <report.html> --data /tmp/jarvis/<task>/child-rows.json
 ```
 
-It reads both transcript stores on the host at low priority, deduplicates, and classifies every prompt as `human`, `repeat`, `test` or `auto` (see the script header). **Check the `human` rows by eye** (`/tmp/child-rows.json`) before trusting any number. If agent-written prompts show up as human, extend the `AUTO` pattern or the agent-session filter; don't hand-edit counts. If the host has `~/.openclaw/forensic/llm-ledger.sqlite`, its `driver` column is recorded attribution: prefer it over the heuristics.
+It reads both transcript stores on the host at low priority, deduplicates, and classifies every prompt as `human`, `repeat`, `test` or `auto` (see the script header). **Check the `human` rows by eye** (the `--data` file; it holds the prompts unredacted, so the script makes it readable by you only) before trusting any number. If agent-written prompts show up as human, extend the `AUTO` pattern or the agent-session filter; don't hand-edit counts. If the host has `~/.openclaw/forensic/llm-ledger.sqlite`, its `driver` column is recorded attribution: prefer it over the heuristics.
 
 ### 3. Read what the child actually answered
 

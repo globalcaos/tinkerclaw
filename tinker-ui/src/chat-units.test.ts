@@ -450,7 +450,7 @@ describe("buildChatUnits", () => {
   });
 });
 
-// FORK 2026-10-01 (the architect): the answering model's rail — logo, line, logo — beside the answer only.
+// FORK 2026-10-01: the answering model's rail — logo, line, logo — beside the answer only.
 describe("buildChatUnits — the answering model's rail", () => {
   const railDeps = (seen: unknown[][] = []): Partial<ChatUnitDeps> => ({
     runRail: (rows) => {
@@ -630,5 +630,18 @@ describe("promptAuthorOf: cron turns and recall packs (2026-12-13)", () => {
     const text =
       "## Retrieved Memory Context\n\n[2026-12-06T07:37:17] [agent_message] old line\n\n[Sun 2026-12-13 08:51 GMT+1] keep going";
     expect(promptAuthorOf({ role: "user", content: text }, ex)?.by).toBe("owner");
+  });
+});
+
+describe("promptAuthorOf: the plugins' contracts (2026-12-19)", () => {
+  const ex = (r: { content?: unknown }) => (typeof r.content === "string" ? r.content : null);
+  it("a helper's completion notice behind a butler contract is not the owner's", () => {
+    const text =
+      '<butler_contract area="Area">\nYou are this area\'s butler.\n</butler_contract>\n\n' +
+      '<master_sheet written="2026-12-18 17:26">\n- an order\n</master_sheet>\n\n' +
+      "## Humor: the purple line only\n\nThis turn: plain.\n\n" +
+      "[Fri 2026-12-18 17:40 GMT+1] <<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>\n\n" +
+      "<megachat_front_desk>Hand work over to a ticket.</megachat_front_desk>";
+    expect(promptAuthorOf({ role: "user", content: text }, ex)?.by).toBe("other");
   });
 });

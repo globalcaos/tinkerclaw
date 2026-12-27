@@ -64,4 +64,25 @@ describe("discord model picker preferences", () => {
     });
     expect(recent).toEqual([]);
   });
+
+  it("keeps a corrupt file when a model is recorded", async () => {
+    const env = await createStateEnv();
+    const filePath = path.join(
+      env.OPENCLAW_STATE_DIR as string,
+      "discord",
+      "model-picker-preferences.json",
+    );
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.writeFile(filePath, "{not-json", "utf-8");
+
+    await expect(
+      recordDiscordModelPickerRecentModel({
+        env,
+        scope: { userId: "789" },
+        modelRef: "openai/gpt-4o",
+      }),
+    ).rejects.toThrow(filePath);
+
+    expect(await fs.readFile(filePath, "utf-8")).toBe("{not-json");
+  });
 });

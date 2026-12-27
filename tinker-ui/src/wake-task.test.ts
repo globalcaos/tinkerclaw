@@ -60,6 +60,10 @@ describe("both mark lines are taken out", () => {
     expect(agentRowBody(`turn finished, continue\n⟦TASK⟧ find a supplier\n⟦FROM⟧ ${KEY}`)).toBe(
       "finished: find a supplier",
     );
+    // 2026-12-21: a turn an error cut is not drawn as finished.
+    expect(
+      agentRowBody(`turn cut, not finished\n⟦FROM⟧ ${KEY}\n⟦TASK⟧ find a supplier\n— why`),
+    ).toBe("cut, not finished: find a supplier\n— why");
     for (const body of [
       `turn finished, continue\n⟦FROM⟧ ${KEY}`,
       `turn finished, continue\n⟦FROM⟧ ${KEY}\n⟦TASK⟧ x`,

@@ -188,7 +188,7 @@ export const forkMemoryHandlers: GatewayRequestHandlers = {
         log: (msg) => log.info(msg),
       });
       log.info(
-        `fork.engram.consolidate.run sessions=${result.sessionsProcessed} episodes=${result.episodes} switches=${result.strategySwitchesProposed}`,
+        `fork.engram.consolidate.run sessions=${result.sessionsProcessed} skipped=${result.sessionsSkipped} episodes=${result.episodes} switches=${result.strategySwitchesProposed}`,
       );
       respond(true, { ok: true, ...result }, undefined);
     } catch (err) {

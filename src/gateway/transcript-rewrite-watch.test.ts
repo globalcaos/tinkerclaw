@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SessionEntry } from "../config/sessions/types.js";
+import { emitSessionAnswersSuperseded } from "../sessions/transcript-events.js";
 import { __tinkerBridgeSessionMapCacheTesting } from "./tinker-bridge-session-map.js";
 import { TranscriptIndex } from "./transcript-index.js";
 import {
@@ -11,6 +12,7 @@ import {
   pollRewrites,
   rewriteWatchLog,
   sessionKeysForTranscript,
+  startTranscriptRewriteWatch,
 } from "./transcript-rewrite-watch.js";
 
 const dirs: string[] = [];
@@ -167,5 +169,19 @@ describe("each broadcast is logged", () => {
     } finally {
       info.mockRestore();
     }
+  });
+});
+
+describe("answers a run replaced", () => {
+  it("reaches open pages as session.redacted, until the watch stops", () => {
+    const sent: unknown[] = [];
+    const stop = startTranscriptRewriteWatch({
+      signalPath: path.join(tmpdir(), "rewritten.jsonl"),
+      broadcast: (event, payload) => sent.push([event, payload]),
+    });
+    emitSessionAnswersSuperseded("agent:main:tinker:aaa");
+    stop();
+    emitSessionAnswersSuperseded("agent:main:tinker:bbb");
+    expect(sent).toEqual([["session.redacted", { sessionKey: "agent:main:tinker:aaa" }]]);
   });
 });

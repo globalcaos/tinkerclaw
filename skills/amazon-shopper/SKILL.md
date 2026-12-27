@@ -6,12 +6,12 @@ metadata:
   openclaw:
     emoji: "🛒"
     notes:
-      security: "Read-only. It requests pages from amazon.es over HTTPS and product photos from Amazon's image servers; every host is on a fixed list and must resolve to a public address, and the address that was checked is the one it connects to. No account, no cookies, no browser, no basket or order code. One other program can run, from a fixed list and only from folders that no other user can write to: an LLM client. It receives product titles, page text and product photos and passes them to its own provider, on your account there; AMAZON_SHOPPER_LLM_CMD=none turns it off. It is started with no tools, so it cannot read files, run commands or open pages, and listing text reaches it as a JSON value apart from the instructions. Apify is off until AMAZON_SHOPPER_APIFY_TOKEN is set, or until a local Secret Keeper proxy is configured for it (KEEPER_SERVICES with apify, KEEPER_PROXY and a client token); then your search terms and the product ids go to api.apify.com and each run costs credit. Both say so on stderr at the first call. One temporary SQLite file per task, marked as this tool's and deleted by close."
+      security: "Read-only. It requests pages from amazon.es over HTTPS and product photos from Amazon's image servers; every host is on a fixed list and must resolve to a public address, and the address that was checked is the one it connects to. No account, no cookies, no browser, no basket or order code. One other program can run, from a fixed list and only from folders that no other user can write to: an LLM client. It receives product titles, page text and (claude only) product photos and passes them to its own provider, on your account there; AMAZON_SHOPPER_LLM_CMD=none turns it off. It is started with no tools, so it cannot read files, run commands or open pages, and listing text reaches it as a JSON value apart from the instructions. Apify is off until AMAZON_SHOPPER_APIFY_TOKEN is set, or until a local Secret Keeper proxy is configured for it (KEEPER_SERVICES with apify, KEEPER_PROXY and a client token); then your search terms and the product ids go to api.apify.com and each run costs credit. Both say so on stderr at the first call. One temporary SQLite file per task, marked as this tool's and deleted by close."
     env:
       - name: AMAZON_SHOPPER_LLM_CMD
         sensitive: false
         required: false
-        description: "Which LLM client reads the listings: claude (the default), claude --model <name>, llm -m <name> or ollama run <name>. none = no LLM; titles are then read by rules only. A path, any other program and any other argument are refused."
+        description: "Which LLM client reads the listings: claude (the default), claude --model <name>, llm -m <name> or ollama run <name>. none = no LLM; titles are then read by rules only. A path, any other program and any other argument are refused; claude's --print and -p are ignored."
       - name: AMAZON_SHOPPER_APIFY_TOKEN
         sensitive: true
         required: false
@@ -64,7 +64,7 @@ metadata:
         scope: "An LLM client, unless AMAZON_SHOPPER_LLM_CMD=none. Started directly with an argument list, never through a shell, and with no tools."
       env_read:
         required: true
-        scope: "Only the variables listed above."
+        scope: "Only the variables listed above. The LLM client is started with your environment, where it keeps its own sign-in, minus this skill's tokens."
       file_read:
         required: true
         scope: "Its own task file and the dataset file you name."
@@ -108,7 +108,7 @@ A product gets a place in that top three only when its page says it is in stock.
 | Who receives something                                            | What                                                                                                           | When                                                                                                                                             |
 | ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | [www.amazon.es](https://www.amazon.es) and Amazon's image servers | Your search words, and requests for product pages and photos, with no account and no cookies                   | Always. With Apify on, Apify reads the pages for `start` and `rank`, and only the photos are fetched from here                                   |
-| The LLM client on your machine, and its provider                  | Product titles, up to 4,000 characters of a product page, and the product photo when the title says too little | By default, through `claude`. `AMAZON_SHOPPER_LLM_CMD` names another client; `none` turns it off                                                 |
+| The LLM client on your machine, and its provider                  | Product titles, up to 4,000 characters of a product page, and the product photo when the title says too little | By default, through `claude`. `AMAZON_SHOPPER_LLM_CMD` names another client, which gets no photo; `none` turns it off                            |
 | [api.apify.com](https://api.apify.com)                            | Your search words and product ids                                                                              | Only with `AMAZON_SHOPPER_APIFY_TOKEN`, or with `apify` in `KEEPER_SERVICES` plus `KEEPER_PROXY` and a client token (TinkerClaw's Secret Keeper) |
 
 Nothing else is contacted, and there is no telemetry.
@@ -204,7 +204,7 @@ node scripts/fast-search.mjs --query "micro sd" \
      --sweep "1tb,1tb a2,512gb,512gb a2,256gb,128gb" --pages 2 --out dataset.json
 ```
 
-`micro sd 1tb` alone found 5 different 1 TB cards; adding `1tb a2` and `1tb v30 u3` took it to 23. These rows come from search pages, which do not state the stock, so open a product before you recommend it. A row also has the delivery text of the search page (`delivery_free`, `delivery_fastest`, `delivery_tomorrow`). Amazon shows it to a visitor with no account, for no address in particular.
+`micro sd 1tb` alone found 5 different 1 TB cards; adding `1tb a2` and `1tb v30 u3` took it to 23. These rows come from search pages, which do not state the stock, so open a product before you recommend it. A row also has the delivery text of the search page (`delivery_free`, `delivery_fastest`, `delivery_badge`), and `delivery_tomorrow` is true when that text says tomorrow. Amazon shows it to a visitor with no account, for no address in particular.
 
 ## How the strength is found
 
@@ -212,7 +212,7 @@ node scripts/fast-search.mjs --query "micro sd" \
 
 1. The title (`"15%"`). A percentage about the price, such as `"20% descuento"`, is not a strength.
 2. The product page, where it names the ingredient with its percentage (`"ácido sulfúrico al 15 %"`).
-3. The LLM client, which reads the page text, or the photo when the title says too little.
+3. The LLM client, which reads the page text, or the photo (`claude` only) when the title says too little.
 
 Nothing is assumed. A listing that states no strength has none, `spec_source` says where each number came from, and such a product gets no place in a ranking by active ingredient. It is listed under `needs_concentration_research`, sometimes with `usual_concentration_pct`: what that brand's pH minus usually has, from a small table in `scripts/brand-concentrations.mjs`. That number is a hint to help you decide whether to look further, and it is never used in the ranking.
 
@@ -261,8 +261,9 @@ The intuitive rule — _"if a product has the price, then it is in stock"_ — *
 amazon.es.** Two ASINs confirmed unavailable (`B07ZV1MGSZ`, `B00MNNE7HE`) both still render a price —
 €34,99 and €86,99 — sourced from **"Otros vendedores"** / used offers, while carrying `No disponible`,
 an **empty** `#availability` block and **no `buy-now-button`**. A price string is necessary but not
-sufficient. **The `#availability` block is the signal that decides**; require non-empty text matching
-`En stock|Sólo queda|Disponible`.
+sufficient. **The `#availability` block is the signal that decides**: its whole text has to be
+`En stock` or `Disponible`, or start with `Sólo queda(n) N en stock` (or the same in English).
+`Disponible a través de estos vendedores` and `En stock el 5 de enero` are not stock.
 
 ## What to tell the user
 
@@ -276,7 +277,7 @@ Give every product six things: the link, the picture, the price in €, the pric
 
 ## Memory cards
 
-`scripts/sdcard-spec.mjs` reads the markings (`A1/A2`, `U1/U3`, `V10…V90`, `C10`, bus, pack count) and turns them into a tier. €/GB alone is misleading for storage: two 128 GB cards at the same price can differ by ten times in sustained writing, and for the system disk of a Raspberry Pi the A class matters more than the big "MB/s" on the front. That number is a **read** speed, so a card that states nothing else is `Unrated`.
+`scripts/sdcard-spec.mjs` reads the markings (`A1/A2`, `U1/U3`, `V10…V90`, `C10`, bus) and turns them into a tier; the pack count gives the price per card. €/GB alone is misleading for storage: two 128 GB cards at the same price can differ by ten times in sustained writing, and for the system disk of a Raspberry Pi the A class matters more than the big "MB/s" on the front. That number is a **read** speed, so a card that states nothing else is `Unrated`.
 
 ```bash
 node scripts/sdcard-stock.mjs dataset.json checked.json --per-size 5   # reads the product pages, 2 s each
@@ -296,7 +297,8 @@ node scripts/sdcard-chart.mjs checked.json chart.html
 | No stock could be read                 | `complete`, empty `top_3`, reason `no product with verified stock`          |
 | The spec is nowhere                    | The product is listed under `skipped` as `spec_unknown`                     |
 | The listing states no strength         | Listed under `needs_concentration_research`; ranked by package only         |
-| The LLM client fails on the first call | The command stops with the error. No other client is tried                  |
+| The LLM client fails on the first call | `start` stops with the error. No other client is tried                      |
+| The LLM client fails in `rank`         | It goes on. A product that needed the client is `skipped`, as `filtered`    |
 
 A blocked run says `blocked`. The alternatives are to try later, to set up Apify, or to tell the user that amazon.es refused.
 
@@ -324,7 +326,7 @@ They run offline, with canned pages and canned LLM answers. Read `tests/package-
 
 ## Changelog
 
-- **1.2.4** — A strength the listing did not state was filled in from the ingredient, the brand or the form (22% for hydrochloric acid, 95% for any granules) and ranked as if it had been read. Now only a stated or confirmed strength counts. The memory-card chart picked from cards nobody had checked; it now needs `sdcard-stock.mjs` first, for prepared datasets too. `close` deleted any SQLite file with the right name; it now deletes only the task file this tool made, and a wrong task id no longer creates a file. A direction answer ("raise", "lower") filtered the list; it comes back under `preferences`. The LLM client runs with no tools and gets listing text as data only. For that reason `gemini`, `oracle` and `openclaw` are no longer accepted, nor any argument except the model. Also fixed: a product without a price ranked as free, and a strength read from the page text was not used. A task file made by 1.2.3 has no mark, so `close` leaves it: delete it by hand.
+- **1.2.4** — A strength the listing did not state was filled in from the ingredient, the brand or the form (22% for hydrochloric acid, 95% for any granules) and ranked as if it had been read. Now only a stated or confirmed strength counts. The memory-card chart picked from cards nobody had checked; it now needs `sdcard-stock.mjs` first, for prepared datasets too. `close` deleted any SQLite file with the right name; it now deletes only the task file this tool made, and a wrong task id no longer creates a file. A direction answer ("raise", "lower") filtered the list; it comes back under `preferences`. The LLM client runs with no tools and gets listing text as data only. For that reason `gemini`, `oracle` and `openclaw` are no longer accepted, and no argument is passed on except the model. Also fixed: a product without a price ranked as free, and a strength read from the page text was not used. A task file made by 1.2.3 has no mark, so `close` leaves it: delete it by hand.
 - **1.2.3** — An out-of-stock product could be recommended: stock only lowered a tie-breaker, and a missing stock field from Apify counted as "in stock". Now only verified stock is ranked, the rest is listed apart, and the product page's own stock line is read. Removed, because they did not work or did not match this page: the "Creators API" source (it sent its requests to the older PA-API 5, which Amazon has deprecated), the search outside Amazon (its page check refused every page that was not Amazon's, so it never returned anything), the other Amazon marketplaces, cookies, the call to a gateway method that does not exist before the LLM client, and the photo comparison with ImageMagick, which no command used. Fixed: four page reads at once ignored the two-second pause; a read speed was taken as a write speed for memory cards; a task could not be ranked again after `set-spec`; product photos now use the same checked connection as pages. New: `AMAZON_SHOPPER_LLM_CMD=none`.
 - **1.2.2** — Pages and redirects are checked on every hop, and programs are started from trusted folders only. Apify calls can go through a local credential proxy.
 - **1.2.1** — Removed the login, the stored session, the browser relay, the other shops and the metric that ran text as code.

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   WORKER_SECRET_ENV_KEYS,
   WORKER_SHELL,
@@ -66,6 +66,31 @@ describe("writeWorkerSecretFiles", () => {
 });
 
 describe("the unit's shell", () => {
+  // FORK 2026-12-22: a full tmpfs stops the write in the middle. The intact value went with --setenv, and the shell then
+  // exported the half that was in the file over it.
+  it("does not put a half-written credential file over the intact value in the env", () => {
+    const dir = workerDir();
+    expect(spawnSync("mkfifo", ["-m", "600", path.join(dir, "in")]).status).toBe(0);
+    const env: NodeJS.ProcessEnv = { TC_MCP_TOKEN: "tcw1.Y2hhdA.mac" };
+    const real = fs.writeFileSync;
+    const write = vi.spyOn(fs, "writeFileSync").mockImplementationOnce((file) => {
+      real(file, "tcw1.Y2");
+      throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+    });
+    try {
+      expect(writeWorkerSecretFiles(dir, env)).toEqual({ moved: [], failed: ["TC_MCP_TOKEN"] });
+    } finally {
+      write.mockRestore();
+    }
+    const run = spawnSync(
+      "/bin/sh",
+      ["-c", WORKER_SHELL, "tc-worker", "/bin/sh", "-c", 'printf %s "$TC_MCP_TOKEN"'],
+      { env: { PATH: process.env.PATH, TC_WORKER_DIR: dir, ...env }, timeout: 10_000 },
+    );
+    expect(run.status).toBe(0);
+    expect(fs.readFileSync(path.join(dir, "out"), "utf8")).toBe("tcw1.Y2hhdA.mac");
+  });
+
   it("exports each secret file to the command it runs, deletes the files, and still records the exit", () => {
     const dir = workerDir();
     const fifo = path.join(dir, "in");
@@ -113,7 +138,7 @@ describe("the worker writes the files after the last credential is set, before t
     const worker = fs.readFileSync(path.join(here, "worker.ts"), "utf8");
     const seat = worker.indexOf("cleanEnv.CLAUDE_CODE_OAUTH_TOKEN = token;");
     const tcRpc = worker.indexOf("tcRpcEnvFor(cleanEnv, resolveTcRpcPath())");
-    const moved = worker.indexOf("writeWorkerSecretFiles(workerDir, cleanEnv)");
+    const moved = worker.indexOf("writeWorkerSecretFiles(secretDir, cleanEnv)");
     const argv = worker.indexOf("setenvArgs.push(`--setenv=${k}=${v}`)");
     expect(seat).toBeGreaterThan(-1);
     expect(moved).toBeGreaterThan(seat);

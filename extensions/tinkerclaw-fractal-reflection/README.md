@@ -8,7 +8,7 @@ This plugin holds the Fractal doctrine: `fractal-prompt.md`, the core every refl
 
 In a full TinkerClaw install the reflection runs after each turn you send from the Tinker page:
 
-1. **A gate decides first.** The page asks the gateway's `fractal.gate` whether the turn holds a lesson. Rules always look for a correction ("why did you…"), a fight with the tools, a long delivery, or "I don't see it". With a Jev token, Jev reads the turn and can say no. Without one, every turn gets its reflection.
+1. **A gate decides first.** The page asks the gateway's `fractal.gate` whether the turn holds a lesson. Rules always look for a correction (the user asking why a step was taken), a fight with the tools, a long delivery, or the user saying the result is not visible. With a Jev token, Jev reads the turn and can say no. Without one, every turn gets its reflection.
 2. **Its own session, so you never wait.** The reflection runs in `agent:<id>:fractal:<P>`, started as a copy of the chat's Claude Code conversation, so it sees every tool call of the turn and writes nothing into your chat.
 3. **It fixes, and proposes the rest.** It may edit files, notes and code on a branch and merge into develop. A send, a delete, a publish, a spend or a restart is held by a guard in code and comes back as a `Proposed:` line on its card, for you to run. Config: `plugins.entries.tinkerclaw-tinker-bridge.config.fractalGuard` (`enforce` by default, `watch`, `off`).
 4. **Every claim is checked.** Each path and commit it names is checked against the disk and git, and its folded 🌿 card under your reply shows a tick or a cross.

@@ -10,6 +10,7 @@ type FakeStream = EventEmitter & { writes: string[] };
 
 const harness = vi.hoisted(() => ({
   spawns: [] as Array<{ file: string; args: string[] }>,
+  corePluginDir: undefined as string | undefined,
 }));
 
 vi.mock("node:child_process", async (importOriginal) => {
@@ -44,7 +45,7 @@ vi.mock("node:child_process", async (importOriginal) => {
 
 vi.mock("./moral-code-delivery.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./moral-code-delivery.js")>()),
-  resolveCorePluginDir: () => "/nonexistent/tinkerclaw-core-fixture",
+  resolveCorePluginDir: () => harness.corePluginDir,
   readMaterializedMoralCode: () => "",
 }));
 
@@ -59,6 +60,7 @@ import { ClaudeCodeWorker, type WorkerSpawnParams } from "./worker.js";
 beforeEach(() => {
   setSystemdUnitAnswerForTest(true); // the systemd start, whatever machine runs the test
   harness.spawns.length = 0;
+  harness.corePluginDir = "/nonexistent/tinkerclaw-core-fixture";
 });
 
 afterEach(() => {
@@ -99,9 +101,42 @@ describe("the worker's spawn and the Fractal guard", () => {
     ).toEqual([]);
   });
 
+  // FORK 2026-12-22: the hook that enforces the guard lives in the tinkerclaw-core plugin. Without it the worker got the
+  // variable, a warning in the log, and every tool with no permission asked.
+  it("does not start an enforced Fractal without the plugin that carries the guard", async () => {
+    harness.corePluginDir = undefined;
+    const fractal = { openclawSessionKey: "agent:main:fractal:run-1" };
+    await expect(spawnArgs(fractal)).rejects.toThrow(/tinkerclaw-core plugin/);
+    expect(harness.spawns).toEqual([]);
+    // Nothing to enforce: watching, switched off, no tools at all, or a chat.
+    await spawnArgs({ ...fractal, fractalGuard: "watch" });
+    await spawnArgs({ ...fractal, fractalGuard: "off" });
+    await spawnArgs({ ...fractal, toolsOff: true });
+    await spawnArgs({ openclawSessionKey: "agent:main:main" });
+  });
+
   it("leaves a chat worker's spawn without the guard", async () => {
     expect(guardArgs(await spawnArgs({ openclawSessionKey: "agent:main:main" }))).toEqual([]);
     expect(guardArgs(await spawnArgs({ openclawSessionKey: "agent:main:tinker:abc" }))).toEqual([]);
     expect(guardArgs(await spawnArgs({}))).toEqual([]);
+  });
+
+  // The guard is a hook of the tinkerclaw-core plugin: without the plugin the variable arms nothing.
+  it("does not start an enforced Fractal worker when the plugin with the hook is missing", async () => {
+    harness.corePluginDir = undefined;
+    await expect(spawnArgs({ openclawSessionKey: "agent:main:fractal:run-1" })).rejects.toThrow(
+      /tinkerclaw-core plugin not found.*fractalGuard/,
+    );
+    expect(harness.spawns).toEqual([]);
+  });
+
+  it("still starts a watched Fractal worker and a chat worker without the plugin", async () => {
+    harness.corePluginDir = undefined;
+    expect(
+      guardArgs(
+        await spawnArgs({ openclawSessionKey: "agent:main:fractal:run-1", fractalGuard: "watch" }),
+      ),
+    ).toContain("--setenv=TC_FRACTAL_GUARD=watch");
+    expect(guardArgs(await spawnArgs({ openclawSessionKey: "agent:main:main" }))).toEqual([]);
   });
 });

@@ -33,7 +33,7 @@ changed)? Name only axes with real signal.
 Read the triggers and the trail, then decide: is there something worth changing on disk? If not (a
 greeting, a one-line fact, a clean turn), write one line and stop, with no tools. An honest "clean"
 is a valid result; a manufactured reflection buries the real ones. A clean turn that was costly (the
-digest shows many calls or tokens) is not done yet: read "Make the next run cheaper" first.
+digest shows many calls or tokens) is not done yet: read the section on making the next run cheaper first.
 
 ## The action ladder
 
@@ -111,14 +111,18 @@ is not proof of which model ran; check the transcript or provider log and keep a
 (2026-10-04: Grok ran while status said Opus). When the world moved (a model retired, an API
 changed, a price shifted), record it where the next decision looks.
 
+<!-- fractal-overlay:lab-wiki · an install's own text for this section: <workspace>/fractal-overlays/lab-wiki.md -->
+
 ## The team wiki is the record of lab and customer systems
 
-When the turn worked on a lab or customer system that a team wiki documents, and learned something the
-wiki does not hold (a live process, a port, a login, a command that works, a fix), the wiki gets it
-this turn, unasked. Grep the page first and add only what is missing; back the page up as
-\`<page>.before-<topic>-<date>\`; check the served page. This is a doc edit with a backup: act, then
-report. The main turn should have done it; when it did not, you do. Write only what the turn already
-saw: never run a command on a robot or a plant to fill a gap.
+When the turn worked on a lab or customer system the team documents (robots, cameras, plant hosts and
+their panels) and learned something its wiki page does not hold (a live process, a port, a login, a
+command that works, a fix), the wiki gets it this turn, unasked. Grep the page first and add only what is
+missing; back the page up as \`<page>.before-<topic>-<date>\`; check the served page. This is a doc edit
+with a backup: act, then report. The main turn should have done it; when it did not, you do. Write only
+what the turn already saw: never run a command on a robot or a plant to fill a gap.
+
+<!-- /fractal-overlay:lab-wiki -->
 
 ## Honesty and attribution
 
@@ -141,7 +145,7 @@ not a lag (five phantom memory files on 2026-08-21/22).
 ## Improving this doctrine
 
 A miss this doctrine should have caught is a defect in it. Edit this file or \`chapters/<name>.md\`
-in \`extensions/tinkerclaw-fractal-reflection/\` on a branch of \`~/src/tinkerclaw\` (a worktree under \`/tmp\`; link the tools first with \`ln -s ~/src/tinkerclaw/node_modules <worktree>/node_modules\`, or the pre-commit formatter refuses the commit: two reflections lost calls to that, 2026-10-21 and 2026-11-30), with a dated
+in \`extensions/tinkerclaw-fractal-reflection/\` on a branch of your TinkerClaw checkout (a worktree; link the checkout's \`node_modules\` into it first, or the pre-commit formatter refuses the commit), with a dated
 instance stated neutrally (no quote of the owner); run \`node scripts/sync-fractal-prompt.mjs\` and
 \`node scripts/check-fractal-prompt-sync.mjs\`; commit with the subject \`fractal(doctrine): …\` and
 merge into \`develop\`. The weekly report shows him every doctrine diff. Tightening is yours to do;
@@ -190,10 +194,20 @@ of the same code had already found it.)
       file may come too, but none of them counts as the fix: they load for one task, the recipe
       loads for every run of it. "Fix the column" (below) means the procedure's column.
       **The step must sit in the first 20 lines the engine injects.** A recipe chip is those 20
-      lines, not the whole file. A rule that lives only in a later step is not loaded, and the next
-      turn will skip it. After the edit, print the first 20 lines and confirm the new rule is in
-      them. (2026-12-10: unpaid-seat was written into step 2; "is it fixed now?" ran \`check\`
-      because the chip stopped at the summary.)
+      lines, not the whole file. For a skill, the inject surface is the compact \`description\` in
+      the skills catalog plus any bootstrap pointer (TOOLS.md, named-surface catalog), not the
+      SKILL.md body: that body loads only after a Read, and a zero-tool turn never makes one. A
+      rule that lives only in a later step or in a skill body is not loaded, and the next turn
+      will skip it. After the edit, print the first 20 injected lines and confirm the new rule is
+      in them. (2026-12-10: unpaid-seat was written into step 2; "is it fixed now?" ran \`check\`
+      because the chip stopped at the summary.) (2026-12-17: the OpenSSH elevation stop was in
+      machine-migration SKILL.md line 20; the next turn answered with more local admin commands
+      and made no tool call.)
+- [ ] **Check the delivered prompt** when a saved rule keeps failing. Before adding words or
+      blaming the model, look for the rule in the affected turn or its injection log. If missing,
+      run the installed prompt builder for that role. A source test cannot prove delivery.
+      (2026-12-15: an earlier review edited the handoff rule. The bundled ticket path was empty,
+      so none of six area roots got the block that carried it.)
 - [ ] **Replay the changed step** on the artifact that escaped and watch it flag it: a fix that
       would pass the same artifact again is not a fix. (2026-10-03: the first figure fix fired only
       on a paper with no figure, and the paper that escaped had one D2 drawing. Running the step's
@@ -219,6 +233,11 @@ owner had to point that out.
 - [ ] An underdetermined correction ("that's wrong"): revise the narrowest thing that satisfies
       it. Demolishing a working frame over an instance-level correction is itself a recurring
       failure. If genuinely ambiguous, ask one sharp question.
+- [ ] **Did the correction add a task?** Compare the original request, the reply to the
+      proposed remedy and the next brief. If the owner disputes a premise, check whether
+      the brief assigns someone to prove it. Keep required checks, but flag an investigation
+      nobody requested. (2026-12-16: a reply disputing the need to sign in led to a report
+      on account records. The ticket had not tried the requested seat switch.)
 - [ ] A "fix X" ask targets X **at the layer it actually breaks**. Editing an adjacent or cosmetic
       surface and reporting motion is the failure: something else was touched while the thing asked
       for stayed broken.
@@ -407,6 +426,18 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
 
 ### Sub-checks: each is a gap class the owner found before Fractal did
 
+- [ ] **Match a handoff to the reply.** When worker results arrive before the first answer,
+      match the original request, dispatch receipt and first visible line by subject. A ticket
+      named as running alongside another is not a confirmation. (2026-12-15: seven completion
+      notices arrived after dispatch. The reply described a different ticket's animation.)
+- [ ] **Who wrote the reply?** When a reply states things that no source in its arc holds, read
+      the model of that turn before judging the content: \`python3 -I
+~/.openclaw/workspace/scripts/reply-model.py <chat> "<reply words>" --why\` prints the model,
+      the turn's tool calls and the pin behind it. A pin on a chat covers every subject's wake
+      replies, not only the ask it was set for; say so in one line and offer Auto, and leave the
+      pin to the owner. (2026-12-19: a chat pinned to a small local model for one ask answered a
+      worker's wake on another subject with no tool call, a fault nobody had reported, its cause
+      and a picture that did not exist. Finding the model took about fifteen calls.)
 - [ ] **A completed search is not an answer.** When a background task served an open question,
       match its receipt to the result and read the reply **after** the last tool. A progress line
       followed by silence leaves the question open. Report even an inconclusive result, separate
@@ -414,7 +445,7 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
       a search finished and its output was read, but the only visible text promised to read it.
       The owner had to ask for the finding nearly three hours later.)
 - [ ] **Hedges, workarounds, warnings.** Every hedge in the reply ("not confirmed", "unverified",
-      "I did not find"), every workaround (a hook or tool refused a legitimate action and the turn
+      a search that found nothing), every workaround (a hook or tool refused a legitimate action and the turn
       went around it), every warning the runtime put in context: write what is known, assumed and
       not known, then fix it. (2026-10-03: a "written, not confirmed running" caveat, a guard hook that
       misread a \`cd\`, a bootstrap truncation warning; the reflection followed up none.) A caveat
@@ -424,7 +455,7 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
       with one row far above the rest is the same gap: separate that row or ask before it ships.
       (2026-11-18: one bar was 580 times the next, and the reply told him to compare the others
       by their numbers; he had the big row taken out.)
-      A reading the reply states for an ambiguous input ("I took 20×13 cm as 20 wide") is a hedge
+      A reading the reply states for an ambiguous input (reading 20×13 cm as 20 wide) is a hedge
       too: check the input's source (the sender's message, a drawing), and when it cannot settle it,
       deliver both readings. (2026-10-09: six landscape options for a print that
       was 13 wide by 20 tall, when it had to be portrait.)
@@ -482,6 +513,24 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
       model should run it. The reflection on that reply tested the proposed model and found it silent,
       and did not ask what would restart the build. The seat had room again in the morning; the build
       started twelve hours later, when the owner asked for the same feature a second time.)
+- [ ] **Which answer removes the block?** Compare each choice on a proposed administrator
+      handoff with the operation that failed. Check who runs the service separately from which
+      session can make the change. Keep the ticket with its operator and name the missing tool
+      and the first check on return. Responsibility grants no extra access. (2026-12-15: a
+      ticket lacked an approved tool for one tenant. None of three choices supplied it, yet
+      the panel asked the owner to find an administrator.)
+      **What can still be tested without the write?** Before accepting a full stop, check
+      for a prior success to compare and an offline test of the suspected cause. Keep those
+      checks with the same ticket. Prior success is evidence, not permission. (2026-12-16:
+      a missing gateway tool stopped diagnosis too. The failed request was still unknown,
+      but the routing code could be tested without changing the service.)
+- [ ] **A stop a reflection adds is run on today's state.** Before committing a rule that stops a
+      class of sends, runs or tool calls, run its check on the live system. A rule that stops every
+      case today (an absent channel, a missing tool, a closed account) bans the owner's orders.
+      Name the one decision that clears it, and check that the action exists. (2026-12-16: a rule
+      added on 12-15 stopped every Teams send because this install has no gateway Teams channel.
+      Two ordered sends stalled, and a relay asked the owner to connect Teams, an action that does
+      not exist here.)
 - [ ] **A watcher on his own click is still a question to him.** When the hold waits for something
       only he can do (chain a helper chat, pick an option, give a go), a watcher on it clears only
       when he acts. Ask one more thing: does the WORK need it, or does another route do the same
@@ -543,6 +592,23 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
       traffic, a target diagram drew a new cable from the main router to the robot switches and
       made its phase mandatory, for a need nobody had stated; the colleague asked why the switches
       needed that link at all.)
+- [ ] **Can a newcomer follow one case?** For a guide that teaches a process, set the summary
+      aside. At each step, use the page to explain what changes, who gets the result and how
+      the proposed improvement helps. Flag any step that needs insider knowledge to connect
+      the example to the figures. (2026-12-15: a guide put four stages on page 2 and eight
+      categories of work on page 8. The reader had to work out which hours belonged where.)
+- [ ] **What work disappears?** For an automation estimate, check whether even the optimistic
+      case keeps every handoff. Compare it with one job redesigned through acceptance. Count
+      setup, reuse, review and rework. Keep hours saved on that job separate from hours saved
+      across the team. Which dependency actually moves delivery? (2026-12-15: three scenarios
+      varied the speed of design tasks. The model was already in the first review. It missed
+      reuse of a whole assembly and converted labour savings directly into days.)
+- [ ] **Compare the reference workflow before the redesign.** When a named product is the
+      model, try the same example in both. Which actions or objects does the new version
+      require that the original does not? Make one edit that changes the result. Compare
+      what each saves and what each does after reopening, using the same inputs.
+      (2026-12-15: an editor passed its own tests but required separate AND and OR blocks.
+      In the original, the connections themselves combined the conditions.)
 - [ ] **A generator is tested on a second input.** When the ask is a repeatable method, check
       a different input with the same code and no hand tuning. Compare each requested output
       with its starting template. Count preparation, retries and repairs per accepted result.
@@ -586,6 +652,10 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
       For each editor moved into a panel, look for a visible button named for what it edits. Use
       it without a shortcut, change a value and check the result. (2026-12-14: a redesign kept
       all 12 controls behind Settings but lost the visible way to edit network parameters.)
+      **Measure the fitted picture.** On each viewport, compare the visible image with its
+      frame. If the picture must grow, compare the same source before and after. Check for
+      cropping and stretching. (2026-12-15: all six views fit on screen. At 1280×720 a
+      690 px player showed only 384 px of video. The smaller player showed 512 px.)
 - [ ] **An asked-for control is found cold, as a control.** When the ask names a control or another
       visible thing (a button on a named card, a switch, a field), open the picture and look for it
       without the source and without knowing where it is. Its presence in the page, a passing click
@@ -662,8 +732,12 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
       corrupted file became ~10 GB gone, two datasets among them.)
 - [ ] **A status answer is a delivery too.** "Where are we", "what is pending": the recipe that
       governs that work shapes the answer, and its report artifact (a commit diagram, a Gantt, a
-      test sheet) is part of what was expected. (2026-10-05: \`orbis-coding\`'s diagram step never
+      test sheet) is part of what was expected. (2026-10-05: the coding recipe's diagram step never
       ran; the owner noted both the missing diagram and the wrong recipe.)
+      For each feature marked ready, read what the test actually checked. For a visible feature,
+      match the claim to the opening screenshot before any test action. (2026-12-15: a calendar
+      test checked seeking and page width. The opening view showed a date field and clip cards,
+      not a month grid or a timeline with labelled events.)
 - [ ] **The delivered reply is the artifact too (2026-10-04).** When a chart or image is owed
       inline, check the reply text against the channel's rendering procedure. In Tinker an
       \`[embed ref=...]\` alone fails the inline-diagram contract even when the file exists; a
@@ -677,6 +751,10 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
       The Full answer button, a ticket send, or a panel card is extra, not a substitute.
       (2026-12-08: a page rewrite sat on disk and the butler answered a missing-delivery report by
       sending another brief; this chat still did not hold the page.)
+- [ ] **Check the first document reply before a complaint.** In the rendered reply, find the
+      action for the requested version. If a local copy is the fallback, compare the full path
+      in the reply with the verified path on the reader's machine. (2026-12-15: the PDF marker
+      rendered as text. The retry gave the server path and only the folder on the other machine.)
 - [ ] **A complaint about what he SEES is measured where he sees it (2026-11-21).** When the ask
       is "I see X" (duplicates, too many rows, a wrong number on a page), check that the turn
       counted X on that page or on the API the page reads, before it built or briefed a fix. A
@@ -701,7 +779,41 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
   | code you edited but did not deploy          | say **written, not running**: source ≠ built ≠ restarted                                                                                                                                          |
   | a file / document he should open            | a clickable path or a media attachment that opens on HIS machine; naming it is not a link. A path that was hard to click (2026-10-18 11:29, the Ink & Switch PDF) is the same miss as 2026-09-16. |
   | a file he RUNS (macros, a script, a tool)   | the delivered file, unpatched, run in HIS program                                                                                                                                                 |
+  | a physical result (a print, a robot move)   | the device's own record of THAT attribute (pages per colour, a position), read before and after. A job list's "completed" proves the hand-off only                                                |
+  | a fault that comes and goes (model, link)   | a count of real use before and after the repair: tries, and how many failed. One good try or a replay clears nothing                                                                              |
 
+- [ ] **A fault that comes and goes is cleared by a count, not by a good try.** Count real use
+      before and after the repair (a model: \`python3 -I
+~/.openclaw/workspace/scripts/model-turn-outcomes.py <model> --since <day> --split <repair
+time>\`). Too few tries after it: the claim is "not proven yet", with the count so far. Then
+      look for a result that speaks against the claim, in the worker's own folder and in every
+      earlier ticket on the same ask, another area's too. And see who closed the step: a model
+      does not close its own repair.
+      (2026-12-20: a small local model was reported as repaired on four replayed prompts and one
+      live turn. The replay that had "stopped halfway" had hit the replay's own round limit; none
+      of 45 real turns had. A blind comparison had scored the new prompt lower on 11 of 15
+      answers. It was reported two hours before, in a ticket of another area: the answering chat
+      was refused that ticket, and its brief to a fresh worker named neither the ticket nor its
+      folder. The turn that closed the step ran on the model under repair.)
+- [ ] **What did the passing test prove?** For an automatic action, trace one real selection
+      from the click to the input the calculation actually read. Compare the requested result
+      before, after and on reload. Separate a correct refusal, manual assistance and a test
+      fixture from success on that input. (2026-12-15: the browser suite passed because a test
+      scene worked and the real one failed safely. The click read zero samples despite three
+      visible feeds. None of the three positions changed.)
+- [ ] **Does the affected account need a new login?** Compare the recommended panel action
+      with the original request. A selector can prove a seat is unavailable, not that the
+      machine lost its login. For a switch alone, report the refusal and the active account.
+      Do not turn it into a sign-in request or a credential search. (2026-12-16: one incomplete
+      record led to a sign-in button on a seat switch.) Before recommending a sign-in or a
+      seat, check that account's existing allowance and the route the failing request uses.
+      Neither proves the other. If either check is blocked, say which. (2026-12-15: a host
+      CLI reported Free. The hosted gateway later showed a weekly allowance, but its saved
+      settings lacked the subscription endpoint. The original error was not captured.)
+- [ ] **Can the recipient sign in?** A working preview and a saved browser test do not prove
+      access. Check that the reply names a private sign-in action verified on the recipient's
+      device, or says what blocks it. Do not read, print or use a saved password to test delivery.
+      (2026-12-15: the reply pointed to a line in a test script instead of a usable control.)
 - [ ] **The page he named, not the page behind it (2026-10-07).** Asked to add an item to a named
       wiki page, a turn decided that page was an alias, edited a neighbouring page, and called it
       done because that file grew. The named page renders a static one-pager and never shows that
@@ -730,12 +842,21 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
       reported as working on two colour pictures. The page lists a depth view beside the colour
       one, and that view gave no picture. The owner met it on the page fifteen minutes later, and
       the first answer to his question again tested colour only and called the cameras fine.)
+- [ ] **Check every output, not just the active window.** For automatic playback, use muted
+      fixtures with two chats, a missing source and a switch during a delayed start. Check which
+      reply is highlighted and which players receive a start. Test independent outputs with
+      stub players and default settings. (2026-12-15: a presence check missed lines without a
+      source chat, and the host could play a second copy without checking the selected chat.)
 - [ ] A precondition in his report IS the test setup. If you cannot render it, the appearance is
       UNVERIFIED; never upgrade a string match into a claim about what he will see.
 - [ ] **A write to shared data is not finished until you LOOKED at what reads it.** Count what the
       reading surface shows now (rows, chips, options, dots) against before. A count that moved by
       an order of magnitude is the finding, in either direction. Cheap count (an RPC, \`grep -c\`, a
       \`querySelectorAll\` in the live page): get it; otherwise say UNVERIFIED.
+- [ ] **Find readers by the stored key, not the new helper.** When a stored value changes form,
+      check every direct reader, including apps outside the migration test's folders. Replay the new
+      form with synthetic data through each distinct read path. (2026-12-15: a test compared copies
+      of a resolver. The mail-triage view had no copy, sent the reference as the value and lost Dismiss.)
 - [ ] **A threshold in someone else's units is a hostage to their rescaling.** An absolute cut on a
       vendor score, price, token count or benchmark index will one day mean something else without
       anyone editing it. Prefer an ordinal or relative cut; where an absolute one is unavoidable,
@@ -744,7 +865,10 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
 Each row was bought with a repeat failure: stale dist after a source edit, three times on
 2026-07-30; a correct hex colour in the served DOM that rendered as nothing (2026-08-04); a control
 behind an expander "verified" twice without expanding (2026-08-11, the owner's report named the expand
-step as the setup); a "blink" shipped as a sound (2026-09-06). The shared-data rule (2026-09-05): Artificial
+step as the setup); a "blink" shipped as a sound (2026-09-06); sixty sheets reported as printed in
+colour from a printer's job list, which records no colour, came out grey; the printer's own page
+counters per colour would have shown it (2026-12-18; on 2026-09-16 a print sent from a dialog had
+already failed silently, with nothing reaching the printer). The shared-data rule (2026-09-05): Artificial
 Analysis rebased its index, scores fell ~15–25 %, the cron wrote them correctly, and the literal gate
 \`53\` cut SMART MODELS from 23 to 2. Every check was green; the owner found it in the model picker.
 
@@ -783,6 +907,13 @@ change beats a note.
 - [ ] **MEMORY: does the next session need something no recipe or code can carry?** A preference,
       a decision, a correction, a hard-won gotcha: write it now and name the path. Never a one-off
       fact. A lesson he taught twice goes to high prominence in the memory index, and you say so.
+- [ ] **An order keeps the scope of the prompt it came from.** Before a brief, a new card or a
+      memory note restates an order of his, find the prompt it came from. A prompt that opens
+      \`Regarding "<title>"\` is his answer on that card: its general words ("from now on", "no X",
+      "we use Y") are read inside the card's subject. A brief or note that makes them a house rule
+      is the gap: correct it, never store it. (2026-12-17: an answer on a judge's fallback card was
+      briefed as a reroute of all light model work, and the reflection on that turn stored it in
+      memory as a standing order. The owner narrowed it to the card 48 minutes later.)
 - [ ] **RIPPLE: what did this make stale?** Code, docs, memory, and public surfaces you cannot edit
       from here (READMEs, sites, posts, store listings). Staleness you merely noticed counts the
       same as staleness you caused. Follow fixed cascades to their end. Under two minutes: fix it
@@ -803,7 +934,7 @@ _Why this chapter came with your prompt: his prompt says he did not see, receive
 something. v4 chapter 10 (the delivery channel is in scope, 2026-08-26, after a completed 304-page
 build reached him as a wall of thinking with no answer attached)._
 
-"done?", "I don't see an answer", "just thinking", bubbles fused together, a duplicated or missing
+"done?", a report that no answer is visible, "just thinking", bubbles fused together, a duplicated or missing
 reply: that is a defect report about the channel, and this reflection owns it. Answering the
 original question again while stepping over the delivery failure fixes nothing; the next turn is
 lost the same way.
@@ -840,6 +971,12 @@ enough that guessing is never justified.
    echoing your own query back. Absent from \`#messages\` while present in steps 1–2 is the
    signature of **persisted-but-not-painted**.
 
+For a **broken document link**, inspect the action in that exact rendered answer, not just the
+filename. Check its target against the requested version. A local file control is not a link a
+colleague can use. Verify opening on the intended device separately from recipient access.
+(2026-12-15: a PDF \`file://\` link and a \`MEDIA:\` line were visible as plain text. The retry
+verified the bytes on the gateway, not an open in the reader.)
+
 ### Before trusting "already fixed"
 
 - [ ] Establish all three: the commit is an ancestor of HEAD, the symbol is in the BUILT bundle,
@@ -859,7 +996,7 @@ tinker-bridge while the session ran on cc-bridge.
 
 ### Auto-detect the class without him naming it
 
-- A long thinking/tool loop with no answer bubble, then "I did not see any answer" / "try again" /
+- A long thinking/tool loop with no answer bubble, then a report that no answer appeared / "try again" /
   "done?": treat as **persisted-or-on-disk, not painted**. Reload-first line, then the answer from
   the artifact, then the autopsy.
 - Fused thinking bubbles: the same event from the other side. When the stream stops mid-turn the

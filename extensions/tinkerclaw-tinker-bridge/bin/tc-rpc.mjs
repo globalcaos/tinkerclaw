@@ -47,9 +47,9 @@
  *                       built-in WebSocket, a method it has no scope for, or the connection failed,
  *                       was refused or timed out before the request frame was written. Sending the
  *                       call again, through `openclaw gateway call` for one, cannot apply it twice.
- *   5  OUTCOME_UNKNOWN  the request frame was written, then the call timed out or the connection
- *                       was lost before the answer came: the gateway may have applied it. Read the
- *                       state back before repeating a call that changes it.
+ *   5  OUTCOME_UNKNOWN  the request was sent, then the call timed out, the connection was lost, or
+ *                       the answer was cut or says nothing tc-rpc can read: the gateway may have
+ *                       applied it. Read the state back before repeating a call that changes it.
  *   6  INTERNAL         an unexpected failure inside tc-rpc.
  * 4 is no longer used: it meant "the connection failed", which is now 3 or 5 depending on whether
  * the request had been written. Each error is one line on stderr, and nothing tc-rpc prints
@@ -248,16 +248,31 @@ const NOT_CONNECTED_CODES = new Set([
 
 /**
  * One call through the worker route; settles with { code, out } or { code, err }, never rejects.
- * The route answers 200 with tc-rpc's own exit code for anything it dispatched or refused; any
- * other status is a refusal before dispatch (NOT_SENT) up to 499, and OUTCOME_UNKNOWN from 500.
+ *
+ * FORK 2026-12-22 (bug-log `tc-rpc-resent-after-unreadable-answer`): after NOT_SENT, main() and the
+ * plan prompt send the call again, so only an answer that proves the call did not run may give it:
+ *   200 with a code of EXIT     that code; the route says itself what became of the call
+ *   4xx                         NOT_SENT; the route refused it, or this gateway has no such route
+ *   503 with an `error` text    NOT_SENT; the route has no endpoint to send from (admit())
+ * Anything else is OUTCOME_UNKNOWN: any other status or body, and an answer of any status that broke
+ * off or ran out of time. A redirect too: following it would send the call to another address.
  */
 export async function callWorkerRoute({ url, token, method, params, timeoutMs }) {
+  // The request was on its way when this went wrong.
+  const lost = (what, err) => ({
+    code: EXIT.OUTCOME_UNKNOWN,
+    err:
+      err?.name === "TimeoutError" || err?.name === "AbortError"
+        ? `timed out after ${timeoutMs} ms waiting for the answer to ${method} from the worker route`
+        : `${what}: ${err?.message ?? err}`,
+  });
   let res;
   try {
     res = await fetch(url, {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: JSON.stringify({ method, params, timeoutMs }),
+      redirect: "manual",
       signal: AbortSignal.timeout(Math.min(timeoutMs + 5_000, MAX_TIMER_MS)),
     });
   } catch (err) {
@@ -268,29 +283,33 @@ export async function callWorkerRoute({ url, token, method, params, timeoutMs })
         err: `could not reach the worker route at ${new URL(url).origin} (${code})`,
       };
     }
-    const timedOut = err?.name === "TimeoutError" || err?.name === "AbortError";
-    return {
-      code: EXIT.OUTCOME_UNKNOWN,
-      err: timedOut
-        ? `timed out after ${timeoutMs} ms waiting for the answer to ${method} from the worker route`
-        : `the worker route failed: ${err?.message ?? err}`,
-    };
+    return lost("the worker route failed", err);
+  }
+  let text;
+  try {
+    text = await res.text();
+  } catch (err) {
+    return lost(`the answer of the worker route broke off (HTTP ${res.status})`, err);
   }
   let body;
   try {
-    body = JSON.parse(await res.text());
+    body = JSON.parse(text);
   } catch {
     body = undefined;
   }
-  if (res.status === 200 && body && Number.isInteger(body.code)) {
+  if (res.status === 200 && Object.values(EXIT).includes(body?.code)) {
     return body.code === EXIT.OK
       ? { code: EXIT.OK, out: typeof body.out === "string" ? body.out : "null" }
       : { code: body.code, err: typeof body.err === "string" ? body.err : `exit ${body.code}` };
   }
   const why = typeof body?.error === "string" ? `: ${body.error}` : "";
-  return res.status < 500
+  const refused = (res.status >= 400 && res.status < 500) || (res.status === 503 && why !== "");
+  return refused
     ? { code: EXIT.NOT_SENT, err: `the worker route refused the call (HTTP ${res.status}${why})` }
-    : { code: EXIT.OUTCOME_UNKNOWN, err: `the worker route failed (HTTP ${res.status}${why})` };
+    : {
+        code: EXIT.OUTCOME_UNKNOWN,
+        err: `the worker route gave no answer tc-rpc can read (HTTP ${res.status}${why})`,
+      };
 }
 
 /** The connect params core's GatewayClient sends for a backend caller with a shared token. */
@@ -329,6 +348,21 @@ function describeError(error) {
 
 function redact(text, secret) {
   return secret ? String(text).split(secret).join("<redacted>") : String(text);
+}
+
+/**
+ * The JSON of an answer without the secrets. FORK 2026-12-22 (bug id redaction-breaks-json): they are cut from its strings and
+ * names, not from its text. There a token of digits also met a number, and one with a quote in it was not found.
+ */
+export function redactJson(json, ...secrets) {
+  const clean = (text) => secrets.reduce((rest, secret) => redact(rest, secret), text);
+  const cleaned = JSON.parse(json, (_name, value) => {
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      return Object.fromEntries(Object.entries(value).map(([name, v]) => [clean(name), v]));
+    }
+    return typeof value === "string" ? clean(value) : value;
+  });
+  return JSON.stringify(cleaned, null, 2);
 }
 
 function oneLine(text) {
@@ -454,10 +488,11 @@ export function callGateway({ url, origin, token, method, params, scopes, timeou
 export async function main(argv, env, io = process) {
   const secret = (env.OPENCLAW_GATEWAY_TOKEN ?? "").trim();
   const workerSecret = (env.TC_MCP_TOKEN ?? "").trim();
-  const print = (stream, text) => stream.write(`${redact(redact(text, secret), workerSecret)}\n`);
+  const print = (json) => io.stdout.write(`${redactJson(json, secret, workerSecret)}\n`);
   const fail = (code, message) => {
     const note = OUTCOME_NOTE[code];
-    print(io.stderr, `tc-rpc: ${oneLine(message)}${note ? `; ${note}` : ""}`);
+    const line = `tc-rpc: ${oneLine(message)}${note ? `; ${note}` : ""}`;
+    io.stderr.write(`${redact(redact(line, secret), workerSecret)}\n`);
     return code;
   };
   let args;
@@ -486,7 +521,7 @@ export async function main(argv, env, io = process) {
       timeoutMs: args.timeoutMs,
     });
     if (viaRoute.code === EXIT.OK) {
-      print(io.stdout, viaRoute.out);
+      print(viaRoute.out);
       return EXIT.OK;
     }
     // Sent, or answered: report it. Not sent: the shared-token way may still work.
@@ -522,7 +557,7 @@ export async function main(argv, env, io = process) {
   if (result.code !== EXIT.OK) {
     return fail(result.code, result.err);
   }
-  print(io.stdout, result.out);
+  print(result.out);
   return EXIT.OK;
 }
 

@@ -20,6 +20,7 @@ const MIN = 60 * 1000;
 let file: string;
 beforeEach(() => {
   file = join(mkdtempSync(join(tmpdir(), "thal-cool-")), "cooling.json");
+  delete process.env.CLAUDE_CONFIG_DIR; // the account in use is unknown unless a test names one
   clearThalamusCoolingCache();
 });
 afterEach(() => {
@@ -203,6 +204,51 @@ describe("a Claude limit belongs to the account that hit it", () => {
     limit({ provider: "claude-code", untilMs: NOW + 60 * MIN, account: "B" });
     const b = readThalamusCooling({ file, nowMs: NOW, liveAccount: "B" });
     expect(b.until.get("anthropic")).toBe(NOW + 60 * MIN);
+  });
+
+  it("a limit of one account leaves the other account's in place", () => {
+    limit({ provider: "claude-code", untilMs: NOW + 900 * MIN, account: "A" });
+    limit({ provider: "claude-code", untilMs: NOW + 60 * MIN, account: "B" });
+    const a = readThalamusCooling({ file, nowMs: NOW, liveAccount: "A" });
+    expect(a.until.get("anthropic")).toBe(NOW + 900 * MIN);
+    expect(a.entries.anthropic?.account).toBe("A");
+    // B's reset passes: B opens again, A stays closed until its own.
+    expect(open("B", NOW + 61 * MIN)).toEqual([]);
+    expect(open("A", NOW + 61 * MIN)).toEqual(["anthropic"]);
+  });
+
+  it("a model's own limit of one account leaves the other account's in place", () => {
+    const fable = (account: string, minutes: number) =>
+      recordModelLimit({
+        raw: "You've hit your Fable limit",
+        untilMs: NOW + minutes * MIN,
+        account,
+        nowMs: NOW,
+        file,
+      });
+    fable("A", 900);
+    expect(fable("B", 60)?.key).toBe("model:fable");
+    expect(open("A", NOW + 61 * MIN)).toEqual(["model:fable"]);
+    expect(open("B", NOW + 61 * MIN)).toEqual([]);
+  });
+
+  it("a limit of an unknown account counts beside a longer one of a known account", () => {
+    limit({ provider: "claude-code", untilMs: NOW + 900 * MIN, account: "A" });
+    limit({ provider: "claude-code", untilMs: NOW + 60 * MIN });
+    expect(open("B")).toEqual(["anthropic"]);
+    // Both count on A, and with the account in use unknown: the longer one speaks, whichever was filed last.
+    for (const liveAccount of ["A", undefined]) {
+      const c = readThalamusCooling({ file, nowMs: NOW, liveAccount });
+      expect(c.until.get("anthropic")).toBe(NOW + 900 * MIN);
+    }
+  });
+
+  it("still reads a file that holds an account's limit under the plain key", () => {
+    const held = { until: NOW + 900 * MIN, since: NOW, reason: "rate_limit", stated: true };
+    writeFileSync(file, JSON.stringify({ anthropic: { ...held, account: "A" } }));
+    limit({ provider: "claude-code", untilMs: NOW + 60 * MIN, account: "B" });
+    expect(open("A", NOW + 61 * MIN)).toEqual(["anthropic"]);
+    expect(open("B", NOW + 61 * MIN)).toEqual([]);
   });
 
   it("an unknown account on either side counts, and other vendors carry none", () => {

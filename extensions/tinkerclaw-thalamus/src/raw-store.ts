@@ -11,15 +11,15 @@
 import { createHash } from "node:crypto";
 import {
   chmodSync,
-  existsSync,
   mkdirSync,
   readFileSync,
   readdirSync,
   rmdirSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { rawResultName } from "openclaw/plugin-sdk/fork-thalamus";
 import type { ThalamusStore } from "./store.js";
 
@@ -39,6 +39,15 @@ export function createRawStore(o: {
   const now = o.now ?? Date.now;
   const root = resolve(o.dir);
   const maxBytes = o.maxBytes ?? DEFAULT_MAX_RAW_BYTES;
+  const inside = (path: string): boolean => path.startsWith(root + sep);
+  /** The file holds the whole text: a write that a full disk or a crash cut short leaves a smaller one. */
+  const isWhole = (path: string, bytes: number): boolean => {
+    try {
+      return statSync(path).size === bytes;
+    } catch {
+      return false;
+    }
+  };
 
   return {
     /** Keep the raw text; returns where, or undefined when it cannot be kept (too big, no store, a write failed). */
@@ -53,9 +62,13 @@ export function createRawStore(o: {
       const bytes = Buffer.byteLength(p.text, "utf8");
       if (!store || bytes > maxBytes) return undefined;
       const name = rawResultName(p.text);
-      const dir = join(root, sessionDir(p.session));
-      const path = join(dir, name);
+      let written: string | undefined;
       try {
+        // One row per text, so one file per text: a copy another chat kept is used again. A second file would leave the
+        // first one with no row, and prune could never find it.
+        const known = resolve(store.getRaw(name)?.path ?? "");
+        const path = inside(known) ? known : join(root, sessionDir(p.session), name);
+        const dir = dirname(path);
         mkdirSync(dir, { recursive: true, mode: 0o700 });
         try {
           chmodSync(root, 0o700);
@@ -63,7 +76,10 @@ export function createRawStore(o: {
         } catch {
           /* not ours to chmod */
         }
-        if (!existsSync(path)) writeFileSync(path, p.text, { mode: 0o600 });
+        if (!isWhole(path, bytes)) {
+          written = path;
+          writeFileSync(path, p.text, { mode: 0o600 });
+        }
         store.putRaw({
           name,
           ts: now(),
@@ -76,6 +92,14 @@ export function createRawStore(o: {
         });
         return { name, path };
       } catch {
+        // Not kept: a file with no row would never be pruned.
+        if (written) {
+          try {
+            unlinkSync(written);
+          } catch {
+            /* it was never created */
+          }
+        }
         return undefined;
       }
     },
@@ -87,10 +111,14 @@ export function createRawStore(o: {
       const row = store?.getRaw(name);
       if (!store || !row) return undefined;
       const path = resolve(row.path);
-      if (!path.startsWith(root + sep)) return undefined;
+      if (!inside(path)) return undefined;
       try {
         const text = readFileSync(path, "utf8");
-        store.noteRecall(name, now());
+        try {
+          store.noteRecall(name, now());
+        } catch {
+          /* only the count is lost, not the text */
+        }
         return text;
       } catch {
         return undefined;
@@ -105,11 +133,11 @@ export function createRawStore(o: {
       for (const row of store.rawOlderThan(olderThanTs)) {
         try {
           const path = resolve(row.path);
-          if (path.startsWith(root + sep)) {
+          if (inside(path)) {
             try {
               unlinkSync(path);
-            } catch {
-              /* already gone */
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
             }
           }
           store.deleteRaw(row.name);

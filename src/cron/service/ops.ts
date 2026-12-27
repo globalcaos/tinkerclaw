@@ -6,6 +6,7 @@ import {
   createRunningTaskRun,
   failTaskRunByRunId,
 } from "../../tasks/detached-task-runtime.js";
+import { isGatewayGoingDown } from "../going-down.js";
 import { createCronExecutionId } from "../run-id.js";
 import type { CronJob, CronJobCreate, CronJobPatch } from "../types.js";
 import {
@@ -194,7 +195,8 @@ export async function start(state: CronServiceState) {
     // this path runs before the scheduler begins servicing regular timer ticks.
     // Avoid an extra reload/write cycle on startup.
     await ensureLoaded(state, { skipRecompute: true });
-    const changed = recomputeNextRuns(state);
+    // FORK 2026-12-23: not in a gateway that goes down again. What it has not caught up on stays due for the next one.
+    const changed = !isGatewayGoingDown() && recomputeNextRuns(state);
     if (changed) {
       await persist(state);
     }
@@ -215,7 +217,7 @@ export async function start(state: CronServiceState) {
       });
     }
     armTimer(state);
-    scheduleRestartReruns(state, reruns, (jobId) => enqueueRun(state, jobId, "force"));
+    scheduleRestartReruns(state, reruns, (jobId) => run(state, jobId, "force"));
     state.deps.log.info(
       {
         enabled: true,
@@ -703,6 +705,9 @@ async function finishPreparedManualRun(
     coreResult,
     endedAt,
   });
+  if (coreResult.cutByRestart) {
+    return; // as in applyOutcomeToStoredJob (timer.ts)
+  }
 
   await locked(state, async () => {
     await ensureLoaded(state, { skipRecompute: true });

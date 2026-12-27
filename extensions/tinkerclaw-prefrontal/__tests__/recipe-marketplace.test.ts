@@ -278,3 +278,58 @@ describe("makeRatingLookup — RatingLookup over the warmed marketplace cache", 
     expect(lookup("uncached")).toBeUndefined();
   });
 });
+
+describe("what a publish leaves in the cache", () => {
+  const REF = "globalcaos/debug";
+
+  it("adds the new version to the ones already known, and keeps rating and yanked versions", async () => {
+    const known = meta(REF, ["1.4.2", "1.4.3"], { rating: 5, yanked: ["1.4.3"] });
+    const mkt = createMarketplace({ fetchImpl: vi.fn(async () => known) });
+    await mkt.getMeta(REF);
+    const bonus = mkt.getRatingBonusSync(REF);
+    mkt.recordMarketplaceCache({ kitRef: REF, versions: ["1.5.0"] });
+    expect(await mkt.resolveVersion(REF, "latest")).toBe("1.5.0");
+    expect(await mkt.resolveVersion(REF, "~1.4.0")).toBe("1.4.2");
+    expect(await mkt.hasVersion(REF, "1.4.3")).toBe(true);
+    expect(mkt.getRatingBonusSync(REF)).toBe(bonus);
+  });
+
+  it("does not put off the next refresh of the older data", async () => {
+    let t = 0;
+    const fetchImpl = vi.fn(async () => meta(REF, ["1.0.0"]));
+    const mkt = createMarketplace({ fetchImpl, ttlMs: 100, now: () => t });
+    await mkt.getMeta(REF);
+    t = 90;
+    mkt.recordMarketplaceCache({ kitRef: REF, versions: ["1.1.0"] });
+    t = 110;
+    await mkt.getMeta(REF);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["the list from before it", meta(REF, ["1.4.3"])],
+    ["nothing published yet", null],
+  ])("is not undone by an earlier request that answers later with %s", async (_name, answer) => {
+    let reply: (m: MarketplaceMeta | null) => void = () => {};
+    const fetchImpl = vi.fn(() => new Promise<MarketplaceMeta | null>((done) => (reply = done)));
+    const mkt = createMarketplace({ fetchImpl });
+    const early = mkt.getMeta(REF);
+    mkt.recordMarketplaceCache({ kitRef: REF, versions: ["1.5.0"] });
+    reply(answer);
+    expect((await early)?.versions).toContain("1.5.0");
+    expect(await mkt.resolveVersion(REF, "latest")).toBe("1.5.0");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a pin written with a leading v", () => {
+  it.each([
+    ["v1.2.3", "1.2.3"],
+    ["1.2.3", "v1.2.3"],
+  ])("%s finds the published %s, in its published spelling", async (pin, published) => {
+    const mkt = createMarketplace({ fetchImpl: async () => meta("a/b", [published]) });
+    expect(await mkt.resolveVersion("a/b", pin)).toBe(published);
+    expect(await mkt.hasVersion("a/b", pin)).toBe(true);
+    expect(await mkt.hasVersion("a/b", "v1.2.4")).toBe(false);
+  });
+});

@@ -335,3 +335,28 @@ describe("makeRedactionGate (the 2026-08-05 rule: no history write under a live 
     expect(ran).toEqual(["k"]);
   });
 });
+
+describe("an answer the gateway replaced after the page drew it", () => {
+  const OLD = "The timing run is still recording and the report comes after six.";
+  const NOTE = "(Withdrawn: no tool result showed it.)";
+  const incoming = [srv("x", "assistant", NOTE, { supersedes: [OLD] })];
+
+  it("swaps the text in a streamed row that has no identity, and leaves the prompt alone", () => {
+    const page: Row[] = [
+      { role: "user", content: `You said: ${OLD}` },
+      { role: "assistant", content: [{ type: "text", text: `Looking.${OLD}` }] },
+      { role: "assistant", content: OLD },
+    ];
+    expect(applyRedactedRows(page, incoming, { sweep: true })).toBe(2);
+    expect(JSON.stringify(page[1])).toContain(`Looking.${NOTE}`);
+    expect(page[2].content).toBe(NOTE);
+    expect(page[0].content).toContain(OLD);
+    expect(applyRedactedRows(page, incoming, { sweep: true })).toBe(0);
+  });
+
+  it("waits while a turn is being written", () => {
+    const page: Row[] = [{ role: "assistant", content: OLD }];
+    expect(applyRedactedRows(page, incoming, {})).toBe(0);
+    expect(page[0].content).toBe(OLD);
+  });
+});

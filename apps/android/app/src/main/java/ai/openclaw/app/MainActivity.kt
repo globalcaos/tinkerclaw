@@ -65,7 +65,7 @@ class MainActivity : ComponentActivity() {
       }
     }
 
-    // FORK 2026-10-19 (the architect: phone app) — the Jarvis build checks the door for a newer APK at start
+    // FORK 2026-10-19 (the owner: phone app) — the Jarvis build checks the door for a newer APK at start
     // and then every six hours while it is on screen.
     if (BuildConfig.JARVIS_APP) {
       lifecycleScope.launch {
@@ -114,7 +114,7 @@ class MainActivity : ComponentActivity() {
     handleJarvisIntent(intent)
   }
 
-  // FORK 2026-10-19 (the architect: phone app) — jarvis://pair links (the door's pair page) and the
+  // FORK 2026-10-19 (the owner: phone app) — jarvis://pair links (the door's pair page) and the
   // "Jarvis update ready" notification both land here.
   private fun handleJarvisIntent(intent: android.content.Intent?) {
     if (!BuildConfig.JARVIS_APP || intent == null) return
@@ -168,7 +168,7 @@ class MainActivity : ComponentActivity() {
   }
 
   private fun handleAssistantIntent(intent: android.content.Intent?) {
-    // FORK 2026-10-21 (the architect): the side-key long press, with Jarvis as the digital assistant app,
+    // FORK 2026-10-21: the side-key long press, with Jarvis as the digital assistant app,
     // listens for a voice prompt and sends it to Tinker (jarvis/JarvisAssist.kt).
     if (BuildConfig.JARVIS_APP && intent?.action == Intent.ACTION_ASSIST) {
       setIntent(Intent(intent).setAction(Intent.ACTION_MAIN))

@@ -39,6 +39,8 @@ export type IndexedEntry = {
   /** FORK 2026-11-29: the line's bytes in the file, [start, end) without its newline. */
   start: number;
   end: number;
+  /** FORK 2026-12-23: its place on the branch the last time it was on it (isOnBranch); -1: never. */
+  branchAt: number;
 };
 
 /** root → leaf; seq = index + 1. */
@@ -103,6 +105,7 @@ export class TranscriptIndex {
    */
   private entryLines: IndexedEntry[] = [];
   private leafId: string | null = null;
+  private linear = true;
   private branch: IndexedEntry[] = [];
   private epoch = "";
   private header: unknown = undefined;
@@ -121,6 +124,8 @@ export class TranscriptIndex {
   private generation = 0;
   /** Reads of the rows of a demoted index (refresh() or the sliced prewarm). */
   rematerializations = 0;
+  /** FORK 2026-12-22: why the rows were last dropped (logged with the re-read that follows). */
+  lastDropReason: TranscriptRowsDropReason = "other";
   /** FORK 2026-12-09: Date.now() when the registry last handed this index out (its idle clock). */
   lastUsedMs = 0;
   /**
@@ -135,10 +140,58 @@ export class TranscriptIndex {
   constructor(private readonly filePath: string) {}
 
   refresh(): BranchView {
+    return this.refreshIndex(false);
+  }
+
+  get isLinearBranch(): boolean {
+    return this.linear && this.branch.length === this.entryLines.length && !this.duplicateIds;
+  }
+
+  hasEpoch(epoch: string): boolean {
+    return this.epoch === epoch;
+  }
+
+  /**
+   * Read a suffix in file order only while that order is the entire branch. A demotion
+   * retained the byte ranges and the epoch. Leave the old rows dropped, including on an
+   * append. Rewrites, switches, fidelity gaps and long appends need the ordinary prewarm.
+   */
+  readLinearTail(epoch: string, from: number): unknown[] | null {
+    if (epoch !== this.epoch || from <= 0 || from > this.entryLines.length) {
+      return null;
+    }
+    const view = this.refreshIndex(true);
+    if (
+      !view ||
+      !this.isLinearBranch ||
+      view.epoch !== epoch ||
+      this.unindexedLines ||
+      this.unterminatedTail ||
+      this.parentCycleAt !== null
+    ) {
+      return null;
+    }
+    if (this.materialized) {
+      return this.entryLines.slice(from).map((entry) => entry.raw);
+    }
+    const fd = fs.openSync(this.filePath, "r");
+    try {
+      return this.parseRowRange(fd, from, this.entryLines.length);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  private refreshIndex(tailOnly: false): BranchView;
+  private refreshIndex(tailOnly: true): BranchView | null;
+  private refreshIndex(tailOnly: boolean): BranchView | null {
     this.lastRefreshMs = Date.now();
     const st = fs.statSync(this.filePath);
     const unchanged = st.ino === this.ino && st.size === this.size && st.mtimeMs === this.mtimeMs;
-    if (unchanged && this.materialized) {
+    if (tailOnly && st.size - this.offset > TRANSCRIPT_INDEX_PREWARM_MIN_BYTES) {
+      return null;
+    }
+    if (unchanged && (this.materialized || tailOnly)) {
       this.stats.noops++;
       return { epoch: this.epoch, entries: this.branch };
     }
@@ -148,7 +201,7 @@ export class TranscriptIndex {
     try {
       // FORK 2026-11-29: a demoted index reads its rows back first. A row that no longer parses to
       // the entry it indexed means the file was rewritten in place: that is a full build.
-      const rowsReadable = this.materialized || this.materializeRows(fd);
+      const rowsReadable = this.materialized || tailOnly || this.materializeRows(fd);
       if (unchanged && rowsReadable) {
         this.stats.noops++;
         return { epoch: this.epoch, entries: this.branch };
@@ -171,6 +224,11 @@ export class TranscriptIndex {
         const prevEntryCount = this.entryLines.length;
         const prevDuplicates = this.duplicateIds;
         this.ingest(this.readRange(fd, this.offset, st.size), this.offset);
+        if (!this.materialized) {
+          for (let i = prevEntryCount; i < this.entryLines.length; i++) {
+            this.entryLines[i]!.raw = undefined;
+          }
+        }
         if (!this.extendBranch(prevLeaf, prevEntryCount, prevDuplicates)) {
           this.rebuildBranch();
           if (prevLeaf && !this.branch.some((e) => e.id === prevLeaf)) {
@@ -178,6 +236,9 @@ export class TranscriptIndex {
           }
         }
       } else {
+        if (tailOnly) {
+          return null;
+        }
         // logging.md §4.4 transcript.index.build. The cause is read BEFORE the state is cleared.
         // `first` is "nothing was ever ingested", not "never refreshed": a file that held only a
         // header (or nothing) leaves `offset` at 0 with an inode already recorded, and calling the
@@ -197,6 +258,7 @@ export class TranscriptIndex {
         this.byId.clear();
         this.entryLines = [];
         this.leafId = null;
+        this.linear = true;
         this.offset = 0;
         this.headerProbe = Buffer.alloc(0);
         this.lastLineStart = 0;
@@ -231,10 +293,11 @@ export class TranscriptIndex {
    * FORK 2026-11-29: drop the parsed rows, keep the structure (see `materialized`). Returns false
    * when there was nothing to drop. The next refresh() reads the rows back from the file.
    */
-  demote(): boolean {
+  demote(reason: TranscriptRowsDropReason = "other"): boolean {
     if (!this.materialized || this.size < 0) {
       return false;
     }
+    this.lastDropReason = reason;
     for (const entry of this.entryLines) {
       entry.raw = undefined;
     }
@@ -273,12 +336,21 @@ export class TranscriptIndex {
    * rebuilds. Reads in pieces of about MATERIALIZE_READ_BYTES.
    */
   private materializeRows(fd: number): boolean {
+    const startedMs = Date.now();
     const raws = this.parseRowRange(fd, 0, this.entryLines.length);
     if (!raws) {
       return false;
     }
     this.installRows(raws, 0);
     this.rematerializations++;
+    noteRowsReread(this.filePath, {
+      bytes: this.indexedBytes,
+      rows: raws.length,
+      ms: Date.now() - startedMs,
+      via: "read",
+      dropped: this.lastDropReason,
+      caller: this.indexedBytes >= REREAD_LOG_MIN_BYTES ? callerOutsideTranscriptReads() : "",
+    });
     return true;
   }
 
@@ -335,6 +407,9 @@ export class TranscriptIndex {
     if (this.materialized) {
       return false;
     }
+    // FORK 2026-12-22: the caller chain is only whole before the first await.
+    const caller = this.indexedBytes >= REREAD_LOG_MIN_BYTES ? callerOutsideTranscriptReads() : "";
+    const startedMs = Date.now();
     const generation = this.generation;
     const parsed: unknown[] = [];
     let from = 0;
@@ -367,6 +442,14 @@ export class TranscriptIndex {
     }
     runSlice(() => this.installRows(parsed, 0));
     this.rematerializations++;
+    noteRowsReread(this.filePath, {
+      bytes: this.indexedBytes,
+      rows: parsed.length,
+      ms: Date.now() - startedMs,
+      via: "prewarm",
+      dropped: this.lastDropReason,
+      caller,
+    });
     return true;
   }
 
@@ -378,7 +461,8 @@ export class TranscriptIndex {
     if (st.ino === this.ino && st.size === this.size && st.mtimeMs === this.mtimeMs) {
       return "noop";
     }
-    if (st.ino === this.ino && this.offset > 0 && st.size >= this.offset) {
+    // A same-size edit is a rewrite even if both probes survived (see refreshIndex).
+    if (st.ino === this.ino && this.offset > 0 && st.size >= this.offset && st.size !== this.size) {
       const fd = fs.openSync(this.filePath, "r");
       try {
         if (this.headerProbeMatches(fd) && this.lastLineProbeMatches(fd)) {
@@ -476,6 +560,16 @@ export class TranscriptIndex {
     return this.entryLines.slice();
   }
 
+  /** FORK 2026-12-23: the entry an id names (the last copy of it), without a walk or a copy. */
+  entry(id: string): IndexedEntry | undefined {
+    return this.byId.get(id);
+  }
+
+  /** FORK 2026-12-23: whether the branch of the last refresh() holds this very entry. */
+  isOnBranch(entry: IndexedEntry): boolean {
+    return this.branch[entry.branchAt] === entry;
+  }
+
   /** As of the last refresh(); see IndexFidelity. */
   fidelity(): IndexFidelity {
     return {
@@ -559,7 +653,9 @@ export class TranscriptIndex {
       raw,
       start: lineStart,
       end: lineStart + lineBuf.length,
+      branchAt: -1,
     };
+    this.linear &&= entry.parentId === this.leafId;
     this.byId.set(obj.id, entry);
     this.entryLines.push(entry);
     this.leafId = obj.id;
@@ -601,7 +697,11 @@ export class TranscriptIndex {
       id = entry.parentId;
     }
     if (leafToOld.length > 0) {
+      const from = this.branch.length;
       this.branch = this.branch.concat(leafToOld.reverse());
+      for (let at = from; at < this.branch.length; at++) {
+        this.branch[at].branchAt = at;
+      }
     }
     this.branchExtends++;
     return true;
@@ -611,6 +711,9 @@ export class TranscriptIndex {
   private rebuildBranch() {
     const walked = walkParentChain(this.leafId, (id) => this.byId.get(id));
     this.branch = walked.branch;
+    for (let at = 0; at < this.branch.length; at++) {
+      this.branch[at].branchAt = at;
+    }
     this.parentCycleAt = walked.cycleAt;
   }
 
@@ -715,11 +818,23 @@ export function walkParentChain<E extends { parentId: string | null }>(
 //     idle for TRANSCRIPT_CACHE_IDLE_EVICT_MS is evicted, so what stays parsed is the set of chats
 //     read in the last minutes (the open tabs poll every few seconds), never every chat touched
 //     since the start.
+//
+// FORK 2026-12-22 (gateway memory, bug transcript-rows-reread-churn): the rows budget is 8 % of the
+// heap limit, at most 768 MiB (was 3 %, at most 256 MiB: 247 MB on the Pi). The chats the open tabs
+// poll added up to ~440 MB of transcripts (one of 203 MB), so the budget dropped whichever chat came
+// next and nearly every poll parsed a whole transcript again: a 120 s heap sample of the live gateway
+// had 2.6 of 6.8 GB allocated under that re-read (parseRowRange and its buffer slices), the largest
+// allocator by far, while the rows it puts back were 63 % of what was still alive after 300 s. Parsed
+// rows cost ~1.25x their file bytes (measured on 17 and 35 MB transcripts), so holding the polled set
+// costs ~0.3 GB more than the old budget and saves that re-parse. The idle rule still drops a chat
+// nobody reads for 10 min; OPENCLAW_TRANSCRIPT_INDEX_MAX_BYTES still overrides it in bytes. Every
+// re-read of 16 MiB or more is logged with its caller and why the rows were dropped, and a 10-minute
+// summary names the files (noteRowsReread below).
 /** Safety ceiling on held files; the working bound is structure bytes. */
 export const TRANSCRIPT_INDEX_REGISTRY_MAX_ENTRIES = 1024;
 /** Ceiling of the parsed-rows budget (file bytes); the budget itself is a share of the heap limit. */
-export const TRANSCRIPT_INDEX_REGISTRY_MAX_BYTES = 256 * 1024 * 1024;
-export const TRANSCRIPT_INDEX_ROWS_HEAP_SHARE = 0.03;
+export const TRANSCRIPT_INDEX_REGISTRY_MAX_BYTES = 768 * 1024 * 1024;
+export const TRANSCRIPT_INDEX_ROWS_HEAP_SHARE = 0.08;
 /** Ceiling and share of the structure budget (heap estimate of every held index's structure). */
 export const TRANSCRIPT_INDEX_STRUCTURE_MAX_BYTES = 96 * 1024 * 1024;
 export const TRANSCRIPT_INDEX_STRUCTURE_HEAP_SHARE = 0.01;
@@ -805,6 +920,124 @@ export function transcriptIndexRegistryLimits(): {
 }
 
 const log = createSubsystemLogger("gateway/transcript-index");
+
+/**
+ * FORK 2026-12-22 (bug transcript-rows-reread-churn): why an index's rows were dropped. "budget" =
+ * the registry's rows budget, "idle" = nobody read it for idleDemoteMs, "read cache" / "read cache
+ * budget" / "read cache idle" = the result cache above let go of it, "other" = a direct demote().
+ */
+export type TranscriptRowsDropReason =
+  | "budget"
+  | "idle"
+  | "read cache"
+  | "read cache budget"
+  | "read cache idle"
+  | "other";
+/** A re-read of at least this many file bytes gets its own log line with its caller. */
+export const REREAD_LOG_MIN_BYTES = 16 * 1024 * 1024;
+/** The re-read summary covers this window. */
+export const REREAD_SUMMARY_WINDOW_MS = 10 * 60_000;
+type RereadTally = { reads: number; bytes: number; ms: number; dropped: Map<string, number> };
+const rereadWindow = new Map<string, RereadTally>();
+let rereadWindowStartMs = 0;
+let rereadsTotal = 0;
+let rereadBytesTotal = 0;
+let rereadLog: ((message: string) => void) | undefined;
+
+/**
+ * The first stack frame outside this file and session-utils.fs (the readers that only pass a read
+ * through), as `function file:line`. Taken only for re-reads of REREAD_LOG_MIN_BYTES or more, where
+ * the parse costs far more than the stack.
+ */
+function callerOutsideTranscriptReads(): string {
+  const lines = (new Error().stack ?? "").split("\n").slice(2);
+  const out: string[] = [];
+  for (const line of lines) {
+    if (/transcript-index|session-utils\.fs|node:internal|\(native\)/.test(line)) {
+      continue;
+    }
+    const m = /at (?:async )?(\S+) \(?(?:.*\/)?([^/:()\s]+):(\d+):\d+\)?/.exec(line.trim());
+    out.push(m ? `${m[1]} ${m[2]}:${m[3]}` : line.trim().replace(/^at /, ""));
+    if (out.length >= 3) {
+      break;
+    }
+  }
+  return out.join(" < ");
+}
+
+function flushRereadSummary(nowMs: number): void {
+  {
+    let reads = 0;
+    let bytes = 0;
+    for (const t of rereadWindow.values()) {
+      reads += t.reads;
+      bytes += t.bytes;
+    }
+    const top = [...rereadWindow]
+      .toSorted((a, b) => b[1].bytes - a[1].bytes)
+      .slice(0, 6)
+      .map(([file, t]) => {
+        const why = [...t.dropped].map(([k, v]) => `${k} ${v}`).join(", ");
+        return `${file} ${t.reads}x ${Math.round(t.bytes / (1024 * 1024))} MB ${Math.round(t.ms)} ms (${why})`;
+      });
+    (rereadLog ?? log.info)(
+      `transcript rows re-read in ${Math.round((nowMs - rereadWindowStartMs) / 60_000)} min: ` +
+        `${reads} re-read(s) of ${rereadWindow.size} file(s), ${Math.round(bytes / (1024 * 1024))} MB ` +
+        `parsed again; rows budget ${Math.round(registryLimits.maxBytes / (1024 * 1024))} MB; ` +
+        `top: ${top.join("; ")}`,
+    );
+  }
+  rereadWindow.clear();
+  rereadWindowStartMs = nowMs;
+}
+
+/** Called after every re-read of a demoted index's rows (sync or sliced). */
+function noteRowsReread(
+  filePath: string,
+  r: {
+    bytes: number;
+    rows: number;
+    ms: number;
+    via: "read" | "prewarm";
+    dropped: TranscriptRowsDropReason;
+    caller: string;
+  },
+): void {
+  const nowMs = Date.now();
+  if (rereadWindowStartMs === 0) {
+    rereadWindowStartMs = nowMs;
+  } else if (nowMs - rereadWindowStartMs >= REREAD_SUMMARY_WINDOW_MS) {
+    flushRereadSummary(nowMs);
+  }
+  const file = path.basename(filePath);
+  const tally = rereadWindow.get(file) ?? { reads: 0, bytes: 0, ms: 0, dropped: new Map() };
+  tally.reads++;
+  tally.bytes += r.bytes;
+  tally.ms += r.ms;
+  tally.dropped.set(r.dropped, (tally.dropped.get(r.dropped) ?? 0) + 1);
+  rereadWindow.set(file, tally);
+  rereadsTotal++;
+  rereadBytesTotal += r.bytes;
+  if (r.bytes >= REREAD_LOG_MIN_BYTES) {
+    (rereadLog ?? log.info)(
+      `transcript rows re-read: ${file} ${Math.round(r.bytes / (1024 * 1024))} MB, ${r.rows} rows ` +
+        `in ${r.ms} ms (${r.via}; rows dropped by ${r.dropped}; rows budget ` +
+        `${Math.round(registryLimits.maxBytes / (1024 * 1024))} MB; caller ${r.caller || "?"})`,
+    );
+  }
+}
+
+/** Test hook: capture the re-read lines (and the summary) instead of logging them. */
+export function __setTranscriptRereadLogForTest(
+  sink: ((message: string) => void) | undefined,
+): void {
+  rereadLog = sink;
+}
+
+/** Test hook: close the re-read summary window now. */
+export function __flushTranscriptRereadSummaryForTest(nowMs: number = Date.now()): void {
+  flushRereadSummary(nowMs);
+}
 /** FORK 2026-12-09: why an index let go of what it held. */
 export type TranscriptIndexReleaseKind = "demote" | "evict";
 // FORK 2026-11-29: told the path of every index the registry demotes or evicts, so a cache that
@@ -930,9 +1163,12 @@ export function dropTranscriptIndex(filePath: string): boolean {
  * because a cache above it let go of what it projected from them. No release notice: the caller
  * is the one letting go.
  */
-export function demoteTranscriptIndex(filePath: string): boolean {
+export function demoteTranscriptIndex(
+  filePath: string,
+  reason: TranscriptRowsDropReason = "read cache",
+): boolean {
   const held = registry.get(filePath);
-  if (!held?.demote()) {
+  if (!held?.demote(reason)) {
     return false;
   }
   demotionsTotal++;
@@ -989,6 +1225,11 @@ export function getTranscriptIndex(filePath: string): TranscriptIndex {
   } else if (slot !== indexWindowStartMs) {
     flushTranscriptIndexRollup(nowMs);
   }
+  if (rereadWindowStartMs === 0) {
+    rereadWindowStartMs = nowMs;
+  } else if (nowMs - rereadWindowStartMs >= REREAD_SUMMARY_WINDOW_MS) {
+    flushRereadSummary(nowMs);
+  }
   const ix = registry.get(filePath) ?? new TranscriptIndex(filePath);
   ix.lastUsedMs = nowMs;
   registry.delete(filePath);
@@ -1034,7 +1275,7 @@ function sweepIdleIndexes(keep: TranscriptIndex, nowMs: number): void {
       evicted++;
     } else if (idleMs >= registryLimits.idleDemoteMs && held.isMaterialized) {
       freedRows += held.materializedBytes;
-      held.demote();
+      held.demote("idle");
       windowEvictions++;
       demotionsTotal++;
       notifyRelease(key, "demote");
@@ -1087,7 +1328,7 @@ function enforceRegistryLimits(keep: TranscriptIndex): void {
       continue;
     }
     const freed = held.materializedBytes;
-    held.demote();
+    held.demote("budget");
     bytes -= freed;
     windowEvictions++;
     demotionsTotal++;
@@ -1316,6 +1557,11 @@ export function __resetTranscriptIndexRegistryForTest(): void {
   reportedFullBuilds = 0;
   windowEvictions = 0;
   windowThrashEvictions = 0;
+  rereadWindow.clear();
+  rereadWindowStartMs = 0;
+  rereadsTotal = 0;
+  rereadBytesTotal = 0;
+  rereadLog = undefined;
 }
 
 /** Test hook: capture the thrash warning instead of logging it. */
@@ -1377,6 +1623,7 @@ registerCache("gateway.transcript-index", () => {
       `(~${Math.round(structure / (1024 * 1024))} of ` +
       `${Math.round(registryLimits.maxStructureBytes / (1024 * 1024))} MB est.); ` +
       `${demotionsTotal} demoted, ${evictionsTotal} evicted (${idleReleasesTotal} idle), ` +
-      `${rereads} row re-reads, ${fullBuilds} full builds`,
+      `${rereads} row re-reads, ${fullBuilds} full builds; ` +
+      `${rereadsTotal} re-reads since start, ${Math.round(rereadBytesTotal / (1024 * 1024))} MB parsed again`,
   };
 });

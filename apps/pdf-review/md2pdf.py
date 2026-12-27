@@ -4,7 +4,7 @@
     md2pdf.py SOURCE.md OUT.pdf [--keep-marks]
 
 Default: rebuild clean, no review marks (the architect 2026-10-16: a processed comment must not linger).
-Clean removes only the marks this Apply round took: those in its marked copy <name>-marques-oscar-N.pdf (2026-11-15).
+Clean removes only the marks this Apply round took: those in its marked copy <name>-marques-<tag>-N.pdf (2026-11-15; tag: marked_copy.py).
 A mark made after that copy (he kept reading while the agent worked) is carried onto the rebuild; with no copy of
 this round, the marked file is kept under state/refused/ before it is replaced, so nothing he wrote is lost.
 --keep-marks: carry his marks onto the rebuild. Used ONLY when the rebuild is for a text edit the architect
@@ -17,7 +17,7 @@ The pdf-review server calls this when a PDF has a sibling SOURCE.md (same name) 
 PDF, so the architect can edit the text himself and the open viewer reloads the rebuilt PDF (2026-10-16:
 small edits are cheaper done by hand than by the model). Images use file:// paths.
 """
-import importlib.util, os, re, subprocess, sys, tempfile
+import importlib.util, os, re, signal, subprocess, sys, tempfile
 from pathlib import Path
 _VENV_PY = Path(__file__).resolve().parent / ".venv/bin/python"
 if importlib.util.find_spec("markdown") is None and _VENV_PY.exists() and Path(sys.prefix).resolve() != _VENV_PY.parent.parent.resolve():
@@ -85,6 +85,13 @@ def release_flag(out) -> None:
             rest = [line for line in flag.read_text(encoding="utf-8").splitlines() if line.strip()][1:]
         except OSError:
             return
+        # 2026-12-23: each press sends every note in the PDF, so one round often answers them all, and its one clean
+        # rebuild left the other presses behind (ch01: five lines, no note left). A rebuild that carries no mark of
+        # his has nothing left for a later round: every press goes. Marks carried (made after the round's copy) keep them.
+        # (A PDF that cannot be read is not proof: has_marks says False then, so it must exist.) Each press's own
+        # wake still carries its notes in its prep, so clearing the flag never takes a note from a worker.
+        if Path(out).is_file() and not has_marks(out):
+            rest = []
         if rest:
             flag.write_text("\n".join(rest) + "\n", encoding="utf-8")
         else:
@@ -149,6 +156,12 @@ def own_build_script(out) -> Path | None:
     return None
 
 
+def script_timeout(sh: Path, default: int = 300) -> int:
+    """The limit a build script states in a line "# md2pdf-timeout: N" (seconds), or the default."""
+    m = re.search(r"^#\s*md2pdf-timeout:\s*(\d+)\s*$", sh.read_text(encoding="utf-8", errors="ignore"), re.M)
+    return int(m.group(1)) if m else default
+
+
 def build_with_script(sh: Path, out: str, keep_marks: bool) -> int:
     # The folder's script writes the PDF itself, so the lock is held over the whole build: a save that arrives
     # meanwhile waits, and then lands on the rebuilt file (or is carried onto it), never under it.
@@ -158,8 +171,26 @@ def build_with_script(sh: Path, out: str, keep_marks: bool) -> int:
             marked.write_bytes(Path(out).read_bytes())
         # The script learns which PDF was asked for: one that rebuilds only what changed must still rebuild
         # this one when the source did not change (an Apply whose comments changed no text left the PDF as it was).
-        subprocess.run(["bash", str(sh)], cwd=sh.parent, check=True, capture_output=True, timeout=300,
-                       env={**os.environ, "MD2PDF_OUT": str(Path(out).resolve())})
+        # 2026-12-23: the book's ch00 needs more than 300 s on a busy Pi (its own Chrome limit is 1200 s), so a
+        # script states its limit in a line "# md2pdf-timeout: N". A failure prints the script's own output:
+        # it was captured and lost, so three chapter builds failed on 12-23 with no cause on record.
+        # Its own process group: at the limit the whole build stops, not only bash (a timed-out chapter build left
+        # its Chrome render running as an orphan, 2026-12-23).
+        p = subprocess.Popen(["bash", str(sh)], cwd=sh.parent, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             start_new_session=True, env={**os.environ, "MD2PDF_OUT": str(Path(out).resolve())})
+        try:
+            try:
+                so, se = p.communicate(timeout=script_timeout(sh))
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)
+                so, se = p.communicate()
+                raise subprocess.TimeoutExpired(p.args, script_timeout(sh), so, se)
+            if p.returncode:
+                raise subprocess.CalledProcessError(p.returncode, p.args, so, se)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+            tail = b"\n".join(x for x in (e.stdout, e.stderr) if x).decode("utf-8", "replace").strip()[-3000:]
+            print(f"[md2pdf] {sh.name} failed: {e}\n{tail}", file=sys.stderr)
+            raise
         if marked.exists():
             built = Path(tmp) / "built.pdf"
             built.write_bytes(Path(out).read_bytes())

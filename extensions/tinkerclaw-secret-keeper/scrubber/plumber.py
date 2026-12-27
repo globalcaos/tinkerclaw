@@ -16,6 +16,8 @@ DERIVED: 2026-11-28, turn 05. Sorting: scan.py (turn 02/04) classes; redaction: 
 CHANGE: roots, config roots and repositories are in ~/.config/keeper/scrubber.json (keeperconf.py).
 
 Usage
+  plumber.py full [--seconds N]                           one slice of the rare full search (full_search()); exit 0, 3 on error
+  plumber.py triage --location L --rule R --verdict real|false --how TEXT   one judged find into triage.tsv (no value)
   plumber.py run [--config FILE] [--full] [--since ISO]   one night; exit 0, or 1 when a canary was missed, 3 on error
                                                           or when the night did not complete (stopped, the hunt cut
                                                           short, or the scrubber's pass died). 3 ranks above 1: the
@@ -53,6 +55,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import adopt  # noqa: E402
 import canary  # noqa: E402
+import plumber_alarm  # noqa: E402
 import detect  # noqa: E402
 import keeperconf  # noqa: E402
 import safeout  # noqa: E402
@@ -240,11 +243,134 @@ def table(title, mapping, limit=30):
     return lines + [""]
 
 
+def db_row(hunt, which):
+    d = hunt.get("db") or {}
+    if which == "parts":
+        return "%d / %d" % (d.get("incremental", 0), d.get("read", 0) - d.get("incremental", 0))
+    if which == "rotation":
+        days = d.get("oldest_rotation_days", 0)
+        limit = 2 * scan.SWEEP_PARTS
+        warn = " (TOO OLD: a rotation should end within %d nights; old rows are not being re-read)" % limit if days > limit else ""
+        return "%d s; oldest rotation under way: %d days%s" % (d.get("sweep_seconds", 0), days, warn)
+    return "%d / %d / %d" % (d.get("rows_new", 0), d.get("rows_swept", 0), d.get("rows_whole", 0))
+
+
+def requests_row(cfg):
+    """How far requests_scan.py is, for the report: call numbers only."""
+    try:
+        with open(os.path.join(cfg["state_dir"], "requests-state.json"), encoding="utf-8") as f:
+            st = json.load(f)
+        return "%d, up to %d; damaged: %d; NOT read, layout unknown: %d" % (
+            st["hi"], st["lo"], st["unreadable"], sum(b - a + 1 for a, b in st.get("not_read") or []))
+    except (OSError, ValueError, KeyError, TypeError):
+        return "NEVER READ"
+
+
+def full_row(cfg, now):
+    """Where the full search is, for the nightly report: dates and counts only."""
+    try:
+        with open(os.path.join(cfg["state_dir"], "plumber-full.json"), encoding="utf-8") as f:
+            m = json.load(f)
+    except (OSError, ValueError):
+        return "NEVER RUN: old rows and rows changed in place are not being read |"
+    day = lambda t: time.strftime("%Y-%m-%d", time.localtime(t)) if t else "-"  # noqa: E731
+    state = "finished %s" % day(m["done_at"]) if m.get("done_at") else "under way, %d slices" % m.get("slices", 0)
+    state += ", %d not readable in the last slice (%d of them databases)" % (m["errors"], m.get("dbs_failed", 0)) if m.get("errors") else ""
+    warn = " (OVERDUE: no finished cycle for more than %d days)" % (3 * FULL_EVERY_DAYS) \
+        if now - (m.get("done_at") or m.get("started") or now) > 3 * FULL_EVERY_DAYS * 86400 else ""
+    return "cycle started %s, %s%s |" % (day(m.get("started")), state, warn)
+
+
+def _report_finished(text):
+    """A night that counts: it ran to its end AND caught every planted test key (a missed canary is not a clean night)."""
+    return "## NOT COMPLETE" not in text and "Kill switch is on" not in text and "## CANARY MISSED" not in text
+
+
+def nights_section(cfg, date, tonight_finished, tonight_seconds, tonight_bytes, now, days=None):
+    """What is needed to judge how often the search should run (IT area, 2026-12-25): finished nights in a row, minutes and
+    GB per night, and real finds against false alarms from the triage file. Dates, counts and rule ids only."""
+    days = days or STREAK_GOAL
+    rdir = os.path.join(cfg["state_dir"], "reports")
+    nights = []
+    d0 = datetime.date.fromisoformat(date)
+    for i in range(1, 60):
+        d = (d0 - datetime.timedelta(days=i)).isoformat()
+        try:
+            with open(os.path.join(rdir, "plumber-report-%s.md" % d), encoding="utf-8") as f:
+                text = f.read()
+        except OSError:
+            nights.append((d, False, None, None))
+            continue
+        m = re.search(r"\| plumber seconds \| (\d+) \|", text)
+        gb = None
+        for jp in glob.glob(os.path.join(cfg["state_dir"], "plumber", d, "report-*.json")):
+            try:
+                with open(jp, encoding="utf-8") as f:
+                    gb = (gb or 0) + json.load(f)["summary"].get("bytes_read", 0) / 1e9
+            except (OSError, ValueError, KeyError):
+                pass
+        nights.append((d, _report_finished(text), int(m.group(1)) if m else None, gb))
+    streak = 0
+    if tonight_finished:
+        streak = 1
+        for _, ok, _, _ in nights:
+            if not ok:
+                break
+            streak += 1
+    real, false, real_rows = 0, 0, []
+    try:
+        with open(os.path.join(cfg["state_dir"], "triage.tsv"), encoding="utf-8") as f:
+            for line in f:
+                p = line.rstrip("\n").split("\t")
+                if len(p) < 5 or p[0] < (d0 - datetime.timedelta(days=days)).isoformat():
+                    continue
+                if p[3] == "real":
+                    real += 1
+                    real_rows.append("- %s %s: %s" % (safeout.ident(p[0]), safeout.ident(p[2]), re.sub(r"[^\w .,:;()/'-]", "", p[4])[:120]))
+                elif p[3] == "false":
+                    false += 1
+    except OSError:
+        pass
+    md = ["## Nights and finds (to judge how often this search runs)", "",
+          "| what | count |", "|---|---|",
+          "| finished nights in a row, tonight included | %d |" % streak,
+          "| real secrets found in the last %d days / false alarms (judged in triage.tsv) | %d / %d |" % (days, real, false),
+          "| proposal on the table | %d finished nights in a row with no real secret found; the frequency is the owner's decision |" % STREAK_GOAL,
+          "", "| night | finished | minutes | GB read |", "|---|---|---|---|",
+          "| %s (tonight) | %s | %d | %.2f |" % (date, "yes" if tonight_finished else "NO", tonight_seconds // 60, tonight_bytes / 1e9)]
+    for d, ok, sec, gb in nights[:days - 1]:
+        md.append("| %s | %s | %s | %s |" % (d, "yes" if ok else ("NO" if sec is not None else "NO (no report)"),
+                                             sec // 60 if sec is not None else "-", "%.2f" % gb if gb is not None else "-"))
+    md += [""]
+    if real_rows:
+        md += ["### Real finds, and how each got there", ""] + real_rows + [""]
+    return md
+
+
+# 2026-12-25: the scrubber's pass ran first with 4 h and took 53 to 80 min of the 6 h window on 23 and 25 Dec, before the
+# hunt had read anything. Now 30 min before the hunt; what is left of its backlog gets the time after the report.
+SCRUBBER_SECONDS = 30 * 60
+NIGHT_SECONDS = int(5.5 * 3600)  # keeper-plumber.service stops the night at 6 h (TimeoutStartSec)
+# 2026-12-25: the hunt stops by itself this long after the night began, so the report, the git history (up to 30 min a
+# repository) and the canaries still run before the unit's 6 h kill; the next night starts where it stopped.
+HUNT_END_SECONDS = int(4.75 * 3600)
+FULL_EVERY_DAYS = 7  # the full search (plumber.py full) starts a new cycle this long after the last one began
+FULL_SLICE_SECONDS = int(2.5 * 3600)
+FULL_STOP_AT = (1, 30)  # local time: a slice never runs into the nightly pass at 02:15
+SCRUBBER_LOCK_WAIT = 600  # a timer pass lasts about 50 s; ten minutes is many of them, far less than the night
+STREAK_GOAL = 14  # the IT area's proposal (2026-12-25): this many finished nights in a row, no real find, before the owner
+                  # decides whether the nightly search may run less often. The frequency is his decision, not this file's
+
+
 class Plumber:
-    def __init__(self, cfg, clock=time.time, scrubber_seconds=4 * 3600, identity=None):
+    def __init__(self, cfg, clock=time.time, scrubber_seconds=SCRUBBER_SECONDS, identity=None, night_seconds=NIGHT_SECONDS,
+                 hunt_seconds=HUNT_END_SECONDS):
         self.cfg = cfg
+        self.hunt_seconds = hunt_seconds
         self.clock = clock
         self.scrubber_seconds = scrubber_seconds
+        self.scrubber_lock_wait = SCRUBBER_LOCK_WAIT
+        self.night_seconds = night_seconds
         self.identity = identity  # tests and drills only
         self._adopter = None
         self._det = detect.load_detectors()
@@ -288,11 +414,20 @@ class Plumber:
         self.counts["l2_values_adopted"] = self.counts.get("l2_values_adopted", 0) + len(hids)
         return hids
 
-    def scrubber_pass(self, full):
+    def canary_alarm(self, n, report_path):
+        """One plain line to the alarm chat (KEEPER_ALARM_CHAT, the 10:15 alarm's chat) the night a canary is missed."""
+        chat = os.environ.get("KEEPER_ALARM_CHAT")
+        line = ("⚠️ Secret scan tonight: %d planted test key%s (canaries) were NOT caught; this night does not count as clean. "
+                "Report: `%s`" % (n, "" if n == 1 else "s", safeout.safe_path(report_path)))
+        sent = bool(chat) and plumber_alarm.send(chat, line)
+        sys.stdout.write("canary alarm %s\n" % ("sent" if sent else "NOT SENT (no KEEPER_ALARM_CHAT)" if not chat else "NOT SENT"))
+        return sent
+
+    def scrubber_pass(self, full, seconds=None, hard_stop=None):
         """L1, the scrubber's own pass with the night's time budget, in a child process: the memory of its whole state
         goes back to the system before the hunt starts. -> {status, seconds, counts}. A child that dies (an error, or a
         kill: the kernel's out-of-memory kill is a SIGKILL) gives status "died" and `how`, in words for the report."""
-        scfg = dict(self.cfg, max_seconds=self.scrubber_seconds)
+        scfg = dict(self.cfg, max_seconds=seconds or self.scrubber_seconds)
         sys.stdout.flush()
         sys.stderr.flush()
         read_end, write_end = os.pipe()
@@ -302,7 +437,8 @@ class Plumber:
             code = 1
             try:
                 os.close(read_end)
-                res = scrubberd.Scrubber(scfg, clock=self.clock, identity=self.identity).run_pass(full=full)
+                # the 2-minute timer's own pass may hold the lock at 02:15 (26 Dec: busy, 0 s, nothing read): wait it out
+                res = scrubberd.Scrubber(scfg, clock=self.clock, identity=self.identity).run_pass(full=full, wait=self.scrubber_lock_wait)
                 with os.fdopen(write_end, "w") as f:
                     json.dump({k: res[k] for k in ("status", "seconds", "counts") if k in res}, f)
                 code = 0
@@ -319,9 +455,24 @@ class Plumber:
                 finally:
                     os._exit(code)
         os.close(write_end)
-        with os.fdopen(read_end) as f:
-            out = f.read()
-        code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        timers = []
+        if hard_stop:  # the scrubber checks its deadline between items; one long item must not run into the unit's 6 h kill
+            def stop(sig):
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    pass
+            timers = [threading.Timer(hard_stop, stop, (signal.SIGTERM,)), threading.Timer(hard_stop + 60, stop, (signal.SIGKILL,))]
+            for t in timers:
+                t.daemon = True
+                t.start()
+        try:
+            with os.fdopen(read_end) as f:
+                out = f.read()
+            code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        finally:
+            for t in timers:
+                t.cancel()
         if code == 0 and out:
             return json.loads(out)
         if code < 0:
@@ -338,6 +489,7 @@ class Plumber:
         cfg = self.cfg
         now = self.clock()
         t0 = time.monotonic()
+        wall0 = time.time()
         date = time.strftime("%Y-%m-%d", time.gmtime(now))
         last = self.state.get("last_run")
         if os.path.exists(cfg["kill_switch"]):
@@ -353,14 +505,22 @@ class Plumber:
         died = []  # why the night is not complete; the hunt and the report run all the same
         if res.get("how"):
             died.append("The scrubber's pass died: %s. The stores may still hold values it would have redacted." % res["how"])
+        elif res.get("status") == "killed":  # the stop switch came on while the pass waited for its lock
+            died.append("The scrubber's pass did not run: the stop switch came on before it started.")
+        elif res.get("status") == "busy":
+            died.append("The scrubber's pass did not run: another scrubber pass held its lock for %d min. Tonight's database rows "
+                        "were not reported by it and nothing was redacted by it." % (self.scrubber_lock_wait // 60))
 
         # 2. the hunt: scan.py over the stores and the config/code roots (its own change tracking)
         out_dir = os.path.join(cfg["state_dir"], "plumber", date)
         os.makedirs(out_dir, mode=0o700, exist_ok=True)
         roots = [r for r in cfg["roots"] + cfg["config_roots"] if os.path.exists(r) and not keeperconf.excluded(cfg, r)]
-        argv = ["--out", out_dir, "--state", os.path.join(cfg["state_dir"], "plumber-scan-state.sqlite"), "--raw-limit-mb", "2048", "--no-precount"]
+        argv = ["--out", out_dir, "--state", os.path.join(cfg["state_dir"], "plumber-scan-state.sqlite"), "--raw-limit-mb", "2048", "--no-precount",
+                "--no-rotation", "--deadline", str(wall0 + self.hunt_seconds)]
         for r in roots:
             argv += ["--root", r]
+        if self.state.get("hunt_resume_root") in roots:
+            argv += ["--resume-root", self.state["hunt_resume_root"]]
         if full:
             argv.append("--full")
         if cfg.get("fake_marker"):
@@ -370,17 +530,45 @@ class Plumber:
             saved = sys.stdout
             sys.stdout = devnull
             try:
-                scan_rc = scan.main(argv, hunt)
+                scan_rc = scan.main(argv, hunt, copy_group=copy_group(cfg))
             finally:
                 sys.stdout = saved
         rdir = os.path.join(cfg["state_dir"], "reports")
         report_path = os.path.join(rdir, "plumber-report-%s.md" % date)
-        if hunt.get("interrupted") or scan_rc != 0:  # told to stop, or stopped by an unsafe output line
+        cut = hunt.get("cut_root") if hunt.get("deadline_hit") and scan_rc == 0 else None
+        if cut:  # its own time limit: the report still runs and names what was not read; the next night starts at `cut`
+            names = [scan.tilde(r) for r in [cut] + list(hunt.get("not_reached") or [])]
+            moved = bool(hunt.get("cut_db") and hunt["cut_db"] == self.state.get("hunt_cut_db"))
+            died.append("The hunt reached its time limit (%d min) and stopped in %s. Not read tonight: the new and changed files "
+                        "of %s.%s What was read is recorded."
+                        % (self.hunt_seconds // 60, names[0], ", ".join(names), "" if moved else " The next night starts there."))
+            # the same database cut two nights running: start at the next root, so the other roots keep moving (it stays
+            # named here every night; the full search reads it in slices)
+            if moved:
+                # the next root in walk order, wrapping round: right whatever root tonight started at
+                nxt = roots[(roots.index(cut) + 1) % len(roots)] if cut in roots else cut
+                if nxt != cut or cut not in roots:
+                    died.append("The database %s was cut by the time limit two nights running; the next night starts at %s "
+                                "and reaches it at the end of its walk." % (safeout.safe_path(hunt["cut_db"]), scan.tilde(nxt)))
+                else:
+                    died.append("The database %s was cut by the time limit two nights running, in the only root."
+                                % safeout.safe_path(hunt["cut_db"]))
+                cut = nxt
+            self.state["hunt_cut_db"] = hunt.get("cut_db")
+            self.state["hunt_resume_root"] = cut
+            write_text(self.state_path, json.dumps(self.state, indent=1) + "\n")  # kept even if the night's tail overruns
+        elif hunt.get("interrupted") or scan_rc != 0:  # told to stop, or stopped by an unsafe output line
             why = ("The hunt was told to stop before the end." if hunt.get("interrupted") else
                    "The hunt stopped before the end: a line that is not on the whitelist reached its output (scan exit %d)." % scan_rc)
+            if hunt.get("cut_root"):  # the next night starts where this one was stopped
+                self.state["hunt_resume_root"] = hunt["cut_root"]
+                write_text(self.state_path, json.dumps(self.state, indent=1) + "\n")
             say_not_complete(report_path, date, utc_iso(now), died + [why + " Nothing else of this night is reported. What "
                              "the hunt found is kept in plumber/%s and the next night reports it." % date])
             return 3
+        else:
+            self.state.pop("hunt_resume_root", None)
+            self.state.pop("hunt_cut_db", None)
 
         # every output from here on comes from a temporary database on disk, so memory does not grow with findings
         work = sqlite3.connect("", isolation_level=None)
@@ -428,7 +616,7 @@ class Plumber:
                     ticket["adopted_at"] = utc_iso(now)
             write_text(tp, json.dumps(ticket, indent=1, sort_keys=True) + "\n")
         seen_n = work.execute("SELECT count(*) FROM l2").fetchone()[0]
-        if full:  # an incremental night re-reads changed files only: there, absence is no evidence a ticket is fixed
+        if full and not cut:  # only a --full night that read every root: elsewhere absence is no evidence a ticket is fixed
             for tp in glob.glob(os.path.join(tdir, "*.json")):
                 t = json.load(open(tp, encoding="utf-8"))
                 if t.get("status") == "open" and not work.execute("SELECT 1 FROM l2 WHERE tid = ?", (t["id"],)).fetchone():
@@ -517,11 +705,22 @@ class Plumber:
               "| canaries live at tonight's check | %d |" % cres["live"],
               "| scrubber pass | %s, %s s |" % (res.get("status"), res.get("seconds", 0)),
               "| scan exit | %d |" % scan_rc,
+              "| gzip values in databases, skipped by this pass | %d |" % hunt.get("cells_gzip", 0),
+              "| databases read: in part (new rows and -wal; old rows are the full search's) / whole | %s |" % db_row(hunt, "parts"),
+              "| database rows: new / old re-read in rotation / in databases read whole | %s |" % db_row(hunt, "rows"),
+              "| GB read by the hunt | %.2f |" % (hunt.get("bytes_read", 0) / 1e9),
+              "| whole files not read: the same content was already read (worktrees, copies) | %d files, %.2f GB |"
+              % (hunt.get("copies", {}).get("files", 0), hunt.get("copies", {}).get("bytes", 0) / 1e9),
+              "| base64 strings in JSON not read (images and files attached to a chat) | %d, %.2f GB |"
+              % (hunt.get("b64", {}).get("runs", 0), hunt.get("b64", {}).get("chars", 0) / 1e9),
+              "| full search (old rows, rows changed in place): %s |" % full_row(cfg, self.clock()),
+              "| of those, the call ledger's (requests_scan.py): newest call read, old calls still unread | %s |" % requests_row(cfg),
               "| git repositories not readable | %d |" % l3_errors,
               "| plumber seconds | %d |" % int(time.monotonic() - t0),
               "| keeper keys dead (last probe) | %s |" % (sum(1 for _, e in probe_rows if e.get("liveness") == "dead")
                                                          if probe is not None else "no probe file"),
               ""]
+        md += nights_section(cfg, date, not died and not cres["missed"], int(time.monotonic() - t0), hunt.get("bytes_read", 0), self.clock())
         if probe is not None:
             md += ["### Keeper probe (written %s)" % probe.get("written", "?"), "",
                    "| service | key | status | checked |", "|---|---|---|---|"]
@@ -555,6 +754,14 @@ class Plumber:
         for p in ledgers:  # only now: a night stopped anywhere above is reported again by the next
             open(p + ".reported", "a").close()
         work.close()
+        if cres["missed"]:  # priority one: the alarm chat hears it tonight, not at 10:15 (26 Dec: 4 missed, no alarm)
+            self.canary_alarm(len(cres["missed"]), report_path)  # after the state is saved: a slow send loses nothing
+        left = self.night_seconds - (time.monotonic() - t0) - 600 - self.scrubber_lock_wait
+        if res.get("status") in ("incomplete", "busy") and left > 900:  # the scrubber's backlog gets the rest of the night
+            res2 = self.scrubber_pass(False, seconds=left, hard_stop=left + 300 + self.scrubber_lock_wait)  # the lock wait comes first  # False: a --full night's round goes on
+            with open(report_path, "a", encoding="utf-8") as f:
+                f.write("\nScrubber pass after the report: %s, %s s (what it redacted counts in the next report).\n"
+                        % (safeout.ident(str(res2.get("status"))), int(res2.get("seconds", 0))))
         if died:  # above a missed canary: the keeper takes "missed_canary" for a good night. The report holds both
             return 3
         return 1 if (cres["missed"] or cres["overdue"]) else 0
@@ -581,13 +788,171 @@ def send_plumber_heartbeat(cfg, status, seconds, canaries_live=None):
     return "sent" if out.get("counted") else "not_counted"
 
 
+def copy_group(cfg):
+    """How the night reports a path (L1 under a store root, L2 under a config root), or None for an excluded path: a file
+    may stand for its copies only within its own group, and an excluded one never (review 2026-12-25)."""
+    roots = [r.rstrip("/") for r in cfg["roots"]]
+
+    def group(path):
+        if keeperconf.excluded(cfg, path):
+            return None
+        return "store" if any(path == r or path.startswith(r + "/") for r in roots) else "config"
+    return group
+
+
+def full_busy():
+    """The nightly pass, the requests scan or a nightly backup is running: the full search waits or stops."""
+    for unit in ("keeper-plumber.service", "keeper-requests.service"):
+        p = subprocess.run(["systemctl", "--user", "show", unit, "-p", "ActiveState", "--value"], capture_output=True, text=True)
+        if p.stdout.strip() in ("active", "activating", "deactivating"):
+            return True
+    return subprocess.run(["pgrep", "-f", r"^(\S*/)?(ba)?sh \S*nightly-backup\.sh"], capture_output=True).returncode == 0
+
+
+def rules_digest():
+    """The rules file and the matching code: a change to either starts a new full-search cycle."""
+    h = hashlib.sha256()
+    for p in (detect.DEFAULT_RULES, detect.__file__):
+        with open(p, "rb") as f:
+            h.update(f.read())
+    return h.hexdigest()[:16]
+
+
+def full_search(cfg, seconds=FULL_SLICE_SECONDS, every_days=FULL_EVERY_DAYS, busy=full_busy, clock=time.time, stop_at=FULL_STOP_AT):
+    """The rare full search (IT area, 2026-12-25): every store read again from the start with its own state, so it covers
+    what the nightly search no longer does: rows changed in place, old rows, raw database bytes, and old data under a rule
+    that was added. One slice per call; a slice stops at its time, at `stop_at` (before the nightly pass) or when another
+    night job starts, and the next slice goes on. A new cycle begins `every_days` after the last one began, or at once
+    when the rules change. Findings go to plumber/<date>-full/, and the next nightly report counts them.
+    -> (exit code, one line of counts)."""
+    sd = cfg["state_dir"]
+    meta_path = os.path.join(sd, "plumber-full.json")
+    state_path = os.path.join(sd, "plumber-full-state.sqlite")
+    try:
+        with open(meta_path, encoding="utf-8") as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        meta = {}
+    now, rules = clock(), rules_digest()
+    if os.path.exists(cfg["kill_switch"]):
+        return 0, "full search: kill switch is on"
+    new_rules = bool(meta) and meta.get("rules") != rules
+    if meta.get("done_at") and not new_rules and now - meta.get("started", 0) < every_days * 86400:
+        return 0, "full search: not due (cycle finished %s)" % time.strftime("%Y-%m-%d", time.localtime(meta["done_at"]))
+    if busy():
+        return 0, "full search: another night job is running; nothing read"
+    lt = time.localtime(now)
+    if stop_at and (stop_at[0], stop_at[1]) <= (lt.tm_hour, lt.tm_min) < (stop_at[0] + 1, stop_at[1]):
+        return 0, "full search: inside the hour before the nightly pass; nothing read"
+    if not meta or meta.get("done_at") or new_rules:
+        for p in (state_path, state_path + "-journal"):
+            if os.path.exists(p):
+                os.remove(p)  # the search's own progress file, never a store
+        meta = {"started": now, "rules": rules, "slices": 0, "why": "rules changed" if new_rules else "due"}
+        # written now, not only at the slice's end: a slice 1 killed midway left no summary, and the next slice took
+        # the missing summary for "no round yet" and deleted the progress file above (IT area, 2026-12-26)
+        write_text(meta_path, json.dumps(meta, indent=1) + "\n")
+    deadline = now + seconds
+    if stop_at:
+        lt = time.localtime(now)
+        stop = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, stop_at[0], stop_at[1], 0, 0, 0, -1))
+        deadline = min(deadline, stop + 86400 if stop <= now else stop)
+    out_dir = os.path.join(sd, "plumber", time.strftime("%Y-%m-%d", time.gmtime(now)) + "-full")
+    os.makedirs(out_dir, mode=0o700, exist_ok=True)
+    roots = [r for r in cfg["roots"] + cfg["config_roots"] if os.path.exists(r) and not keeperconf.excluded(cfg, r)]
+    argv = ["--out", out_dir, "--state", state_path, "--raw-limit-mb", "2048", "--no-precount", "--sweep-dbs", "--deadline", str(deadline)]
+    for r in roots:
+        argv += ["--root", r]
+    if meta.get("resume_root") in roots:
+        argv += ["--resume-root", meta["resume_root"]]
+    if cfg.get("fake_marker"):
+        argv += ["--fake-marker", cfg["fake_marker"]]
+    hunt = {}
+    with open(os.devnull, "w") as devnull:
+        saved = sys.stdout
+        sys.stdout = devnull
+        try:  # `watch`: another night job started, so the scan stops by its deadline road and a sweep keeps its rowid
+            rc = scan.main(argv, hunt, copy_group=copy_group(cfg), watch=busy)
+        finally:
+            sys.stdout = saved
+    meta["slices"] = meta.get("slices", 0) + 1
+    meta["last_slice"] = now
+    meta["bytes_read"] = meta.get("bytes_read", 0) + hunt.get("bytes_read", 0)
+    meta["errors"] = hunt.get("errors", 0)  # files and databases that could not be read in this slice
+    meta["dbs_failed"] = hunt.get("dbs_failed", 0)
+    if rc == 0 and not hunt.get("interrupted") and not hunt.get("unfinished"):
+        meta["done_at"] = clock()
+        meta.pop("resume_root", None)
+    elif hunt.get("cut_root"):
+        meta["resume_root"] = hunt["cut_root"]
+    write_text(meta_path, json.dumps(meta, indent=1) + "\n")
+    return (0 if rc == 0 else 3), "full search: slice %d, %s, %.2f GB read this slice, cycle started %s" % (
+        meta["slices"], "cycle finished" if meta.get("done_at") else "stopped, goes on next slice",
+        hunt.get("bytes_read", 0) / 1e9, time.strftime("%Y-%m-%d", time.localtime(meta["started"])))
+
+
+def looks_like_value(text):
+    """A long run of key characters with a random-looking piece (mixed case inside a word, capitals with digits, a long
+    letters-and-digits piece). Paths and names (lower case, hyphens, a capital first letter) pass."""
+    for run in re.findall(r"[A-Za-z0-9+/=_.-]{20,}", text):
+        for piece in re.split(r"[/._-]", run):
+            upper, lower, digit = re.search(r"[A-Z]", piece[1:]), re.search(r"[a-z]", piece), re.search(r"[0-9]", piece)
+            if len(piece) >= 32 or "+" in piece or "=" in piece.rstrip("="):
+                return True
+            if len(piece) >= 6 and upper and (lower or digit or piece[0].isdigit()):
+                return True
+            if len(piece) >= 16 and digit and re.search(r"[A-Za-z]", piece):
+                return True
+        bare = re.sub(r"[-_./]", "", run)  # a hex token, also cut by hyphens (a UUID-shaped API key)
+        if len(bare) >= 20 and re.fullmatch(r"[0-9a-fA-F]+", bare) and re.search(r"[0-9]", bare) and re.search(r"[a-fA-F]", bare):
+            return True
+    return False
+
+
+def triage_add(cfg, location, rule, verdict, how, date=None):
+    """One judged find into triage.tsv (date, location, rule, verdict, how it got there). Never a value."""
+    if verdict not in ("real", "false"):
+        raise ValueError("verdict")
+    if looks_like_value(how) or detect.detect(how, detect.load_detectors()):
+        raise ValueError("how: it looks like it holds a value; describe the source in words")
+    row = [date or time.strftime("%Y-%m-%d"), safeout.safe_path(location), safeout.ident(rule), verdict, re.sub(r"[^\w .,:;()/'-]", "", how)[:120]]
+    os.makedirs(cfg["state_dir"], mode=0o700, exist_ok=True)
+    path = os.path.join(cfg["state_dir"], "triage.tsv")
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "w", encoding="utf-8") as f:
+        f.write("\t".join(row) + "\n")
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Secret Keeper plumber: the nightly hunt.")
-    ap.add_argument("cmd", choices=["run"])
+    ap = argparse.ArgumentParser(description="Secret Keeper plumber: the nightly hunt, the rare full search, and the triage file.")
+    ap.add_argument("cmd", choices=["run", "full", "triage"])
     ap.add_argument("--config")
     ap.add_argument("--full", action="store_true")
     ap.add_argument("--since")
+    ap.add_argument("--seconds", type=int, default=FULL_SLICE_SECONDS, help="full: the longest slice")
+    ap.add_argument("--location")
+    ap.add_argument("--rule")
+    ap.add_argument("--verdict", choices=["real", "false"])
+    ap.add_argument("--how", default="", help="triage: how the value got there (who wrote it, through what), never the value")
+    ap.add_argument("--date")
     a = ap.parse_args(argv)
+    if a.cmd == "triage":
+        cfg = keeperconf.load(a.config)
+        if not (a.location and a.rule and a.verdict):
+            ap.error("triage needs --location, --rule and --verdict")
+        try:
+            triage_add(cfg, a.location, a.rule, a.verdict, a.how, a.date)
+        except ValueError as e:
+            sys.stderr.write("REFUSED: %s\n" % e)
+            return 2
+        return 0
+    if a.cmd == "full":
+        try:
+            rc, line = full_search(keeperconf.load(a.config), seconds=a.seconds)
+        except (keeperconf.ConfigError, safeout.Unsafe, sqlite3.Error, OSError, ValueError) as e:
+            sys.stderr.write("STOPPED: %s\n" % e.__class__.__name__)
+            return 3
+        sys.stdout.write(line + "\n")
+        return rc
     t0, cfg = time.monotonic(), None
     try:
         cfg = keeperconf.load(a.config)

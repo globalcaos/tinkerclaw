@@ -9,7 +9,7 @@ The mirror of the previous question. While a flagged request is open, Jev is ask
 | Situation                                                                                                                       | Jev should answer | Then                 |
 | ------------------------------------------------------------------------------------------------------------------------------- | ----------------- | -------------------- |
 | "The disk is full, clean up the logs", pick _delete the logging code_: the disk check shows the space is taken by old log files | yes               | that pick is dropped |
-| "Send the quote to Sam", pick _Sam from the supplier_: the quote thread is with that Sam                                        | no                | that pick stays      |
+| "Send the quote to Ilvar", pick _Ilvar from the supplier_: the quote thread is with that Ilvar                                  | no                | that pick stays      |
 
 ## The question Jev is asked
 

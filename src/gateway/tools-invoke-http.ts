@@ -370,7 +370,9 @@ export async function handleToolsInvokeHttpRequest(
     // reached the agent as "tool execution failed" and cost a blind detour. 422, as for the browser.
     // FORK 2026-11-21 — web_search too: a burst of nine queries hit "DuckDuckGo returned a
     // bot-detection challenge." six times and the agent saw only "tool execution failed".
-    if (toolName === "web_fetch" || toolName === "web_search") {
+    // FORK 2026-12-17 — browser too: "tool execution failed" hid a 20 s snapshot timeout twice
+    // (ticket mxrf5gk4), so the agent could not tell a hung session from a bad selector.
+    if (toolName === "web_fetch" || toolName === "web_search" || toolName === "browser") {
       sendJson(res, 422, {
         ok: false,
         error: { type: "tool_error", message: getErrorMessage(err) || "tool execution failed" },

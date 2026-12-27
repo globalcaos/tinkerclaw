@@ -19,13 +19,23 @@
 // held every later call of its class behind it, past the page's 60 s request timeout. A call
 // queued that long now runs beside the others, as it did before admission existed. And
 // `budget.usage` has a class of its own: it renders a cached snapshot (its refresh is off the
-// response path, a cold start waits at most 10 s), and behind sessions.usage it was the empty
-// budget graphs of 2026-09-03 again.
+// response path, a cold start or a forced read waits at most 10 s), and behind sessions.usage it
+// was the empty budget graphs of 2026-09-03 again.
+//
+// FORK 2026-12-22: a forced read (`forceRefresh`) waits in a class of its own. After an account's
+// limit every chat that ran on it sends one at each check, and the bars of a page, answered from
+// memory, stood empty behind them for up to 10 s each.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { ErrorCodes, errorShape } from "./protocol/index.js";
 import type { GatewayClient, RespondFn } from "./server-methods/shared-types.js";
 
-export type AdmissionClassName = "history" | "sessions" | "usage" | "budget" | "scan";
+export type AdmissionClassName =
+  | "history"
+  | "sessions"
+  | "usage"
+  | "budget"
+  | "budget-forced"
+  | "scan";
 
 export type AdmissionLimit = { normal: number; warm: number };
 
@@ -56,6 +66,7 @@ export const DEFAULT_ADMISSION_LIMITS: Readonly<Record<AdmissionClassName, Admis
   sessions: { normal: 2, warm: 1 },
   usage: { normal: 1, warm: 1 },
   budget: { normal: 1, warm: 1 },
+  "budget-forced": { normal: 1, warm: 1 },
   scan: { normal: 2, warm: 1 },
 };
 
@@ -206,7 +217,9 @@ export function createRpcAdmission(opts?: {
     isWebchatConnect: boolean;
     respond: RespondFn;
   }): AdmissionTicket | null {
-    const name = classes[params.method];
+    const named = classes[params.method];
+    const forced = (params.params as { forceRefresh?: unknown } | null | undefined)?.forceRefresh;
+    const name = named === "budget" && forced === true ? "budget-forced" : named;
     if (!name || inSlot.getStore() === true) {
       return null;
     }

@@ -319,6 +319,32 @@ describe("extracting a step", () => {
   });
 });
 
+describe("two extractions from one recipe at the same moment", () => {
+  it("both take effect", async () => {
+    const parentPath = await put("trip-plan/recipe.md", PARENT);
+    // hold every replacement of the parent for a moment, so the second request can catch up with the first
+    const slow: ExtractIo = {
+      ...nodeIo,
+      rename: async (from, to) => {
+        if (to === parentPath) {
+          await new Promise((done) => setTimeout(done, 60));
+        }
+        await nodeIo.rename(from, to);
+      },
+    };
+    const lift = (over: Partial<ExtractParams>, stamp: string) =>
+      extractSection([root, other], params(over), { archiveDir: archiveDir(), stamp, io: slow });
+    const both = await Promise.all([
+      lift({ section: "2", slug: "flights-step" }, "2026-10-06T08:00:00.000Z"),
+      lift({ section: "3", slug: "stay-step", title: "Book the stay" }, "2026-10-06T08:00:00.001Z"),
+    ]);
+    expect(both.map((r) => (r.ok ? "ok" : r.refused.join("; ")))).toEqual(["ok", "ok"]);
+    const parent = await fs.readFile(parentPath, "utf-8");
+    expect(parent).toContain("uses: flights-step");
+    expect(parent).toContain("uses: stay-step");
+  });
+});
+
 describe("parameters move as names and specs, never as values", () => {
   it("declares in the child exactly the params the step uses, with the parent's own specs", async () => {
     const parentPath = await put("trip-plan/recipe.md", PARENT);
@@ -373,6 +399,13 @@ describe("parameters move as names and specs, never as values", () => {
     if (!r.ok) return;
     expect(r.paramsMoved).toEqual([]);
     expect(parseParamsFromText(await fs.readFile(r.path, "utf-8"))).toBeUndefined();
+  });
+
+  it("lifts a step out of a recipe that declares no parameters at all", async () => {
+    const plain = PARENT.replace(/^params:\n(?: {2}.*\n)+/m, "").replace(/ ?\{\{\w+\}\}/g, "");
+    expect(parseParamsFromText(plain)).toBeUndefined();
+    await put("trip-plan/recipe.md", plain);
+    expect(await run()).toMatchObject({ ok: true, paramsMoved: [] });
   });
 
   it("the new recipe is a valid recipe by the author's own validator", async () => {
@@ -647,5 +680,47 @@ describe("a failure at any file operation leaves the library byte-identical", ()
     await put("trip-plan/recipe.md", PARENT);
     expect((await run()).ok).toBe(true);
     expect((await tree(tmp)).includes(".tmp")).toBe(false);
+  });
+});
+
+describe("two extractions at once", () => {
+  it("from one parent: both steps become references, none is lost", async () => {
+    const parentPath = await put("trip-plan/recipe.md", PARENT);
+    // The first one's last write is slow, so the second one is done long before it if they overlap.
+    const slow: ExtractIo = {
+      ...nodeIo,
+      rename: async (from, to) => {
+        if (to === parentPath) {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        await nodeIo.rename(from, to);
+      },
+    };
+    const [flights, brief] = await Promise.all([
+      run({}, slow),
+      extractSection(
+        [root, other],
+        params({ section: "4", slug: "family-brief", title: "Brief the family" }),
+        { archiveDir: archiveDir(), stamp: "2026-10-06T08:00:01.000Z" },
+      ),
+    ]);
+    expect([flights.ok, brief.ok]).toEqual([true, true]);
+    const steps = splitSteps(await fs.readFile(parentPath, "utf-8"));
+    expect(steps.map((s) => parseUsesDirective(s.body))).toEqual([
+      undefined,
+      "globalcaos/flights-step",
+      undefined,
+      "globalcaos/family-brief",
+    ]);
+  });
+
+  it("a failed one does not hold up the next", async () => {
+    await put("trip-plan/recipe.md", PARENT);
+    const broken: ExtractIo = {
+      ...nodeIo,
+      readFile: () => Promise.reject(new Error("EIO")),
+    };
+    const [first, second] = await Promise.all([run({}, broken), run()]);
+    expect([first.ok, second.ok]).toEqual([false, true]);
   });
 });

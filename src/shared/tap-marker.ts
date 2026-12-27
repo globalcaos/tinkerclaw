@@ -3,7 +3,7 @@
 //   🔘 Sent by a tap on the button "Yes, everywhere"
 //   Extend the pace rule to subagent workers and ticket chats, keeping mega-chats on the slider
 //
-// Why (the architect, 2026-12-13 14:10): at 13:39 one click on a starred choice button sent a prompt in his name, and at 14:01
+// Why (2026-12-13 14:10): at 13:39 one click on a starred choice button sent a prompt in his name, and at 14:01
 // he asked who wrote it; finding out took a long hunt in the gateway logs. With the line, he and the model can tell at a
 // glance which prompt he typed and which a tap produced. The line is part of the sent text, so the model reads it and
 // his bubble shows it.

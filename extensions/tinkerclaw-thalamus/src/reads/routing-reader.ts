@@ -153,6 +153,11 @@ const situationOf = (i: {
 export class RoutingReader {
   constructor(private readonly d: ReaderDeps) {}
 
+  /** The confidence below which an answer falls back to the careful one, for reads interpreted outside this class. */
+  get confidenceFloor(): number {
+    return this.d.config.confidenceFloor;
+  }
+
   /** May Jev be asked about this input at all? Decided from the source, before any question is built. */
   gate(i: ReadInput): { allowed: true } | { allowed: false; why: WhyLocal } {
     const c = this.d.config;

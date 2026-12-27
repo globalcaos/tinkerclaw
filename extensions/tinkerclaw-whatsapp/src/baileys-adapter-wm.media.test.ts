@@ -61,6 +61,27 @@ describe("wm adapter media sends", () => {
     expect(res.key.id).toBe("MSG1");
   });
 
+  it("keeps the quote when the reply is a photo", async () => {
+    const { client } = fakeClient();
+    const sock = createBaileysAdapter({
+      wmClient: client as never,
+      selfJid: "34600000000@s.whatsapp.net",
+    });
+    const chat = "34611111111@s.whatsapp.net";
+
+    await sock.sendMessage(
+      chat,
+      { image: Buffer.from("jpeg"), mimetype: "image/jpeg" },
+      { quoted: { key: { remoteJid: chat, id: "Q1", fromMe: false } } },
+    );
+
+    expect(client.sendRawMessage).toHaveBeenCalledWith(chat, {
+      imageMessage: expect.objectContaining({
+        contextInfo: { stanzaID: "Q1", participant: chat },
+      }),
+    });
+  });
+
   it("refuses any other binary payload instead of piping bytes to the helper", async () => {
     const { client } = fakeClient();
     const sock = createBaileysAdapter({

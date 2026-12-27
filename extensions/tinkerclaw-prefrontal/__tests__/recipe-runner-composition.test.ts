@@ -75,4 +75,18 @@ describe("isDryNote — until-dry stop condition", () => {
     expect(isDryNote("found 3 new bugs")).toBe(false);
     expect(isDryNote("added 2 more sites to the corpus")).toBe(false);
   });
+  it.each([
+    ["Nothing new.", true],
+    ["All done!", true],
+    ["✅ Complete.", true],
+    ["None left.", true],
+    ["Repaired two links. The work of this round is done.", false],
+    ["The menu is complete now, one link was wrong.", false],
+    ["Repaired all found links.", false],
+    ["No more than two links were wrong; repaired both.", false],
+    ["Нашёл две ошибки и исправил обе.", false],
+    ["修复了两个链接。", false],
+  ])("%s", (note, dry) => {
+    expect(isDryNote(note)).toBe(dry);
+  });
 });

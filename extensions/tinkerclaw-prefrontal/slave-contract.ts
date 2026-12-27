@@ -20,6 +20,7 @@ import path from "node:path";
 export type ChainRole = { role: "master" | "slave"; partnerKey: string };
 
 const fullKey = (key: string): string => (key.startsWith("agent:") ? key : `agent:main:${key}`);
+const isKey = (key: unknown): key is string => typeof key === "string" && key.trim() !== "";
 
 /** The chain this session is in, from the parsed desk state. Undefined when it is in none. */
 export function chainRoleOf(state: unknown, sessionKey: string): ChainRole | undefined {
@@ -28,7 +29,7 @@ export function chainRoleOf(state: unknown, sessionKey: string): ChainRole | und
   const s = (state ?? {}) as { tabs?: unknown; choices?: Record<string, unknown> };
   const keyOfTab = new Map<string, string>();
   for (const t of Array.isArray(s.tabs) ? (s.tabs as Array<Record<string, unknown>>) : []) {
-    if (typeof t?.id === "string" && typeof t.sessionKey === "string") {
+    if (typeof t?.id === "string" && isKey(t.sessionKey)) {
       keyOfTab.set(t.id, fullKey(t.sessionKey));
     }
   }
@@ -41,9 +42,8 @@ export function chainRoleOf(state: unknown, sessionKey: string): ChainRole | und
   if (!Array.isArray(raw)) return undefined;
   for (const c of raw as Array<Record<string, unknown>>) {
     if (typeof c?.master !== "string" || typeof c?.slave !== "string") continue;
-    const m =
-      keyOfTab.get(c.master) ?? (typeof c.masterKey === "string" ? fullKey(c.masterKey) : "");
-    const sl = keyOfTab.get(c.slave) ?? (typeof c.slaveKey === "string" ? fullKey(c.slaveKey) : "");
+    const m = keyOfTab.get(c.master) ?? (isKey(c.masterKey) ? fullKey(c.masterKey) : "");
+    const sl = keyOfTab.get(c.slave) ?? (isKey(c.slaveKey) ? fullKey(c.slaveKey) : "");
     if (m && sl && m === me) return { role: "master", partnerKey: sl };
     if (m && sl && sl === me) return { role: "slave", partnerKey: m };
   }

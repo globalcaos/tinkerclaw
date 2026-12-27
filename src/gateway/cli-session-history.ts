@@ -194,19 +194,31 @@ function cliMsgPlainText(m: unknown): string {
   return raw.replace(/\s+/g, " ").trim();
 }
 
-/** Does the import hold a piece of this local answer, written shortly before it was stored? */
+/**
+ * Does the import hold a piece of this local answer, written shortly before it was stored?
+ * FORK 2026-12-23 (bug-log `short-answer-twice`): short pieces prove it, too, when they are the whole answer one after the other.
+ */
 function importHoldsPieceOf(
   local: unknown,
   t: number,
   importAnswers: readonly ImportAnswer[],
 ): boolean {
   const whole = cliMsgPlainText(local);
-  return importAnswers.some((answer) => {
-    if (answer.t < t - IMPORT_PIECE_LOOKBACK_MS || answer.t > t + IMPORT_ASSISTANT_SLOT_COVER_MS) {
-      return false;
+  const near = importAnswers
+    .filter(
+      (answer) =>
+        answer.t >= t - IMPORT_PIECE_LOOKBACK_MS && answer.t <= t + IMPORT_ASSISTANT_SLOT_COVER_MS,
+    )
+    .map((answer) => cliMsgPlainText(answer.message));
+  return near.some((piece, at) => {
+    if (piece.length >= IMPORT_PIECE_MIN_CHARS) {
+      return whole.includes(piece);
     }
-    const piece = cliMsgPlainText(answer.message);
-    return piece.length >= IMPORT_PIECE_MIN_CHARS && whole.includes(piece);
+    let said = piece;
+    for (let next = at + 1; next < near.length && whole.startsWith(`${said} `); next += 1) {
+      said += ` ${near[next]}`;
+    }
+    return said !== piece && said === whole;
   });
 }
 
@@ -335,51 +347,59 @@ export function resolveClaudeCliProvenanceSessionIds(params: {
  * yet an imported prompt showed it under his words (45 served import prompts on 2026-10-05). Cut
  * on the history path only: the parser also seeds the fallback model, which keeps the text whole.
  * Copy-on-write; rows that carry no contract come back as the same objects.
+ *
+ * FORK 2026-12-23 (bug-log `chat-history-costs-whole-chat`): and a row that carries one comes back as
+ * the same cut row at every read. A new copy per merge lost what the merge and the projection
+ * remember about a row, so every read worked those out again for every imported prompt.
  */
 export function withoutChatRowContract(rows: unknown[]): unknown[] {
   let changed = false;
   const out = rows.map((row) => {
-    const rec = row && typeof row === "object" ? (row as Record<string, unknown>) : null;
-    if (!rec || rec.role !== "user") {
+    if (!row || typeof row !== "object" || (row as { role?: unknown }).role !== "user") {
       return row;
     }
-    // FORK 2026-10-10 — and without the blocks the bridge puts in FRONT (`<turn_context>`, the
-    // reverted Fractal result): appended-prompt-blocks.ts LEADING_PROMPT_BLOCKS.
-    const cut = (text: string): string => {
-      const m = CHAT_ROW_CONTRACT_RE.exec(text);
-      return withoutLeadingPromptBlocks(m ? text.slice(0, m.index) : text);
-    };
-    if (typeof rec.content === "string") {
-      const next = cut(rec.content);
-      if (next === rec.content) {
-        return row;
-      }
-      changed = true;
-      return { ...rec, content: next };
+    let cut = rowsWithoutContract.get(row);
+    if (cut === undefined) {
+      cut = rowWithoutChatRowContract(row as Record<string, unknown>);
+      rowsWithoutContract.set(row, cut);
     }
-    if (!Array.isArray(rec.content)) {
-      return row;
-    }
-    let blockChanged = false;
-    const content = rec.content.map((b) => {
-      const block = b && typeof b === "object" ? (b as Record<string, unknown>) : null;
-      if (!block || block.type !== "text" || typeof block.text !== "string") {
-        return b;
-      }
-      const next = cut(block.text);
-      if (next === block.text) {
-        return b;
-      }
-      blockChanged = true;
-      return { ...block, text: next };
-    });
-    if (!blockChanged) {
-      return row;
-    }
-    changed = true;
-    return { ...rec, content };
+    changed ||= cut !== row;
+    return cut;
   });
   return changed ? out : rows;
+}
+
+/** Each imported user row → itself without the contract (the row itself when it carries none). */
+const rowsWithoutContract = new WeakMap<object, object>();
+
+function rowWithoutChatRowContract(rec: Record<string, unknown>): Record<string, unknown> {
+  // FORK 2026-10-10 — and without the blocks the bridge puts in FRONT (`<turn_context>`, the
+  // reverted Fractal result): appended-prompt-blocks.ts LEADING_PROMPT_BLOCKS.
+  const cut = (text: string): string => {
+    const m = CHAT_ROW_CONTRACT_RE.exec(text);
+    return withoutLeadingPromptBlocks(m ? text.slice(0, m.index) : text);
+  };
+  if (typeof rec.content === "string") {
+    const next = cut(rec.content);
+    return next === rec.content ? rec : { ...rec, content: next };
+  }
+  if (!Array.isArray(rec.content)) {
+    return rec;
+  }
+  let blockChanged = false;
+  const content = rec.content.map((b) => {
+    const block = b && typeof b === "object" ? (b as Record<string, unknown>) : null;
+    if (!block || block.type !== "text" || typeof block.text !== "string") {
+      return b;
+    }
+    const next = cut(block.text);
+    if (next === block.text) {
+      return b;
+    }
+    blockChanged = true;
+    return { ...block, text: next };
+  });
+  return blockChanged ? { ...rec, content } : rec;
 }
 
 // FORK 2026-11-28 — the last merges, reused while nothing they were computed from has changed.

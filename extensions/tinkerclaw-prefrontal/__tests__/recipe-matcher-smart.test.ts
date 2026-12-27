@@ -1,7 +1,8 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, afterEach, beforeEach, vi } from "vitest";
+import { PlanStore } from "../plan-store.js";
 import {
   tokenMatches,
   matchRecipesDetailed,
@@ -15,6 +16,7 @@ import {
   RATING_CLAMP,
   recipeIndexExtraDirs,
   type RecipeIndexEntry,
+  type SeedPlanDeps,
 } from "../recipe-matcher.js";
 
 describe("tokenMatches — fuzzy/stemmed matching", () => {
@@ -68,6 +70,38 @@ describe("matchRecipesDetailed — scoring + confidence", () => {
     const r = matchRecipesDetailed("xyzzy plugh frobnicate", index);
     expect(r.matches.length).toBe(0);
     expect(r.confidence).toBe("none");
+  });
+
+  it("keeps a match that only its low rating would take below the threshold", () => {
+    const [debug] = index;
+    const onTheBar = { ...debug, title: "Repair", summary: "", tags: ["debug"] };
+    const r = matchRecipesDetailed("debug this", [onTheBar], { rating: () => 0 });
+    expect(r.matches).toEqual([{ entry: onTheBar, score: 3 + ratingScoreDelta(0) }]);
+  });
+
+  it("is as sure of a match with a low rating as of one without", () => {
+    const [debug] = index;
+    const clear = { ...debug, title: "Repair", summary: "", tags: ["debug", "crash"] };
+    const prompt = "debug the crash";
+    expect(matchRecipesDetailed(prompt, [clear]).confidence).toBe("high");
+    expect(matchRecipesDetailed(prompt, [clear], { rating: () => 0 }).confidence).toBe("high");
+  });
+
+  it("does not match a recipe on its success history alone", () => {
+    const proven = 13 / 14; // twelve good runs out of twelve, smoothed
+    const r = matchRecipesDetailed("xyzzy plugh frobnicate", index, { feedback: () => proven });
+    expect(r.matches).toEqual([]);
+    expect(r.confidence).toBe("none");
+  });
+
+  it("calls a tie a tie, also when only one result is asked for", () => {
+    const [debug] = index;
+    const tied = [debug, { ...debug, slug: "debug-too" }];
+    const prompt = "debug the crash, it throws an error";
+    expect(matchRecipesDetailed(prompt, tied, { max: 1 })).toMatchObject({
+      matches: [{ entry: { slug: "debug" } }],
+      confidence: "low",
+    });
   });
 });
 
@@ -207,6 +241,37 @@ describe("scoreRecipe — rating composes with feedback (precedence base → fee
   });
 });
 
+describe("matchRecipesDetailed — a rating never decides what is a match", () => {
+  const entry = (slug: string, tags: string[]): RecipeIndexEntry => ({
+    slug,
+    owner: "globalcaos",
+    title: "Zz",
+    summary: "",
+    tags,
+    composes: [],
+    path: "/nope",
+  });
+  const worst = () => 0;
+
+  it("keeps a recipe that just clears the threshold when its rating is the worst", () => {
+    const index = [entry("one", ["invoice"])];
+    expect(matchRecipesDetailed("the invoice", index).matches).toHaveLength(1);
+    expect(matchRecipesDetailed("the invoice", index, { rating: worst }).matches).toHaveLength(1);
+  });
+
+  it("keeps the confidence, and still orders equal matches", () => {
+    const index = [entry("clear", ["invoice", "customer"])];
+    expect(matchRecipesDetailed("customer invoice", index).confidence).toBe("high");
+    expect(matchRecipesDetailed("customer invoice", index, { rating: worst }).confidence).toBe(
+      "high",
+    );
+    const equal = [entry("a", ["invoice"]), entry("b", ["invoice"])];
+    const rating = (slug: string) => (slug === "b" ? 2 : 0);
+    const { matches } = matchRecipesDetailed("the invoice", equal, { rating });
+    expect(matches.map((m) => m.entry.slug)).toEqual(["b", "a"]);
+  });
+});
+
 describe("buildMergedPlan — composition via composes:", () => {
   let dir: string;
   let index: RecipeIndexEntry[];
@@ -238,6 +303,26 @@ describe("buildMergedPlan — composition via composes:", () => {
     expect(plan.kitRefs).toContain("sub");
     const titles = plan.steps.map((s) => s.title);
     expect(titles).toEqual(["SubStepA", "SubStepB", "TopStep"]);
+  });
+
+  it("tells step titles in any script apart, and still takes the same one once", async () => {
+    const titled = async (slug: string, titles: string[]) => {
+      const file = path.join(dir, `${slug}.txt`);
+      await fs.writeFile(file, titles.map((t, i) => `### ${i + 1}. ${t}\nbody\n`).join(""));
+      const [any] = index;
+      return { entry: { ...any, slug, composes: [], path: file }, score: 5 };
+    };
+    const plan = await buildMergedPlan([
+      await titled("one", ["安装依赖", "运行测试", "किताब", "कताब"]),
+      await titled("two", ["运行测试。", "Установить"]),
+    ]);
+    expect(plan.steps.map((s) => s.title)).toEqual([
+      "安装依赖",
+      "运行测试",
+      "किताब",
+      "कताब",
+      "Установить",
+    ]);
   });
 });
 
@@ -289,19 +374,19 @@ describe("loadRecipeIndex — extraDirs (bridged-skills) scan", () => {
 });
 
 // FORK 2026-10-06 (Broca retrieval v2, review 2026-10-05): the matcher never scanned the
-// overlay `~/.openclaw/recipes`, so 10 recipes the runner can run (orbis-coding,
+// overlay `~/.openclaw/recipes`, so 10 recipes the runner can run (feature-coding,
 // review-site, plan-family-trip …) were invisible to it. recipeIndexExtraDirs is the one
 // place that lists the roots beyond the shipped dir, used by the turn hook and both RPCs.
 describe("recipeIndexExtraDirs — the overlay recipes root is indexed", () => {
   let ownDir: string;
   let home: string;
-  let bridgedDir: string;
+  let installed: string;
   let prevHome: string | undefined;
   beforeAll(async () => {
     prevHome = process.env.OPENCLAW_HOME;
     ownDir = await fs.mkdtemp(path.join(os.tmpdir(), "kit-own-"));
     home = await fs.mkdtemp(path.join(os.tmpdir(), "oc-home-"));
-    bridgedDir = path.join(home, "workspace", "kits", "bridged-skills");
+    installed = path.join(home, "workspace", "kits");
     process.env.OPENCLAW_HOME = home;
     const shipped = `---\nslug: "shared"\ntitle: "Shipped Shared"\nsummary: "the shipped one"\ntags: ["shared"]\n---\n### 1. Shipped\nbody\n`;
     const overlayOnly = `---\nslug: "family-trip"\ntitle: "Plan a family trip"\nsummary: "flights and a motorhome for the family holiday"\ntriggers: ["plan a family trip", "motorhome holiday"]\n---\n### 1. Pick dates\nbody\n`;
@@ -318,28 +403,29 @@ describe("recipeIndexExtraDirs — the overlay recipes root is indexed", () => {
     if (prevHome === undefined) delete process.env.OPENCLAW_HOME;
     else process.env.OPENCLAW_HOME = prevHome;
     await fs.rm(ownDir, { recursive: true, force: true });
-    await fs.rm(home, { recursive: true, force: true });
+    // The catalog is published in the background and may still be writing below this folder.
+    await fs.rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
     invalidateRecipeIndexCache();
   });
 
-  it("lists the bridged dir first and the overlay root second", () => {
-    expect(recipeIndexExtraDirs(bridgedDir)).toEqual([bridgedDir, path.join(home, "recipes")]);
+  it("lists the installed recipes first and the overlay root second", () => {
+    expect(recipeIndexExtraDirs(installed)).toEqual([{ installed }, path.join(home, "recipes")]);
   });
 
   it("indexes an overlay-only recipe", async () => {
-    const index = await loadRecipeIndex(ownDir, recipeIndexExtraDirs(bridgedDir));
+    const index = await loadRecipeIndex(ownDir, recipeIndexExtraDirs(installed));
     expect(index.find((e) => e.slug === "family-trip")).toBeTruthy();
   });
 
   it("without the overlay root the same recipe is invisible (the old behaviour)", async () => {
     invalidateRecipeIndexCache();
-    const index = await loadRecipeIndex(ownDir, [bridgedDir]);
+    const index = await loadRecipeIndex(ownDir, [{ installed }]);
     expect(index.find((e) => e.slug === "family-trip")).toBeFalsy();
   });
 
   it("matches the overlay recipe from a task", async () => {
     invalidateRecipeIndexCache();
-    const index = await loadRecipeIndex(ownDir, recipeIndexExtraDirs(bridgedDir));
+    const index = await loadRecipeIndex(ownDir, recipeIndexExtraDirs(installed));
     const { matches } = matchRecipesDetailed(
       "plan a family trip with a motorhome for the holiday",
       index,
@@ -349,7 +435,7 @@ describe("recipeIndexExtraDirs — the overlay recipes root is indexed", () => {
 
   it("the overlay recipe wins a slug collision with the shipped one (an overlay recipe is the owner's override, as in the runner)", async () => {
     invalidateRecipeIndexCache();
-    const index = await loadRecipeIndex(ownDir, recipeIndexExtraDirs(bridgedDir));
+    const index = await loadRecipeIndex(ownDir, recipeIndexExtraDirs(installed));
     const shared = index.filter((e) => e.slug === "shared");
     expect(shared).toHaveLength(1);
     expect(shared[0].title).toBe("Overlay Shadow");
@@ -360,18 +446,18 @@ describe("recipeIndexExtraDirs — the overlay recipes root is indexed", () => {
     invalidateRecipeIndexCache();
     const lines: string[] = [];
     const log = { info: (m: string) => lines.push(m) };
-    await loadRecipeIndex(ownDir, recipeIndexExtraDirs(bridgedDir), log);
+    await loadRecipeIndex(ownDir, recipeIndexExtraDirs(installed), log);
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain("shared");
     expect(lines[0]).toContain("overlay");
-    await loadRecipeIndex(ownDir, recipeIndexExtraDirs(bridgedDir), log);
+    await loadRecipeIndex(ownDir, recipeIndexExtraDirs(installed), log);
     expect(lines).toHaveLength(1);
   });
 
   it("no overlay root, no collision line", async () => {
     invalidateRecipeIndexCache();
     const lines: string[] = [];
-    const index = await loadRecipeIndex(ownDir, [bridgedDir], { info: (m) => lines.push(m) });
+    const index = await loadRecipeIndex(ownDir, [{ installed }], { info: (m) => lines.push(m) });
     expect(lines).toHaveLength(0);
     expect(index.find((e) => e.slug === "shared")?.title).toBe("Shipped Shared");
   });
@@ -429,6 +515,28 @@ describe("loadRecipeIndex — triggers: are scored and subdivision folders are i
     expect(matches[0].score).toBeGreaterThan(
       scoreRecipe("build me a new feature that adds a login button", tokens, titleOnly),
     );
+  });
+
+  it("lists a renamed playbook under its `id:`, so a recipe that composes it gets its steps", async () => {
+    const lib = await fs.mkdtemp(path.join(os.tmpdir(), "kit-renamed-"));
+    await fs.mkdir(path.join(lib, "coding"));
+    const put = (name: string, head: string, step: string) =>
+      fs.writeFile(
+        path.join(lib, "coding", name),
+        `---\n${head}\ntitle: ${step}\n---\n### 1. ${step}\nbody\n`,
+      );
+    await put("old-name.md", "id: new-name", "Renamed step");
+    await put("whole.md", "slug: whole\ncomposes: [new-name]", "Own step");
+    await put("both.md", "id: by-id\nslug: by-slug", "Both");
+    await put("empty.md", 'slug: ""\nid: ""', "Empty");
+    const all = await loadRecipeIndex(lib);
+    const plan = await buildMergedPlan(
+      all.filter((e) => e.slug === "whole").map((entry) => ({ entry, score: 5 })),
+      all,
+    );
+    await fs.rm(lib, { recursive: true });
+    expect(all.map((e) => e.slug).toSorted()).toEqual(["by-slug", "empty", "new-name", "whole"]);
+    expect(plan.steps.map((s) => s.title)).toEqual(["Renamed step", "Own step"]);
   });
 
   it("indexes a kit two levels below the library root (category/subdivision/name.md)", async () => {
@@ -509,6 +617,24 @@ describe("seedPlanFromPrompt — threads feedback + rating into the match", () =
     expect(outcome.matches.some((m) => m.slug === "debug")).toBe(true);
   });
 
+  it("reports what the semantic lane recovered, also when no plan is seeded from it", async () => {
+    invalidateRecipeIndexCache();
+    const outcome = await seedPlanFromPrompt({
+      prompt: "zebra umbrella",
+      sessionKey: "agent:main:main",
+      runId: "r1",
+      ownRecipesDir: dir,
+      planStore: { get: vi.fn().mockResolvedValue(null), set: vi.fn() },
+      embed: async (texts) => texts.map(() => [1, 0]),
+      allowSeed: () => false,
+    });
+    expect(outcome).toMatchObject({
+      skipped: "not-a-high-use",
+      semanticInvoked: true,
+      recoveredBySemantic: ["debug"],
+    });
+  });
+
   it("WITHOUT feedback/rating the lookups are never consulted (back-compat / inert when unwired)", async () => {
     invalidateRecipeIndexCache();
     const planStore = {
@@ -542,7 +668,10 @@ describe("seedPlanFromPrompt — allowSeed gate", () => {
     await fs.rm(dir, { recursive: true, force: true });
     invalidateRecipeIndexCache();
   });
-  const run = (allowSeed?: (slug: string, c: string) => boolean) => {
+  const run = (
+    allowSeed?: (slug: string, c: string) => boolean,
+    over: Partial<Parameters<typeof seedPlanFromPrompt>[0]> = {},
+  ) => {
     invalidateRecipeIndexCache();
     const planStore = {
       get: vi.fn().mockResolvedValue(null),
@@ -555,6 +684,7 @@ describe("seedPlanFromPrompt — allowSeed gate", () => {
       ownRecipesDir: dir,
       planStore,
       ...(allowSeed ? { allowSeed } : {}),
+      ...over,
     }).then((outcome) => ({ outcome, planStore }));
   };
 
@@ -579,6 +709,84 @@ describe("seedPlanFromPrompt — allowSeed gate", () => {
   it("without a gate it behaves as before", async () => {
     const { outcome } = await run();
     expect(outcome.seeded).toBe(true);
+  });
+
+  describe("with the real plan store", () => {
+    const KEY = "agent:main:main";
+    let store: PlanStore;
+    beforeEach(async () => {
+      store = new PlanStore({ rootDir: await fs.mkdtemp(path.join(os.tmpdir(), "seed-plans-")) });
+    });
+    afterEach(() => fs.rm(store.rootDirPublic(), { recursive: true, force: true }));
+    const seedWith = (planStore: SeedPlanDeps["planStore"]) =>
+      seedPlanFromPrompt({
+        prompt: "debug the crash error",
+        sessionKey: KEY,
+        runId: "chat-run",
+        ownRecipesDir: dir,
+        planStore,
+      });
+    const live = { sessionKey: KEY, intent: "live", runId: "r", steps: [{ title: "A" }] };
+
+    it("leaves a recipe that waits for input alone", async () => {
+      await store.set(live);
+      await store.setStatus(KEY, "blocked-awaiting-input");
+      expect((await seedWith(store)).skipped).toBe("plan-in-progress");
+      expect((await store.get(KEY))?.intent).toBe("live");
+    });
+
+    it("leaves a plan alone that started while the prompt was being matched", async () => {
+      const get = async (key: string) => {
+        const before = await store.get(key);
+        await store.set(live);
+        return before;
+      };
+      const outcome = await seedWith({ get, set: (p) => store.set(p) });
+      expect(outcome).toMatchObject({ seeded: false, skipped: "plan-in-progress" });
+      expect((await store.get(KEY))?.intent).toBe("live");
+    });
+
+    it("seeds over a finished plan", async () => {
+      await store.set(live);
+      await store.setStatus(KEY, "done");
+      expect((await seedWith(store)).seeded).toBe(true);
+      expect((await store.get(KEY))?.intent).toBe("Debug & Fix");
+    });
+  });
+
+  const openGate = () => {
+    const seen: string[][] = [];
+    const allow = (...asked: [string, string]) => seen.push(asked) > 0;
+    return { seen, allow };
+  };
+
+  it("tells the gate what the words alone say, not what the embeddings make of it", async () => {
+    const { seen, allow } = openGate();
+    // Its words score 5, one short of sure; that both lanes agree makes it 6.
+    const { outcome } = await run(allow, {
+      prompt: "reproduce and verify the crash",
+      embed: async (texts) => texts.map(() => [1, 0]), // everything means the same
+    });
+    expect(outcome).toMatchObject({ semanticInvoked: true, confidence: "high" });
+    expect(seen).toEqual([["debug", "low"]]);
+  });
+
+  it("is sure of the clear leader only, not of what matched behind it", async () => {
+    const lib = await fs.mkdtemp(path.join(os.tmpdir(), "seed-second-"));
+    const put = (slug: string, tags: string) =>
+      fs.writeFile(
+        path.join(lib, `${slug}.md`),
+        `---\nslug: ${slug}\ntitle: ${slug}\ntags: [${tags}]\n---\n### 1. ${slug} step\nbody\n`,
+      );
+    await put("leader", "debug, crash, error");
+    await put("second", "crash");
+    const { seen, allow } = openGate();
+    await run(allow, { ownRecipesDir: lib });
+    await fs.rm(lib, { recursive: true });
+    expect(seen).toEqual([
+      ["leader", "high"],
+      ["second", "low"],
+    ]);
   });
 });
 

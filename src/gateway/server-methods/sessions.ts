@@ -71,7 +71,7 @@ import {
 import { evictSessionTranscript } from "../session-eviction.js";
 import { branchBeforeLastPrompt, type BranchResult } from "../session-rewind.js";
 import { reactivateCompletedSubagentSession } from "../session-subagent-reactivation.js";
-import { readSessionMessageCount } from "../session-utils.fs.js";
+import { prewarmSessionTranscriptRead, readSessionMessageCount } from "../session-utils.fs.js";
 import {
   archiveFileOnDisk,
   listSessionsFromStore,
@@ -277,7 +277,7 @@ function rejectWebchatSessionMutation(params: {
   if (params.action === "delete") {
     return false;
   }
-  // FORK 2026-08-28 (the architect: manual evict/compact buttons in the CONTEXT WINDOW panel) — allow
+  // FORK 2026-08-28 (the owner: manual evict/compact buttons in the CONTEXT WINDOW panel) — allow
   // webchat compact. This adds NO authority:
   //   - `sessions.compact` is ADMIN-scoped in method-scopes.ts, and that gate has already run by
   //     the time this handler is reached. This check is a client-CLASS check, not an authz one.
@@ -567,6 +567,18 @@ async function handleSessionSend(params: {
   if (!key) {
     return;
   }
+  // FORK 2026-12-21: `messageSeq` below counts the transcript. When that would rebuild its index (a 199 MB transcript
+  // held the event loop for up to 23.6 s per prompt), build it here in slices, before the session is read, so nothing
+  // new can happen between the checks below and the send. Sends to one chat wait on one build and keep their order.
+  // A steer never waits here: a prompt that started meanwhile would be the run it interrupts.
+  const counted = params.interruptIfActive ? undefined : loadSessionEntry(key);
+  if (counted?.entry?.sessionId) {
+    await prewarmSessionTranscriptRead(
+      counted.entry.sessionId,
+      counted.storePath,
+      counted.entry.sessionFile,
+    );
+  }
   const { cfg, entry, canonicalKey, storePath } = loadSessionEntry(key);
   // Reject sends/steers targeting sessions whose owning agent was deleted (#65524).
   const deletedAgentId = resolveDeletedAgentIdFromSessionKey(cfg, canonicalKey);
@@ -733,6 +745,25 @@ async function handleSessionSend(params: {
     }
   }
 }
+/**
+ * CODE RUNS ON OPUS (2026-12-17). A model pin from an agent's client is an agent's pin, and the code rule replaces
+ * it on a code turn: an in-process call (no client), a script that names itself platform "cli" (the ticket CLI,
+ * spawn and orchestrate helpers, jarvis-send) or a client in mode "cli" (`openclaw gateway call`, slave-chat.py).
+ * A pin from the owner's page (the Tinker picker, platform "web", phone apps included) or an app is his own pick.
+ */
+// A pin is the owner's only from his own surfaces: the Tinker page and the apps connect as `webchat`, `ui` or
+// `node`. In-process callers, the CLI (`cli`) and machine clients (`backend`: an agent's gateway tool, the chat
+// worker's tc-rpc, plugins, approvals) are agents.
+export function modelPinByOf(
+  client: { connect?: { client?: { platform?: string; mode?: string } } } | null | undefined,
+): { modelPinBy?: "agent" } {
+  const info = client?.connect?.client;
+  const mode = info?.mode?.toLowerCase();
+  const agent =
+    !info || info.platform?.toLowerCase() === "cli" || mode === "cli" || mode === "backend";
+  return agent ? { modelPinBy: "agent" } : {};
+}
+
 export const sessionsHandlers: GatewayRequestHandlers = {
   "sessions.list": async ({ params, respond, context }) => {
     if (!assertValidParams(params, validateSessionsListParams, "sessions.list", respond)) {
@@ -765,7 +796,17 @@ export const sessionsHandlers: GatewayRequestHandlers = {
       return;
     }
     const cfg = context.getRuntimeConfig();
-    const title = await suggestTitleViaBridge({ prompt, cfg });
+    // FORK 2026-12-18: who asked, for the suggest-title log line (the page sends `tab:<reason>`).
+    const field = (k: string): string => {
+      const v = (params as Record<string, unknown>)[k];
+      return typeof v === "string" ? v.slice(0, 120) : "";
+    };
+    const title = await suggestTitleViaBridge({
+      prompt,
+      cfg,
+      source: field("source") || "unknown",
+      sessionKey: field("sessionKey"),
+    });
     respond(true, { title }, undefined);
   },
   "sessions.subscribe": ({ client, context, respond }) => {
@@ -1035,6 +1076,7 @@ export const sessionsHandlers: GatewayRequestHandlers = {
             : {}),
         },
         loadGatewayModelCatalog: context.loadGatewayModelCatalog,
+        ...modelPinByOf(client),
       });
       const operatorId = normalizeOptionalString((p as { operatorId?: string }).operatorId);
       const seatId = normalizeOptionalString((p as { seatId?: string }).seatId);
@@ -1696,6 +1738,7 @@ export const sessionsHandlers: GatewayRequestHandlers = {
             p.paidModelOk === true && client?.connect.scopes?.includes(ADMIN_SCOPE) === true,
         },
         loadGatewayModelCatalog: context.loadGatewayModelCatalog,
+        ...modelPinByOf(client),
       });
     });
     if (!applied.ok) {

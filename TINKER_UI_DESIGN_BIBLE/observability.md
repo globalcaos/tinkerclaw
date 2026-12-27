@@ -124,7 +124,7 @@ nobody reads.
 | ----------------------------------------------- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | **`declareInstrument` / `noteInstrumentFired`** | `src/infra/instrument-liveness.ts` | **Did this code path execute at all?** Per-turn or per-event work: hook bodies, injection points, gates, dispatch seams. The registry answers _live / pending / never / stale / idle_ on a cadence.                                    | Anything you need a NUMBER from. It counts fires; it does not measure.                                      |
 | **`recordAlgorithmOutcome`**                    | `src/infra/algorithm-metrics.ts`   | **Is the algorithm any good?** Anything with a variant, an outcome and metrics worth comparing over time — routing decisions, compaction strategies, cache splits. Append-only JSONL you can group by `(algorithm, variant, outcome)`. | Liveness — see the caveat in §7. Families auto-register **by firing**, so `fireCount === 0` is unreachable. |
-| **Cron report artefacts**                       | `~/.openclaw/cron/reports/<job>/`  | **Scheduled work.** The only per-feature receipt store in the tree, and the one that has actually caught things.                                                                                                                       | Anything not on a schedule.                                                                                 |
+| **Cron report artefacts**                       | `~/.openclaw/cron/reports/<date>/` | **Scheduled work.** The only per-feature receipt store in the tree, and the one that has actually caught things.                                                                                                                       | Anything not on a schedule.                                                                                 |
 | **`probes.md`**                                 | the optic                          | **Inspection primitives** — "how do I look at X right now". A registry of ways to look.                                                                                                                                                | Automated detection. A probe only helps someone who already suspects.                                       |
 | **`post-deploy-smoke.mjs`**                     | `scripts/`                         | **Assertions at deploy time.** Turns a fact on disk into PASS/FAIL. This is where a threshold belongs.                                                                                                                                 | Continuous watching between deploys.                                                                        |
 
@@ -180,7 +180,9 @@ independent saves on 2026-08-04, both while writing this file:
   observed _centrally_ on the dispatch path, which a per-file scorer would report as zero either
   way. Checked: there is no per-method log, counter or timing anywhere in `src/gateway/`; the only
   `metrics` object (`server.impl.ts:454`) is startup timings, and `diagnostics-prometheus` matches
-  `req.method` — the HTTP verb, not the gateway method. **The zero is real.**
+  `req.method` — the HTTP verb, not the gateway method. **The zero is real.** (Overtaken: the
+  central seam `noteRpcDispatch(req.method)` landed the same day, and since 2026-09-07 the scorer
+  credits it, §5.)
 - The inverse, same day: a grep for declared ids with no literal firing site returned **9**
   candidates. Eight fire through indirection — a ternary variable (`cache-telemetry.ts:103`), a
   template literal (`compaction-diagnostics.ts:107`), a multi-line call. **Only
@@ -387,8 +389,10 @@ Six defects, in severity order, all measured 2026-08-04:
 2. **`live` / `pending` / `idle` are structurally unnameable.** The enumeration block names only
    `never` / `stale` / `byConfig`. Every _healthy_ row is unidentifiable from the log — you cannot
    answer "is `engram:embedding-cache` alive?" without a debugger.
-3. **The head line names nothing.** `declared=25 live=11 pending=4 never=6 …` is the WARN headline;
-   ids appear only in a separate block. The pre-2026-08-03 format carried `BROKEN=[…]`.
+3. **The head line names nothing.** `declared=25 live=11 pending=4 never=6 …` carries counts only. It is
+   DEBUG on the once-a-minute beat. It is WARN when the set of accused instruments changes, and once an
+   hour while one stays accused; ids appear only in a separate block. The pre-2026-08-03 format carried
+   `BROKEN=[…]`.
 4. **One tolerance for all instruments.** `expectFireWithinMs` exists in `InstrumentDeclaration`
    and is largely unset, so the default mislabels every legitimately-rare producer. Compaction is a
    matter of days; `eeg:anatomy-write` is per turn. Same threshold for both.
@@ -399,22 +403,25 @@ Six defects, in severity order, all measured 2026-08-04:
 6. **A declared instrument with no firing site is invisible** (`compression:headroom-mcp`), and the
    id grep is wrong in both directions (§5c, rule 6).
 
-### The watcher of the watchers is broken, and green
+### The watcher of the watchers was broken, and green (fixed 2026-08-04)
 
-`scripts/post-deploy-smoke.mjs:155` parses:
+Repaired on 2026-08-04: `LIVENESS_RE` (`scripts/post-deploy-smoke.mjs:176`) reads today's format, the old
+format is reported as a stale watcher, and a line that does not parse fails the check. Before that, the check parsed:
 
 ```
 /\[instrument-liveness\]\s+declared=(\d+)\s+healthy=(\d+)\s+silent=(\d+)\s+silentByConfig=(\d+)/
 ```
 
-`src/infra/instrument-liveness.ts:508` has emitted `declared=… live=… pending=… never=… stale=…
-idle=… byConfig=…` since the 2026-08-03 rewrite. The check's **`--self-test` fixture encodes the
-OLD format**, so the self-test is green; `probes.md`'s merge gates assert only check-IDs and
-evidence-presence, never verdicts, so the merge gate is green too. Live result: _"matched 3
+`src/infra/instrument-liveness.ts:586` has emitted `declared=… live=… pending=… never=… stale=…
+idle=… byConfig=…` since the 2026-08-03 rewrite. The check's **`--self-test` fixture encoded the
+OLD format**, so the self-test was green; `probes.md`'s merge gates assert only check-IDs and
+evidence-presence, never verdicts, so the merge gate was green too. Live result then: _"matched 3
 line(s); newest did not parse"_ → **WARN**, and the NEVER-fired instruments went unreported.
 
 **This is the disease inside the tool built to detect the disease**, and the sharpest possible
-argument for the change below: **a regex over a log line is not an interface.**
+argument for the change below: **a regex over a log line is not an interface.** Since 2026-08-04 the
+regex reads the current field names (`scripts/post-deploy-smoke.mjs:176`) and a summary line it cannot
+read is a FAIL (`:989`, `:1024`); it is still a regex over a log line.
 
 ### The one change
 
@@ -422,8 +429,8 @@ argument for the change below: **a regex over a log line is not an interface.**
 > and persist `{id, lastFiredAtMs, fireCount}` to disk on the same 60s tick.**
 
 That single change fixes defects 1, 2 and 3 together and unblocks the rest.
-`reportInstrumentLiveness` currently has **exactly one consumer** — the logger, which says so in
-its own header. The change makes every bucket nameable at a glance; makes `never` mean _never_
+`reportInstrumentLiveness` currently has **exactly one consumer** — the logger,
+`logInstrumentLivenessSummary` in the same file. The change makes every bucket nameable at a glance; makes `never` mean _never_
 rather than _never since 17:47_; and gives `post-deploy-smoke` a **structured input instead of a
 regex over a log line**, which is precisely the failure documented above.
 
@@ -578,9 +585,16 @@ read as "everything". Nothing is dropped silently; that would be the same sin th
 ## 10. The LLM ledger — every model call, and who drove it (2026-09-17)
 
 The owner asked for a full forensic record of every message sent to or received from any LLM, with the
-human behind each call, shipped by default. Before this, the record was spread over trajectory
-files and forensic dumps that session maintenance prunes (enforce, 30 days, 500 entries), and it
-had no attribution: on the first hive host, 0 of 252 sessions carried an operator.
+human behind each call, shipped by default. Before this, the record was spread over session
+trajectory files (which session maintenance prunes: enforce, 30 days, 500 entries) and forensic
+dumps, and it had no attribution: on the first hive host, 0 of 252 sessions carried an operator.
+
+- **Forensic files are never pruned (owner order, 2026-12-25).** No code deletes, caps or rotates
+  `~/.openclaw/forensic-dumps` or `~/.openclaw/forensic-sessions`; session maintenance
+  (`src/config/sessions/`) does not touch them, and the oldest dump on the live host is from
+  2026-06-04. On 2026-12-25 the owner ruled that this record of every prompt and response is kept
+  for good and is never deleted. Do not add pruning, a size cap or an age limit to them; lossless
+  packing in place (`scripts/forensic-pack-dumps.py`) is allowed.
 
 - **Where:** `<state>/forensic/llm-ledger.sqlite`, table `calls`. Request (system prompt, messages,
   tools) and response are gzipped JSON; provider, model, usage, outcome and timing are columns.

@@ -226,7 +226,8 @@ export interface Marketplace {
    * publish). False — never throws — when the marketplace is unreachable. */
   hasVersion(kitRef: string, version: string): Promise<boolean>;
   /** Pre-seed / refresh the cache from a known-good meta (e.g. a search response
-   * already carrying versions) so a later resolve avoids a round-trip. */
+   * already carrying versions) so a later resolve avoids a round-trip. The list may
+   * be partial (a publish knows only its own version): it adds to what is cached. */
   recordMarketplaceCache(meta: MarketplaceMeta): void;
   /** Drop the in-memory cache (parity with recipe-matcher's invalidateRecipeIndexCache). */
   invalidateMarketplaceCache(): void;
@@ -253,7 +254,18 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
   const cache = new Map<string, CacheEntry>();
 
   const recordMarketplaceCache = (meta: MarketplaceMeta): void => {
-    cache.set(meta.kitRef, { meta, fetchedAt: now() });
+    const held = cache.get(meta.kitRef);
+    if (!held) {
+      cache.set(meta.kitRef, { meta, fetchedAt: now() });
+      return;
+    }
+    // Published versions are never taken back, so both lists hold. The age stays that of the older data.
+    const versions = [...new Set([...held.meta.versions, ...meta.versions])];
+    const given = Object.fromEntries(Object.entries(meta).filter(([, v]) => v !== undefined));
+    cache.set(meta.kitRef, {
+      meta: { ...held.meta, ...given, versions },
+      fetchedAt: held.fetchedAt,
+    });
   };
 
   const getMeta = async (kitRef: string): Promise<MarketplaceMeta | null> => {
@@ -263,6 +275,10 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
     }
     try {
       const fresh = await deps.fetchImpl(kitRef);
+      const newer = cache.get(kitRef);
+      if (newer && newer !== cached) {
+        return newer.meta; // recorded while this request was on its way: the answer may be from before it
+      }
       if (fresh) {
         cache.set(kitRef, { meta: fresh, fetchedAt: now() });
         return fresh;
@@ -290,6 +306,12 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
     }
   };
 
+  /** The published spelling of `version`; a leading `v` on either side makes no difference. */
+  const published = (meta: MarketplaceMeta, version: string): string | undefined =>
+    meta.versions.find(
+      (v) => v === version || (parseSemver(v) && parseSemver(version) && satisfies(v, version)),
+    );
+
   const resolveVersion = async (kitRef: string, constraint: string): Promise<string | null> => {
     const meta = await getMeta(kitRef);
     if (!meta || !Array.isArray(meta.versions) || meta.versions.length === 0) return null;
@@ -299,7 +321,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
 
     // An EXACT pin may resolve to a yanked version (pinned consumers reproducible).
     if (c !== "latest" && c !== "*" && parseSemver(c)) {
-      return meta.versions.includes(c) ? c : null;
+      return published(meta, c) ?? null;
     }
 
     // latest / range → highest satisfying, non-yanked, parseable version.
@@ -313,7 +335,7 @@ export function createMarketplace(deps: MarketplaceDeps): Marketplace {
 
   const hasVersion = async (kitRef: string, version: string): Promise<boolean> => {
     const meta = await getMeta(kitRef);
-    return !!meta && Array.isArray(meta.versions) && meta.versions.includes(version);
+    return !!meta && Array.isArray(meta.versions) && published(meta, version) !== undefined;
   };
 
   const getRatingBonusSync = (slug: string): number | undefined => {

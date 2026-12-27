@@ -11,6 +11,7 @@ import {
   setupCronRegressionFixtures,
   writeCronJobs,
 } from "../../../test/helpers/cron/service-regression-fixtures.js";
+import { isTimeoutErrorMessage } from "../../agents/embedded-agent-helpers/failover-matches.js";
 import type { HeartbeatRunResult } from "../../infra/heartbeat-wake.js";
 import * as schedule from "../schedule.js";
 import type { CronJob } from "../types.js";
@@ -26,6 +27,7 @@ import {
 } from "./timer.js";
 
 const FAST_TIMEOUT_SECONDS = 1;
+const START_WAIT_LIMIT_MS = 60 * 60_000;
 const timerRegressionFixtures = setupCronRegressionFixtures({
   prefix: "cron-service-timer-regressions-",
 });
@@ -678,6 +680,190 @@ describe("cron service timer regressions", () => {
       const job = state.store?.jobs.find((entry) => entry.id === "timeout-after-lane-start");
       expect(job?.state.lastStatus).toBe("error");
       expect(job?.state.lastError).toContain("timed out");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { label: "a job with a timeout", timeoutSeconds: FAST_TIMEOUT_SECONDS },
+    { label: "a job without a timeout", timeoutSeconds: 0 },
+  ])(
+    "gives up on $label that is still waiting for a busy chat and runs the next due job",
+    async ({ timeoutSeconds }) => {
+      vi.useFakeTimers();
+      try {
+        const store = timerRegressionFixtures.makeStorePath();
+        const scheduledAt = Date.parse("2026-02-15T13:00:00.000Z");
+        const waitingJob = createIsolatedRegressionJob({
+          id: "waits-for-chat",
+          name: "waits for chat",
+          scheduledAt,
+          schedule: { kind: "every", everyMs: 24 * 60 * 60_000, anchorMs: scheduledAt },
+          payload: { kind: "agentTurn", message: "work", timeoutSeconds },
+          state: { nextRunAtMs: scheduledAt },
+        });
+        waitingJob.sessionTarget = "session:busy-chat";
+        const nextJob = createIsolatedRegressionJob({
+          id: "next-due",
+          name: "next due",
+          scheduledAt,
+          schedule: { kind: "every", everyMs: 24 * 60 * 60_000, anchorMs: scheduledAt },
+          payload: { kind: "agentTurn", message: "work" },
+          state: { nextRunAtMs: scheduledAt },
+        });
+        await writeCronJobs(store.storePath, [waitingJob, nextJob]);
+
+        const runnerEntered = createDeferred<void>();
+        const runs: string[] = [];
+        let waitingSignal: AbortSignal | undefined;
+        const state = createCronServiceState({
+          cronEnabled: true,
+          storePath: store.storePath,
+          log: noopLogger,
+          nowMs: () => scheduledAt,
+          enqueueSystemEvent: vi.fn(),
+          requestHeartbeatNow: vi.fn(),
+          runIsolatedAgentJob: vi.fn(async ({ job, abortSignal, onExecutionStarted }) => {
+            runs.push(job.id);
+            if (job.id === "next-due") {
+              onExecutionStarted?.();
+              return { status: "ok" as const, summary: "done" };
+            }
+            waitingSignal = abortSignal;
+            runnerEntered.resolve();
+            // The chat never becomes free: no start signal and no result.
+            return await new Promise<never>(() => {});
+          }),
+        });
+
+        const timerPromise = onTimer(state);
+        await runnerEntered.promise;
+        await vi.advanceTimersByTimeAsync(START_WAIT_LIMIT_MS - 1_000);
+        expect(runs).toEqual(["waits-for-chat"]);
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(runs).toEqual(["waits-for-chat", "next-due"]);
+        // The queued run sees this when its turn comes: it does not start late, and the reason must not
+        // read as a timeout, or the model fallback counts a failed model for a run that never began.
+        expect(waitingSignal?.aborted).toBe(true);
+        expect(isTimeoutErrorMessage(String(waitingSignal?.reason))).toBe(false);
+        await timerPromise;
+
+        const stateOf = (id: string) => state.store?.jobs.find((entry) => entry.id === id)?.state;
+        expect(stateOf("waits-for-chat")?.lastStatus).toBe("error");
+        expect(stateOf("waits-for-chat")?.lastError).toBe(
+          "Error: cron: job start timeout (still waiting for its chat or a free run slot after 60 minutes)",
+        );
+        expect(stateOf("next-due")?.lastStatus).toBe("ok");
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("retries a one-shot job whose chat stayed busy instead of switching it off", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = timerRegressionFixtures.makeStorePath();
+      const scheduledAt = Date.parse("2026-02-15T13:00:00.000Z");
+      const cronJob = createIsolatedRegressionJob({
+        id: "one-shot-busy-chat",
+        name: "one-shot busy chat",
+        scheduledAt,
+        schedule: { kind: "at", at: new Date(scheduledAt).toISOString() },
+        payload: { kind: "agentTurn", message: "work" },
+        state: { nextRunAtMs: scheduledAt },
+      });
+      cronJob.sessionTarget = "session:busy-chat";
+      await writeCronJobs(store.storePath, [cronJob]);
+
+      const endedAt = scheduledAt + START_WAIT_LIMIT_MS;
+      let now = scheduledAt;
+      const runnerEntered = createDeferred<void>();
+      const state = createCronServiceState({
+        cronEnabled: true,
+        storePath: store.storePath,
+        log: noopLogger,
+        nowMs: () => now,
+        enqueueSystemEvent: vi.fn(),
+        requestHeartbeatNow: vi.fn(),
+        runIsolatedAgentJob: vi.fn(async ({ abortSignal }) => {
+          abortSignal?.addEventListener(
+            "abort",
+            () => {
+              now = endedAt;
+            },
+            { once: true },
+          );
+          runnerEntered.resolve();
+          return await new Promise<never>(() => {});
+        }),
+      });
+
+      const timerPromise = onTimer(state);
+      await runnerEntered.promise;
+      await vi.advanceTimersByTimeAsync(START_WAIT_LIMIT_MS + 1_000);
+      expect(now).toBe(endedAt);
+      await timerPromise;
+
+      const job = state.store?.jobs.find((entry) => entry.id === "one-shot-busy-chat");
+      expect(job?.state.lastStatus).toBe("error");
+      expect(job?.enabled).toBe(true);
+      expect(job?.state.nextRunAtMs).toBe(endedAt + 30_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ends the start limit when the run starts, however long it waited", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = timerRegressionFixtures.makeStorePath();
+      const scheduledAt = Date.parse("2026-02-15T13:00:00.000Z");
+      const cronJob = createIsolatedRegressionJob({
+        id: "late-start",
+        name: "late start",
+        scheduledAt,
+        schedule: { kind: "every", everyMs: 24 * 60 * 60_000, anchorMs: scheduledAt },
+        payload: { kind: "agentTurn", message: "work", timeoutSeconds: 1_800 },
+        state: { nextRunAtMs: scheduledAt },
+      });
+      await writeCronJobs(store.storePath, [cronJob]);
+
+      const runnerEntered = createDeferred<void>();
+      const laneAcquired = createDeferred<void>();
+      const finished = createDeferred<void>();
+      let observedAbortSignal: AbortSignal | undefined;
+      const state = createCronServiceState({
+        cronEnabled: true,
+        storePath: store.storePath,
+        log: noopLogger,
+        nowMs: () => scheduledAt,
+        enqueueSystemEvent: vi.fn(),
+        requestHeartbeatNow: vi.fn(),
+        runIsolatedAgentJob: vi.fn(async ({ abortSignal, onExecutionStarted }) => {
+          observedAbortSignal = abortSignal;
+          runnerEntered.resolve();
+          await laneAcquired.promise;
+          onExecutionStarted?.();
+          await finished.promise;
+          return { status: "ok" as const, summary: "done" };
+        }),
+      });
+
+      const timerPromise = onTimer(state);
+      await runnerEntered.promise;
+      await vi.advanceTimersByTimeAsync(START_WAIT_LIMIT_MS - 60_000);
+      laneAcquired.resolve();
+      // Runs past the start limit, inside its own 30 minutes.
+      await vi.advanceTimersByTimeAsync(1_700_000);
+      expect(observedAbortSignal?.aborted).toBe(false);
+
+      finished.resolve();
+      await timerPromise;
+
+      const job = state.store?.jobs.find((entry) => entry.id === "late-start");
+      expect(job?.state.lastStatus).toBe("ok");
     } finally {
       vi.useRealTimers();
     }

@@ -131,7 +131,8 @@ cause.
 - **The prices.** The script prints the models it saw most and the price file it used (the
   bundled `price-ratios.json`, or your copy at `$WS/memory/co-access/price-ratios.json`). If the
   most-used model's cache read ratio differs from the file (the bundled file lists the common
-  ones), write or correct your copy and run the script again.
+  ones), write or correct your copy and run the script again. Your copy needs all four ratios of
+  the bundled file: if one is missing, the script exits 1, names it and leaves the old report.
 - **Too little data** (it exits 1 and says so, normal on a new install): change no sizes tonight,
   and say so in one line.
 

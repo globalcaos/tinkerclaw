@@ -9,7 +9,7 @@ metadata:
     requires:
       capabilities: ["network", "file_write"]
     permissions:
-      network: "Credentialed HTTPS only to www.amazon.es, checked per request and per redirect hop; the browser relay on 127.0.0.1 for capture and fallback, opened with a key derived from your gateway token (OPENCLAW_GATEWAY_TOKEN, else ~/.openclaw/openclaw.json); the token itself is never sent."
+      network: "Credentialed HTTPS only to www.amazon.es, checked per request and per redirect hop (in the in-tab fallback the browser follows redirects itself: the request and the page it ends on are checked); the browser relay on 127.0.0.1 for capture and fallback, opened with a key derived from your gateway token (OPENCLAW_GATEWAY_TOKEN, else ~/.openclaw/openclaw.json); the token itself is never sent."
       file_write: "One session file, ~/.config/jarvis/amazon-es.session.json (dir 0700, file 0600), plus a request-timestamp file beside it."
       account_write: "Basket add/remove and list item add/remove only, through a four-endpoint POST allowlist. No purchase, address, payment or account-settings endpoint exists in the code."
 ---
@@ -34,7 +34,7 @@ Cheapest per kilo/litre: pipe one or more `search` runs into `python3 -I scripts
 
 ## Commands
 
-All output is JSON on stdout. Run from the skill folder or give the full path.
+All output is JSON on stdout, except `basket --html`. Run from the skill folder or give the full path.
 
 ```bash
 node scripts/amazon-account.mjs capture                    # copy the session from the shared tab
@@ -43,9 +43,9 @@ node scripts/amazon-account.mjs search "pilas aa" --n 20   # asin, title, price,
 node scripts/amazon-account.mjs product B000TEST01         # title, price, availability, seller, delivery, specs
 node scripts/amazon-account.mjs orders --months 3          # id, date, total, items, status, promised/delivered, delayed
 node scripts/amazon-account.mjs order 402-1234567-1234567  # EVERY item of one order: title, quantity, line price, totals (Fresh too)
-node scripts/amazon-account.mjs lists                      # every list with its items (slow: one page per list)
+node scripts/amazon-account.mjs lists                      # every list with its items, 110 a list at most (slow: one page per 10 items)
 node scripts/amazon-account.mjs lists "Garage"           # one list
-# list names only (~50 s): `lists > /tmp/jarvis/<t>/l.json; grep '"name"' …` — stdout can hold MORE than one JSON block, so json.load fails (2026-11-26)
+# list names only (~50 s): `lists > /tmp/jarvis/<t>/l.json`, then `.lists[].name` — stdout is one JSON object; messages go to stderr, so keep `2>&1` out
 # "add X to my (shopping) list" with no list named: there may be no shopping list. Add to the catch-all list the owner uses, say which one it was, offer a move (2026-11-26)
 node scripts/amazon-account.mjs list-add "Garage" B000TEST01
 node scripts/amazon-account.mjs list-remove "Garage" B000TEST01
@@ -97,7 +97,7 @@ Allowed writes, and nothing else:
 | add to a list        | `/hz/wishlist/addasin`                                                                  |
 | remove from a list   | `/hz/wishlist/removeitem/form`                                                          |
 
-`scripts/guard.mjs` holds that allowlist and a deny-list. Every request, every redirect hop and every POST body passes it before a cookie is attached; anything outside throws. `tests/scope.test.mjs` fails if a purchase, address, payment or account-security path appears anywhere in the source outside the deny-list.
+`scripts/guard.mjs` holds that allowlist and a deny-list. Every request, every redirect hop and every POST body passes it before a cookie is attached; anything outside throws. The in-tab fallback (see Session) is looser: the browser follows redirects by itself there, so the request, its body and the page it ends on are checked, not the hops between. `tests/scope.test.mjs` fails if a purchase, address, payment or account-security path appears anywhere in the source outside the deny-list.
 
 ## Session
 
@@ -107,7 +107,7 @@ The skill replays the cookies of a browser where you are signed in. One file, on
 2. `capture`. It reads the tab's cookies and User-Agent over the relay, writes `~/.config/jarvis/amazon-es.session.json` (0600), and prints the cookie names with their expiry dates.
 3. Done. Every request reuses that User-Agent, one at a time, at least 2 s apart (also across separate runs).
 
-When amazon.es answers with a sign-in page, a CAPTCHA or a 503, the run stops at that first response. If the tab is still shared, the same request is tried once as `fetch()` inside the tab and, if that works, the session is captured again automatically. Pass `--no-fallback` to skip that.
+When amazon.es answers with a CAPTCHA, a 503 or a 429, the run stops at that first response. When it answers with a sign-in page and the tab is still shared, the same request is tried once as `fetch()` inside the tab and, if that works, the session is captured again automatically. Pass `--no-fallback` to skip that.
 
 **Refresh, automatic (preferred):** if an executable named `amazon-es.refresh` sits beside the session file (default `~/.config/jarvis/amazon-es.refresh`; a plain file you own, not group/world-writable), an expired session runs it and the command is retried once; the in-tab fallback is skipped. It gets the session file's path in `AMAZON_SESSION_FILE` and its job is to write fresh cookies into that file. A session kept elsewhere (`AMAZON_ACCOUNT_SESSION`) looks beside itself, so it never runs your real refresher. The one in use asks the TinkerClaw key keeper (extension `tinkerclaw-secret-keeper`, service `amazon-device`) to exchange an app-device refresh token for cookies: the token lives in the keeper's vault and neither the refresher nor this skill ever holds it. See "Lost access" below.
 
@@ -117,7 +117,7 @@ Amazon rotates `session-token` on normal traffic; the skill folds every `Set-Coo
 
 ## Safety notes
 
-- Cookie values are never printed, logged or put in test output. `session` and `capture` show names, domains, expiry dates and the browser family only.
+- Cookie values are never printed, logged or put in test output. `session` and `capture` show names, domains, expiry dates, the HttpOnly flag, the capture time and the browser family; `capture` adds the file's path and whether the tab was on a sign-in page.
 - The cookies are a live login. Anyone who can read the file can see your orders and addresses and, with the same file, use the site as you. Keep the file private. Changing your Amazon password, or "sign out everywhere" in Amazon's security settings, invalidates it.
 - Raw pages are only written to disk when you pass `--dump-dir <dir>` (0700 dir, 0600 files). Never point it inside a repository.
 
@@ -148,4 +148,4 @@ The tooling is owner-installed and private, outside this repo: `~/.local/share/j
 
 If the key keeper itself is down, no refresh is possible: the command ends in `SESSION_EXPIRED` until the keeper answers again (`bash scripts/keeper-status.sh` in the repo root). That is not lost access: do not start a re-login for it.
 
-What this does NOT change: the guard. A longer login is more time, not more power. Purchase, checkout, one-click, addresses, payment, account security, subscriptions and Prime stay unreachable (deny-list + four-endpoint POST allowlist, enforced per request and per redirect hop; `tests/scope.test.mjs`). An "order this" from someone means: add it to the basket or a list and say that the owner completes the purchase.
+What this does NOT change: the guard. A longer login is more time, not more power. Purchase, checkout, one-click, addresses, payment, account security, subscriptions and Prime stay unreachable (deny-list + four-endpoint POST allowlist, enforced per request and per redirect hop, in the in-tab fallback on the request and the final page; `tests/scope.test.mjs`). An "order this" from someone means: add it to the basket or a list and say that the owner completes the purchase.

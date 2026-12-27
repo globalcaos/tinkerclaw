@@ -199,6 +199,89 @@ describe("updateSessionStoreAfterAgentRun", () => {
     });
   });
 
+  // FORK 2026-12-25 (bug-log `resume-on-another-model`, review N1): the run-start snapshot's runModel would otherwise come back
+  // at the run's end, and a later cut turn on another model would resume on the stale one.
+  it("never writes the run-start snapshot's runModel over what the lifecycle wrote", async () => {
+    await withTempSessionStore(async ({ storePath }) => {
+      const cfg = {} as OpenClawConfig;
+      const sessionKey = "agent:main:tinker:resumed";
+      const sessionId = "resumed-session";
+      const runEnd = async (stored: Partial<SessionEntry>) => {
+        await fs.writeFile(
+          storePath,
+          JSON.stringify({ [sessionKey]: { sessionId, updatedAt: 3, ...stored } }),
+        );
+        await updateSessionStoreAfterAgentRun({
+          cfg,
+          sessionId,
+          sessionKey,
+          storePath,
+          // the snapshot: taken while the earlier cut turn on Astra was stored
+          sessionStore: {
+            [sessionKey]: {
+              sessionId,
+              updatedAt: 1,
+              status: "running",
+              runModel: { provider: "openai-codex", model: "gpt-6.3-astra" },
+            },
+          },
+          defaultProvider: "openai",
+          defaultModel: "gpt-5.4",
+          result: {
+            meta: { durationMs: 1, agentMeta: { sessionId, provider: "openai", model: "gpt-5.4" } },
+          },
+        });
+        return loadSessionStore(storePath)[sessionKey]?.runModel;
+      };
+
+      // a later turn started on Opus and was cut: its model stays
+      const opus = { provider: "claude-code", model: "claude-opus-5-5" };
+      expect(await runEnd({ status: "running", runModel: opus })).toEqual(opus);
+      // the lifecycle end removed it: it stays removed
+      expect(await runEnd({ status: "done" })).toBeUndefined();
+    });
+  });
+
+  it("does not write back a model pin that was cleared while the run was going", async () => {
+    await withTempSessionStore(async ({ storePath }) => {
+      const sessionKey = "agent:main:tinker:pin-cleared";
+      const sessionId = "pin-cleared-session";
+      const sessionStore: Record<string, SessionEntry> = {
+        [sessionKey]: {
+          sessionId,
+          updatedAt: 1,
+          providerOverride: "spark-ollama",
+          modelOverride: "qwen4",
+          modelOverrideSource: "user",
+        },
+      };
+      // 2026-12-20 15:04: Auto was chosen while the run (started 14:54 on the pin) was still going.
+      await fs.writeFile(storePath, JSON.stringify({ [sessionKey]: { sessionId, updatedAt: 3 } }));
+
+      await updateSessionStoreAfterAgentRun({
+        cfg: {} as OpenClawConfig,
+        sessionId,
+        sessionKey,
+        storePath,
+        sessionStore,
+        defaultProvider: "openai",
+        defaultModel: "gpt-5.4",
+        result: {
+          meta: {
+            durationMs: 1,
+            agentMeta: { sessionId, provider: "spark-ollama", model: "qwen4" },
+          },
+        },
+      });
+
+      const stored = loadSessionStore(storePath)[sessionKey];
+      expect(stored.model).toBe("qwen4");
+      expect(stored.providerOverride).toBeUndefined();
+      expect(stored.modelOverride).toBeUndefined();
+      expect(stored.modelOverrideSource).toBeUndefined();
+    });
+  });
+
   it("persists the selected embedded harness id on the session", async () => {
     await withTempSessionStore(async ({ storePath }) => {
       const cfg = {} as OpenClawConfig;

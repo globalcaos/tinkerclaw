@@ -929,7 +929,7 @@ function seatHeaders(): Record<string, string> {
   }
 }
 
-// FORK 2026-09-21 — tab-resurrection tracing (the architect: closed tabs came back after a rebuild).
+// FORK 2026-09-21 — tab-resurrection tracing (the owner: closed tabs came back after a rebuild).
 // Every POST names the bundle that sent it, so the server log shows whether a stale window
 // or an old bundle wrote a tab back. `[tabs]` console lines trace the same path in the page.
 declare const __UI_BUILD__: string;
@@ -1035,7 +1035,7 @@ export function uiStateHydrateOutcome(): HydrateOutcome {
 }
 
 // --- live tab re-sync --------------------------------------------------------
-// FORK 2026-10-19 (the architect: phone app) — the phone and the laptop open the SAME desk, so a tab
+// FORK 2026-10-19 (the owner: phone app) — the phone and the laptop open the SAME desk, so a tab
 // opened, closed or renamed on one has to show up on the other without a reload. Until now the
 // file was read once at boot ("the file wins") and only ever WRITTEN after that, so two live pages
 // drifted apart until one of them reloaded. These three pieces let app.ts re-read it safely; the
@@ -1045,22 +1045,34 @@ export function uiStateHydrateOutcome(): HydrateOutcome {
  * The server's tab list and tombstones, as one GET saw them. FORK 2026-11-14 — and its choices: the
  * live re-sync also adopts the unread glow's seen stamps another page wrote (app.ts, `tab:seen`).
  */
-export type ServerTabs = { tabs: TabRecord[]; closedTabs: ClosedTabs; choices: StringMap };
+export type ServerTabs = {
+  /** FORK 2026-12-19: null when the file holds no tab list at all (see peekUiStateTabs). */
+  tabs: TabRecord[] | null;
+  closedTabs: ClosedTabs;
+  choices: StringMap;
+};
 
 /**
  * One GET of the durable file, NOT applied: same endpoint, seat header, timeout and defensive
- * parsing as the boot hydrate (it is the same fetch). `null` for every failure, and also for a
- * store with no `tabs` key, which is "no answer about tabs", never "no tabs".
+ * parsing as the boot hydrate (it is the same fetch). `null` for every failure. A store with no
+ * `tabs` key answers `tabs: null`, which is "no answer about tabs", never "no tabs".
+ * FORK 2026-12-19 (Zen: closed tabs flashed back) — that store used to answer `null` too, and the
+ * caller then skipped the whole pass: the file's tombstones and its area book never reached the
+ * page. The gateway plugin's endpoint wrote such a file whenever a page posted without `tabs`.
  */
 export async function peekUiStateTabs(
   timeoutMs: number = HYDRATE_TIMEOUT_MS,
 ): Promise<ServerTabs | null> {
   try {
     const snap = await fetchUiStateSnapshot(timeoutMs, false);
-    if (snap === null || snap.tabs === undefined) {
+    if (snap === null) {
       return null;
     }
-    return { tabs: snap.tabs, closedTabs: snap.closedTabs ?? {}, choices: snap.choices ?? {} };
+    return {
+      tabs: snap.tabs ?? null,
+      closedTabs: snap.closedTabs ?? {},
+      choices: snap.choices ?? {},
+    };
   } catch {
     return null;
   }
@@ -1098,10 +1110,35 @@ export function adoptServerTabList(
   noteServerTabList(fileList, store);
 }
 
+/**
+ * FORK 2026-12-19 — the file's tombstones, kept in the local store whatever happens to its tab list (held off, the
+ * same, empty or absent). Until then only an ADOPTED list carried them in, so a tab closed on another page stayed in
+ * this page's list until its next reload. Returns the union, which the caller filters its own list through. No mirror:
+ * the tombstones came from the file.
+ */
+export function adoptServerTombstones(
+  closedTabs: ClosedTabs | undefined,
+  store: Storage = globalThis.localStorage,
+): ClosedTabs {
+  const all = unionClosedTabs(loadClosedTabs(store), closedTabs);
+  writeMap(CLOSED_TABS_KEY, all, store);
+  return all;
+}
+
+/**
+ * FORK 2026-12-19 — the file holds no tab list (a server that wrote a POST without `tabs` verbatim dropped it): forget
+ * what this page believed the file held, so the next mirror carries the whole list again instead of leaving it out as
+ * "unchanged" (rule 1 below) and the file stays without one.
+ */
+export function forgetServerTabList(): void {
+  fileTabs = null;
+  fileTabsCanon = null;
+}
+
 // FORK 2026-10-19 (review: "a stale page spreads its old tab list") — the mirror POSTs the WHOLE
 // snapshot, tabs included, on every setter and every saveTabs(), and loadSessions() calls
 // saveTabs() at each turn end whether or not a tab changed. A page left open in the background
-// (the laptop while the architect uses the phone, or the other way round) kept posting the list it had
+// (the laptop while the owner uses the phone, or the other way round) kept posting the list it had
 // when it went hidden, and the server replaces the file's list wholesale: a chat attached on the
 // phone jumped back to the old session on the next laptop turn end. Two rules close it, on the
 // WRITER side, where the stale knowledge is:

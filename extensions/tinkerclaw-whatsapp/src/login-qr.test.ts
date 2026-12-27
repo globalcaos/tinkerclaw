@@ -404,6 +404,57 @@ describe("login-qr", () => {
     });
   });
 
+  it("serves the rotated QR once its image is ready", async () => {
+    const accountId = "rotated-image";
+    let onQr: (qr: string) => void = () => {
+      throw new Error("Expected QR callback to be registered");
+    };
+    createWaSocketMock.mockImplementation(async (_printQr, _verbose, opts) => {
+      onQr = (qr) => opts?.onQr?.(qr);
+      setImmediate(() => onQr("qr-data"));
+      return { ws: { close: vi.fn() } } as never;
+    });
+    waitForWaConnectionMock.mockImplementation(() => new Promise(() => {}));
+    await startWebLoginWithQr({ timeoutMs: 5000, accountId });
+
+    onQr("qr-data-2");
+    await waitForQrRenderCallCount(2);
+    await flushTasks();
+
+    await expect(startWebLoginWithQr({ timeoutMs: 5000, accountId })).resolves.toEqual({
+      qrDataUrl: "data:image/png;base64,encoded:qr-data-2",
+      message: "QR already active. Scan it in WhatsApp → Linked Devices.",
+    });
+  });
+
+  it("joins a start that is still waiting for its first QR", async () => {
+    const accountId = "joined-start";
+    const close = vi.fn();
+    let onQr: (qr: string) => void = () => {
+      throw new Error("Expected QR callback to be registered");
+    };
+    createWaSocketMock.mockImplementation(async (_printQr, _verbose, opts) => {
+      onQr = (qr) => opts?.onQr?.(qr);
+      return { ws: { close } } as never;
+    });
+    waitForWaConnectionMock.mockImplementation(() => new Promise(() => {}));
+
+    const first = startWebLoginWithQr({ timeoutMs: 5000, accountId });
+    await vi.waitFor(() => expect(createWaSocketMock).toHaveBeenCalledTimes(1));
+    await waitMs(5);
+    const second = startWebLoginWithQr({ timeoutMs: 5000, accountId, force: true });
+    await waitMs(5);
+    onQr("qr-data");
+
+    const scan = {
+      qrDataUrl: "data:image/png;base64,encoded:qr-data",
+      message: "Scan this QR in WhatsApp → Linked Devices.",
+    };
+    await expect(Promise.all([first, second])).resolves.toEqual([scan, scan]);
+    expect(createWaSocketMock).toHaveBeenCalledTimes(1);
+    expect(close).not.toHaveBeenCalled();
+  });
+
   it("deduplicates initial QR rendering while the start path awaits the same image", async () => {
     const accountId = "single-flight-qr";
     let resolveRender: (value: string) => void = () => {

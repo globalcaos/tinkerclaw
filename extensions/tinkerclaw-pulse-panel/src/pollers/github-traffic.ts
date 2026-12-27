@@ -3,8 +3,10 @@
  *
  * The old clones14d/views14d metrics stored GitHub's TRAILING-14-DAY rolling
  * total, but the graph plots one point per day — so a 14d total of ~750 looked
- * like "750 clones in a day". This poller returns the most recent day's REAL
- * daily count from GitHub's 14-day daily breakdown (small, true per-day number).
+ * like "750 clones in a day". This poller returns the REAL count of the last UTC
+ * day that is over, from GitHub's 14-day daily breakdown (small, true per-day
+ * number). Not the newest entry (2026-12-22): a day without visits has none, so
+ * the newest one can be days old, and the page added it to the total every day.
  *
  * AUTH (changed 2026-09-08). The traffic endpoints require push access on the
  * repo. This used to shell out to the `gh` CLI, which silently borrowed
@@ -47,9 +49,10 @@ export const githubTrafficDaily: PollerFn = async (args) => {
     throw new Error(`github traffic ${repo}/${metric}: HTTP ${res.status} ${res.statusText}`);
   }
   const data = (await res.json()) as {
-    clones?: Array<{ count: number }>;
-    views?: Array<{ count: number }>;
+    clones?: Array<{ timestamp: string; count: number }>;
+    views?: Array<{ timestamp: string; count: number }>;
   };
   const arr = (metric === "clones" ? data.clones : data.views) ?? [];
-  return arr.length ? arr[arr.length - 1].count : 0;
+  const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+  return arr.find((d) => d.timestamp.startsWith(yesterday))?.count ?? 0;
 };

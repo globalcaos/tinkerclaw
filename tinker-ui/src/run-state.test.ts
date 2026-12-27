@@ -54,7 +54,7 @@ describe("resolveSessionRunState — precedence", () => {
   const key = "agent:main:tinker:abc";
 
   it("THE BUG: a terminal server status kills an orphaned client entry", () => {
-    // Exactly the architect's case: tab + row + count glowed off a stale activeRuns entry while the
+    // Exactly the owner's case: tab + row + count glowed off a stale activeRuns entry while the
     // store already said done. Every surface must now go dark.
     const state = resolveSessionRunState({
       sessionKey: key,
@@ -127,7 +127,7 @@ describe("resolveSessionRunState — precedence", () => {
   });
 
   it("THE BUG: a snapshot taken BEFORE the turn ended cannot keep the chat saying 'working'", () => {
-    // the architect on Main: the answer finished and Fractal delivered, but a sessions[] row captured
+    // The owner on Main: the answer finished and Fractal delivered, but a sessions[] row captured
     // mid-turn still said running, and the chat rendered the server-fallback row off it.
     const state = resolveSessionRunState({
       sessionKey: key,

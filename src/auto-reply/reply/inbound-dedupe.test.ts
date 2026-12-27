@@ -1,7 +1,13 @@
 import { importFreshModule } from "openclaw/plugin-sdk/test-fixtures";
 import { afterEach, describe, expect, it } from "vitest";
 import type { MsgContext } from "../templating.js";
-import { buildInboundDedupeKey, resetInboundDedupe } from "./inbound-dedupe.js";
+import {
+  buildInboundDedupeKey,
+  claimInboundDedupe,
+  commitInboundDedupe,
+  forgetInboundDedupe,
+  resetInboundDedupe,
+} from "./inbound-dedupe.js";
 
 const sharedInboundContext: MsgContext = {
   Provider: "discord",
@@ -114,5 +120,14 @@ describe("inbound dedupe", () => {
       inboundA.resetInboundDedupe();
       inboundB.resetInboundDedupe();
     }
+  });
+
+  it("lets a prompt-ledger re-dispatch through after its first attempt committed the id (2026-12-17)", () => {
+    const first = claimInboundDedupe(sharedInboundContext);
+    expect(first.status).toBe("claimed");
+    commitInboundDedupe((first as { key: string }).key);
+    expect(claimInboundDedupe(sharedInboundContext).status).toBe("duplicate");
+    forgetInboundDedupe(sharedInboundContext);
+    expect(claimInboundDedupe(sharedInboundContext).status).toBe("claimed");
   });
 });

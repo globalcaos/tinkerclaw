@@ -1,5 +1,11 @@
-import { describe, expect, it } from "vitest";
-import { rankRoleRoutes, THALAMUS_ROLE_PAIRS } from "./thalamus-role-routing.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  fallbackThinkLevel,
+  rankRoleRoutes,
+  roleLead,
+  rolePair,
+  THALAMUS_ROLE_PAIRS,
+} from "./thalamus-role-routing.js";
 
 const roles = ["megachat", "worker", "slave"] as const;
 
@@ -53,7 +59,7 @@ describe.each(roles)("%s role", (role) => {
     ["Debug a concurrency regression", "high"],
   ])("adapts effort for %s", (promptText, effort) => {
     const candidates = ["low", "medium", "high"].map((e) => ({
-      key: gpt.replace(/^openai-codex\//, "codex/"),
+      key: claude,
       effort: e,
     }));
     expect(rankRoleRoutes({ role, promptText, candidates })[0]?.effort).toBe(effort);
@@ -79,71 +85,65 @@ it("runs the bias row's model at the row's effort, outside its role pair too", (
   ]);
 });
 
-describe("paced role ranking (2026-12-13)", () => {
-  const [opus, sol] = THALAMUS_ROLE_PAIRS.worker;
-  const seat = (key: string, pace: number | undefined, strength = 0.5) => ({
-    key,
-    effort: "medium",
-    headroom: 0.8,
-    strength,
-    pace,
+describe("role leads (2026-12-21: Astra at max for every chat but the mega-chats)", () => {
+  const astra = "openai-codex/gpt-6.3-astra";
+  const opus = "claude-code/claude-opus-5-5";
+  const sonnet = "claude-code/claude-sonnet-5-5";
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
-  it("gives the turn to the supply furthest behind its pace", () => {
-    for (const [behind, ahead] of [
-      [opus, sol],
-      [sol, opus],
-    ]) {
-      expect(
-        rankRoleRoutes({
-          role: "worker",
-          promptText: "Implement the patch",
-          candidates: [seat(ahead, 0.05), seat(behind, -0.01)],
-          paced: true,
-        })[0]?.key,
-      ).toBe(behind);
-    }
+  it("names Astra for workers and slaves, and no lead for mega-chats", () => {
+    expect(roleLead("worker")).toBe(astra);
+    expect(roleLead("slave")).toBe(astra);
+    expect(roleLead("megachat")).toBeUndefined();
   });
-  it("lets the preferred row lead only without pace", () => {
-    const candidates = [seat(opus, 0.2), seat(sol, -0.1)];
-    const args = { role: "worker" as const, promptText: "Implement the patch", candidates };
-    expect(rankRoleRoutes({ ...args, preferredKey: opus })[0]?.key).toBe(opus);
-    expect(rankRoleRoutes({ ...args, preferredKey: opus, paced: true })[0]?.key).toBe(sol);
+  it("gives the old leads and pairs back with one setting", () => {
+    vi.stubEnv("OPENCLAW_THALAMUS_QUOTA_SHARE", "off");
+    expect(roleLead("worker")).toBe(opus);
+    expect(roleLead("slave")).toBe(sonnet);
+    expect(rolePair("worker")).toEqual([opus, "openai-codex/gpt-6.2-sol"]);
+    expect(rolePair("slave")).toEqual([sonnet, "openai-codex/gpt-6.1-terra"]);
   });
-  it("keeps the stronger model when the strength gap beats the allowed trade", () => {
+  it("runs Astra at max whatever the task, and Opus at the row's effort", () => {
+    const candidates = ["low", "medium", "high", "max"].flatMap((effort) => [
+      { key: astra, effort },
+      { key: opus, effort },
+    ]);
+    const ranked = rankRoleRoutes({
+      role: "worker",
+      promptText: "List the files",
+      candidates,
+      preferredKey: astra,
+      rowKey: opus,
+      preferredEffort: "medium",
+      share: { outlooks: new Map() },
+    });
+    expect(ranked.map((r) => `${r.key}@${r.effort}`)).toEqual([`${astra}@max`, `${opus}@medium`]);
+  });
+  it("puts paid extra usage after a model with room, the mega-chat's row included", () => {
     expect(
       rankRoleRoutes({
-        role: "worker",
-        promptText: "Implement the patch",
-        candidates: [seat(opus, 0.3, 0.9), seat(sol, -0.3, 0.7)],
-        paced: true,
-      })[0]?.key,
-    ).toBe(opus);
-    expect(
-      rankRoleRoutes({
-        role: "worker",
-        promptText: "Implement the patch",
-        candidates: [seat(opus, 0.3, 0.75), seat(sol, -0.3, 0.7)],
-        paced: true,
-      })[0]?.key,
-    ).toBe(sol);
-  });
-  it("falls back to the old rule, row lead included, when a pace is unknown", () => {
-    expect(
-      rankRoleRoutes({
-        role: "worker",
-        promptText: "Implement the patch",
-        candidates: [seat(opus, undefined, 0.9), seat(sol, -0.5, 0.5)],
-        paced: true,
-      })[0]?.key,
-    ).toBe(opus);
-    expect(
-      rankRoleRoutes({
-        role: "worker",
-        promptText: "Implement the patch",
-        candidates: [seat(opus, undefined, 0.1), seat(sol, -0.5, 0.9)],
+        role: "megachat",
+        promptText: "Plan the week",
+        candidates: [
+          { key: opus, effort: "medium", extraUsage: true },
+          { key: astra, effort: "max" },
+        ],
         preferredKey: opus,
-        paced: true,
-      })[0]?.key,
-    ).toBe(opus);
+      }).map((r) => r.key),
+    ).toEqual([astra, opus]);
+  });
+  it("does not carry Astra's max to a fallback on Opus, nor Opus's medium to Astra", () => {
+    const base = { thinkSource: "thalamus", primaryKey: "codex/gpt-6.3-astra", key: opus };
+    expect(fallbackThinkLevel({ ...base, thinkLevel: "max" })).toBe("medium");
+    expect(fallbackThinkLevel({ ...base, thinkSource: "pin", thinkLevel: "max" })).toBe("max");
+    expect(
+      fallbackThinkLevel({
+        thinkSource: "thalamus",
+        primaryKey: opus,
+        key: "codex/gpt-6.3-astra",
+        thinkLevel: "medium",
+      }),
+    ).toBe("max");
   });
 });

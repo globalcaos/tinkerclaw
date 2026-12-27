@@ -8,10 +8,11 @@
  * the run actually did and checks what its text says it did:
  *
  * - `writes`: the files its own Edit/Write/NotebookEdit calls changed (a failed call changed none);
- * - `commits`: the `[branch sha] subject` lines its Bash calls printed, with the repo when the
- *   command named one (`cd …`, `git -C …`) or when one of the known repos holds the SHA;
+ * - `commits`: the commits its Bash calls made, by the `[branch sha] subject` lines they printed, with
+ *   the repo when the command named one (`cd …`, `git -C …`) or when the run's folder or a known repo
+ *   holds the SHA;
  * - `claims`: every path and commit SHA in its final text, each checked on disk / with
- *   `git cat-file -e <sha>^{commit}`, and marked `byThisRun` when the run made it itself.
+ *   `git rev-parse <sha>^{commit}`, and marked `byThisRun` when the run made it itself.
  *
  * One JSON line per run goes to `<stateDir>/data/fractal/ledger.jsonl` and the same row rides an
  * agent event `{ stream: "fractal-check" }`, so the card under the reply can show ✓/✗ live and the
@@ -38,6 +39,8 @@ export const FRACTAL_TRIGGERS = ["correction", "friction", "delivery", "channel"
 export type FractalTrigger = (typeof FRACTAL_TRIGGERS)[number];
 
 export type LedgerCommit = { sha: string; repo?: string };
+/** A commit line in the output of a call. `since`: the command is no git commit, so the call made it only if it is younger. */
+export type PrintedCommit = LedgerCommit & { since?: number };
 export type ClaimRef = { ref: string; kind: "path" | "commit" };
 export type LedgerClaim = ClaimRef & { ok: boolean; byThisRun: boolean; why: string };
 export type LedgerUsage = { cacheRead: number; cacheWrite: number; input: number; output: number };
@@ -56,6 +59,8 @@ export type FractalLedgerRow = {
   writes: string[];
   commits: LedgerCommit[];
   claims: LedgerClaim[];
+  /** Claims past {@link MAX_CLAIMS}, which nobody checked; absent when there are none. */
+  claimsSkipped?: number;
   verdict: LedgerVerdict;
   firstLine: string;
 };
@@ -71,7 +76,7 @@ export type FractalTurnEnd = {
   finalText: string;
   usage: LedgerUsage;
   durationMs: number;
-  /** The worker's cwd, a base for relative paths in the text. */
+  /** The worker's cwd: the base of relative paths, and one more repo a commit is looked up in. */
   cwd?: string;
   toolEvents: ToolBufferedEvent[];
 };
@@ -86,12 +91,14 @@ export type FractalLedgerEvent = {
 export type FractalLedgerDeps = {
   stateDir?: string;
   home?: string;
-  /** Repos a commit claim is looked up in (C2: tinkerclaw, jarvis-icu, ~/.openclaw). */
+  /** Repos a commit claim is looked up in, besides the run's cwd (C2: tinkerclaw, jarvis-icu, ~/.openclaw). */
   repos?: string[];
   /** Directories a relative path claim is resolved against, besides the run's cwd. */
   bases?: string[];
   pathExists?: (absPath: string) => Promise<boolean>;
   commitExists?: (repo: string, sha: string) => Promise<boolean>;
+  /** When a commit was made (ms); undefined when the repo does not hold it. */
+  commitMadeAt?: (repo: string, sha: string) => Promise<number | undefined>;
   append?: (file: string, line: string) => Promise<void>;
   emit?: (event: FractalLedgerEvent) => void;
   now?: () => number;
@@ -141,18 +148,21 @@ export function parseTriggersLine(prompt: string): FractalTrigger[] {
   return out;
 }
 
+type ToolCall = {
+  name: string;
+  args: Record<string, unknown>;
+  startedAt: number;
+  result?: string;
+  isError?: boolean;
+};
+
 /** Pair each tool start with its result (by call id), in start order. */
-function pairToolCalls(
-  events: ToolBufferedEvent[],
-): Array<{ name: string; args: Record<string, unknown>; result?: string; isError?: boolean }> {
-  const calls = new Map<
-    string,
-    { name: string; args: Record<string, unknown>; result?: string; isError?: boolean }
-  >();
+function pairToolCalls(events: ToolBufferedEvent[]): ToolCall[] {
+  const calls = new Map<string, ToolCall>();
   for (const ev of events) {
     if (ev.phase === "start") {
       if (!calls.has(ev.toolCallId)) {
-        calls.set(ev.toolCallId, { name: ev.name, args: ev.args ?? {} });
+        calls.set(ev.toolCallId, { name: ev.name, args: ev.args ?? {}, startedAt: ev.startedAt });
       }
     } else {
       const call = calls.get(ev.toolCallId);
@@ -172,16 +182,23 @@ const WRITE_TOOLS: Record<string, string> = {
   NotebookEdit: "notebook_path",
 };
 
-/** Absolute paths the run's own Edit/Write/NotebookEdit calls changed; a failed call changed none. */
-export function collectWrites(events: ToolBufferedEvent[], home: string = os.homedir()): string[] {
+/**
+ * Absolute paths the run's own Edit/Write/NotebookEdit calls changed. A failed call changed none, and neither did one
+ * without a result (FORK 2026-12-22: a turn can end in an error after the call was announced and before it ran).
+ */
+export function collectWrites(
+  events: ToolBufferedEvent[],
+  home: string = os.homedir(),
+  cwd = "",
+): string[] {
   const out: string[] = [];
   for (const call of pairToolCalls(events)) {
     const key = WRITE_TOOLS[call.name];
     const raw = key ? call.args[key] : undefined;
-    if (typeof raw !== "string" || !raw.trim() || call.isError === true) {
+    if (typeof raw !== "string" || !raw.trim() || call.isError !== false) {
       continue;
     }
-    const abs = path.resolve(expandHome(raw.trim(), home));
+    const abs = path.resolve(cwd, expandHome(raw.trim(), home));
     if (!out.includes(abs)) {
       out.push(abs);
     }
@@ -201,40 +218,63 @@ export function parseCommitLines(
   return out;
 }
 
-/** The repo a Bash command committed in: its last `cd <dir>` or `git -C <dir>`, if any. */
+/**
+ * The repo a Bash command committed in: its last `cd <dir>` or `git -C <dir>`, read from `cwd` on. Undefined when it names
+ * none, or one only the shell knows (`cd "$DIR"`, `cd -`).
+ */
 export function inferRepoFromCommand(
   command: string,
   home: string = os.homedir(),
+  cwd?: string,
 ): string | undefined {
-  const re = /(?:^|[\s;&|(])(?:cd|git\s+-C)\s+("([^"]+)"|'([^']+)'|([^\s;&|)]+))/g;
+  const re = /(?:^|[\s;&|(])(cd|git\s+-C)\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|)]+))/g;
+  let here = cwd;
   let last: string | undefined;
   for (const m of command.matchAll(re)) {
-    last = m[2] ?? m[3] ?? m[4];
+    const named = expandHome(m[2] ?? m[3] ?? m[4], home);
+    if (path.isAbsolute(named)) {
+      last = path.normalize(named);
+    } else {
+      last = here && !/^-|[$`*?]/.test(named) ? path.join(here, named) : undefined;
+    }
+    here = m[1] === "cd" ? last : here;
   }
-  if (!last) {
-    return undefined;
-  }
-  const expanded = expandHome(last, home);
-  return path.isAbsolute(expanded) ? path.normalize(expanded) : undefined;
+  return last;
 }
 
-/** Commits the run's Bash calls printed, once each, with the repo the command named. */
+/**
+ * A git command that makes commits, behind its global options (`git -C <dir> -c k=v commit`). There is one way only to
+ * read an option: with two, each further option doubles the time, and this runs in the gateway's own thread.
+ */
+const GIT_COMMIT_RE =
+  /\bgit(?:\s+-[Cc]\s+(?:"[^"]*"|'[^']*'|[^\s"'])+|\s+-(?![Cc]\s)[\w-]+(?:=\S+)?)*\s+(?:commit|cherry-pick|revert|rebase|merge|am|pull)\b/;
+
+/**
+ * Commits the run's Bash calls printed, once each, with the repo the command named.
+ * FORK 2026-12-22 (bug id `old-commit-in-a-log-credited`): the line alone is no proof, a build log has it too. The command
+ * proves it when it is a git commit; else (a log, or a script that commits) `since` leaves it to the age of the commit.
+ */
 export function collectCommits(
   events: ToolBufferedEvent[],
   home: string = os.homedir(),
-): LedgerCommit[] {
-  const out: LedgerCommit[] = [];
+  cwd?: string,
+): PrintedCommit[] {
+  const out: PrintedCommit[] = [];
   for (const call of pairToolCalls(events)) {
     if (call.name !== "Bash" || typeof call.result !== "string") {
       continue;
     }
     const command = typeof call.args.command === "string" ? call.args.command : "";
-    const repo = inferRepoFromCommand(command, home);
+    const repo = inferRepoFromCommand(command, home, cwd);
     for (const { sha } of parseCommitLines(call.result)) {
       if (out.some((c) => c.sha === sha)) {
         continue;
       }
-      out.push(repo ? { sha, repo } : { sha });
+      out.push({
+        sha,
+        ...(repo ? { repo } : {}),
+        ...(GIT_COMMIT_RE.test(command) ? {} : { since: call.startedAt }),
+      });
     }
   }
   return out;
@@ -328,17 +368,33 @@ async function defaultPathExists(absPath: string): Promise<boolean> {
   }
 }
 
+/** Git also resolves a branch or tag of that name (`abc1234`), so the commit it finds must have an id that begins so. */
 function defaultCommitExists(repo: string, sha: string): Promise<boolean> {
   return new Promise((resolve) => {
     try {
       execFile(
         "git",
-        ["-C", repo, "cat-file", "-e", `${sha}^{commit}`],
+        ["-C", repo, "rev-parse", "--verify", "--quiet", `${sha}^{commit}`],
         { timeout: GIT_TIMEOUT_MS },
-        (err) => resolve(!err),
+        (err, stdout) => resolve(!err && stdout.startsWith(sha.toLowerCase())),
       );
     } catch {
       resolve(false);
+    }
+  });
+}
+
+function defaultCommitMadeAt(repo: string, sha: string): Promise<number | undefined> {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        "git",
+        ["-C", repo, "rev-list", "-1", "--timestamp", sha, "--"],
+        { timeout: GIT_TIMEOUT_MS },
+        (err, stdout) => resolve(err ? undefined : Number.parseInt(stdout, 10) * 1000),
+      );
+    } catch {
+      resolve(undefined);
     }
   });
 }
@@ -360,21 +416,31 @@ async function findCommitRepo(
 
 /**
  * Settle each commit's repo: the one its command named when that repo holds it, else the first
- * known repo that does, else whatever the command named (a repo outside the known three).
+ * known repo that does, else whatever the command named (a repo outside the known three). A commit
+ * with a `since` stays only when it was made after that (git keeps whole seconds).
  */
 export async function resolveCommitRepos(
-  commits: LedgerCommit[],
-  deps: Pick<FractalLedgerDeps, "repos" | "commitExists" | "home"> = {},
+  commits: PrintedCommit[],
+  deps: Pick<FractalLedgerDeps, "repos" | "commitExists" | "commitMadeAt" | "home"> = {},
 ): Promise<LedgerCommit[]> {
   const repos = deps.repos ?? defaultRepos(deps.home);
   const commitExists = deps.commitExists ?? defaultCommitExists;
-  return Promise.all(
-    commits.map(async (c) => {
-      const repo = await findCommitRepo(c.sha, repos, commitExists, c.repo);
-      const settled = repo ?? c.repo;
-      return settled ? { sha: c.sha, repo: settled } : { sha: c.sha };
+  const commitMadeAt = deps.commitMadeAt ?? defaultCommitMadeAt;
+  const settled = await Promise.all(
+    commits.map(async ({ sha, repo: named, since }): Promise<LedgerCommit | undefined> => {
+      const holder = await findCommitRepo(sha, repos, commitExists, named);
+      if (since !== undefined) {
+        const madeAt = holder ? await commitMadeAt(holder, sha) : undefined;
+        const byThisCall = madeAt !== undefined && madeAt + 999 >= since;
+        if (!byThisCall) {
+          return undefined;
+        }
+      }
+      const repo = holder ?? named;
+      return repo ? { sha, repo } : { sha };
     }),
   );
+  return settled.filter((commit) => commit !== undefined);
 }
 
 /** Check every claim: does it exist, and did this run make it. */
@@ -385,10 +451,10 @@ export async function checkClaims(
 ): Promise<LedgerClaim[]> {
   const home = deps.home ?? os.homedir();
   const repos = deps.repos ?? defaultRepos(home);
-  const bases = [
+  const bases = new Set([
     ...(made.cwd ? [made.cwd] : []),
     ...(deps.bases ?? [...repos, path.join(home, ".openclaw", "workspace")]),
-  ];
+  ]);
   const pathExists = deps.pathExists ?? defaultPathExists;
   const commitExists = deps.commitExists ?? defaultCommitExists;
   const repoLabel = (repo: string) => path.basename(repo);
@@ -417,18 +483,20 @@ export async function checkClaims(
       const expanded = expandHome(claim.ref, home);
       const candidates = path.isAbsolute(expanded)
         ? [path.normalize(expanded)]
-        : bases.map((base) => path.join(base, expanded));
-      const byThisRun = made.writes.some(
+        : [...bases].map((base) => path.join(base, expanded));
+      const own = made.writes.filter(
         (w) => candidates.includes(w) || (!path.isAbsolute(expanded) && w.endsWith(`/${expanded}`)),
       );
+      // FORK 2026-12-22 (bug id `claim-verified-by-a-namesake`): a file the run wrote is looked for where the run wrote
+      // it. A file of the same name in another repo used to vouch for one that was gone again.
       let ok = false;
-      for (const candidate of candidates) {
+      for (const candidate of own.length > 0 ? own : candidates) {
         if (await pathExists(candidate)) {
           ok = true;
           break;
         }
       }
-      if (byThisRun) {
+      if (own.length > 0) {
         return settle(
           claim,
           ok,
@@ -445,8 +513,10 @@ export function decideVerdict(
   writes: string[],
   commits: LedgerCommit[],
   claims: LedgerClaim[],
+  claimsSkipped = 0,
 ): LedgerVerdict {
-  if (claims.some((c) => !c.ok)) {
+  // FORK 2026-12-22: a claim nobody checked is not a claim that holds.
+  if (claimsSkipped > 0 || claims.some((c) => !c.ok)) {
     return "unverified";
   }
   return writes.length > 0 || commits.length > 0 ? "acted" : "clean";
@@ -469,6 +539,7 @@ export function buildLedgerRow(input: {
   writes: string[];
   commits: LedgerCommit[];
   claims: LedgerClaim[];
+  claimsSkipped?: number;
   finalText: string;
 }): FractalLedgerRow {
   return {
@@ -484,7 +555,8 @@ export function buildLedgerRow(input: {
     writes: input.writes,
     commits: input.commits,
     claims: input.claims,
-    verdict: decideVerdict(input.writes, input.commits, input.claims),
+    ...(input.claimsSkipped ? { claimsSkipped: input.claimsSkipped } : {}),
+    verdict: decideVerdict(input.writes, input.commits, input.claims, input.claimsSkipped),
     firstLine: firstLineOf(input.finalText),
   };
 }
@@ -507,13 +579,16 @@ export async function recordFractalLedger(
     return null;
   }
   const home = deps.home ?? os.homedir();
-  const writes = collectWrites(input.toolEvents, home);
-  const commits = await resolveCommitRepos(collectCommits(input.toolEvents, home), deps);
-  const claims = await checkClaims(
-    extractClaimRefs(input.finalText),
-    { writes, commits, cwd: input.cwd },
-    { ...deps, home },
-  );
+  // FORK 2026-12-22 (bug id `commit-in-the-worker-folder-gone`): the folder the run works in is a repo to look in too. A
+  // plain `git commit` there names no folder, and outside the known repos its commit was reported as gone.
+  const { cwd } = input;
+  const known = deps.repos ?? defaultRepos(home);
+  const repos = cwd && !known.includes(cwd) ? [...known, cwd] : known;
+  const writes = collectWrites(input.toolEvents, home, cwd);
+  const printed = collectCommits(input.toolEvents, home, cwd);
+  const commits = await resolveCommitRepos(printed, { ...deps, repos });
+  const refs = extractClaimRefs(input.finalText);
+  const claims = await checkClaims(refs, { writes, commits, cwd }, { ...deps, home, repos });
   const row = buildLedgerRow({
     ts: (deps.now ?? Date.now)(),
     runId: input.runId,
@@ -526,6 +601,7 @@ export async function recordFractalLedger(
     writes,
     commits,
     claims,
+    claimsSkipped: refs.length - claims.length,
     finalText: input.finalText,
   });
   const stateDir = deps.stateDir ?? resolveStateDir();

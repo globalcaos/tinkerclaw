@@ -13,8 +13,39 @@ vi.stubEnv("HOME", home);
 vi.stubEnv("OPENCLAW_HOME", home);
 vi.stubEnv("OPENCLAW_WHATSAPP_HISTORY_RETENTION_DAYS", "");
 
+const quoting = (quotedMessage: Record<string, unknown>) => ({ stanzaID: "Q1", quotedMessage });
+
 const db = await import("./db.js");
-const { bindWmHistoryCapture } = await import("./live-capture.js");
+const { bindWmHistoryCapture, extractQuotedInfo } = await import("./live-capture.js");
+
+describe("extractQuotedInfo", () => {
+  it.each([
+    [
+      "a text",
+      { extendedTextMessage: { text: "yes", contextInfo: quoting({ conversation: "?" }) } },
+    ],
+    ["a photo", { imageMessage: { caption: "yes", contextInfo: quoting({ conversation: "?" }) } }],
+    ["a voice note", { audioMessage: { ptt: true, contextInfo: quoting({ conversation: "?" }) } }],
+    [
+      "a text that quotes a photo",
+      {
+        extendedTextMessage: {
+          text: "yes",
+          contextInfo: quoting({ imageMessage: { caption: "?" } }),
+        },
+      },
+    ],
+  ])("reads the quote of %s", (_label, message) => {
+    expect(extractQuotedInfo(message)).toEqual({ quotedId: "Q1", quotedText: "?" });
+  });
+
+  it("finds no quote in a plain text", () => {
+    expect(extractQuotedInfo({ conversation: "hello" })).toEqual({
+      quotedId: null,
+      quotedText: null,
+    });
+  });
+});
 
 describe("live capture", () => {
   it("an unwritable archive never throws out of the event, and later listeners still run", () => {

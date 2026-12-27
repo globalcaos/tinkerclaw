@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import manifest from "../openclaw.plugin.json" with { type: "json" };
 import { parseConfig } from "../src/config.js";
 
-// the architect's decision 7 of 2026-10-02 (full deploy) as the master amended it at 14:44: enforce with perCall OFF (the swap seam is not
+// The owner's decision 7 of 2026-10-02 (full deploy) as the master amended it at 14:44: enforce with perCall OFF (the swap seam is not
 // built; a switch that is on and does nothing reads as a lie), midThread off, orchestrateAuto on, the short list on (its own switch);
 // digest, check, finish and hedge off. This is the staged config as written to build-full/staged-thalamus-enforce.json: the two
 // must stay equal, and the manifest's schema must accept every key in it (it is `additionalProperties: false`, so a
@@ -61,7 +61,7 @@ describe("the enforce flags of decision 7", () => {
     expect(staged.plugins.entries["tinkerclaw-thalamus"].config).toEqual(STAGED);
   });
 
-  it("owns no fixed model choice by default; the architect's 2026-10-03 switch is its own declared key", () => {
+  it("owns no fixed model choice by default; the owner's 2026-10-03 switch is its own declared key", () => {
     expect(parseConfig({}).enforce.ownModelChoices).toBe(false);
     expect(parseConfig({ mode: "enforce" }).enforce.ownModelChoices).toBe(false);
     expect(parseConfig({ enforce: { ownModelChoices: true } }).enforce.ownModelChoices).toBe(true);

@@ -30,6 +30,8 @@ export type EmbeddedPiSubscribeState = {
   assistantTexts: string[];
   toolMetas: Array<{ toolName?: string; meta?: string }>;
   toolMetaById: Map<string, ToolCallSummary>;
+  /** Row titles of a local model's tool calls (local-model-tool-labels.ts), by toolCallId. */
+  toolPurposeById?: Map<string, string>;
   toolSummaryById: Set<string>;
   itemActiveIds: Set<string>;
   itemStartedCount: number;
@@ -173,6 +175,7 @@ export type ToolHandlerParams = Pick<
 export type ToolHandlerState = Pick<
   EmbeddedPiSubscribeState,
   | "toolMetaById"
+  | "toolPurposeById"
   | "toolMetas"
   | "toolSummaryById"
   | "itemActiveIds"

@@ -18,6 +18,7 @@ import {
   makeJob,
   withTempCronHome,
   writeSessionStore,
+  writeSessionStoreEntries,
 } from "./isolated-agent.test-harness.js";
 import { setupIsolatedAgentTurnMocks } from "./isolated-agent.test-setup.js";
 
@@ -412,6 +413,63 @@ describe("runCronIsolatedAgentTurn telegram forum-topic direct delivery", () => 
         chatId: "123",
         text: "Final weather summary",
       },
+    });
+  });
+});
+
+describe("runCronIsolatedAgentTurn delivery to the last chat of a session", () => {
+  const CREATOR_CHAT = "agent:main:telegram:direct:111";
+  const TARGET_CHAT = "agent:main:telegram:direct:222";
+
+  beforeEach(() => {
+    setupIsolatedAgentTurnMocks();
+  });
+
+  it.each([
+    {
+      name: "sends the report to the session the job targets, not to the chat that made the job",
+      sessionTarget: `session:${TARGET_CHAT}` as const,
+      runSessionKey: TARGET_CHAT,
+      chatId: "222",
+    },
+    {
+      name: "sends the report of an isolated job to the chat that made it",
+      sessionTarget: "isolated" as const,
+      runSessionKey: "cron:job-1",
+      chatId: "111",
+    },
+  ])("$name", async ({ sessionTarget, runSessionKey, chatId }) => {
+    await withTempCronHome(async (home) => {
+      const chat = (id: string) => ({
+        sessionId: `chat-${id}`,
+        updatedAt: Date.now(),
+        lastChannel: "telegram",
+        lastTo: id,
+      });
+      const storePath = await writeSessionStoreEntries(home, {
+        [CREATOR_CHAT]: chat("111"),
+        [TARGET_CHAT]: chat("222"),
+      });
+      const deps = createCliDeps();
+      mockAgentPayloads([{ text: "weekly report" }]);
+
+      const res = await runCronIsolatedAgentTurn({
+        cfg: makeCfg(home, storePath, { channels: { telegram: { botToken: "t-1" } } }),
+        deps,
+        job: {
+          ...makeJob({ kind: "agentTurn", message: "do it" }),
+          sessionTarget,
+          sessionKey: CREATOR_CHAT,
+          delivery: { mode: "announce" },
+        },
+        message: "do it",
+        sessionKey: runSessionKey,
+        lane: "cron",
+      });
+
+      expect(res.status).toBe("ok");
+      expect(res.delivered).toBe(true);
+      expectDirectTelegramDelivery(deps, { chatId, text: "weekly report" });
     });
   });
 });

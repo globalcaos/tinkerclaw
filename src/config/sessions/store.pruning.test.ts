@@ -129,7 +129,7 @@ describe("getActiveSessionMaintenanceWarning", () => {
 });
 
 // ---------------------------------------------------------------------------
-// FORK 2026-08-11 (the architect) — regression: entry maintenance is a plain LRU, so a
+// FORK 2026-08-11 — regression: entry maintenance is a plain LRU, so a
 // background lane that mints sessions faster than the user talks will evict the
 // user's own conversations. On 2026-08-10 the fractal-reflection lane (~70/day)
 // pushed 16 real chats out of the 500-entry default cap and emptied the Tinker
@@ -188,7 +188,7 @@ describe("conversation sessions are never evicted by maintenance", () => {
 });
 
 // ---------------------------------------------------------------------------
-// FORK 2026-08-11 (the architect) — conversation keys are preserved by CLASS.
+// FORK 2026-08-11 — conversation keys are preserved by CLASS.
 // Regression for the 2026-08-10 incident: the fractal-reflection lane minted
 // ~70 fresh sessions/day against the 500-entry default cap, and the LRU evicted
 // 16 of the architect's real (quiet) conversations, emptying the Tinker session
@@ -277,5 +277,69 @@ describe("conversation keys survive entry maintenance", () => {
     for (const key of CHAT_KEYS) {
       expect(store[key], `${key} must survive pruning`).toBeDefined();
     }
+  });
+});
+
+// FORK 2026-12-25 (bug-log `subagent-cut-by-restart-parent-not-told`): a sub-agent row is written when
+// its run starts and not again until it ends. Two Opus workers spawned 12:45 fell out of the evictable
+// slots while they worked; the 13:41 boot found no row and pruned their runs without telling anyone.
+describe("a row whose run is at work survives entry maintenance", () => {
+  const MIN_MS = 60 * 1000;
+  const lanes = (now: number, count: number): Array<[string, SessionEntry]> =>
+    Array.from(
+      { length: count },
+      (_unused, i) => [`agent:main:cron:job-${i}`, makeEntry(now - i)] as [string, SessionEntry],
+    );
+
+  it("capEntryCount keeps a running sub-agent row older than every background lane", () => {
+    const now = Date.now();
+    const childKey = "agent:main:subagent:ce98add6-2b9a-4225-857e-acddecf95e6a";
+    const doneKey = "agent:main:subagent:done";
+    const store = makeStore([
+      ...lanes(now, 30),
+      [
+        childKey,
+        { ...makeEntry(now - 56 * MIN_MS), status: "running", startedAt: now - 56 * MIN_MS },
+      ],
+      [doneKey, { ...makeEntry(now - 56 * MIN_MS), status: "done", startedAt: now - 70 * MIN_MS }],
+    ]);
+
+    capEntryCount(store, 10, { log: false });
+
+    expect(store[childKey]?.status).toBe("running");
+    expect(store[doneKey]).toBeUndefined();
+  });
+
+  it("a `running` row left over for more than 48 h is evictable again", () => {
+    const now = Date.now();
+    const staleKey = "agent:main:subagent:leftover";
+    const store = makeStore([
+      ...lanes(now, 30),
+      [
+        staleKey,
+        { ...makeEntry(now - 3 * DAY_MS), status: "running", startedAt: now - 3 * DAY_MS },
+      ],
+    ]);
+
+    capEntryCount(store, 10, { log: false });
+
+    expect(store[staleKey]).toBeUndefined();
+  });
+
+  it("pruneStaleEntries keeps a running row and prunes the same row once it ended", () => {
+    const now = Date.now();
+    const store = makeStore([
+      [
+        "agent:main:subagent:at-work",
+        { ...makeEntry(now - 2 * DAY_MS), status: "running", startedAt: now - 2 * DAY_MS + MIN_MS },
+      ],
+      ["agent:main:subagent:ended", { ...makeEntry(now - 2 * DAY_MS), status: "done" }],
+    ]);
+
+    const pruned = pruneStaleEntries(store, DAY_MS, { log: false });
+
+    expect(pruned).toBe(1);
+    expect(store["agent:main:subagent:at-work"]).toBeDefined();
+    expect(store["agent:main:subagent:ended"]).toBeUndefined();
   });
 });

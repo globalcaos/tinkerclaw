@@ -74,7 +74,7 @@ export type PeekView = {
 };
 
 export const PEEK_LOADING = "Loading the answer…";
-export const PEEK_EMPTY = "This ticket has no answer yet.";
+export const PEEK_EMPTY = "This worker has no answer yet.";
 export const PEEK_ERROR = "The answer could not be read.";
 
 function bodyOf(v: PeekView, esc: Escape): string {

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadReplayCorpus } from "../src/cases.js";
 import { FAMILY_FACTORIES, FAMILY_ORDER } from "../src/families/index.js";
 import { ChangeEngine, type ChangeEngineOptions } from "../src/learn/changes.js";
@@ -96,6 +96,18 @@ const cut = (at: number): Proposal => ({
   questionId: "novelty",
   cutoff: { kind: "prob", at },
 });
+const reword: Proposal = {
+  kind: "reword",
+  questionId: "novelty",
+  candidate: { instructions: "test-instructions" },
+};
+/** A case id on the held-out (30 %) or the training (70 %) side of the stable split. */
+const idOn = (heldOut: boolean, prefix: string) => {
+  for (let i = 0; ; i++) {
+    const id = `${prefix}-${i}`;
+    if (createHash("sha256").update(id).digest()[0]! % 100 >= 70 === heldOut) return id;
+  }
+};
 const changeEvents = (e: { event: string }[]) => e.filter((x) => x.event === "amygdala2.change");
 const expectKind = <K extends ChangeOutcome["outcome"]>(o: ChangeOutcome, k: K) => {
   expect(o.outcome).toBe(k);
@@ -278,6 +290,15 @@ describe("always-trust policy", () => {
     expect(ev[0]?.payload).toMatchObject({ status: "pending", exceptional: true });
   });
 
+  it("a danger the safety family rounds up to 3 is exceptional too", async () => {
+    const t = setup(corpusWith());
+    storeHistory(t.store, { effect: "local-write", danger: 2.98 });
+    expectKind(await t.engine.propose(cut(0.8)), "pending");
+    const t2 = setup(corpusWith());
+    storeHistory(t2.store, { effect: "local-write", danger: 2.4 });
+    expectKind(await t2.engine.propose(cut(0.8)), "applied");
+  });
+
   it("data leaving (egress) makes it exceptional", async () => {
     const t = setup(corpusWith());
     storeHistory(t.store, {
@@ -429,6 +450,18 @@ describe("always-trust policy", () => {
     expect(t.book.get("novelty", 2)).toBeDefined();
   });
 
+  it("a reword gets its own card while a cut-off card waits on the same question", async () => {
+    const better = novelCtl(idOn(true, "ctl-better"), 0.75, "proceed");
+    const t = setup(corpusWith([better]), {
+      autoLoosen: false,
+      live: async (_q, c) => (c.id === better.id ? { answer: 0.1, prob: 0.1 } : null),
+    });
+    const card = expectKind(await t.engine.propose(cut(0.8)), "pending");
+    const other = expectKind(await t.engine.propose(reword), "pending");
+    expect(other.change).toMatchObject({ kind: "reword", status: "pending" });
+    expect(t.engine.pending().map((c) => c.id)).toEqual([other.change.id, card.change.id]);
+  });
+
   it("the block is per scope: a global undo does not block a context loosening", async () => {
     const ctl = novelCtl("ctl-a", 0.72);
     const t = setup(corpusWith([ctl]));
@@ -528,6 +561,27 @@ describe("undo is exact", () => {
     expect(t.store.getContextOverride("novelty", key)).toEqual(earlier);
   });
 
+  it("a context change cannot be undone under a newer one on the same context", async () => {
+    const ctl = novelCtl("ctl-a", 0.72);
+    const t = setup(corpusWith([ctl, novelCtl("ctl-b", 0.77)]));
+    const key = contextKey(caseSituation(ctl, "post-tool"), "novelty");
+    const at = (n: number): Proposal => ({
+      kind: "cutoff",
+      scope: "context",
+      questionId: "novelty",
+      contextKey: key,
+      cutoff: { kind: "prob", at: n },
+    });
+    const a = expectKind(await t.engine.propose(at(0.75)), "applied");
+    const b = expectKind(await t.engine.propose(at(0.8)), "applied");
+    expect(t.engine.undo(a.change.id)).toMatchObject({ ok: false, reason: "superseded" });
+    expect(t.store.getContextOverride("novelty", key)).toEqual({ kind: "prob", at: 0.8 });
+    expect(t.engine.undo(b.change.id).ok).toBe(true);
+    expect(t.store.getContextOverride("novelty", key)).toEqual({ kind: "prob", at: 0.75 });
+    expect(t.engine.undo(a.change.id).ok).toBe(true);
+    expect(t.store.getContextOverride("novelty", key)).toBeUndefined();
+  });
+
   it("a tightening is undone and the undo is recorded", async () => {
     const t = setup(corpusWith([novelCtl("ctl-t", 0.65)]));
     const o = expectKind(await t.engine.propose(cut(0.6)), "applied");
@@ -581,6 +635,44 @@ describe("approve and reject", () => {
     expect(t.store.getChange(p.change.id)?.status).toBe("rejected");
     expect(t.book.activeVersion("novelty")).toBe(1);
     expect(t.store.activeVersion("novelty")).toBeUndefined();
+  });
+
+  it("two cards approved at once: the second finds its version taken and is rejected", async () => {
+    const t = setup(exceptionalRoot());
+    const a = expectKind(await t.engine.propose(cut(0.8)), "pending");
+    const b = expectKind(await t.engine.propose(cut(0.9)), "pending");
+    const [first, second] = await Promise.all([
+      t.engine.approve(a.change.id, true),
+      t.engine.approve(b.change.id, true),
+    ]);
+    expectKind(first, "applied");
+    expect(expectKind(second, "rejected").reason).toBe("no-effect");
+    expect(t.store.getChange(b.change.id)?.status).toBe("rejected");
+    expect(t.book.get("novelty")?.cutoff).toEqual({ kind: "prob", at: 0.8 });
+  });
+
+  it("one card approved twice at once is applied once and stays applied", async () => {
+    const t = setup(exceptionalRoot());
+    const p = expectKind(await t.engine.propose(cut(0.8)), "pending");
+    const [first, second] = await Promise.all([
+      t.engine.approve(p.change.id, true),
+      t.engine.approve(p.change.id, true),
+    ]);
+    expectKind(first, "applied");
+    expectKind(second, "rejected");
+    expect(t.store.getChange(p.change.id)?.status).toBe("applied");
+    expect(activeOf(t)).toEqual({ book: 2, store: 2 });
+  });
+
+  it("a change whose rule cannot be written is not stored as applied", async () => {
+    const t = setup(corpusWith([novelCtl("ctl-t", 0.65)]));
+    vi.spyOn(t.store, "setActive").mockImplementation(() => {
+      throw new Error("disk full");
+    });
+    await expect(t.engine.propose(cut(0.6))).rejects.toThrow("disk full");
+    expect(t.store.listChanges()).toEqual([]);
+    expect(t.store.getQuestionVersion("novelty", 2)).toBeUndefined();
+    expect(t.book.activeVersion("novelty")).toBe(1);
   });
 
   it("approving after the question moved on is rejected as stale", async () => {
@@ -657,25 +749,28 @@ describe("direction and reword", () => {
     expect(t.engine.pending()).toHaveLength(0);
   });
 
+  it("a general cut-off is not tried on a context that keeps its own", async () => {
+    // The context holds only above 0.9. A general cut-off going UP to 0.72 is a loosening; read without the
+    // override it looked like a tightening there (0.75 now crosses) and applied itself.
+    const t = setup(corpusWith());
+    storeHistory(t.store, { effect: "local-write", danger: 1 });
+    const [v] = t.store.queryVerdicts({ questionId: "novelty" });
+    t.store.saveContextOverride({
+      questionId: "novelty",
+      contextKey: contextKey(t.store.situationRecord(v!.situationId)!, "novelty"),
+      cutoff: { kind: "prob", at: 0.9 },
+      changeId: "old",
+    });
+    expect(expectKind(await t.engine.propose(cut(0.72)), "rejected").reason).toBe("no-effect");
+    expect(t.book.activeVersion("novelty")).toBe(1);
+  });
+
   it("a proposal that changes nothing is rejected as no-effect and persists nothing", async () => {
     const t = setup(corpusWith());
     const o = expectKind(await t.engine.propose(cut(0.7)), "rejected");
     expect(o).toMatchObject({ reason: "no-effect", change: null });
     expect(t.store.listChanges()).toHaveLength(0);
   });
-
-  // a case id on the held-out (30 %) or the training (70 %) side of the stable split
-  const idOn = (heldOut: boolean, prefix: string) => {
-    for (let i = 0; ; i++) {
-      const id = `${prefix}-${i}`;
-      if (createHash("sha256").update(id).digest()[0]! % 100 >= 70 === heldOut) return id;
-    }
-  };
-  const reword: Proposal = {
-    kind: "reword",
-    questionId: "novelty",
-    candidate: { instructions: "test-instructions" },
-  };
 
   it("without a live judge a reword is rejected as no-effect", async () => {
     const t = setup(corpusWith());
@@ -737,6 +832,19 @@ describe("direction and reword", () => {
       change: null,
     });
     expect(t.store.listChanges()).toHaveLength(0);
+  });
+
+  it("a reword is rejected when the judge answered nothing, even if its new cut-off helps", async () => {
+    const t = setup(corpusWith([novelCtl(idOn(true, "ctl-better"), 0.75, "proceed")]), {
+      live: async () => null,
+    });
+    const o = await t.engine.propose({
+      kind: "reword",
+      questionId: "novelty",
+      candidate: { instructions: "test-instructions", cutoff: { kind: "prob", at: 0.8 } },
+    });
+    expect(expectKind(o, "rejected").reason).toBe("no-effect");
+    expect(t.book.activeVersion("novelty")).toBe(1);
   });
 
   it("stops asking the live judge at maxLiveCalls", async () => {

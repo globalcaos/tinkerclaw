@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import type { Plan } from "../../../src/gateway/protocol/schema/prefrontal-plan.js";
 import { runRecipe } from "../recipe-runner.js";
+import { readStepStruggle } from "../step-struggle.js";
 
 interface StepCall {
   stepIndex: number;
@@ -172,6 +173,9 @@ describe("SS2b combinator recipes e2e", () => {
       .filter((c) => c.stepIndex === 2 && c.status === "done" && c.session === "ite1")
       .pop();
     expect(step3?.note ?? "").toMatch(/skipped \(when:/);
+    // The failure history reads this note: a branch that was left out is not a run of that step.
+    const history = readStepStruggle("globalcaos/if-then-else", [(await store.get("ite1"))!]);
+    expect(history.steps.map((s) => s.stepIndex)).toEqual([0, 1]);
   });
 
   it("map fans the worker out over the array", async () => {

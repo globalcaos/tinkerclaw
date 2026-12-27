@@ -53,6 +53,23 @@ def cc_logs_by_session(session_map, cwd_dirs):
     return {k: sorted(v) for k, v in found.items()}
 
 
+def reset_files(folder):
+    """transcript name -> its `<name>.reset.*` files in folder, from ONE listing of the folder.
+
+    The sessions folder holds tens of thousands of files; a glob per member listed it once per
+    member on every pass (21 s of CPU each 30 s, 2026-12-24)."""
+    found = {}
+    try:
+        with os.scandir(folder) as entries:
+            for e in entries:
+                base, sep, _ = e.name.partition('.reset.')
+                if sep and e.is_file():
+                    found.setdefault(base, []).append(str(folder / e.name))
+    except OSError:
+        pass
+    return found
+
+
 def membership(state=STATE):
     desk = load(state / 'data' / 'tinker-ui-state.json', {})
     book = json.loads(desk.get('choices', {}).get('areas:book') or '{}')
@@ -102,6 +119,8 @@ def membership(state=STATE):
                     owner[child] = owner[parent]
     cwd_dirs = [d for d in CC_LOGS.glob('-home-user--openclaw-jarvis-workspace*') if d.is_dir()]
     cc_logs = cc_logs_by_session(load(state / 'tinker-bridge' / 'session-map.json', {}), cwd_dirs)
+    folders = (SESSIONS, STATE / 'agents' / 'main' / 'sessions-archive')
+    resets = {folder: reset_files(folder) for folder in folders}
     for key, area in owner.items():
         if area not in areas:
             continue
@@ -109,10 +128,10 @@ def membership(state=STATE):
         paths = []
         name = Path(entry.get('sessionFile') or (entry.get('sessionId', '') + '.jsonl')).name
         if name != '.jsonl':
-            for folder in (SESSIONS, STATE / 'agents' / 'main' / 'sessions-archive'):
+            for folder in folders:
                 if (folder / name).is_file():
                     paths.append(str(folder / name))
-                paths += [str(p) for p in folder.glob(name + '.reset.*') if p.is_file()]
+                paths += resets[folder].get(name, [])
         areas[area]['members'][key] = {
             'parent': parents.get(key) if parents.get(key) in owner else None,
             'title': titles.get(key) or clean_title(entry.get('label'), key) or key.rsplit(':', 1)[-1],

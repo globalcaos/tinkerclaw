@@ -9,7 +9,7 @@ server.py keeps each refused save under state/refused/ as <file>.<UTC>.bin plus 
 reason, the save's query and headers); md2pdf.py keeps there a marked file a clean rebuild replaced with no marked
 copy of its round; a refused paragraph edit is a .json with the old and the new text. A part save (only what pdf.js
 appended, `keep`/`len`/`crc`) is rebuilt against the files that could have been its start: the PDF itself, its
--before-edit.pdf, its -marques-oscar-N.pdf copies and the other kept uploads; the crc32 says which one fits.
+-before-edit.pdf, its -marques-<tag>-N.pdf copies and the other kept uploads; the crc32 says which one fits.
 """
 import json
 import os
@@ -19,13 +19,16 @@ import tempfile
 import zlib
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import marked_copy  # noqa: E402  the -marques-<tag>-N rule, one place
+
 ROOT = Path(__file__).resolve().parent
 STATE = Path(os.environ.get("PDF_REVIEW_STATE") or ROOT / "state") / "refused"
 
 
 def candidates(meta):
     f = Path(meta.get("file", ""))
-    out = [f, f.with_name(f.stem + "-before-edit.pdf"), *sorted(f.parent.glob(f.stem + "-marques-oscar-*.pdf"))]
+    out = [f, f.with_name(f.stem + "-before-edit.pdf"), *(c for _, c in marked_copy.copies(f))]
     out += sorted(STATE.glob(f.name + ".*.bin"))
     return [c for c in out if c.is_file()]
 

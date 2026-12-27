@@ -372,11 +372,13 @@ export async function loadImageFromRef(
         );
         return null;
       }
-    } else if (!path.isAbsolute(targetPath)) {
+    } else if (ref.type !== "media-uri" && !path.isAbsolute(targetPath)) {
       targetPath = path.resolve(workspaceDir, targetPath);
     }
 
-    // loadWebMedia handles local file paths (including file:// URLs)
+    // loadWebMedia handles local file paths (including file:// URLs) and media://inbound/<id>.
+    // FORK 2026-12-23: joined to the workspace folder above, that reference named no file, and an image the gateway had
+    // offloaded to the media store never reached the model.
     const media = options?.sandbox
       ? await loadWebMedia(targetPath, {
           maxBytes: options.maxBytes,

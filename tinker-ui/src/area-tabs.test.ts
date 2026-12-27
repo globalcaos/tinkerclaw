@@ -11,10 +11,13 @@ import {
   composerPlaceholder,
   megaHeadPathHtml,
   moveToAreaMenuHtml,
+  shownAreaName,
   slavePickMenuHtml,
   ticketHeadPathHtml,
 } from "./area-tabs.js";
 import type { AreaStatus } from "./areas.js";
+import { publishLook, resetLookPartsForTest } from "./look-parts.js";
+import { readLookSetting } from "./look-settings.js";
 
 const esc = (s: string) =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -330,6 +333,82 @@ describe("mega view and ticket view (§5.8BI)", () => {
   it("words the composer for the view, with the page's own agent name", () => {
     expect(composerPlaceholder("mega", "Ada", "Work")).toBe("Tell Ada what you need in Work…");
     expect(composerPlaceholder("mega", " ", "Work")).toBe("Tell the agent what you need in Work…");
-    expect(composerPlaceholder("ticket", "Ada", "Work")).toBe("Talk to this ticket directly…");
+    expect(composerPlaceholder("ticket", "Ada", "Work")).toBe("Talk to this worker directly…");
+  });
+});
+
+describe("a permanent area (FORK 2026-12-17)", () => {
+  const esc = (t: string) => t;
+
+  it("offers only a new chat and a new area in its menu", () => {
+    const host = document.createElement("div");
+    host.innerHTML = areaMenuHtml(
+      { id: "kept", name: "Kept", icon: "📌" },
+      { canLeft: false, canRight: false, fixed: true },
+      esc,
+    );
+    const actions = [...host.querySelectorAll<HTMLElement>("[data-area-action]")].map(
+      (b) => b.dataset.areaAction,
+    );
+    expect(actions).toEqual(["new-chat", "new-area"]);
+  });
+
+  it("is never a drop target's far side: nothing lands before it", () => {
+    const bar = ["main", "kept", "work", "family"];
+    expect(areaDropBefore(bar, "family", "main", true, ["kept"])).toBe("work");
+    expect(areaDropBefore(bar, "family", "kept", true, ["kept"])).toBe("work");
+  });
+});
+
+// 2026-12-22 (from Zen's page, INVENTORY rows 35 and 36): the box's words and Main's name in the reader's language.
+describe("the reader's language", () => {
+  const spanish = () => {
+    resetLookPartsForTest();
+    publishLook({ ...readLookSetting(undefined)!.defaults, lang: "es" }, true);
+  };
+
+  it("English stays as it was, with or without the look", () => {
+    resetLookPartsForTest();
+    expect(composerPlaceholder("mega", "Ada", "Main")).toBe("Tell Ada what you need in Main…");
+    expect(shownAreaName("Main")).toBe("Main");
+    publishLook({ ...readLookSetting(undefined)!.defaults, lang: "en" }, true);
+    expect(composerPlaceholder("mega", "", "Work")).toBe("Tell the agent what you need in Work…");
+    resetLookPartsForTest();
+  });
+
+  it("Spanish: the box asks what he needs in the area, and Main reads Principal", () => {
+    expect(composerPlaceholder("mega", "Mia", "Regalo Navidad", "es")).toBe(
+      "Dile a Mia qué necesitas en Regalo Navidad…",
+    );
+    expect(composerPlaceholder("mega", " ", "Main", "es")).toBe(
+      "Dile al agente qué necesitas en Principal…",
+    );
+    expect(composerPlaceholder("ticket", "Mia", "Work", "es")).toBe(
+      "Habla directamente con este trabajador…",
+    );
+    expect(shownAreaName("Main", "es")).toBe("Principal");
+    expect(shownAreaName("Work", "es")).toBe("Work");
+  });
+
+  it("follows the look's language when none is given: the tab, the head and the box", () => {
+    spanish();
+    try {
+      expect(composerPlaceholder("mega", "Mia", "Main")).toBe(
+        "Dile a Mia qué necesitas en Principal…",
+      );
+      const tab = el(
+        areaTabHtml(
+          { area: main, status: status(), active: true, runColor: null, iconHtml: "🏠", hint: "" },
+          esc,
+        ),
+      );
+      expect(tab.querySelector(".tab-title")?.textContent).toBe("Principal");
+      expect(tab.dataset.areaId).toBe("main");
+      const host = document.createElement("div");
+      host.innerHTML = megaHeadPathHtml({ area: main, areaIconHtml: "🏠" }, esc);
+      expect(host.querySelector(".chat-head-area-name")?.textContent).toBe("Principal");
+    } finally {
+      resetLookPartsForTest();
+    }
   });
 });

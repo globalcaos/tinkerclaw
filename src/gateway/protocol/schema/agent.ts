@@ -160,6 +160,9 @@ export const AgentParamsSchema = Type.Object(
     // pi-agent-core `Agent.continue()`. `message` is ignored (it is required by this schema) and
     // nothing is added to the transcript as a prompt.
     continueFromTranscript: Type.Optional(Type.Boolean()),
+    // FORK 2026-12-25 (bug-log `resume-on-another-model`): restart recovery's run goes on with the cut turn on the model that turn
+    // ran on. The gateway reads that model from its own store; no model name comes with the request.
+    resumeOnRunModel: Type.Optional(Type.Boolean()),
     promptMode: Type.Optional(
       Type.Union([Type.Literal("full"), Type.Literal("minimal"), Type.Literal("none")]),
     ),
@@ -174,6 +177,13 @@ export const AgentParamsSchema = Type.Object(
     internalEvents: Type.Optional(Type.Array(AgentInternalEventSchema)),
     inputProvenance: Type.Optional(InputProvenanceSchema),
     voiceWakeTrigger: Type.Optional(Type.String()),
+    // FORK 2026-12-18: the spawn's tool allow-list (subagent-spawn.ts forwards it; agent.ts reads it as toolsAllow).
+    // Without it here, every spawn that names allowTools (the read-only Astra advisor) is refused at validation.
+    allowTools: Type.Optional(Type.Array(Type.String())),
+    // FORK 2026-12-22: the spawn's two limits travel the same way. Without them here every worker of a recipe that sets
+    // one was refused.
+    maxTokens: Type.Optional(Type.Integer({ minimum: 0 })),
+    maxToolCalls: Type.Optional(Type.Integer({ minimum: 0 })),
     idempotencyKey: NonEmptyString,
     label: Type.Optional(SessionLabelString),
   },

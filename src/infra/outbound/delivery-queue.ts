@@ -5,6 +5,7 @@ export {
   failDelivery,
   loadPendingDelivery,
   loadPendingDeliveries,
+  markDeliveryPartsSent,
   moveToFailed,
 } from "./delivery-queue-storage.js";
 export type { QueuedDelivery, QueuedDeliveryPayload } from "./delivery-queue-storage.js";

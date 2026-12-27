@@ -21,7 +21,7 @@ import type { Question, Response, Seam, Situation, TurnKind, Verdict } from "../
 
 const seedDir = new URL("../questions", import.meta.url).pathname;
 const book = new QuestionBook({ seedDir });
-const SONNET = DEFAULT_STAND_IN.model;
+const SONNET = DEFAULT_STAND_IN.models[0];
 
 /** Jev, on, answering nothing for `why`; `null` answers every question (0.9 / level 0 / "user"). */
 class Jev {
@@ -286,7 +286,8 @@ describe("decide: no usable answer is today's path", () => {
       const today = setup({ standIn: false });
       const r = await decide(m.deps, step(command));
       const t = await decide(today.deps, step(command));
-      expect(m.runs).toHaveLength(1);
+      // Luna, then Grok: a failed rung passes to the next; a parsed (even unsure) answer stops the ladder.
+      expect(m.runs).toHaveLength(name === "unsure" ? 1 : 2);
       expect(r.decision.response).toEqual(t.decision.response);
       expect(r.decision.reasonCode).toBe(t.decision.reasonCode);
       expect(r.decision.standIn).toBeUndefined();
@@ -393,7 +394,7 @@ describe("decide: a stop of today's is never loosened by a stand-in's answer", (
 });
 
 describe("decide: the marks", () => {
-  it("the decision, its rows and the chat say Sonnet judged in Jev's place", async () => {
+  it("the decision, its rows and the chat say Luna judged in Jev's place", async () => {
     const m = setup({ run: model(DANGER) });
     const r = await decide(m.deps, step());
     expect(m.store.getDecision(r.id)?.standIn).toBe(SONNET);
@@ -411,19 +412,19 @@ describe("decide: the marks", () => {
 
     const decisions = m.events.filter(([e]) => e === "amygdala2.decision").map(([, p]) => p);
     expect(decisions.length).toBeGreaterThan(0);
-    expect(decisions.every((e) => (e as { standIn?: string }).standIn === "Sonnet")).toBe(true);
+    expect(decisions.every((e) => (e as { standIn?: string }).standIn === "Luna")).toBe(true);
     const iv = m.events.find(([e]) => e === "amygdala2.intervention")?.[1] as {
       sentence?: string;
       standIn?: string;
     };
-    expect(iv.standIn).toBe("Sonnet");
-    expect(iv.sentence).toContain("Sonnet judged this step in Jev's place.");
+    expect(iv.standIn).toBe("Luna");
+    expect(iv.sentence).toContain("Luna judged this step in Jev's place.");
     const consult = m.events.find(([e]) => e === "amygdala2.consult")?.[1] as { state: string };
     expect(consult.state).toBe("stand-in");
 
     // A reload draws the same marks from the store.
     const rebuilt = rebuildEvents(m.store, book, { since: 0, limit: 50 });
-    expect(rebuilt.decisionEvents.some((e) => e.standIn === "Sonnet")).toBe(true);
+    expect(rebuilt.decisionEvents.some((e) => e.standIn === "Luna")).toBe(true);
   });
 
   it("the learning code skips a driver the stand-in answered", async () => {

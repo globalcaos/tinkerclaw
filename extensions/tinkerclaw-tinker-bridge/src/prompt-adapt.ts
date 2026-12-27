@@ -162,6 +162,12 @@ function subagentLine(o: Resolved): string {
   return routes.length > 0 ? `${head} To fan out, use ${routes.join(", or ")}.` : head;
 }
 
+/** `--disallowedTools` can name one MCP tool, or the whole server in two ways. */
+function gatewayToolOff(name: string, o: Resolved): boolean {
+  const server = `mcp__${o.mcpServer}`;
+  return [`${server}__${name}`, server, `${server}__*`].some((rule) => o.disallowed.has(rule));
+}
+
 const adaptTooling: Adapter = (body, o) => {
   if (body[0] === TOOLING_INTRO) {
     return body;
@@ -172,6 +178,7 @@ const adaptTooling: Adapter = (body, o) => {
   const replaced = new Map<NativeTool, string[]>();
   const mcp: string[] = [];
   const blocked: string[] = [];
+  const off: string[] = [];
   const seen = new Set<string>();
   for (const line of body) {
     const match = TOOL_LINE.exec(line.trim());
@@ -186,6 +193,8 @@ const adaptTooling: Adapter = (body, o) => {
       replaced.set(native, [...(replaced.get(native) ?? []), name]);
     } else if (native || NOT_EXPOSED.has(key)) {
       blocked.push(name);
+    } else if (gatewayToolOff(name, o)) {
+      off.push(name);
     } else {
       const summary = match[2]?.trim();
       mcp.push(`- mcp__${o.mcpServer}__${name}${summary ? `: ${summary}` : ""}`);
@@ -212,6 +221,9 @@ const adaptTooling: Adapter = (body, o) => {
     out.push(
       `Not callable as tools here: ${blocked.join(", ")}. Use the \`openclaw\` CLI through Bash instead (\`openclaw <command> --help\`).`,
     );
+  }
+  if (off.length > 0) {
+    out.push(`Switched off on this host: ${off.join(", ")}.`);
   }
   out.push(
     "Where a later section names a `gateway` tool action (config.get, config.patch, update.run, restart), use the `openclaw` CLI through Bash instead.",

@@ -19,7 +19,8 @@ const harness = vi.hoisted(() => {
       kill: () => undefined,
       // Like worker.ts: every parsed stdout line, the `result` line included, goes out as a
       // stream_line, and send() then resolves with that result line.
-      send: async () => {
+      send: async ({ onOpen }: { onOpen: () => void }) => {
+        onOpen();
         for (const line of state.lines) {
           for (const listener of [...listeners]) {
             listener({ type: "stream_line", line });

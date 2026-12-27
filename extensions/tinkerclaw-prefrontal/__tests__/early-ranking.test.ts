@@ -71,7 +71,8 @@ afterAll(async () => {
   } else {
     process.env.HOME = prevUserHome;
   }
-  await fs.rm(home, { recursive: true, force: true });
+  // The catalog is published in the background and may still be writing below this folder.
+  await fs.rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
 });
 
 const TRIP = "Plan a family trip with a motorhome holiday and flights to Scotland in August";
@@ -146,13 +147,17 @@ describe("early ranking at model resolve", () => {
     }
   });
 
-  it("does not start early for a follow-up without a subject, a subagent, a heartbeat or a slash command", async () => {
+  it("does not start early for a follow-up without a subject, a subagent, a heartbeat, a slash command or a message of another agent", async () => {
     const r = slowRanker(1);
     try {
       await resolveHook({ prompt: "Go ahead with it" }, ctx("r-follow"));
       await resolveHook({ prompt: TRIP }, { ...ctx("r-sub"), sessionKey: "agent:main:subagent:x" });
       await resolveHook({ prompt: TRIP }, { ...ctx("r-hb"), trigger: "heartbeat" });
       await resolveHook({ prompt: "/compact" }, ctx("r-slash"));
+      await resolveHook(
+        { prompt: TRIP },
+        { ...ctx("r-agent"), inputProvenanceKind: "inter_session" },
+      );
       expect(r.calls).toEqual([]);
     } finally {
       r.off();

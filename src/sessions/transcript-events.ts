@@ -50,3 +50,21 @@ export function emitSessionTranscriptUpdate(update: string | SessionTranscriptUp
     }
   }
 }
+
+// FORK 2026-12-21: a run replaced answers it had already shown (local-model-grounding-supersede.ts).
+// The gateway passes it to open pages as `session.redacted`, which makes them re-read held rows.
+type AnswersSupersededListener = (sessionKey: string) => void;
+const ANSWERS_SUPERSEDED_LISTENERS = new Set<AnswersSupersededListener>();
+
+export function onSessionAnswersSuperseded(listener: AnswersSupersededListener): () => void {
+  ANSWERS_SUPERSEDED_LISTENERS.add(listener);
+  return () => {
+    ANSWERS_SUPERSEDED_LISTENERS.delete(listener);
+  };
+}
+
+export function emitSessionAnswersSuperseded(sessionKey: string): void {
+  for (const listener of ANSWERS_SUPERSEDED_LISTENERS) {
+    listener(sessionKey);
+  }
+}

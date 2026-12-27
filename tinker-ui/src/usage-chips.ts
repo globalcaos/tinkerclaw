@@ -128,7 +128,7 @@ function esc(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
-/** Last path segment — `SKILL.md`, `recipe.md`, `orbis-coding.md`, … */
+/** Last path segment — `SKILL.md`, `recipe.md`, `feature.md`, … */
 function basename(path: string): string {
   const seg = path.replace(/[\\/]+$/, "").split(/[\\/]/);
   return seg[seg.length - 1] || path;

@@ -29,7 +29,11 @@
  * archive reads follow the gateway's contract (server-methods/chat.ts respondWithResetArchive): copies only under an
  * `archiveFloor`, only rows strictly older than it, and the archive's `kind`.
  *
- * Usage: node mock-gateway.mjs --port 18997 --dist ../../dist
+ * 2026-12-21 (e2e/browser-voice): `--voice browser` serves the page as a hosted agent's install does: `voice.engine:
+ * "browser"` in the page's config, and no `jarvis` script, so the spoken-line endpoints answer 404 and are counted in
+ * GET /__mock/voice-asks. POST /__mock/final {sessionKey, runId, text} ends one answer in that chat, as the gateway does.
+ *
+ * Usage: node mock-gateway.mjs --port 18997 --dist ../../dist [--voice browser]
  */
 import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
@@ -45,6 +49,7 @@ const args = Object.fromEntries(
 );
 const PORT = Number(args.port ?? 18997);
 const DIST = resolve(here, args.dist ?? "../../dist");
+const HOSTED_VOICE = args.voice === "browser";
 const SESSION_A = "agent:main:main";
 const SESSION_B = "agent:main:tinker:mockb";
 const SESSION_C = "agent:main:tinker:mockc";
@@ -472,6 +477,20 @@ function startRun(params) {
   return { runId, status: "started" };
 }
 
+/** One whole answer, ended now: what it streamed, its history row, and the final (e2e/browser-voice). */
+function endAnswer({ sessionKey: key, runId, text }) {
+  const message = { role: "assistant", content: [{ type: "text", text }], timestamp: Date.now() };
+  runs.push({
+    key,
+    runId,
+    phase: "final2",
+    finals: 1,
+    rows: [{ ...message, __openclaw: { id: `${runId}-answer` } }],
+  });
+  broadcast("chat", { runId, sessionKey: key, seq: 1, state: "delta", message });
+  broadcast("chat", { runId, sessionKey: key, seq: 2, state: "final", message });
+}
+
 /** A run of `key` is live: started, no final yet (check 13 holds history replies while it is). */
 function runLive(key) {
   return runs.some((r) => r.key === key && (r.phase === "started" || r.phase === "answering"));
@@ -510,8 +529,14 @@ const VOICE_WORKER = `self.onmessage = ({ data: { id, text } }) => {
   s(36, "data"); v.setUint32(40, n * 2, true);
   setTimeout(() => self.postMessage({ id, wav: v.buffer }, [v.buffer]), 80);
 };`;
+let voiceAsks = 0;
 function voiceRoute(req, res, url) {
   const p = url.pathname;
+  if (HOSTED_VOICE && p.startsWith("/tinker/api/jarvis-voice/")) {
+    voiceAsks++;
+    res.writeHead(404).end();
+    return true;
+  }
   const json = (obj) =>
     res
       .writeHead(200, { "content-type": "application/json", "cache-control": "no-store" })
@@ -586,7 +611,10 @@ const server = createServer((req, res) => {
   if (rel === "index.html") {
     const html = readFileSync(file, "utf-8").replace(
       "<head>",
-      `<head><script>window.__TINKER_CONFIG={token:"mock"};</script>`,
+      `<head><script>window.__TINKER_CONFIG=${JSON.stringify({
+        token: "mock",
+        ...(HOSTED_VOICE ? { voice: { engine: "browser", gender: "female", lang: "en-US" } } : {}),
+      })};</script>`,
     );
     res.writeHead(200, { "content-type": "text/html" }).end(html);
     return;
@@ -609,6 +637,7 @@ function control(req, res, url) {
         idempotencyKey: `ext-${Date.now()}`,
       });
     }
+    if (url.pathname === "/__mock/final") endAnswer(j);
     if (url.pathname === "/__mock/state") {
       // {resetRuns: true} forgets every scripted run, so one check's rows do not pile into the next one's history.
       if (j.resetRuns) {
@@ -637,7 +666,9 @@ function control(req, res, url) {
           }
         : url.pathname === "/__mock/log"
           ? { log: requestLog.splice(0) }
-          : {};
+          : url.pathname === "/__mock/voice-asks"
+            ? { asks: voiceAsks }
+            : {};
     res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(reply));
   });
 }

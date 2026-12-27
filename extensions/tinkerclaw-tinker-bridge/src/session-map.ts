@@ -8,17 +8,21 @@
  *
  * Layout: `~/.openclaw/tinker-bridge/session-map.json`
  *   {
- *     "tinker-sp-XXXXXXXX": { "sessionId": "...", "updatedAt": 1234567890 },
+ *     "tinker-sp-<32 hex>": { "sessionId": "...", "updatedAt": 1234567890, "openclawSessionId": "..." },
  *     "agent:main:main": { "sessionId": "...", "updatedAt": 1234567890 }
  *   }
  *
  * Keys are the same sessionKey strings the worker-pool uses. Values are the
  * claude CLI session-id strings (UUIDs) and the timestamp of the last update.
- * Updates are best-effort async writes; read on gateway startup.
+ * Updates are best-effort writes of the whole map (writeMap). It is read at the first use, and again when another
+ * process has written it (loadSessionMap).
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createSubsystemLogger } from "openclaw/plugin-sdk/runtime-env";
+
+const log = createSubsystemLogger("tinkerclaw-tinker-bridge");
 
 /**
  * Resolved at CALL time, not module load.
@@ -67,35 +71,156 @@ interface MapEntry {
 type SessionMap = Record<string, MapEntry>;
 
 let cache: SessionMap | null = null;
+/**
+ * FORK 2026-12-22 (bug id session-map-only-plain-files): the version of the file that the cache knows (versionOf); null
+ * while the file cannot be read. What this process has not read, it does not write over.
+ */
+let known: string | null = null;
+/** The file is there but its text is no map; writeMap keeps it aside. */
+let damaged = false;
+/** The cache holds a binding that the file does not. */
+let unsaved = false;
 
-function ensureDir(): void {
+const NO_FILE = "none";
+
+/** Every write of the file gives it another one. */
+function versionOf(stat: fs.Stats | undefined): string {
+  return stat ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}` : NO_FILE;
+}
+
+/** When an entry was made; one without a readable date counts as the oldest. */
+function stampOf(entry: MapEntry | undefined): number {
+  const at = entry?.updatedAt;
+  return typeof at === "number" && Number.isFinite(at) ? at : 0;
+}
+
+/** The file itself when `file` is a link, so that a rename replaces the file and not the link. */
+function fileBehind(file: string): string {
+  let at = file;
+  for (let hops = 0; hops < 40; hops++) {
+    try {
+      at = path.resolve(fs.realpathSync(path.dirname(at)), fs.readlinkSync(at));
+    } catch {
+      return at; // no link, or nothing there
+    }
+  }
+  return at;
+}
+
+/** Why no other file can take the map's name: it is a mount of its own, or its folder takes no new file. */
+const ONLY_IN_PLACE = new Set(["EACCES", "EBUSY", "EPERM", "EROFS"]);
+
+/**
+ * FORK 2026-12-22 (bug id session-map-written-in-place): the one writer of the file. The new map goes to a temporary
+ * file beside it, which then takes its name, so that name always holds a whole map: a full disk or a kill in the
+ * middle costs this one write, not the binding of every chat. Returns whether the map was saved.
+ */
+function writeMap(map: SessionMap): boolean {
+  unsaved = true;
+  if (known === null) {
+    return false; // loadSessionMap has said why
+  }
+  const file = fileBehind(mapPath());
+  const tmp = `${file}.${process.pid}.tmp`;
+  const text = JSON.stringify(map, null, 2);
   try {
     fs.mkdirSync(path.dirname(mapPath()), { recursive: true });
-  } catch {
-    // swallow
+    try {
+      // A new file under the old name: give it the old one's permissions.
+      const mode = fs.statSync(file, { throwIfNoEntry: false })?.mode;
+      fs.writeFileSync(tmp, text, {
+        encoding: "utf8",
+        ...(mode === undefined ? {} : { mode: mode & 0o777 }),
+      });
+      const written = versionOf(fs.statSync(tmp)); // the rename keeps it
+      if (damaged && fs.existsSync(file)) {
+        fs.renameSync(file, `${file}.corrupt-${Date.now()}`);
+      }
+      fs.renameSync(tmp, file);
+      known = written;
+    } catch (err) {
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        // nobody reads it
+      }
+      if (!ONLY_IN_PLACE.has((err as NodeJS.ErrnoException).code ?? "")) {
+        throw err;
+      }
+      fs.writeFileSync(file, text, "utf8");
+      known = versionOf(fs.statSync(file));
+    }
+    damaged = false;
+    unsaved = false;
+    return true;
+  } catch (err) {
+    log.warn(`[session-map] could not save ${file}: ${String(err)}`);
+    return false;
   }
 }
 
+function parseMap(text: string): SessionMap | null {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as SessionMap)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Another process wrote the file since we did: of each entry the newer one, so neither loses the other's bindings. */
+function mergeSaved(own: SessionMap, saved: SessionMap): SessionMap {
+  for (const [key, entry] of Object.entries(own)) {
+    if (!Object.hasOwn(saved, key) || stampOf(entry) > stampOf(saved[key])) {
+      saved[key] = entry;
+      unsaved = true;
+    }
+  }
+  return saved;
+}
+
 export function loadSessionMap(): SessionMap {
-  if (cache) {
+  const file = mapPath();
+  let version: string;
+  let text: string | null;
+  try {
+    const stat = fs.statSync(file, { throwIfNoEntry: false });
+    version = versionOf(stat);
+    if (cache && version === known) {
+      return cache;
+    }
+    text = stat ? fs.readFileSync(file, "utf8") : null;
+  } catch (err) {
+    // Too many open files, no permission, a volume that does not answer: that says nothing about the map, so it is
+    // neither missing nor damaged. The next call asks again; until then this process goes on with what it knows.
+    if (known !== null || !cache) {
+      log.warn(`[session-map] ${file} cannot be read now, nothing is saved: ${String(err)}`);
+    }
+    known = null;
+    cache ??= {};
     return cache;
   }
-  try {
-    const txt = fs.readFileSync(mapPath(), "utf8");
-    const parsed = JSON.parse(txt);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      cache = parsed as SessionMap;
-      return cache;
-    }
-  } catch {
-    // new file missing or corrupt — try the one-time cc-bridge → tinker-bridge migration first
-    const migrated = migrateLegacyMap();
-    if (migrated) {
-      cache = migrated;
-      return cache;
-    }
+  known = version;
+  damaged = false;
+  if (text === null) {
+    // No map yet: the one-time cc-bridge → tinker-bridge migration, or a fresh install. A link that leads nowhere is
+    // neither: its volume is not there yet.
+    const link = fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
+    cache ??= (link ? null : migrateLegacyMap()) ?? {};
+    return cache;
   }
-  cache = {};
+  const saved = parseMap(text);
+  if (!saved) {
+    // FORK 2026-12-22: the file is there but cut or damaged. The legacy map used to be written over it, and chats went
+    // back to the sessions they had before the rename. Go on without it and leave the file for writeMap to keep aside.
+    damaged = true;
+    log.warn(`[session-map] ${file} is not readable as a map; going on without its sessions`);
+    cache ??= {};
+    return cache;
+  }
+  cache = cache ? mergeSaved(cache, saved) : saved;
   return cache;
 }
 
@@ -124,12 +249,8 @@ function migrateLegacyMap(): SessionMap | null {
     const nk = k.startsWith(LEGACY_KEY_PREFIX) ? KEY_PREFIX + k.slice(LEGACY_KEY_PREFIX.length) : k;
     migrated[nk] = v;
   }
-  ensureDir();
-  try {
-    fs.writeFileSync(mapPath(), JSON.stringify(migrated, null, 2), "utf8");
-  } catch {
-    // even if the write fails, return the in-memory migrated map so THIS boot resumes correctly
-  }
+  // even if the write fails, return the in-memory migrated map so THIS boot resumes correctly
+  writeMap(migrated);
   return migrated;
 }
 
@@ -143,9 +264,21 @@ export function getSessionMapPath(): string {
   return mapPath();
 }
 
-export function getResumeSessionId(sessionKey: string): string | undefined {
-  const map = loadSessionMap();
-  return map[sessionKey]?.sessionId;
+/**
+ * The claude-cli session saved under a pool key. FORK 2026-12-22 (bug id pool-key-32-bit): a caller that names its
+ * conversation gets nothing when the entry records another one, so a key that two conversations meet on never hands
+ * one of them the session of the other.
+ */
+export function getResumeSessionId(
+  sessionKey: string,
+  openclawSessionId?: string,
+): string | undefined {
+  const entry = loadSessionMap()[sessionKey];
+  const savedFor = entry?.openclawSessionId;
+  if (openclawSessionId && savedFor && savedFor !== openclawSessionId) {
+    return undefined;
+  }
+  return entry?.sessionId;
 }
 
 /**
@@ -173,7 +306,8 @@ export function getLatestResumeSessionIdByOpenclawSessionId(
   let bestSessionId: string | undefined;
   let bestUpdatedAt = -1;
   for (const entry of Object.values(map)) {
-    if (entry.openclawSessionId !== openclawSessionId) {
+    // `?.`: a damaged entry (null) must not stop the lookup of every other chat.
+    if (entry?.openclawSessionId !== openclawSessionId) {
       continue;
     }
     if (entry.updatedAt > bestUpdatedAt) {
@@ -184,6 +318,14 @@ export function getLatestResumeSessionIdByOpenclawSessionId(
   return bestSessionId;
 }
 
+/**
+ * FORK 2026-12-22 (bug id session-map-clock-back): the time stamp of a new binding. The newest one of a conversation is the
+ * one it goes on with, so a new one is newer than all others, also after the clock went back.
+ */
+function newestStamp(map: SessionMap): number {
+  return Object.values(map).reduce((at, entry) => Math.max(at, stampOf(entry) + 1), Date.now());
+}
+
 export function setResumeSessionId(
   sessionKey: string,
   sessionId: string,
@@ -191,20 +333,19 @@ export function setResumeSessionId(
 ): void {
   const map = loadSessionMap();
   const existing = map[sessionKey];
-  if (existing?.sessionId === sessionId && existing.openclawSessionId === openclawSessionId) {
+  // Without a conversation the caller does not know it, which is no reason to forget the one saved with this session.
+  const sameConversation = !openclawSessionId || existing?.openclawSessionId === openclawSessionId;
+  if (existing?.sessionId !== sessionId || !sameConversation) {
+    map[sessionKey] = {
+      sessionId,
+      updatedAt: newestStamp(map),
+      ...(openclawSessionId ? { openclawSessionId } : {}),
+    };
+  } else if (!unsaved) {
     return;
   }
-  map[sessionKey] = {
-    sessionId,
-    updatedAt: Date.now(),
-    ...(openclawSessionId ? { openclawSessionId } : {}),
-  };
-  ensureDir();
-  try {
-    fs.writeFileSync(mapPath(), JSON.stringify(map, null, 2), "utf8");
-  } catch {
-    // swallow — a failed write just means we'll start fresh next restart
-  }
+  // a failed write is made good by the next binding, or by the next turn of any chat
+  writeMap(map);
 }
 
 /**
@@ -231,20 +372,16 @@ export function forgetResumeSessionId(sessionId: string): number {
   for (const k of doomed) {
     delete map[k];
   }
-  ensureDir();
-  try {
-    fs.writeFileSync(mapPath(), JSON.stringify(map, null, 2), "utf8");
-  } catch {
-    // swallow — the in-memory cache is already purged, so THIS boot stops
-    // resuming the dead id even if the write fails.
-  }
+  // the in-memory cache is already purged, so THIS boot stops resuming the dead id even if the write fails
+  writeMap(map);
   return doomed.length;
 }
 
 /**
  * FORK 2026-10-22 (Rewind): point every binding of one claude-cli session at another (the fork a Rewind wrote, or the
  * original for Undo), in the cache this process uses AND on disk. `updatedAt` is bumped so the lookup by openclaw
- * session id (newest entry wins) returns the new id. Returns the number of entries moved (0 = nothing was bound).
+ * session id (newest entry wins) returns the new id. Returns the number of entries moved (0 = nothing was bound, or
+ * the new binding could not be saved).
  */
 export function rebindResumeSessionId(from: string, to: string): number {
   if (!from || !to || from === to) {
@@ -255,17 +392,25 @@ export function rebindResumeSessionId(from: string, to: string): number {
   if (moved.length === 0) {
     return 0;
   }
-  const now = Date.now();
-  for (const k of moved) {
-    map[k] = { ...map[k], sessionId: to, updatedAt: now };
+  const before = moved.map((k) => [k, map[k]] as const);
+  const now = newestStamp(map);
+  for (const [k, entry] of before) {
+    map[k] = { ...entry, sessionId: to, updatedAt: now };
   }
-  ensureDir();
-  try {
-    fs.writeFileSync(mapPath(), JSON.stringify(map, null, 2), "utf8");
-  } catch {
-    // swallow — the in-memory cache already follows the fork, so THIS boot resumes it even if the write fails
+  if (!writeMap(map)) {
+    // FORK 2026-12-22: not saved is not moved. The cache used to follow the fork while the file kept the old id, so
+    // Rewind and eviction reported a success that the next restart undid.
+    for (const [k, entry] of before) {
+      map[k] = entry;
+    }
+    return 0;
   }
   return moved.length;
+}
+
+/** FORK 2026-12-22: does a saved binding still name this claude-cli session? (retireIdleOnSession) */
+export function isResumeSessionBound(sessionId: string): boolean {
+  return Object.values(loadSessionMap()).some((entry) => entry?.sessionId === sessionId);
 }
 
 /**
@@ -283,6 +428,8 @@ export function isRewoundAllSessionId(sessionId: string | undefined): boolean {
 
 export function clearSessionMap(): void {
   cache = {};
+  known = NO_FILE;
+  unsaved = false;
   try {
     fs.unlinkSync(mapPath());
   } catch {

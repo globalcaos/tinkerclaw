@@ -21,8 +21,7 @@
  *    column named like one).
  *
  * WORKER_MEMORY_TREND_7D_SQL is OWNED here (moved from samplers/worker-resources.ts, which wave 2d
- * wrote for this registry). Until worker-resources.ts re-exports it from this module, it carries a
- * byte-identical copy that query.test.ts holds equal to this one.
+ * wrote for this registry); worker-resources.ts re-exports it, and query.test.ts holds the two equal.
  */
 
 /** A parameter a saved query may accept from its caller. */

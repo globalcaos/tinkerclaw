@@ -191,6 +191,39 @@ describe("claude-cli transcript cache", () => {
     expect(warm).toEqual(coldRead(sid));
   });
 
+  // FORK 2026-12-23 (bug-log `chat-history-costs-whole-chat`): chat.history remembers its work on a
+  // row by the row's identity, so a tool step that says the same must stay the same object.
+  it("a grown transcript hands on the same rows for the tool steps it held before", () => {
+    const sid = "45454545-4545-4545-8545-454545454545";
+    const step = (i: number) => [
+      toolCallLine(`c${i}`, `toolu_${i}`),
+      toolResultLine(`r${i}`, `toolu_${i}`),
+    ];
+    writeTranscript(sid, [
+      userLine("u1", "run"),
+      ...step(1),
+      ...step(2),
+      toolCallLine("c3", "toolu_3"),
+    ]);
+    const read = () => readClaudeCliSessionMessages({ cliSessionId: sid, homeDir, shared: true });
+    const before = read();
+    expect(textsOf(before)).toEqual([
+      "user:run",
+      "assistant:toolcall+tool_result",
+      "assistant:toolcall+tool_result",
+      "assistant:toolcall",
+    ]);
+    appendTranscript(sid, `${[toolResultLine("r3", "toolu_3"), ...step(4)].join("\n")}\n`);
+    const after = read();
+    expect(textsOf(after)).toEqual([
+      ...textsOf(before.slice(0, 3)),
+      "assistant:toolcall+tool_result",
+      "assistant:toolcall+tool_result",
+    ]);
+    expect(after.slice(0, 3).map((row, i) => row === before[i])).toEqual([true, true, true]);
+    expect(after).toEqual(coldRead(sid));
+  });
+
   it("a half-written trailing line is served but not committed, then re-read whole", () => {
     const sid = "55555555-5555-4555-8555-555555555555";
     const p = writeTranscript(sid, [userLine("u1", "hi"), assistantLine("a1", "hello")]);

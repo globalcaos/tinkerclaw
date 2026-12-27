@@ -5,6 +5,7 @@ import { abortHeldEmbeddedRuns } from "../agents/embedded-agent-runner/runs.js";
 import { disposeRegisteredAgentHarnesses } from "../agents/harness/registry.js";
 import type { CanvasHostHandler, CanvasHostServer } from "../canvas-host/server.js";
 import { type ChannelId, listChannelPlugins } from "../channels/plugins/index.js";
+import { sessionStoreWritesDone } from "../config/sessions/store-lock-state.js";
 import { createInternalHookEvent, triggerInternalHook } from "../hooks/internal-hooks.js";
 import type { HeartbeatRunner } from "../infra/heartbeat-runner.js";
 import { drainForRestart } from "../infra/restart-drain.js";
@@ -30,6 +31,7 @@ const HTTP_CLOSE_GRACE_MS = 1_000;
 const HTTP_CLOSE_FORCE_WAIT_MS = 5_000;
 const MCP_RUNTIME_CLOSE_GRACE_MS = 5_000;
 const LSP_RUNTIME_CLOSE_GRACE_MS = 5_000;
+const SESSION_STORE_WRITES_GRACE_MS = 5_000;
 
 function createTimeoutRace<T>(timeoutMs: number, onTimeout: () => T) {
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -436,6 +438,15 @@ export function createGatewayCloseHandler(params: {
       } catch {
         /* ignore */
       }
+      // FORK 2026-12-23 (bug-log `stop-lost-at-restart`): nobody waits for these writes, and the process ends after this. A Stop on
+      // the way out was answered, but its chat stayed `running` on the disk, and the next gateway went on with the turn.
+      const storeTimeout = createTimeoutRace(SESSION_STORE_WRITES_GRACE_MS, () => {
+        shutdownLog.warn(
+          `session store writes still pending after ${SESSION_STORE_WRITES_GRACE_MS}ms; continuing shutdown`,
+        );
+      });
+      await Promise.race([sessionStoreWritesDone(), storeTimeout.promise]);
+      storeTimeout.clear();
     }
   };
 }

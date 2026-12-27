@@ -42,6 +42,7 @@ import {
   dayMinus,
   dayRange,
   defaultLedgerFile,
+  isTestPerson,
   usageDayIn,
   zoneOrLocal,
 } from "./hive-door/usage.mjs";
@@ -268,6 +269,8 @@ export function ownUsageReport(o) {
     }
     const at = new Map(p.report.days.map((d, i) => [d, i]));
     for (const r of p.report.rows) {
+      // a peer on an older build still sends its test people
+      if (isTestPerson(r.id)) continue;
       rows.push({
         id: `${p.id}:${r.id}`,
         name: r.name,

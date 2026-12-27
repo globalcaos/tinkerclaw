@@ -20,10 +20,11 @@ export type RestartNoticeHow = "continued" | "reattached" | "prompted";
 export type RestartNoticeData = {
   /** When the old gateway stopped (ms). */
   stoppedAt?: number;
-  /** When this chat was picked up again (ms). */
+  /** When recovery posted this notice (ms), before it sent anything: never proof that the turn runs again. */
   backAt: number;
   /** Why the gateway restarted, when the stop said so (the restart skill's --reason). */
   reason?: string;
+  /** The way recovery chose, not a result. "reattached" = a frozen worker with this turn was found. */
   how: RestartNoticeHow;
 };
 
@@ -38,10 +39,16 @@ export function isRestartNoticeData(v: unknown): v is RestartNoticeData {
   );
 }
 
+/**
+ * FORK 2026-12-21 (bug-log `restart-notice-too-early`): what is known when the row is written, and no more. The row
+ * goes out before the resume is sent, and a held worker is still frozen then: on 2026-12-21 all 15 saved rows came
+ * before the thaw, five of them by more than five minutes. So no text here may say that a turn or a worker runs, is
+ * back or is reattached. The words are made when the row is READ, so rows saved before this change get them too.
+ */
 const HOW_TEXT: Record<RestartNoticeHow, string> = {
-  continued: "continued where it stopped",
-  reattached: "reattached to the running turn",
-  prompted: "resumed with a restart message",
+  continued: "to go on from the transcript",
+  reattached: "held turn found",
+  prompted: "to resume with a restart message",
 };
 
 function hhmmss(ms: number): string {
@@ -49,9 +56,8 @@ function hhmmss(ms: number): string {
 }
 
 export function describeRestartNotice(d: RestartNoticeData): string {
-  const window = d.stoppedAt
-    ? `paused ${hhmmss(d.stoppedAt)} → back ${hhmmss(d.backAt)}`
-    : `back ${hhmmss(d.backAt)}`;
+  const pending = `recovery pending at ${hhmmss(d.backAt)}`;
+  const window = d.stoppedAt ? `paused ${hhmmss(d.stoppedAt)} · ${pending}` : pending;
   return `Gateway restarted · ${window}${d.reason ? ` · ${d.reason}` : ""} · ${HOW_TEXT[d.how]}`;
 }
 

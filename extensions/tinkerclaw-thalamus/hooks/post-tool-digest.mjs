@@ -2,7 +2,7 @@
 // Claude Code PostToolUse hook: replace a very long tool result with a short digest (design D3; paper 5.2).
 //
 // NOT INSTALLED BY THE THALAMUS BRANCH. Nothing points a live Claude Code settings file at this script; it is written and
-// tested so that the architect can wire it, with a hook timeout longer than THALAMUS_DIGEST_TIMEOUT_MS plus a margin (the reader
+// tested so that the owner can wire it, with a hook timeout longer than THALAMUS_DIGEST_TIMEOUT_MS plus a margin (the reader
 // model is called from the gateway; the default allows it 20 s). It talks to the gateway's loopback route with the token
 // in `<dataDir>/endpoint.json`, and names the chat by `TC_SESSION_KEY`, which the bridge sets in the worker's environment.
 //
@@ -49,6 +49,9 @@ export function replaceAt(value, path, text) {
   return clone;
 }
 
+/** Print the answer and wait until the pipe took all of it: an exit right after the write cuts a long one short. */
+const print = (text) => new Promise((done) => process.stdout.write(text, () => done()));
+
 async function main() {
   let hook;
   try {
@@ -88,7 +91,7 @@ async function main() {
     if (!res.ok) return;
     const out = await res.json();
     if (typeof out?.text === "string" && out.text) {
-      process.stdout.write(
+      await print(
         JSON.stringify({
           hookSpecificOutput: {
             hookEventName: "PostToolUse",
@@ -105,6 +108,7 @@ async function main() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.stdout.on("error", () => {}); // nobody reads the answer any more: exit 0 all the same
   main().then(
     () => process.exit(0),
     () => process.exit(0),

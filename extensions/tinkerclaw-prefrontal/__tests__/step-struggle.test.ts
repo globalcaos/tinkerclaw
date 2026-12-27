@@ -17,7 +17,7 @@ import { readStepStruggle } from "../step-struggle.js";
 function plan(
   kitRef: string,
   runId: string,
-  steps: Array<Pick<PlanStep, "title" | "status"> & { error?: PlanStep["error"] }>,
+  steps: Array<Pick<PlanStep, "title" | "status" | "note"> & { error?: PlanStep["error"] }>,
 ): Plan {
   return {
     sessionKey: `s::${runId}`,
@@ -31,6 +31,7 @@ function plan(
     steps: steps.map((s) => ({
       title: s.title,
       status: s.status,
+      ...(s.note ? { note: s.note } : {}),
       ...(s.error ? { error: s.error } : {}),
     })),
   } as Plan;
@@ -136,6 +137,17 @@ describe("readStepStruggle (per-step failure aggregation)", () => {
     expect(r.strugglingStepIndexes).toContain(0);
   });
 
+  it("does not count a run in which the guard left the step out", () => {
+    const skipped = { ...okStep("Act"), note: "skipped (when: steps.1.out.ok == true = false)" };
+    const plans = [
+      ...["r1", "r2"].map((id) => plan(KIT, id, [okStep("Setup"), errStep("Act", "timeout")])),
+      ...Array.from({ length: 8 }, (_, i) => plan(KIT, `s${i}`, [okStep("Setup"), skipped])),
+    ];
+    const r = readStepStruggle(KIT, plans);
+    expect(r.steps.find((s) => s.stepIndex === 1)).toMatchObject({ runs: 2, failures: 2 });
+    expect(r.strugglingStepIndexes).toEqual([1]);
+  });
+
   it("reads the SAME signal from archived plan MARKDOWN via parsePlanMd (round-trip)", () => {
     // an archived plan md: step 1 errored carrying an error64 envelope.
     const md = `---
@@ -160,5 +172,55 @@ currentStep: 0
     const r = readStepStruggle(KIT, [parsed]);
     const s1 = r.steps.find((s) => s.stepIndex === 1)!;
     expect(s1).toMatchObject({ title: "Act", failures: 1, dominantKind: "timeout" });
+  });
+});
+
+describe("readStepStruggle over runs of different versions of the recipe", () => {
+  const at = (started: string, p: Plan): Plan => ({ ...p, started }) as Plan;
+  const early = Array.from({ length: 6 }, (_, i) =>
+    at(
+      `2026-06-0${i + 1}T00:00:00.000Z`,
+      plan(KIT, `old${i}`, [okStep("Setup"), errStep("Act", "timeout")]),
+    ),
+  );
+
+  it("counts a step's failures where the newest run has it, not where it used to be", () => {
+    // Since then a step was put in front: "Setup" stands where "Act" failed.
+    const late = at(
+      "2026-06-10T00:00:00.000Z",
+      plan(KIT, "new", [okStep("Check"), okStep("Setup"), errStep("Act", "timeout")]),
+    );
+    for (const plans of [
+      [...early, late],
+      [late, ...early],
+    ]) {
+      const r = readStepStruggle(KIT, plans);
+      expect(r.steps.map((s) => [s.stepIndex, s.title, s.runs, s.failures])).toEqual([
+        [0, "Check", 1, 0],
+        [1, "Setup", 7, 0],
+        [2, "Act", 7, 7],
+      ]);
+      expect(r.strugglingStepIndexes).toEqual([2]);
+    }
+  });
+
+  it("leaves out a step the recipe no longer has", () => {
+    const late = at("2026-06-10T00:00:00.000Z", plan(KIT, "new", [okStep("Setup"), okStep("Ask")]));
+    const r = readStepStruggle(KIT, [...early, late]);
+    expect(r.steps.map((s) => s.title)).toEqual(["Setup", "Ask"]);
+    expect(r.strugglingStepIndexes).toEqual([]);
+  });
+
+  it("tells two steps with one title apart", () => {
+    const plans = Array.from({ length: 4 }, (_, i) =>
+      plan(KIT, `r${i}`, [okStep("Verify"), okStep("Act"), errStep("Verify", "timeout")]),
+    );
+    const r = readStepStruggle(KIT, plans);
+    expect(r.steps.map((s) => [s.title, s.failures])).toEqual([
+      ["Verify", 0],
+      ["Act", 0],
+      ["Verify", 4],
+    ]);
+    expect(r.strugglingStepIndexes).toEqual([2]);
   });
 });

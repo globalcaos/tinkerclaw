@@ -12,7 +12,7 @@ export const LOOP_CHAINS_DEFAULT = "[]";
 /** `masterKey` / `slaveKey` are the ends' SESSION keys, snapshotted on link and on close. Tab
  *  ids are the live identity (a /clear rotates the key, not the tab), but a closed tab's id is
  *  gone for good: reopening a session from the sessions panel mints a new tab. The keys are how
- *  a closed pair finds itself again (FORK 2026-09-25, the architect: close, open and list them as one). */
+ *  a closed pair finds itself again (FORK 2026-09-25, the owner: close, open and list them as one). */
 export type TabChain = {
   master: string;
   slave: string;
@@ -94,7 +94,7 @@ export function nextChainColor(chains: TabChain[], master: string): number {
   return probe[probe.length - 1]?.color ?? 0;
 }
 
-// ─── A chained pair behaves as one object (FORK 2026-09-25, the architect) ───
+// ─── A chained pair behaves as one object (FORK 2026-09-25) ───
 // Close one tab → both close. Open one from the sessions panel → both open, side by side.
 // In the tab bar and in the sessions panel the pair is always adjacent, master first. The
 // chain survives a close; only "Release chain" (or deleting a session) breaks it.

@@ -8,6 +8,12 @@ title: "OpenResponses Gateway Plan"
 
 # OpenResponses Gateway Integration Plan
 
+<Note>
+This plan has shipped. [OpenResponses API](/gateway/openresponses-http-api) describes the endpoint as it
+is today, which goes past the Phase 1 subset below: it accepts image and file parts, reports the
+usage the agent run returns, and can answer with `function_call` items.
+</Note>
+
 ## Context
 
 OpenClaw Gateway currently exposes a minimal OpenAI-compatible Chat Completions endpoint at

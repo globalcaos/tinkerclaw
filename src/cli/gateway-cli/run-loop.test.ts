@@ -47,6 +47,8 @@ const markUpdateRestartSentinelFailure = vi.fn<(reason: string) => Promise<null>
 const abortEmbeddedPiRun = vi.fn(
   (_sessionId?: string, _opts?: { mode?: "all" | "compacting" }) => false,
 );
+const endRunsBeforeRestart = vi.fn(async (_opts: { processStays: boolean }) => {});
+const restartKeepsThisProcess = vi.fn(() => true);
 const getActiveEmbeddedRunCount = vi.fn(() => 0);
 const waitForActiveEmbeddedRuns = vi.fn(async (_timeoutMs?: number) => ({ drained: true }));
 const DRAIN_TIMEOUT_LOG = "drain timeout reached; proceeding with restart";
@@ -84,6 +86,7 @@ vi.mock("../../infra/restart.js", () => ({
 vi.mock("../../infra/process-respawn.js", () => ({
   respawnGatewayProcessForUpdate: () => respawnGatewayProcessForUpdate(),
   restartGatewayProcessWithFreshPid: () => restartGatewayProcessWithFreshPid(),
+  restartKeepsThisProcess: () => restartKeepsThisProcess(),
 }));
 
 vi.mock("../../infra/restart-sentinel.js", () => ({
@@ -110,6 +113,7 @@ vi.mock("../../plugins/bundled-runtime-deps-activity.js", () => ({
 vi.mock("../../agents/embedded-agent-runner/runs.js", () => ({
   abortEmbeddedPiRun: (sessionId?: string, opts?: { mode?: "all" | "compacting" }) =>
     abortEmbeddedPiRun(sessionId, opts),
+  endRunsBeforeRestart: (opts: { processStays: boolean }) => endRunsBeforeRestart(opts),
   getActiveEmbeddedRunCount: () => getActiveEmbeddedRunCount(),
   waitForActiveEmbeddedRuns: (timeoutMs?: number) => waitForActiveEmbeddedRuns(timeoutMs),
 }));
@@ -121,6 +125,10 @@ vi.mock("../../config/config.js", () => ({
 
 vi.mock("../../logging/subsystem.js", () => ({
   createSubsystemLogger: () => gatewayLog,
+}));
+
+vi.mock("../../logging/diagnostic-stability-bundle.js", () => ({
+  writeDiagnosticStabilityBundleForFailureSync: () => ({ status: "skipped" }),
 }));
 
 const LOOP_SIGNALS = ["SIGTERM", "SIGINT", "SIGUSR1"] as const;
@@ -336,6 +344,89 @@ describe("runGatewayLoop", () => {
     });
   });
 
+  // bug id pipe-turn-cut-at-the-signal: the turns that such a signal cuts end before the close handler runs.
+  it.each([
+    ["SIGTERM", "is", true],
+    ["SIGINT", "is", true],
+    ["SIGUSR1", "is not", false], // its drain lets the turns end by themselves
+  ] as const)("at %s the gateway %s marked as stopping at once", async (signal, _is, marked) => {
+    vi.clearAllMocks();
+    peekGatewaySigusr1RestartReason.mockReturnValue(undefined);
+
+    await withIsolatedSignals(async ({ captureSignal }) => {
+      const { runtime, exited } = createRuntimeWithExitSignal();
+      const start = vi.fn().mockResolvedValue({ close: vi.fn(async () => {}) });
+      await runLoopWithStart({ start, runtime });
+      const { isGatewayShuttingDown } = await import("../../gateway/gateway-shutdown-state.js");
+      await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const sigint = captureSignal("SIGINT");
+
+      captureSignal(signal)();
+      expect(isGatewayShuttingDown()).toBe(marked);
+
+      if (!marked) {
+        await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(2));
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        sigint();
+      }
+      await expect(exited).resolves.toBe(0);
+    });
+  });
+
+  it("is not marked as stopping, and takes work, after a restart that was asked for during its start", async () => {
+    vi.clearAllMocks();
+    consumeGatewayRestartIntentSync.mockReturnValueOnce(true);
+    // The restart waits for what the start under way installs.
+    let installed: () => void = () => {};
+    getActiveBundledRuntimeDepsInstallCount.mockReturnValueOnce(1);
+    waitForBundledRuntimeDepsInstallIdle.mockReturnValueOnce(
+      new Promise((resolve) => {
+        installed = () => resolve({ drained: true, active: 0 });
+      }),
+    );
+
+    await withIsolatedSignals(async ({ captureSignal }) => {
+      const { runtime, exited } = createRuntimeWithExitSignal();
+      const close = vi.fn(async () => {});
+      let started: (server: { close: GatewayCloseFn }) => void = () => {};
+      const start = vi.fn(
+        () =>
+          new Promise<{ close: GatewayCloseFn }>((resolve) => {
+            started = resolve;
+          }),
+      );
+      await runLoopWithStart({ start, runtime });
+      const { isGatewayShuttingDown } = await import("../../gateway/gateway-shutdown-state.js");
+      await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+
+      const sigterm = captureSignal("SIGTERM");
+      sigterm();
+      expect(isGatewayShuttingDown()).toBe(true);
+      await vi.waitFor(() => expect(waitForBundledRuntimeDepsInstallIdle).toHaveBeenCalledTimes(1));
+      // The end of the start tells the parents of the sub-agents that the last stop has cut: not while the mark stands.
+      expect(isGatewayShuttingDown()).toBe(false);
+      sigterm(); // somebody asks again: ignored, and no mark either
+      await vi.waitFor(() =>
+        expect(gatewayLog.info).toHaveBeenCalledWith("received SIGTERM during shutdown; ignoring"),
+      );
+      expect(isGatewayShuttingDown()).toBe(false);
+      installed();
+      // This process goes on, and the start under way is not begun again.
+      await vi.waitFor(() => expect(restartGatewayProcessWithFreshPid).toHaveBeenCalledTimes(1));
+      started({ close });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(isGatewayShuttingDown()).toBe(false);
+      expect(markGatewayDraining).not.toHaveBeenCalled();
+
+      captureSignal("SIGINT")();
+      await expect(exited).resolves.toBe(0);
+      expect(close).toHaveBeenCalledTimes(1);
+    });
+  });
+
   // The supervisor SIGKILLs the process once its stop budget expires, so any
   // drain the gateway grants itself beyond that budget is time it never gets.
   // See the 2026-08-11 incident: a 900s configured drain against a 120s
@@ -391,6 +482,63 @@ describe("runGatewayLoop", () => {
 
       sigint();
       await expect(exited).resolves.toBe(0);
+    });
+  });
+
+  // FORK 2026-12-22 (bug-log `restart-kills-held-turns`): the runs a restart did not wait out are ended before the server closes,
+  // and the caller of that knows whether a turn can outlive this process. Should the next process not start, nothing is kept.
+  it.each([
+    ["the supervisor starts the next process", "supervised", false],
+    ["this process goes on", "disabled", true],
+    ["the next process cannot be started", "failed", false],
+  ] as const)("ends what still runs when %s", async (_name, mode, processStays) => {
+    vi.clearAllMocks();
+    peekGatewaySigusr1RestartReason.mockReturnValue(undefined);
+    restartKeepsThisProcess.mockReturnValueOnce(processStays);
+    restartGatewayProcessWithFreshPid.mockReturnValueOnce({ mode });
+    getActiveEmbeddedRunCount.mockReturnValueOnce(1);
+    waitForActiveEmbeddedRuns.mockResolvedValueOnce({ drained: false });
+    const done: string[] = [];
+    const { clearGatewayShutdownState, isGatewayShuttingDown } =
+      await import("../../gateway/gateway-shutdown-state.js");
+    clearGatewayShutdownState();
+    endRunsBeforeRestart.mockImplementationOnce(
+      async () => void done.push(isGatewayShuttingDown() ? "ended as cut" : "ended"),
+    );
+
+    await withIsolatedSignals(async ({ captureSignal }) => {
+      const { runtime, exited } = createRuntimeWithExitSignal();
+      let startedAgain = () => {};
+      const again = new Promise<void>((resolve) => {
+        startedAgain = resolve;
+      });
+      const close = vi.fn(async () => void done.push("closed"));
+      const start = vi
+        .fn()
+        .mockResolvedValueOnce({ close })
+        .mockImplementation(async () => {
+          startedAgain();
+          return { close: async () => {} };
+        });
+      const { runGatewayLoop } = await import("./run-loop.js");
+      void runGatewayLoop({
+        start: start as unknown as Parameters<typeof runGatewayLoop>[0]["start"],
+        runtime: runtime as unknown as Parameters<typeof runGatewayLoop>[0]["runtime"],
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      captureSignal("SIGUSR1")();
+
+      if (mode === "supervised") {
+        await expect(exited).resolves.toBe(0);
+      } else {
+        await again;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(abortEmbeddedPiRun).toHaveBeenCalledWith(undefined, { mode: "all" });
+        captureSignal("SIGINT")();
+        await expect(exited).resolves.toBe(0);
+      }
+      expect(endRunsBeforeRestart.mock.calls).toEqual([[{ processStays }]]);
+      expect(done).toEqual(["ended as cut", "closed"]);
     });
   });
 
@@ -474,7 +622,7 @@ describe("runGatewayLoop", () => {
       expect(abortEmbeddedPiRun).toHaveBeenCalledWith(undefined, { mode: "compacting" });
       expect(waitForActiveTasks).toHaveBeenCalledWith(1_234);
       expect(waitForActiveEmbeddedRuns).toHaveBeenCalledWith(1_234);
-      expect(abortEmbeddedPiRun).toHaveBeenCalledWith(undefined, { mode: "all" });
+      expect(endRunsBeforeRestart).toHaveBeenCalledWith({ processStays: true });
       expect(markGatewayDraining).toHaveBeenCalledTimes(1);
       expect(gatewayLog.warn).toHaveBeenCalledWith(DRAIN_TIMEOUT_LOG);
       expect(closeFirst).toHaveBeenCalledWith({

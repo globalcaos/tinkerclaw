@@ -3,7 +3,7 @@
  *
  * Before: the tool searched the per-session engram store, which holds assistant text only, and
  * read its session key from `execute`'s third argument — which is not a context object — so every
- * call searched the "main" store. What the architect said and what a command printed never came back.
+ * call searched the "main" store. What the user said and what a command printed never came back.
  *
  * These tests seed a real session store + transcript under the isolated test HOME and call the
  * registered tool the way the gateway does: factory(ctx) → execute(toolCallId, params).
@@ -123,6 +123,27 @@ describe("recall tool reads the session transcripts", () => {
     );
     expect(out.scope).toBe("all");
     expect(new Set(out.results.map((r) => r.sessionKey))).toEqual(new Set([MINE, OTHER]));
+  });
+
+  // FORK 2026-12-24: the config is read live, but the search went on listing the first folder it saw.
+  it("searches the chats of the folder `session.store` names now", async () => {
+    const ctx = { sessionKey: MINE, agentId: "main", senderIsOwner: true };
+    await recall(ctx, { query: "quokka" });
+
+    const moved = join(dirname(resolveStorePath(undefined, { agentId: "main" })), "..", "moved");
+    mkdirSync(moved, { recursive: true });
+    const file = join(moved, "33333333-3333-4333-8333-333333333333.jsonl");
+    const key = "agent:main:tinker:recallmoved";
+    writeFileSync(file, transcript("moved", "the wombat map is in the new folder"));
+    const storePath = join(moved, "sessions.json");
+    const entry = { sessionId: "33333333-3333-4333-8333-333333333333", updatedAt: Date.now() };
+    writeFileSync(storePath, JSON.stringify({ [key]: { ...entry, sessionFile: file } }));
+
+    const out = await recall(
+      { ...ctx, getRuntimeConfig: () => ({ session: { store: storePath } }) },
+      { query: "wombat" },
+    );
+    expect(out.results.map((r) => r.sessionKey)).toEqual([key]);
   });
 
   it("keeps a non-owner inside its own chat even when it asks for all", async () => {

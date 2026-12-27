@@ -146,7 +146,8 @@ export function resolveControlPanelConfig(
       enabled: cfg.polling?.enabled ?? true,
       // Floor of 10s so a typo cannot turn the tick into a busy loop against
       // third-party APIs. The tick only polls metrics whose own cadence is due.
-      tickSeconds: Math.max(10, cfg.polling?.tickSeconds ?? 60),
+      // Ceiling: a timer over 2^31-1 ms (24 days) fires every millisecond instead.
+      tickSeconds: Math.min(2_147_483, Math.max(10, cfg.polling?.tickSeconds ?? 60)),
     },
     credentials: resolvePollerCredentials(cfg.credentials),
     seedMetrics: cfg.seedMetrics ?? [],

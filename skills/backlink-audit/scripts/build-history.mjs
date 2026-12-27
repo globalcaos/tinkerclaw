@@ -3,15 +3,16 @@
 // control-panel store so the Inbound-links graph shows real historical growth,
 // not just today's snapshot.
 //
-// The dataset below is DERIVED (not invented) from two scavenged sources:
+// The dataset below is DERIVED (not invented) from scavenged sources:
 //   1. Authored GitHub comments by globalcaos that contain a backlink to our
 //      repo — dated by each thread's FIRST backlink-bearing comment (created_at
 //      via `gh api repos/<r>/issues/<n>/comments`). One distinct source thread =
 //      one backlink (multiple comments in a thread still = one linking page).
 //   2. `git log -S "thetinkerzone.com"` in the tinkerclaw repo — when the README
 //      backlink to thetinkerzone.com first went live.
+//   3. Moltbook posts our agent commented on, and our ClawHub skill pages (see SERIES).
 //
-// Re-derive: re-run the comment mine + git log, update EVENTS, re-run this.
+// Re-derive: re-run those mines, update SERIES, re-run this.
 // Writes via `openclaw gateway call control-panel.record` (idempotent per ts).
 
 import { execFileSync } from "node:child_process";
@@ -20,7 +21,7 @@ import { execFileSync } from "node:child_process";
 // Re-derived 2026-06-10 from the full authoritative dataset (see scripts/date_curve
 // logic in the session notes): `gh search issues author:globalcaos OR commenter:globalcaos`
 // (19 third-party GitHub threads with a live github.com/globalcaos/tinkerclaw link),
-// + moltbook /agents/jarvis_oscar/comments (28 distinct posts), + clawhub.ai skill page.
+// + moltbook /agents/jarvis_owner/comments (28 distinct posts), + clawhub.ai skill page.
 // The prior 1→6→14→36 curve UNDER-counted github (knew only 6 of 19 threads).
 const SERIES = {
   // 66 distinct referring pages across 3 domains: 19 third-party GitHub threads +

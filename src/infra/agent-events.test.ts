@@ -107,6 +107,7 @@ describe("agent-events sequencing", () => {
     registerAgentRunContext("run-ctx", {
       verboseLevel: "full",
       isHeartbeat: true,
+      goesOn: true,
       lastActiveAt: 12_345,
     });
 
@@ -114,6 +115,7 @@ describe("agent-events sequencing", () => {
       sessionKey: "session-main",
       verboseLevel: "full",
       isHeartbeat: true,
+      goesOn: true,
       isControlUiVisible: true,
       lastActiveAt: 12_345,
     });

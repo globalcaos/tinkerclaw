@@ -27,7 +27,10 @@ export async function writeJsonFile(filePath: string, value: unknown): Promise<v
 async function ensureJsonFile(filePath: string, fallback: unknown) {
   try {
     await fs.promises.access(filePath);
-  } catch {
+  } catch (err) {
+    if ((err as { code?: string }).code !== "ENOENT") {
+      throw err;
+    }
     await writeJsonFile(filePath, fallback);
   }
 }

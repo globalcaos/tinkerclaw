@@ -36,10 +36,16 @@
  */
 import os from "node:os";
 import { createSubsystemLogger } from "openclaw/plugin-sdk/runtime-env";
-import { liveLoginId, PRIMARY_SEAT, seatForSpawn } from "./claude-seats.js";
-import { getLatestResumeSessionIdByOpenclawSessionId, getResumeSessionId } from "./session-map.js";
+import { type ClaudeAccount, liveLoginId, PRIMARY_SEAT, seatForSpawn } from "./claude-seats.js";
+import {
+  getLatestResumeSessionIdByOpenclawSessionId,
+  getResumeSessionId,
+  isResumeSessionBound,
+} from "./session-map.js";
 import { isAdaptiveEffortModel } from "./thinking-budget.js";
+import { WorkerPoolFullError } from "./worker-admission.js";
 import { workerIdleMs } from "./worker-idle.js";
+import { servedEndpointId } from "./worker-mcp.js";
 import { isOneShotSessionKey, isOneShotWorker } from "./worker-unit-args.js";
 import { ClaudeCodeWorker, type WorkerSpawnParams } from "./worker.js";
 
@@ -50,8 +56,10 @@ const log = createSubsystemLogger("tinkerclaw-tinker-bridge");
 // that way merely toggling between equivalent "no extra thinking" states
 // never triggers a spurious cold respawn. Any other value is trimmed +
 // lowercased so `Think` and `think ` are the same level.
-const normLevel = (l?: string): string | undefined =>
-  !l || l.trim().toLowerCase() === "off" ? undefined : l.trim().toLowerCase();
+const normLevel = (l?: string): string | undefined => {
+  const level = l?.trim().toLowerCase();
+  return !level || level === "off" ? undefined : level;
+};
 
 /** Minimal worker surface the pool depends on (lets tests inject a fake). */
 export interface PoolWorker {
@@ -75,23 +83,71 @@ export interface PoolWorker {
   /** FORK 2026-11-29: why isBusy() is true, for the idle log; null when it is not. */
   busyReason?(): string | null;
   /** FORK 2026-10-01: a turn the CLI started on its own, waiting for its run (unprompted-turn.ts). */
-  unpromptedTurn?(): { id: string } | null;
-  kill(signal?: NodeJS.Signals): void;
+  unpromptedTurn?(id?: string): { id: string } | null;
+  /** FORK 2026-12-22 (bug id seat-fallback-not-seen): the account its process runs on; null while that is not known. */
+  runsOn?(): ClaudeAccount | null;
+  /** FORK 2026-12-22 (bug id worker-token-after-rotation): the gateway endpoint its tools go to; null when it got none. */
+  toolsEndpoint?(): string | null;
+  /** FORK 2026-12-22 (bug id rewind-under-starting-worker): its CLI session, also before its process has named it. */
+  onSession?(): string | null;
+  /** FORK 2026-12-22 (bug id thalamus-model-think-level): the model it runs takes a think level while it runs. */
+  takesEffortLive?(): boolean;
+  /** `cause` goes into the card of the turn it cuts, and `atOnce` does not wait for claude's end (worker.ts kill). */
+  kill(signal?: NodeJS.Signals, cause?: unknown, opts?: { atOnce?: boolean }): void;
   on(event: "exit", listener: (...args: unknown[]) => void): unknown;
   // FORK 2026-09-30 (lifecycles.md L4b): the file transport (worker-transport.ts). Optional so a
   // test fake without them behaves like a pipe worker.
   readonly openclawSessionKey?: string;
-  /** FORK 2026-10-15: the conversation the worker's CLI session belongs to (claimChatWorker). */
+  /** FORK 2026-10-15: the conversation the worker's CLI session belongs to (sameConversation). */
   readonly openclawSessionId?: string;
+  /** FORK 2026-12-22: the one the gateway itself put in its place (conversationGoesOn). */
+  nextConversation?: string;
   isFileTransport?(): boolean;
   detach?(): void;
+  /** FORK 2026-12-22: a turn the last gateway left on it waits for its run (rekeyAdopted). */
+  hasPendingTurn?(): boolean;
+  /** FORK 2026-12-22 (bug id adopted-starts-bare): a run gets it. One of the last gateway takes that run's settings. */
+  learnFrom?(run: WorkerSpawnParams): void;
+}
+
+type ConversationRef = Pick<
+  PoolWorker,
+  "openclawSessionKey" | "openclawSessionId" | "nextConversation"
+>;
+
+/**
+ * FORK 2026-12-22 (bug id adopted-by-tab-key): one conversation is one tab key AND one conversation id; `/new` keeps
+ * the first and changes the second. The tab key decides alone only when a side names no conversation, as a worker of
+ * an older version does.
+ */
+function sameConversation(a: ConversationRef, b: ConversationRef): boolean {
+  return (
+    !!a.openclawSessionKey &&
+    a.openclawSessionKey === b.openclawSessionKey &&
+    (!a.openclawSessionId || !b.openclawSessionId || a.openclawSessionId === b.openclawSessionId)
+  );
+}
+
+/**
+ * FORK 2026-12-22 (bug id daily-reset-counts-as-new): may this run take what the worker still has for its chat, a held turn or an
+ * answer of its own? Also after the gateway put the run's conversation in the place of the worker's. A new prompt goes by
+ * sameConversation: the new conversation has a claude of its own.
+ */
+function mayTakeFrom(worker: ConversationRef, run: ConversationRef): boolean {
+  return (
+    sameConversation(worker, run) ||
+    (worker.openclawSessionKey === run.openclawSessionKey &&
+      !!run.openclawSessionId &&
+      worker.nextConversation === run.openclawSessionId)
+  );
 }
 
 export interface SessionWorkerPoolOptions {
   /** Worker factory — defaults to spawning a real ClaudeCodeWorker. */
   createWorker?: (params: WorkerSpawnParams) => PoolWorker;
   /**
-   * Hard ceiling on concurrently-pooled workers (LRU-evicted past this).
+   * Hard ceiling on the processes the pool starts. FORK 2026-12-22: before a new one, idle workers are
+   * stopped (LRU); with every one busy, getOrCreate throws WorkerPoolFullError. Only adoption goes over it.
    * FORK 2026-10-19: defaults to defaultMaxWorkers(), one per GiB of RAM, 4 to 32.
    */
   maxWorkers?: number;
@@ -176,8 +232,8 @@ export class SessionWorkerPool {
   // keeps its spawn params private, so this map is the authoritative record we
   // compare a later turn's requested model against.
   private spawnedModel = new Map<string, string | undefined>();
-  // FORK 2026-11-03 (THALAMUS seat routing): the Claude seat each worker was spawned on, and the
-  // chooser asked on every turn. A worker with no entry (adopted after a restart) counts as primary.
+  // FORK 2026-11-03 (THALAMUS seat routing): the Claude seat each worker was asked to run on, and the
+  // chooser asked on every turn. What the worker says itself counts first (accountOf).
   private spawnedSeat = new Map<string, string>();
   private readonly chooseSeat: () => string;
   // FORK 2026-12-04: the account a primary-seat worker's login was on at spawn. The seat keeper may swap that login
@@ -193,8 +249,8 @@ export class SessionWorkerPool {
   /** FORK 2026-09-30 (L4b): keys of workers adopted from the last gateway (rekeyAdopted). */
   private adoptedKeys = new Set<string>();
   /**
-   * FORK 2026-10-15 (claimChatWorker): keys whose worker still runs the system prompt of an older
-   * key. It took a turn while busy; the first turn that finds it idle respawns it.
+   * FORK 2026-10-15 (claimChatWorker; rekeyAdopted since 2026-12-22): keys whose worker still runs the
+   * system prompt of an older key. The first turn that finds it idle respawns it.
    */
   private promptChanged = new Set<string>();
   private readonly createWorker: (params: WorkerSpawnParams) => PoolWorker;
@@ -209,6 +265,8 @@ export class SessionWorkerPool {
   private readonly now: () => number;
   /** FORK 2026-10-19: the timed sweep (armSweepTimer); null until a worker enters the pool. */
   private sweepTimer: NodeJS.Timeout | null = null;
+  /** FORK 2026-12-22 (first-prompt.ts): the gateway is stopping (killAll): a run that fails now was cut by it. */
+  going = false;
 
   constructor(options: SessionWorkerPoolOptions = {}) {
     this.createWorker = options.createWorker ?? ((params) => new ClaudeCodeWorker(params));
@@ -227,24 +285,31 @@ export class SessionWorkerPool {
     this.liveLogin = options.liveLogin ?? liveLoginId;
   }
 
-  getOrCreate(params: WorkerSpawnParams): ClaudeCodeWorker {
+  /** `goesOn`: the run has shown an answer from this worker (promptAfter); changed instructions wait for the next run. */
+  getOrCreate(params: WorkerSpawnParams, { goesOn = false } = {}): ClaudeCodeWorker {
     const now = this.now();
+    let replaces = false;
     // FORK 2026-12-05: a toolless one-shot (toolsOff) never takes over a chat's worker.
     if (!params.toolsOff) {
       this.rekeyAdopted(params);
-      params = this.claimChatWorker(params);
+      ({ params, replaces } = this.claimChatWorker(params));
+    }
+    let existing = this.workers.get(params.sessionKey);
+    // FORK 2026-12-22 (bug id pool-cap-not-held): a new process needs a place first. Not a conversation that has its
+    // worker, nor one whose worker is replaced. Before all else below: a run that waits asks twice a second.
+    if (!replaces && !(existing && this.holdsPlace(existing))) {
+      this.makeRoom();
     }
     const seat = this.safeChooseSeat();
     if (seat !== PRIMARY_SEAT) {
       params = { ...params, claudeSeat: seat };
     }
     const login = seat === PRIMARY_SEAT ? this.safeLiveLogin() : undefined;
-    let existing = this.workers.get(params.sessionKey);
     // FORK 2026-12-05: a worker with tools never answers a toolless request, nor the other way round. Keys are unique
     // per one-shot run, so this is a guard and not a path that is expected to run.
     if (
       existing &&
-      existing.isAlive() &&
+      this.holdsPlace(existing) &&
       (existing.toolsOff ?? false) !== (params.toolsOff ?? false)
     ) {
       if (existing.isBusy()) {
@@ -254,7 +319,8 @@ export class SessionWorkerPool {
       // Nothing of it carries over, not even its conversation (--resume).
       existing = undefined;
     }
-    if (existing && existing.isAlive()) {
+    if (existing && this.holdsPlace(existing)) {
+      existing.learnFrom?.(params);
       // FORK 2026-06-11 (the lag fix): a warm worker bakes its think level into
       // MAX_THINKING_TOKENS at spawn time, so a per-session thinkLevel change
       // is INVISIBLE until the subprocess is respawned. Detect the change and
@@ -266,8 +332,9 @@ export class SessionWorkerPool {
       // never bakes its level in at spawn: the worker applies each turn's level as an effort on the
       // live process (worker.ts applyTurnEffort). A level change is then no reason to respawn it,
       // nor to park a pending change. A model change still is (below); older models still respawn.
+      // FORK 2026-12-22: the worker says it. Thalamus can have put another model in the place of the one asked for.
       const levelChanged =
-        !isAdaptiveEffortModel(params.model) &&
+        !(existing.takesEffortLive?.() ?? isAdaptiveEffortModel(params.model)) &&
         normLevel(existingLevel) !== normLevel(params.thinkLevel);
       // FORK 2026-06-19 (the lag fix, model arm): a warm worker also bakes its
       // model into `--model` at spawn, so a per-session model-pin change is equally
@@ -280,19 +347,29 @@ export class SessionWorkerPool {
       // system prompt; respawn it once it is idle.
       // FORK 2026-11-03: the soonest-reset seat with room changed (its 5h or 7d window ran out, or
       // reset). Same rule as a model change: respawn once idle, with --resume; never mid-turn.
-      const seatChanged = (this.spawnedSeat.get(params.sessionKey) ?? PRIMARY_SEAT) !== seat;
+      const runsOn = this.accountOf(params.sessionKey);
+      const seatChanged = runsOn.seat !== seat;
       if (seatChanged) {
         log.info(
-          `[claude-seat] ${params.sessionKey}: ${this.spawnedSeat.get(params.sessionKey) ?? PRIMARY_SEAT} -> ${seat}${existing.isBusy() ? " (after this turn)" : ""}`,
+          `[claude-seat] ${params.sessionKey}: ${runsOn.seat} -> ${seat}${existing.isBusy() ? " (after this turn)" : ""}`,
         );
       }
       // FORK 2026-12-04: same seat name, another account under it. Unknown on either side = no change.
-      const spawnedLogin = this.spawnedLogin.get(params.sessionKey);
       const loginChanged =
-        !seatChanged && login !== undefined && spawnedLogin !== undefined && spawnedLogin !== login;
+        !seatChanged && login !== undefined && runsOn.login !== undefined && runsOn.login !== login;
       if (loginChanged) {
         log.info(
           `[claude-seat] ${params.sessionKey}: the primary login moved to another account${existing.isBusy() ? " (respawn after this turn)" : "; respawning"}`,
+        );
+      }
+      // FORK 2026-12-22 (bug id worker-token-after-rotation): this gateway has another shared secret or port than the one that
+      // started it. All its tool calls and plan calls would fail.
+      const endpoint = existing.toolsEndpoint?.();
+      const served = servedEndpointId();
+      const toolsLost = !!endpoint && served !== undefined && served !== endpoint;
+      if (toolsLost) {
+        log.info(
+          `[jarvis-mcp] ${params.sessionKey}: the gateway's secret or port changed since it started${existing.isBusy() ? " (respawn after this turn)" : "; respawning"}`,
         );
       }
       const respawnNeeded =
@@ -300,7 +377,9 @@ export class SessionWorkerPool {
         modelChanged ||
         seatChanged ||
         loginChanged ||
-        this.promptChanged.has(params.sessionKey);
+        // FORK 2026-12-22: not before its CLI session is known, or the new worker could not resume it.
+        ((toolsLost || (this.promptChanged.has(params.sessionKey) && !goesOn)) &&
+          !!existing.sessionId);
       if (respawnNeeded && !existing.isBusy()) {
         // Safe to respawn: idle worker. Evict the warm cache and FALL THROUGH
         // to the create path below, which re-derives resumeSessionId from the
@@ -328,11 +407,8 @@ export class SessionWorkerPool {
         return existing as ClaudeCodeWorker;
       }
     }
-    if (existing && existing.sessionId && !params.resumeSessionId) {
-      params = { ...params, resumeSessionId: existing.sessionId };
-    }
-    // FORK (2026-04-22): no live worker, no in-memory sessionId → check
-    // persisted session-map. That's the gateway-restart / post-eviction path.
+    // FORK (2026-04-22): no live worker → check the persisted session-map. That's the gateway-restart /
+    // post-eviction path.
     //
     // FORK 2026-05-10: lookup priority is REORDERED. The openclaw agent
     // sessionId is canonical (one openclaw session = one conversation
@@ -343,15 +419,19 @@ export class SessionWorkerPool {
     // where the [System] continue dispatch shifts the systemPrompt prefix).
     //
     // The old sessionKey-only lookup is the fallback when openclawSessionId
-    // isn't supplied (legacy callers, pre-2026-05-10 entries).
+    // isn't supplied (legacy callers, pre-2026-05-10 entries). FORK 2026-12-22:
+    // never for an entry that records another conversation.
     if (!params.resumeSessionId) {
       let persisted: string | undefined;
       if (params.openclawSessionId) {
         persisted = getLatestResumeSessionIdByOpenclawSessionId(params.openclawSessionId);
       }
       if (!persisted) {
-        persisted = getResumeSessionId(params.sessionKey);
+        persisted = getResumeSessionId(params.sessionKey, params.openclawSessionId);
       }
+      // FORK 2026-12-22 (bug id dead-worker-old-session): what the worker before remembers comes last. The conversation can
+      // have gone on in another session since that worker ended.
+      persisted ??= existing?.sessionId ?? undefined;
       if (persisted) {
         params = { ...params, resumeSessionId: persisted };
       }
@@ -379,6 +459,48 @@ export class SessionWorkerPool {
     }
     this.sweep(now, params.sessionKey);
     return worker as ClaudeCodeWorker;
+  }
+
+  /**
+   * FORK 2026-12-22: a worker holds a place while its process runs, and from its prompt on while the
+   * process is still starting (busy, not alive yet). One whose process has exited holds none.
+   */
+  private holdsPlace(worker: PoolWorker): boolean {
+    return worker.isAlive() || worker.isBusy();
+  }
+
+  /**
+   * FORK 2026-12-22 (bug id pool-cap-not-held): make room for one more process. The cap used to be applied
+   * after the new worker had started, and never to a busy one, so nothing bounded a gateway whose chats were
+   * all at work. Idle workers are stopped, the least recently seen first; when the busy ones alone leave no
+   * place, nothing is stopped and this throws (worker-admission.ts waits and asks again).
+   *
+   * A turn a restart froze does not count until its run takes it. For a cut one-shot or cron run none comes, its
+   * worker stays frozen from one restart to the next, and a few of them would lock every new chat out for good.
+   */
+  private makeRoom(): void {
+    const taken = [...this.workers.entries()].filter(
+      ([, worker]) => this.holdsPlace(worker) && !worker.hasPendingTurn?.(),
+    );
+    const surplus = taken.length + 1 - this.maxWorkers;
+    if (surplus <= 0) {
+      return;
+    }
+    const idle = taken.filter(([, worker]) => !worker.isBusy());
+    if (idle.length < surplus) {
+      throw new WorkerPoolFullError(
+        this.maxWorkers,
+        taken.map(([key, worker]) => worker.openclawSessionKey ?? key),
+      );
+    }
+    for (const [key, worker] of idle
+      .toSorted((a, b) => this.lastSeen(a[0], a[1], 0) - this.lastSeen(b[0], b[1], 0))
+      .slice(0, surplus)) {
+      log.info(
+        `[worker-pool] stopped idle worker ${key} (${worker.openclawSessionKey ?? "?"}) to make room: ${taken.length} of ${this.maxWorkers} places were taken; its next prompt resumes the conversation`,
+      );
+      this.evict(key, worker);
+    }
   }
 
   /**
@@ -423,9 +545,12 @@ export class SessionWorkerPool {
         this.noteKeptIdle(key, now, ttlMs, `its child printed a line ${lineAgo} s ago`);
       }
     }
+    // FORK 2026-12-22: over the cap after an adoption, or because of entries whose process has exited. Those go first.
     if (this.workers.size > this.maxWorkers) {
-      const oldestFirst = [...this.workers.entries()].sort(
-        (a, b) => this.lastSeen(a[0], a[1], 0) - this.lastSeen(b[0], b[1], 0),
+      const place = (worker: PoolWorker) => (this.holdsPlace(worker) ? 1 : 0);
+      const oldestFirst = [...this.workers.entries()].toSorted(
+        (a, b) =>
+          place(a[1]) - place(b[1]) || this.lastSeen(a[0], a[1], 0) - this.lastSeen(b[0], b[1], 0),
       );
       for (const [key, worker] of oldestFirst) {
         if (this.workers.size <= this.maxWorkers) {
@@ -565,7 +690,17 @@ export class SessionWorkerPool {
 
   /** The account this worker's login was on when it started; undefined when unknown or on a bridge seat of its own. */
   loginOf(sessionKey: string): string | undefined {
-    return this.spawnedLogin.get(sessionKey);
+    return this.accountOf(sessionKey).login;
+  }
+
+  /** What the worker says itself: it can have started on the primary login although another seat was asked for. */
+  private accountOf(key: string): ClaudeAccount {
+    return (
+      this.workers.get(key)?.runsOn?.() ?? {
+        seat: this.spawnedSeat.get(key) ?? PRIMARY_SEAT,
+        login: this.spawnedLogin.get(key),
+      }
+    );
   }
 
   /** FORK 2026-11-29: the idle limit of a chat worker now; 0 = the idle stop is off. */
@@ -593,6 +728,11 @@ export class SessionWorkerPool {
 
   private evict(key: string, worker: PoolWorker): void {
     worker.kill("SIGTERM");
+    this.forget(key);
+  }
+
+  /** Drop a worker's entry and what the pool records about it. */
+  private forget(key: string): void {
     this.workers.delete(key);
     this.lastUsedAt.delete(key);
     this.keptIdleNotedAt.delete(key);
@@ -613,28 +753,31 @@ export class SessionWorkerPool {
 
   /** FORK 2026-10-22 (Rewind): is a worker on this claude-cli session mid-turn? */
   isBusyOnSession(sessionId: string): boolean {
-    for (const worker of this.workers.values()) {
-      if (worker.sessionId === sessionId && worker.isBusy()) {
-        return true;
-      }
-    }
-    return false;
+    return this.onSession(sessionId).some(([, worker]) => worker.isBusy());
+  }
+
+  private onSession(sessionId: string): [string, PoolWorker][] {
+    return [...this.workers].filter(
+      ([, worker]) => (worker.onSession?.() ?? worker.sessionId) === sessionId,
+    );
   }
 
   /**
    * FORK 2026-10-22 (Rewind): retire the idle workers on this claude-cli session. A warm worker holds the whole
    * conversation in its process, so after a Rewind re-pointed the session map only a respawn (`--resume` of the fork)
    * makes the model forget the rewound exchange. A busy worker is never touched. Returns how many were retired.
+   * FORK 2026-12-22: none while the map still names this session. The new binding was then not saved, the chat stays
+   * on this session, and the seam must not read a stopped worker as a Rewind that worked.
    */
   retireIdleOnSession(sessionId: string): number {
-    let retired = 0;
-    for (const [key, worker] of [...this.workers]) {
-      if (worker.sessionId === sessionId && !worker.isBusy()) {
-        this.evict(key, worker);
-        retired++;
-      }
+    if (isResumeSessionBound(sessionId)) {
+      return 0;
     }
-    return retired;
+    const idle = this.onSession(sessionId).filter(([, worker]) => !worker.isBusy());
+    for (const [key, worker] of idle) {
+      this.evict(key, worker);
+    }
+    return idle.length;
   }
 
   /**
@@ -653,7 +796,8 @@ export class SessionWorkerPool {
     this.lastUsedAt.set(key, this.now());
     this.spawnedThinkLevel.set(key, spawned.thinkLevel);
     this.spawnedModel.set(key, spawned.model);
-    // The last gateway's record is gone; the account at adoption is the best answer, and it catches every later switch.
+    // For a worker of an older version, which kept no record: the account at adoption is the best answer, and it catches
+    // every later switch.
     const login = this.safeLiveLogin();
     if (login !== undefined) {
       this.spawnedLogin.set(key, login);
@@ -664,16 +808,31 @@ export class SessionWorkerPool {
   /**
    * An adopted worker is filed under the pool key the LAST gateway derived (stream.ts hashes the
    * system prompt's stable prefix with the session id), and an upgrade can change that prefix. The
-   * first turn of its session finds it by the canonical session key instead and files it under the
-   * new key, so a second claude never starts on the same CLI session.
+   * first turn of its conversation finds it by tab key and conversation id instead and files it under
+   * the new key, so a second claude never starts on the same CLI session.
+   *
+   * FORK 2026-12-22 (bug id adopted-by-tab-key): the tab key used to decide alone, so the first prompt
+   * after `/new` went into the conversation the tab had left. A copy (`forkSession`) keeps its own
+   * worker, as in claimChatWorker. A turn the tab's former conversation left held has no run to come:
+   * the tab's next run ends it, or it would sit frozen and count as busy for ever. That run takes it when the
+   * gateway itself began the new conversation (mayTakeFrom); the worker then goes on as that one's.
+   *
+   * Another key means another system prompt, so the worker respawns once idle (bug id
+   * adopted-keeps-old-prompt): it used to answer from the prompt of before the update until it was stopped.
    */
   private rekeyAdopted(params: WorkerSpawnParams): void {
-    if (this.adoptedKeys.size === 0 || !params.openclawSessionKey) {
+    if (this.adoptedKeys.size === 0 || !params.openclawSessionKey || params.forkSession) {
       return;
     }
-    if (this.workers.get(params.sessionKey)?.isAlive()) {
-      return;
-    }
+    const current = this.workers.get(params.sessionKey);
+    let served = current !== undefined && this.holdsPlace(current);
+    const take = (key: string, worker: PoolWorker) => {
+      this.moveKey(key, params.sessionKey, worker);
+      this.adoptedKeys.delete(key);
+      this.promptChanged.add(params.sessionKey);
+      served = true;
+    };
+    const heldBefore: [string, PoolWorker][] = [];
     for (const key of this.adoptedKeys) {
       const worker = this.workers.get(key);
       if (!worker || !worker.isAlive()) {
@@ -683,9 +842,51 @@ export class SessionWorkerPool {
       if (key === params.sessionKey || worker.openclawSessionKey !== params.openclawSessionKey) {
         continue;
       }
-      this.moveKey(key, params.sessionKey, worker);
-      this.adoptedKeys.delete(key);
-      return;
+      if (!sameConversation(worker, params)) {
+        if (worker.hasPendingTurn?.()) {
+          heldBefore.push([key, worker]);
+        }
+        continue;
+      }
+      if (!served) {
+        take(key, worker);
+      }
+    }
+    for (const [key, worker] of heldBefore) {
+      if (!served && mayTakeFrom(worker, params)) {
+        take(key, worker);
+      } else {
+        this.endHeldTurn(key, worker, "its tab has another conversation now");
+      }
+    }
+  }
+
+  /**
+   * FORK 2026-12-22 (bug id daily-reset-counts-as-new): the gateway began a new session for a chat by itself: at four in the
+   * morning, after an idle time, or to compact the old one (index.ts, `session_end`). The bridge took that for `/new`: the
+   * page lost the row of a job that still ran, its answer was never shown, and a turn a restart had frozen was ended.
+   */
+  conversationGoesOn(ended: string, next: string): void {
+    for (const worker of this.workers.values()) {
+      if ((worker.nextConversation ?? worker.openclawSessionId) === ended) {
+        worker.nextConversation = next;
+      }
+    }
+  }
+
+  /** FORK 2026-12-22: stop a worker whose held turn nobody will ask for. It leaves the pool at once. */
+  private endHeldTurn(key: string, worker: PoolWorker, why: string): void {
+    log.info(`[worker-pool] ended the held turn of ${key} (${worker.openclawSessionKey}): ${why}`);
+    this.forget(key);
+    worker.kill("SIGTERM");
+  }
+
+  /** FORK 2026-12-22 (bug id stop-lost-at-restart): the user stopped a tab before any run took the turn a restart froze. */
+  stopHeldTurns(openclawSessionKey: string): void {
+    for (const [key, worker] of this.workers) {
+      if (worker.openclawSessionKey === openclawSessionKey && worker.hasPendingTurn?.()) {
+        this.endHeldTurn(key, worker, "the user stopped it");
+      }
     }
   }
 
@@ -699,35 +900,44 @@ export class SessionWorkerPool {
    * takes the turn under the new key and respawns with the new prompt once idle; an idle one is
    * stopped and the new worker resumes its CLI session. A different conversation id (the tab was
    * reset) and a fork (Fractal) keep their own worker: neither may resume this CLI session.
+   * `replaces`: an idle one was stopped, and the new worker takes its place in the pool.
    */
-  private claimChatWorker(params: WorkerSpawnParams): WorkerSpawnParams {
+  private claimChatWorker(params: WorkerSpawnParams): {
+    params: WorkerSpawnParams;
+    replaces: boolean;
+  } {
+    const current = this.workers.get(params.sessionKey);
     if (
       !params.openclawSessionKey ||
       !params.openclawSessionId ||
       params.forkSession ||
-      this.workers.get(params.sessionKey)?.isAlive()
+      (current && this.holdsPlace(current))
     ) {
-      return params;
+      return { params, replaces: false };
     }
     for (const [key, worker] of this.workers) {
       if (
         key === params.sessionKey ||
         worker.openclawSessionKey !== params.openclawSessionKey ||
         worker.openclawSessionId !== params.openclawSessionId ||
-        !worker.isAlive()
+        !this.holdsPlace(worker)
       ) {
         continue;
       }
       if (worker.isBusy()) {
         this.moveKey(key, params.sessionKey, worker);
         this.promptChanged.add(params.sessionKey);
-        return params;
+        return { params, replaces: false };
       }
       const resumeSessionId = worker.sessionId;
       this.evict(key, worker);
-      return resumeSessionId && !params.resumeSessionId ? { ...params, resumeSessionId } : params;
+      return {
+        params:
+          resumeSessionId && !params.resumeSessionId ? { ...params, resumeSessionId } : params,
+        replaces: true,
+      };
     }
-    return params;
+    return { params, replaces: false };
   }
 
   /** File a live worker, and what the pool records about it, under another pool key. */
@@ -750,13 +960,17 @@ export class SessionWorkerPool {
     }
   }
 
-  /** A live worker serving this canonical session, under whatever pool key. */
-  liveWorkerFor(openclawSessionKey: string | undefined): PoolWorker | undefined {
-    if (!openclawSessionKey) {
-      return undefined;
-    }
+  /**
+   * A live worker serving this conversation, under whatever pool key. FORK 2026-12-22: by tab key and conversation id,
+   * see sameConversation; one that is still starting counts.
+   */
+  liveWorkerFor(
+    openclawSessionKey: string | undefined,
+    openclawSessionId?: string,
+  ): PoolWorker | undefined {
+    const wanted = { openclawSessionKey, openclawSessionId };
     for (const worker of this.workers.values()) {
-      if (worker.openclawSessionKey === openclawSessionKey && worker.isAlive()) {
+      if (this.holdsPlace(worker) && sameConversation(worker, wanted)) {
         return worker;
       }
     }
@@ -766,10 +980,13 @@ export class SessionWorkerPool {
   /**
    * FORK 2026-10-01 (bug-log [monitor-notify-idle-session-lost]): the worker keeping the CLI's own
    * turn with this id, whatever pool key it sits under, for the run its wake started.
+   * FORK 2026-12-22 (bug id wake-into-other-conversation): only a worker of the run's conversation. The
+   * wake goes to a tab, and after `/new` the run it starts there belongs to another conversation. After the gateway's
+   * own reset, which the wake itself can bring about, the answer is still the chat's (mayTakeFrom).
    */
-  findUnpromptedHolder(id: string): ClaudeCodeWorker | undefined {
+  findUnpromptedHolder(id: string, run: ConversationRef): ClaudeCodeWorker | undefined {
     for (const worker of this.workers.values()) {
-      if (worker.unpromptedTurn?.()?.id === id) {
+      if (worker.unpromptedTurn?.(id)?.id === id && mayTakeFrom(worker, run)) {
         return worker as ClaudeCodeWorker;
       }
     }
@@ -810,6 +1027,7 @@ export class SessionWorkerPool {
    * them attached to find their API-call boundaries; the process `exit` lets go of them.
    */
   killAll(opts: { keepFileWorkers?: boolean } = {}): void {
+    this.going = true;
     // FORK 2026-10-19: the gateway is going, so the timed sweep stops first. At SIGTERM the restart
     // drain still needs the kept file workers attached; a tick must not stop one under it.
     this.dispose();
@@ -820,7 +1038,9 @@ export class SessionWorkerPool {
         }
         worker.detach?.();
       } else {
-        worker.kill("SIGTERM");
+        // FORK 2026-12-23 (bug id pipe-turn-cut-at-the-signal): the next gateway goes on with the turn this cuts, and its card
+        // says so (core's fork/error-envelope.ts). Without a cause it said that nothing restarts.
+        worker.kill("SIGTERM", "gateway shutdown", { atOnce: true });
       }
       this.workers.delete(key);
       this.lastUsedAt.delete(key);

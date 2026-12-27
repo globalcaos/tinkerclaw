@@ -1,6 +1,7 @@
 import type { VerboseLevel } from "../auto-reply/thinking.js";
 import { resolveGlobalSingleton } from "../shared/global-singleton.js";
 import { notifyListeners, registerListener } from "../shared/listeners.js";
+import type { DeliveryContext } from "../utils/delivery-context.types.js";
 
 export type AgentEventStream =
   | "lifecycle"
@@ -112,6 +113,12 @@ export type AgentRunContext = {
   isHeartbeat?: boolean;
   /** Whether control UI clients should receive chat/agent updates for this run. */
   isControlUiVisible?: boolean;
+  /** The chat on a channel to which this run's answer is sent by itself (GetReplyOptions.answerTo). */
+  answerTo?: DeliveryContext;
+  /** The prompts that this run answers when it comes from the follow-up queue (auto-reply/reply/followup-runner.ts). */
+  promptKeys?: readonly string[];
+  /** Recovery's run: it goes on with what a restart has cut in its chat (gateway/chat-abort.ts). */
+  goesOn?: boolean;
   /** Timestamp when this context was first registered (for TTL-based cleanup). */
   registeredAt?: number;
   /**
@@ -158,6 +165,15 @@ export function registerAgentRunContext(runId: string, context: AgentRunContext)
   }
   if (context.isControlUiVisible !== undefined) {
     existing.isControlUiVisible = context.isControlUiVisible;
+  }
+  if (context.answerTo) {
+    existing.answerTo = context.answerTo;
+  }
+  if (context.promptKeys) {
+    existing.promptKeys = context.promptKeys;
+  }
+  if (context.goesOn) {
+    existing.goesOn = true;
   }
   if (context.isHeartbeat !== undefined && existing.isHeartbeat !== context.isHeartbeat) {
     existing.isHeartbeat = context.isHeartbeat;

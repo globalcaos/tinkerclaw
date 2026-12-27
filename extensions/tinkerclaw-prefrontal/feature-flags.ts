@@ -17,14 +17,23 @@ export const DEFAULT_FEATURE_FLAGS: PrefrontalFeatureFlags = {
   forcingQuestions: true,
   permissionHooks: true,
   effortRouting: true,
-  corfTrigger: true,
+  // FORK 2026-12-22: off. It orders a debate for any request that names, say, security: that is the operator's choice.
+  corfTrigger: false,
   faarTracking: true,
 };
 
 export function resolveFeatureFlags(
   configFlags?: Partial<PrefrontalFeatureFlags>,
 ): PrefrontalFeatureFlags {
-  return { ...DEFAULT_FEATURE_FLAGS, ...configFlags };
+  const flags = { ...DEFAULT_FEATURE_FLAGS };
+  for (const key of Object.keys(flags) as Array<keyof PrefrontalFeatureFlags>) {
+    // Only a real yes or no counts: a key left empty (null) must not switch a gate off.
+    const value = configFlags?.[key];
+    if (typeof value === "boolean") {
+      flags[key] = value;
+    }
+  }
+  return flags;
 }
 
 export function isEnabled(

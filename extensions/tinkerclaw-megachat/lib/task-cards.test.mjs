@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
+import { stuckGroups } from "./stuck-guard.mjs";
 import * as T from "./task-cards.mjs";
 
 const NOW = 1_800_000_000_000;
@@ -75,6 +76,29 @@ describe("parseLink", () => {
     assert.equal(T.parseLink("picture|Pic|~/pics/a.png").href, "~/pics/a.png");
     assert.equal(T.parseLink("app|Board|/tinker/board").href, "/tinker/board");
   });
+  it("url is stored as page", () => {
+    assert.deepEqual(T.parseLink("url|Open AlfaBeacon|https://alfabeacon.com/"), {
+      kind: "page",
+      label: "Open AlfaBeacon",
+      href: "https://alfabeacon.com/",
+    });
+  });
+  // 2026-12-23: these words were refused 25 times in nine days, and each call was made again.
+  it("image, file, pdf, document and web are stored as the kind they mean", () => {
+    for (const [word, kind] of [
+      ["image", "picture"],
+      ["file", "doc"],
+      ["PDF", "doc"],
+      ["document", "doc"],
+      ["web", "page"],
+    ]) {
+      assert.deepEqual(T.parseLink(`${word}|The plan|/srv/plan`), {
+        kind,
+        label: "The plan",
+        href: "/srv/plan",
+      });
+    }
+  });
   it("refuses a bad kind, javascript:, //host, a relative path, a long label, missing parts", () => {
     assert.equal(T.parseLink("movie|X|/a"), null);
     assert.equal(T.parseLink("doc|X|javascript:alert(1)"), null);
@@ -109,8 +133,12 @@ describe("addCard", () => {
         unchecked: false,
         dropped: null,
         by: "agent:main:butler",
+        icon: "",
+        color: T.subjectColor(c.id),
         reopened: [],
         discussed: [],
+        cleared: null,
+        keepOpen: null,
       },
     );
     assert.deepEqual(T.readBoard(dir, A).cards[0], c);
@@ -243,6 +271,23 @@ describe("setStep", () => {
       assert.equal(r.step.changedAt, NOW + 7);
       assert.equal(r.card.changedAt, NOW + 7);
     }
+  });
+  it("a claim may carry its own proof; a bare claim keeps none (FORK 2026-12-25)", () => {
+    const c = card();
+    step(c.id);
+    let r = T.setStep(dir, A, c.id, "s1", { state: "claimed", proof: " tests 12/12 " }, NOW);
+    assert.equal(r.ok, true);
+    assert.equal(r.step.state, "claimed");
+    assert.equal(r.step.proof, "tests 12/12");
+    fail(
+      T.setStep(dir, A, c.id, "s1", { state: "claimed", proof: "x".repeat(301) }, NOW),
+      "too-long",
+    );
+    r = T.setStep(dir, A, c.id, "s1", { state: "claimed" }, NOW + 1);
+    assert.equal(r.ok, true);
+    assert.equal(r.step.proof, null);
+    r = T.setStep(dir, A, c.id, "s1", { state: "going", proof: "ignored" }, NOW + 2);
+    assert.equal(r.step.proof, null);
   });
   it("done needs proof; parked needs waitsFor; needs-you needs need", () => {
     const c = card();
@@ -945,6 +990,57 @@ describe("boardFeed", () => {
     assert.equal(feed().cards.find((x) => x.id === bare.id).family, null);
     assert.equal(feed({ familiesOf: () => null }).cards[0].family, null);
   });
+  // FORK 2026-12-22 (one colour per topic, owner 09:19): a card keeps one colour for life.
+  const unstore = (area) => {
+    const file = path.join(dir, `${area}.json`);
+    const doc = JSON.parse(fs.readFileSync(file, "utf8"));
+    for (const c of doc.cards) {
+      delete c.color;
+    }
+    fs.writeFileSync(file, JSON.stringify(doc));
+  };
+  const raw = (area, id) =>
+    JSON.parse(fs.readFileSync(path.join(dir, `${area}.json`), "utf8")).cards.find(
+      (c) => c.id === id,
+    );
+  it("a new card stores its colour once; a ticket of a family joining later does not recolour it", () => {
+    const c = card("Colour");
+    assert.equal(raw(A, c.id).color, T.subjectColor(c.id));
+    step(c.id, { ticket: { key: "agent:main:tk1", title: "a" } });
+    const fc = feed().cards[0];
+    assert.equal(fc.family, "fam-a");
+    assert.equal(fc.color, T.subjectColor(c.id));
+  });
+  it("an old card without a colour shows the colour it had and keeps it from then on, without turning unread", () => {
+    const c = card("Old");
+    step(c.id, { ticket: { key: "agent:main:tk1", title: "a" } });
+    unstore(A);
+    const before = raw(A, c.id);
+    assert.equal("color" in before, false);
+    assert.equal(feed().cards[0].color, "#111111");
+    const after = raw(A, c.id);
+    assert.equal(after.color, "#111111");
+    assert.equal(after.changedAt, before.changedAt);
+    step(c.id, { ticket: { key: "agent:main:tk2", title: "b" } });
+    assert.equal(feed().cards[0].color, "#111111");
+  });
+  it("a failed family lookup freezes nothing", () => {
+    const c = card("Unsure");
+    step(c.id, { ticket: { key: "agent:main:tk1", title: "a" } });
+    unstore(A);
+    assert.equal(feed({ familiesOf: () => null }).cards[0].color, T.subjectColor(c.id));
+    assert.equal("color" in raw(A, c.id), false);
+    assert.equal(feed().cards[0].color, "#111111");
+  });
+  it("freezeColors never overwrites a stored colour and is idempotent", () => {
+    const c = card("Kept");
+    assert.equal(T.freezeColors(dir, A, { [c.id]: "#abcdef" }, NOW), 0);
+    assert.equal(raw(A, c.id).color, T.subjectColor(c.id));
+    unstore(A);
+    assert.equal(T.freezeColors(dir, A, { [c.id]: "#abcdef" }, NOW), 1);
+    assert.equal(T.freezeColors(dir, A, { [c.id]: "#000000" }, NOW), 0);
+    assert.equal(raw(A, c.id).color, "#abcdef");
+  });
   it("area all vs one area; an unknown area has no cards", () => {
     card("In alpha", NOW, "alpha");
     card("In beta", NOW, "beta");
@@ -1120,8 +1216,9 @@ describe("outcome", () => {
     assert.deepEqual(p, { outcome: "blocked", reason: "Waits for: the floor plan" });
     const late = st({ state: "parked", waitsFor: "x", until: NOW - 1 });
     assert.match(T.stepOutcome(late, null, NOW, IDLE).reason, /^Wait overdue/);
-    const d = T.stepOutcome(st({ state: "needs-you", need: "pick a colour" }), null, NOW, IDLE);
-    assert.deepEqual(d, { outcome: "decision", reason: "Needs you: pick a colour" });
+    const d = T.stepOutcome(st({ state: "needs-you", need: "n-mxyg0hv8qhp1" }), null, NOW, IDLE);
+    assert.deepEqual(d, { outcome: "decision", reason: "Waits for your answer" });
+    assert.doesNotMatch(d.reason, /n-mx/);
   });
   it("the card takes its worst step: decision, blocked, review, running, verified", () => {
     const done = st({ id: "s1", state: "done", proof: "p" });
@@ -1171,5 +1268,137 @@ describe("outcome", () => {
     assert.equal(f.cards[0].state, "going");
     assert.equal(fs.readFileSync(path.join(dir, `${A}.json`), "utf8"), before);
     assert.equal(stored(c.id).steps[0].outcome, undefined);
+  });
+});
+
+describe("the subject's look: icon and colour (2026-12-17, mega-chat subjects)", () => {
+  const feedOf = (familiesOf = () => null) =>
+    T.boardFeed({
+      dir,
+      areas: [{ id: A, name: "Alpha" }],
+      area: A,
+      now: NOW,
+      live: IDLE,
+      familiesOf,
+    });
+  it("isIcon takes one emoji (ZWJ and flags too) and refuses words, digits, spaces and the marks", () => {
+    for (const ok of ["🎨", "🧑‍💻", "🇪🇸", "❤️"]) {
+      assert.equal(T.isIcon(ok), true, ok);
+    }
+    for (const bad of ["", "a", "🎨a", "🎨 🎨", "1", "⟦🎨⟧", "→", "🎨🎨🎨🎨🎨🎨🎨🎨🎨", 5, null]) {
+      assert.equal(T.isIcon(bad), false, String(bad));
+    }
+  });
+  it("addCard stores the icon, refuses a bad one, keeps none as empty", () => {
+    const r = T.addCard(dir, A, { title: "Look", by: "b", icon: " 🎨 " }, NOW);
+    assert.equal(r.card.icon, "🎨");
+    assert.equal(stored(r.card.id).icon, "🎨");
+    fail(T.addCard(dir, A, { title: "X", by: "b", icon: "art" }, NOW), "bad-icon");
+    assert.equal(card("Plain").icon, "");
+    assert.equal(T.readBoard(dir, A).cards.length, 2);
+  });
+  it("setIcon changes it, an empty one takes it away, a bad one writes nothing", () => {
+    const c = card();
+    assert.equal(T.setIcon(dir, A, c.id, "🧭", NOW + 1).card.icon, "🧭");
+    fail(T.setIcon(dir, A, c.id, "x y", NOW + 2), "bad-icon");
+    assert.equal(stored(c.id).icon, "🧭");
+    assert.equal(T.setIcon(dir, A, c.id, "", NOW + 3).card.icon, "");
+    fail(T.setIcon(dir, A, "t-none", "🧭", NOW), "no-such");
+  });
+  it("a stored icon that is not one emoji reads as none; an old card without the field too", () => {
+    writeBoard(A, [
+      { id: "t-old1", title: "Old", steps: [] },
+      { id: "t-bad1", title: "Bad", steps: [], icon: "<b>" },
+    ]);
+    assert.deepEqual(
+      T.readBoard(dir, A).cards.map((c) => c.icon),
+      ["", ""],
+    );
+  });
+  // 2026-12-22: a new card stores its colour; only an old card without one takes its family's colour.
+  it("the feed gives every card its icon and a colour: the stored one, else the family's, else a fixed one from its id", () => {
+    const a = card("A");
+    T.setIcon(dir, A, a.id, "🎨", NOW);
+    const b = card("B");
+    step(b.id, { ticket: { key: "agent:main:tinker:tkb", title: "B ticket" } });
+    const n = card("N");
+    step(n.id, { ticket: { key: "agent:main:tinker:tkb", title: "N ticket" } });
+    const file = path.join(dir, `${A}.json`);
+    const doc = JSON.parse(fs.readFileSync(file, "utf8"));
+    for (const c of doc.cards) {
+      if (c.id !== n.id) {
+        delete c.color;
+      }
+    }
+    fs.writeFileSync(file, JSON.stringify(doc));
+    const f = feedOf(() => ({
+      domains: [{ id: "fam", name: "Family", color: "#123456" }],
+      lanes: { "agent:main:tinker:tkb": "fam" },
+    }));
+    const fa = f.cards.find((c) => c.id === a.id);
+    const fb = f.cards.find((c) => c.id === b.id);
+    assert.equal(fa.icon, "🎨");
+    assert.equal(fa.color, T.subjectColor(a.id));
+    assert.ok(T.SUBJECT_PALETTE.includes(fa.color));
+    assert.equal(fb.icon, "");
+    assert.equal(fb.color, "#123456");
+    assert.equal(f.cards.find((c) => c.id === n.id).color, T.subjectColor(n.id));
+    assert.equal(T.subjectColor(a.id), T.subjectColor(a.id));
+  });
+});
+
+// FORK 2026-12-20: the 13:01 reminder flagged s1 of "Refusal rewind on Qwen" stopped while its worker ran tests.
+describe("the stuck sweep skips a step whose worker is busy or runs a job", () => {
+  const OLD = { key: "agent:main:tinker:old-ticket", title: "First pass" };
+  const NEW = { key: "agent:main:tinker:new-ticket", title: "Live proof" };
+  const sweepAt = (now, live) =>
+    stuckGroups(
+      T.boardFeed({
+        dir,
+        areas: [{ id: A, name: "Alpha" }],
+        area: A,
+        now,
+        live,
+        familiesOf: () => null,
+      }),
+    ).stopped.map((e) => `${e.step}@${e.ticket}`);
+  const liveOf = (byKey) => (k) => byKey[k] ?? { busy: null, lastAt: null, job: false };
+
+  it("a repeat sent to another ticket moves the step to that ticket", () => {
+    const c = card("Refusal rewind", NOW);
+    step(c.id, { ticket: OLD, state: "going" }, NOW);
+    const r = T.setStep(dir, A, c.id, "s1", { again: true, ticket: NEW }, NOW + 2 * HOUR);
+    assert.equal(r.ok, true, r.why);
+    assert.deepEqual(stored(c.id).steps[0].ticket, NEW);
+    assert.equal(stored(c.id).steps[0].asked, 2);
+    // A repeat that names no ticket keeps the one it had.
+    T.setStep(dir, A, c.id, "s1", { again: true }, NOW + 2 * HOUR + 1);
+    assert.deepEqual(stored(c.id).steps[0].ticket, NEW);
+  });
+
+  it("today's case: busy worker or running job -> no alarm; idle worker, no job -> alarm", () => {
+    const c = card("Refusal rewind", NOW);
+    step(c.id, { ticket: OLD, state: "going" }, NOW);
+    T.setStep(dir, A, c.id, "s1", { again: true, ticket: NEW }, NOW + 2 * HOUR);
+    const at = NOW + 2 * HOUR + 34 * MIN;
+    const oldDone = { busy: false, lastAt: NOW, job: false };
+    // The worker is in a turn (tests on the Spark in the foreground): no alarm.
+    const busy = liveOf({
+      [OLD.key]: oldDone,
+      [NEW.key]: { busy: true, lastAt: NOW + 2 * HOUR, job: false },
+    });
+    assert.deepEqual(sweepAt(at, busy), []);
+    // The worker's turn ended but its minion or long job still runs: no alarm.
+    const job = liveOf({
+      [OLD.key]: oldDone,
+      [NEW.key]: { busy: false, lastAt: NOW + 2 * HOUR, job: true },
+    });
+    assert.deepEqual(sweepAt(at, job), []);
+    // The worker is idle and nothing runs for it: still flagged, exactly as before.
+    const idle = liveOf({
+      [OLD.key]: oldDone,
+      [NEW.key]: { busy: false, lastAt: NOW + 2 * HOUR, job: false },
+    });
+    assert.deepEqual(sweepAt(at, idle), [`s1@${NEW.key}`]);
   });
 });

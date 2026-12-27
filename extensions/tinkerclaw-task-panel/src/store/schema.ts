@@ -146,6 +146,12 @@ CREATE TABLE IF NOT EXISTS task_event (
 );
 CREATE INDEX IF NOT EXISTS task_event_task_ts ON task_event(task_id, ts DESC);
 
+-- The ids of tasks the person has deleted (FORK 2026-12-22): the next briefing must not bring them back.
+CREATE TABLE IF NOT EXISTS task_removed (
+  id TEXT PRIMARY KEY,
+  removed_at INTEGER NOT NULL
+);
+
 ------------------------------------------------------------------------------
 -- CALENDAR EVENT CACHE (v3.1)
 ------------------------------------------------------------------------------
@@ -166,6 +172,13 @@ CREATE TABLE IF NOT EXISTS calendar_event_cache (
 );
 CREATE INDEX IF NOT EXISTS calendar_event_date ON calendar_event_cache(date);
 CREATE INDEX IF NOT EXISTS calendar_event_start ON calendar_event_cache(start_ts);
+
+-- When each calendar was last read completely, today included (FORK 2026-12-22): without it, an empty day and a
+-- calendar that nobody has read for weeks look the same.
+CREATE TABLE IF NOT EXISTS calendar_read (
+  source TEXT PRIMARY KEY,
+  read_at INTEGER NOT NULL
+);
 
 ------------------------------------------------------------------------------
 -- DASHBOARD LAYOUT (which panels are pinned to which surface)

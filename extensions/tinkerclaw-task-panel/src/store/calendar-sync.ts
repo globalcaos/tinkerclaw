@@ -4,15 +4,15 @@
  * happened to write 0–30 min ago).
  *
  * Mirrors scripts/sync-calendar.mjs but in-process: spawns `gog calendar
- * events primary --json` for the given range, upserts into the
- * calendar_event_cache. Best-effort: a sync failure (no gog on PATH, no
- * auth, network error) is logged and swallowed so the caller can still
- * serve the cached rows.
+ * events primary --json` for the given range, whose answer takes the place of
+ * that range in the calendar_event_cache. Best-effort: a sync failure (no gog
+ * on PATH, no auth, network error, an answer that is not complete) is logged
+ * and swallowed so the caller can still serve the cached rows.
  */
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { ControlPanelResolvedConfig } from "../paths.js";
-import { upsertCalendarEvent } from "./calendar.js";
+import { replaceCalendarRange, type CalendarEventInput } from "./calendar.js";
 
 /**
  * execFile, NOT exec — argv array, no shell. `from` and `to` arrive as RPC params, so under the
@@ -23,7 +23,8 @@ import { upsertCalendarEvent } from "./calendar.js";
 const execFileAsync = promisify(execFile);
 
 const GOG_TIMEOUT_MS = 15_000;
-const GOG_MAX_BUFFER = 8 * 1024 * 1024;
+/** A year of nine meetings a day with their guests is 11 MB, and one byte too many loses the whole answer. */
+const GOG_MAX_BUFFER = 64 * 1024 * 1024;
 
 type GogEvent = {
   id?: string;
@@ -56,7 +57,20 @@ export async function syncGoogleCalendarRange(
   try {
     const r = await execFileAsync(
       "gog",
-      ["calendar", "events", "primary", "--from", from, "--to", to, "--json"],
+      // By itself gog gives the first 10 events; 2500 is Google's largest page.
+      [
+        "calendar",
+        "events",
+        "primary",
+        "--from",
+        from,
+        "--to",
+        to,
+        "--all-pages",
+        "--max",
+        "2500",
+        "--json",
+      ],
       {
         encoding: "utf8",
         timeout: GOG_TIMEOUT_MS,
@@ -67,18 +81,28 @@ export async function syncGoogleCalendarRange(
     );
     stdout = r.stdout;
   } catch (err) {
+    const { killed, stderr, message } = err as Error & { killed?: boolean; stderr?: string };
     return {
       ok: false,
       synced: 0,
       skipped: 0,
-      error: err instanceof Error ? err.message : String(err),
+      // The page shows this. `message` of a failed command is the whole command line; gog's own words say more.
+      error: killed
+        ? `gog gave no answer within ${GOG_TIMEOUT_MS / 1000} s, is its keyring locked?`
+        : stderr?.trim().split("\n")[0] || message,
     };
   }
 
-  let events: GogEvent[] = [];
+  let events: GogEvent[];
   try {
     const parsed = JSON.parse(stdout);
-    events = parsed.events ?? parsed.items ?? (Array.isArray(parsed) ? parsed : []);
+    events = Array.isArray(parsed) ? parsed : (parsed.events ?? parsed.items);
+    if (!Array.isArray(events)) {
+      throw new Error("the answer holds no list of events");
+    }
+    if (parsed.nextPageToken) {
+      throw new Error("the answer is only the first page");
+    }
   } catch (err) {
     return {
       ok: false,
@@ -88,9 +112,13 @@ export async function syncGoogleCalendarRange(
     };
   }
 
-  let synced = 0;
+  const rows: CalendarEventInput[] = [];
   let skipped = 0;
   for (const ev of events) {
+    if (ev.status === "cancelled") {
+      skipped++;
+      continue;
+    }
     const allDay = !!(ev.start?.date && !ev.start?.dateTime);
     const startStr = ev.start?.dateTime ?? (ev.start?.date ? `${ev.start.date}T00:00:00` : null);
     const endStr = ev.end?.dateTime ?? (ev.end?.date ? `${ev.end.date}T00:00:00` : null);
@@ -111,7 +139,7 @@ export async function syncGoogleCalendarRange(
       skipped++;
       continue;
     }
-    upsertCalendarEvent(cfg, {
+    rows.push({
       source: "google.primary",
       event_id: eventId,
       date: dateIso,
@@ -129,8 +157,8 @@ export async function syncGoogleCalendarRange(
         organizer_email: ev.organizer?.email ?? null,
       },
     });
-    synced++;
   }
 
-  return { ok: true, synced, skipped };
+  replaceCalendarRange(cfg, { source: "google.primary", from, to }, rows);
+  return { ok: true, synced: rows.length, skipped };
 }

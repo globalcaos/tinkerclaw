@@ -1,11 +1,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { forgetVerifiedSessionFile } from "../agents/session-file-repair.js";
 import { getRuntimeConfig } from "../config/io.js";
 import { loadCombinedSessionStoreForGateway } from "../config/sessions/combined-store-gateway.js";
 import type { SessionEntry } from "../config/sessions/types.js";
 import { forgetForensicSessionFile } from "../forensic/dump-writer.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
+import { onSessionAnswersSuperseded } from "../sessions/transcript-events.js";
+import { forgetTranscriptOpenCache } from "../sessions/transcript-open-incremental.js";
 import {
   forgetClaudeCliTranscript,
   resolveClaudeCliBindingSessionId,
@@ -20,6 +23,9 @@ export function forgetEverywhere(filePath: string): void {
   forgetClaudeCliTranscript(filePath);
   // turn 21: a forensic session file is rewritten whole from memory on the next dump; drop it so that dump reads disk
   forgetForensicSessionFile(filePath);
+  forgetVerifiedSessionFile(filePath);
+  // FORK 2026-12-25 (s20): the run-side open keeps a parse of big transcripts.
+  forgetTranscriptOpenCache(filePath);
 }
 
 /**
@@ -63,7 +69,7 @@ export function sessionKeysForTranscript(
  * The scrubber rewrites old transcript lines IN PLACE (a pasted key becomes `[[SECRET:…]]`, same
  * length). Nothing told the gateway or the page: the gateway's parsed rows (the read cache and the
  * TranscriptIndex under it) kept the old text, and a page only asks for rows after its last seq, so
- * the architect saw his pasted Amazon codes on an open tab long after the file was clean.
+ * The owner saw his pasted Amazon codes on an open tab long after the file was clean.
  *
  * The scrubber now appends one line per rewritten transcript to `<keeper state>/rewritten.jsonl`
  * (`{"t": "...Z", "path": "/abs/file.jsonl"}`; a path, never a value). This watcher reads what was
@@ -173,5 +179,12 @@ export function startTranscriptRewriteWatch(deps: RewriteWatchDeps): () => void 
     }
   }, POLL_MS);
   timer.unref?.();
-  return () => clearInterval(timer);
+  const stopSuperseded = onSessionAnswersSuperseded((sessionKey) => {
+    deps.broadcast("session.redacted", { sessionKey });
+    rewriteWatchLog.info(`session.redacted sent: session=${sessionKey} reason=answers-superseded`);
+  });
+  return () => {
+    clearInterval(timer);
+    stopSuperseded();
+  };
 }

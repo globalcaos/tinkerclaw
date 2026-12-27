@@ -24,17 +24,16 @@ function run(over: Partial<SubagentRunInfo>): SubagentRunInfo {
 
 describe("BROCA TreeNode.skill passthrough", () => {
   it("buildTree carries a run's skill onto the tree node", () => {
-    const tree = monitor.buildTree(
-      [run({ runId: "r1", label: "globalcaos/host:step-0", skill: "echo" })],
-      "pf",
-    );
+    const tree = monitor.buildTree([
+      run({ runId: "r1", label: "globalcaos/host:step-0", skill: "echo" }),
+    ]);
     const node = tree.root?.children.find((c) => c.runId === "r1");
     expect(node).toBeDefined();
     expect(node?.skill).toBe("echo");
   });
 
   it("back-compat: a run without skill yields a node with skill undefined", () => {
-    const tree = monitor.buildTree([run({ runId: "r2", label: "plain" })], "pf");
+    const tree = monitor.buildTree([run({ runId: "r2", label: "plain" })]);
     const node = tree.root?.children.find((c) => c.runId === "r2");
     expect(node).toBeDefined();
     expect(node?.skill).toBeUndefined();

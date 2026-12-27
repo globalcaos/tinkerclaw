@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<title>Harbor lights</title>
+<style>
+html,body{height:100%;margin:0;overflow:hidden;background:#0e2230;color:#fcebc9}
+.screen{position:absolute;width:1600px;height:900px;transform-origin:top left}
+.slide{display:none;position:absolute;inset:0;padding:100px;background:#1a4351;font:48px/1.4 Georgia,serif}
+.slide.on{display:block;animation:light .18s ease-out}
+@keyframes light{from{opacity:.5}to{opacity:1}}
+@media print{html,body,.screen{height:auto;overflow:visible}
+.screen{position:static;transform:none!important;width:auto}
+.slide{display:block;position:static;break-after:page;padding:0;color:black;font-size:18pt}}
+</style></head>
+<body><main class="screen">
+<section class="slide on"><h1>Harbor lights</h1><p>Look up. Count the wings.</p></section>
+<section class="slide"><h1>Beacon hill</h1><p>Follow the <em>north</em> shore.</p></section>
+<section class="slide"><h1>At the pier</h1><p>Café by the lagoon. Another café. Cafés close early.</p></section>
+</main>
+<script>
+const slides = [...document.querySelectorAll("section.slide")];
+const screenEl = document.querySelector(".screen");
+function fit() {
+  screenEl.style.transform = "scale(" + Math.min(innerWidth / 1600, innerHeight / 900) + ")";
+}
+fit();
+addEventListener("resize", fit);
+let index = 0;
+addEventListener("keydown", (e) => {
+  const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+  if (!step || !slides[index + step]) return;
+  e.preventDefault();
+  slides[index].classList.remove("on");
+  index += step;
+  slides[index].classList.add("on");
+});
+</script></body></html>

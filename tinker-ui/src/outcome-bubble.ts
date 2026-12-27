@@ -60,7 +60,7 @@ export interface TurnOutcomeLike {
   /** Seconds. Supplied by the gateway only — the UI never parses a reset out of prose. */
   retryAfter?: number;
   source: OutcomeSource;
-  /** Present when it came from an `__ERR_ENV__` envelope; only its icon is used here. */
+  /** Present when it came from an `__ERR_ENV__` envelope; only its icon and headline are used here. */
   envelope?: { icon?: unknown; explanation?: unknown; [k: string]: unknown };
 }
 
@@ -286,7 +286,9 @@ const collapse = (s: string): string => s.replace(/\s+/g, " ").trim();
  *
  * Three structural subtractions, no keyword matching:
  * 1. everything from `__ERR_ENV__:` on is the envelope, never prose (U2 strips it server-side; this
- *    covers a derived outcome on an older row that still carries it);
+ *    covers a derived outcome on an older row that still carries it). FORK 2026-12-22 (bug id
+ *    error-card-on-a-channel): a chat on a channel draws no bubble, so its row says the same in words
+ *    (error-envelope.ts plainErrorText), from a line `⚠️ <the envelope's headline>` on;
  * 2. the gateway's `[assistant turn failed before producing content]` placeholder is scaffolding;
  * 3. text that IS the outcome's own `detail` is the error, not an answer. Compared whitespace-
  *    insensitively, and by prefix in both directions with a 24-char floor so the two known
@@ -301,7 +303,8 @@ export function answerTextOf(text: unknown, outcome: TurnOutcomeLike): string {
   if (typeof text !== "string" || text.length === 0) {
     return "";
   }
-  const cut = text.indexOf(ENVELOPE_MARKER);
+  const words = outcome.envelope ? text.lastIndexOf(`⚠️ ${String(outcome.envelope.headline)}`) : -1;
+  const cut = words >= 0 ? words : text.indexOf(ENVELOPE_MARKER);
   const head = (cut >= 0 ? text.slice(0, cut) : text).trim();
   if (!head || head === FAILED_BEFORE_CONTENT) {
     return "";

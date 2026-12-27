@@ -47,10 +47,6 @@ function extractUserJidPhone(jid: string): string | null {
   if (legacyUserMatch) {
     return legacyUserMatch[1];
   }
-  const lidMatch = jid.match(WHATSAPP_LID_RE);
-  if (lidMatch) {
-    return lidMatch[1];
-  }
   return null;
 }
 
@@ -62,6 +58,11 @@ export function normalizeWhatsAppTarget(value: string): string | null {
   if (isWhatsAppGroupJid(candidate)) {
     const localPart = candidate.slice(0, candidate.length - "@g.us".length);
     return `${localPart}@g.us`;
+  }
+  // A LID is an account id, not a phone number: "+<lid digits>" would address someone else.
+  const lid = candidate.match(WHATSAPP_LID_RE);
+  if (lid) {
+    return `${lid[1]}@lid`;
   }
   if (isWhatsAppUserTarget(candidate)) {
     const phone = extractUserJidPhone(candidate);

@@ -24,6 +24,7 @@ import type { EventKind, MemoryEvent } from "../../memory/engram/event-types.js"
 import { createMetricsCollector } from "../../memory/engram/metrics.js";
 import { eventContentKey, storeContentIndex } from "../../memory/engram/store-content-index.js";
 import { createTimeRangeMarker, renderMarker } from "../../memory/engram/time-range-marker.js";
+import { setCompactionSafeguardCancelReason } from "../pi-hooks/compaction-safeguard-runtime.js";
 import {
   getPointerCompactionRuntime,
   buildManifest,
@@ -145,11 +146,13 @@ export default function compactionEngramExtension(
       // firstKeptEntryId and silently discard everything before it, which
       // reads to the user as "the conversation was wiped". Decline instead.
       if (allMessages.length === 0) {
-        // FORK 2026-07-28 — a decline is NOT a non-event. Returning undefined hands compaction
-        // back to pi, which then makes the direct summarisation HTTP call that hangs ~9 minutes
-        // and is discarded — so the DECLINE RATE is itself the diagnostic, and an invisible
-        // decline is exactly the blindness this instrumentation exists to remove. The detail
-        // string is distinct on purpose: "fired but declined" must never read as "compacted".
+        // FORK 2026-07-28 — a decline is NOT a non-event: the DECLINE RATE is itself the diagnostic.
+        // The detail string is distinct on purpose: "fired but declined" must never read as
+        // "compacted".
+        // FORK 2026-12-21 (bug compaction-gate-counts-everything): a decline CANCELS. Returning
+        // undefined handed the compaction back to pi, which asked the model for a summary of
+        // nothing; `claude-code` has no HTTP address (local://claude-cli), so every decline ended
+        // as "Summarization failed: Connection error" (103 of 103 in the ledger's life).
         noteInstrumentFired(
           "compaction:engram-executor",
           `declined/no-messages ${configuredVariant}`,
@@ -160,9 +163,13 @@ export default function compactionEngramExtension(
           tokensBefore: preparation.tokensBefore,
           durationMs: Date.now() - startedAtMs,
           sessionKey,
-          note: "declined: no messages to summarize; pi falls through to its own summarisation",
+          note: "declined: no messages to summarize; cancelled",
         });
-        return undefined;
+        setCompactionSafeguardCancelReason(
+          ctx.sessionManager,
+          "Nothing to compact: no messages since the last compaction beyond the recent ones it keeps",
+        );
+        return { cancel: true };
       }
 
       // 1. Persist the messages to the ENGRAM `compaction` archive, each distinct one ONCE.

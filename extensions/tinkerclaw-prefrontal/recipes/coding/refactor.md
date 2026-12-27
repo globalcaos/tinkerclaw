@@ -130,6 +130,7 @@ nothing afterwards.
 ### 3. Refactor
 
 uses: git-instructions
+out: {"type":"object","required":["commits"],"properties":{"commits":{"type":"array","items":{"type":"string"}}}}
 **Done when:** Every increment is its own hop-commit with that module's tests green, and no commit mixes a structural change with a behaviour change.
 
 Apply structural changes in small increments. Run the affected tests after each

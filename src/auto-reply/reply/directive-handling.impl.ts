@@ -434,7 +434,7 @@ export async function handleDirectiveOnly(
         entry: sessionEntry,
         selection: modelSelection,
         profileOverride,
-        markLiveSwitchPending: true,
+        liveSwitchSource: "inline model directive",
       });
       modelSelectionUpdated = applied.updated;
     }

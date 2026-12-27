@@ -67,7 +67,7 @@ export declare function startReminderLoop(opts: {
     params: Record<string, unknown>;
     timeoutMs?: number;
   }) => Promise<unknown>;
-  liveness: { at(now: number): LiveOf };
+  liveness: { at(now: number): LiveOf; refresh?(now?: number): Promise<void> };
   deskFile?: string;
   timeZone?: string;
   everyMs?: number;
@@ -87,8 +87,15 @@ export declare function sweepNow(opts: {
     params: Record<string, unknown>;
     timeoutMs?: number;
   }) => Promise<unknown>;
-  liveness: { at(now: number): LiveOf };
+  liveness: { at(now: number): LiveOf; refresh?(now?: number): Promise<void> };
   deskFile?: string;
   now?: number;
   ticketCli?: string;
-}): Promise<{ ok: boolean; area: string; stuck?: number; sent?: boolean; rootKey?: string; why?: string }>;
+}): Promise<{
+  ok: boolean;
+  area: string;
+  stuck?: number;
+  sent?: boolean;
+  rootKey?: string;
+  why?: string;
+}>;

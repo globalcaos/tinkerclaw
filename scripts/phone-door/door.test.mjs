@@ -222,7 +222,7 @@ before(async () => {
     trailFile: path.join(tmp, "trail-main", "trail.jsonl"),
   }));
   doorPort = await listen(door);
-  phone = addDevice(dir, "the architect flip phone");
+  phone = addDevice(dir, "Alex flip phone");
 });
 
 after(() => {
@@ -561,8 +561,8 @@ describe("phone door", () => {
     assert.deepEqual(
       got.map((g) => [g.kind, g.device]),
       [
-        ["wake", "the architect flip phone"],
-        ["fg", "the architect flip phone"],
+        ["wake", "Alex flip phone"],
+        ["fg", "Alex flip phone"],
       ],
     );
     assert.equal(got[0].reason, "push");
@@ -731,6 +731,18 @@ describe("phone door", () => {
     assert.equal(own.status, 200);
     assert.equal(JSON.parse(own.body).headers.origin, `http://127.0.0.1:${upPort}`);
     assert.equal((await upgrade(doorPort, { ...auth, Origin: `http://${host}` })).status, 101);
+  });
+
+  it("a card's policy report is refused with no audit line; any other refused address keeps its line", async () => {
+    const lines = () =>
+      fs.readFileSync(path.join(dir, "audit.jsonl"), "utf8").trim().split("\n").length;
+    const post = async (url) =>
+      (await req(doorPort, "POST", url, { headers: { Origin: "null" }, body: "{}" })).status;
+    const before = lines();
+    assert.equal(await post("/tinker/api/csp-report"), 403);
+    assert.equal(lines(), before);
+    assert.equal(await post("/x"), 403);
+    assert.equal(lines(), before + 1);
   });
 
   it("a slow upload is not cut by the first-byte timer", async () => {
@@ -1959,6 +1971,61 @@ describe("owner credential forwarding (ownerAreaHistory)", () => {
   it("forwards the token on the two literal same-origin POSTs", async () => {
     assert.equal(await seen(optedInPort, "POST", "/api/bring-up", SAME), phone.token);
     assert.equal(await seen(optedInPort, "POST", "/api/pending/receipt", SAME), phone.token);
+  });
+
+  it("forwards the verified token only on the literal paired Worlds JSON POST", async () => {
+    const h = {
+      ...SAME,
+      Origin: `http://127.0.0.1:${optedInPort}`,
+      "Content-Type": "application/json; charset=utf-8",
+      "X-Tinker-Action": "zen-worlds",
+    };
+    assert.equal(await seen(optedInPort, "POST", "/api/zen-worlds", h), phone.token);
+    const { "Sec-Fetch-Site": _site, ...insecureContext } = h;
+    assert.equal(await seen(optedInPort, "POST", "/api/zen-worlds", insecureContext), phone.token);
+    for (const [m, u, extra] of [
+      ["POST", "/api/zen-worlds?worlds=1", h],
+      ["POST", "/api/./zen-worlds", h],
+      ["POST", "/api/zen-worlds/", h],
+      ["POST", "/zen/api/worlds", h],
+      ["GET", "/api/zen-worlds", h],
+      ["POST", "/api/zen-worlds", { ...h, Origin: undefined }],
+      ["POST", "/api/zen-worlds", { ...insecureContext, Origin: undefined }],
+      ["POST", "/api/zen-worlds", { ...insecureContext, Origin: "null" }],
+      ["POST", "/api/zen-worlds", { ...insecureContext, Origin: "https://example.test" }],
+      [
+        "POST",
+        "/api/zen-worlds",
+        {
+          ...insecureContext,
+          Origin: `https://127.0.0.1:${optedInPort}`,
+          "X-Forwarded-Proto": "https",
+        },
+      ],
+      ["POST", "/api/zen-worlds", { ...h, "Sec-Fetch-Site": "same-site" }],
+      ["POST", "/api/zen-worlds", { ...h, "X-Tinker-Action": "gantt-area" }],
+      ["POST", "/api/zen-worlds", { ...h, "X-Tinker-Seat": "synthetic" }],
+      ["POST", "/api/zen-worlds", { ...h, "Content-Type": "text/plain" }],
+    ]) {
+      // Node's request helper does not allow undefined header values.
+      assert.equal(
+        await seen(
+          optedInPort,
+          m,
+          u,
+          Object.fromEntries(Object.entries(extra).filter(([, value]) => value !== undefined)),
+        ),
+        undefined,
+        `${m} ${u}`,
+      );
+    }
+    assert.equal(
+      await seen(plainPort, "POST", "/api/zen-worlds", {
+        ...h,
+        Origin: `http://127.0.0.1:${plainPort}`,
+      }),
+      undefined,
+    );
   });
 
   it("keeps the gantt-area GET forward as before", async () => {

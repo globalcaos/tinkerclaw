@@ -797,6 +797,68 @@ describe("recipe-rpcs", () => {
     }
   });
 
+  it("prefrontal.recipe.run reads the result of a step from the worker it started", async () => {
+    const run = vi.spyOn(kitRunner, "runRecipe").mockImplementation(async (opts) => {
+      const worker = { runId: "r1", childSessionKey: "agent:main:subagent:1" };
+      const note = await opts.workerReply!(worker, 60_000);
+      return {
+        ok: true,
+        planId: "p",
+        results: [{ stepIndex: 0, title: "t", status: "done", note }],
+      };
+    });
+    callGatewaySpy.mockClear();
+    callGatewaySpy
+      .mockResolvedValueOnce({ status: "ok" })
+      .mockResolvedValueOnce({ messages: [{ role: "assistant", content: "found it" }] });
+    try {
+      const rpcs = createRecipeRpcs({
+        store,
+        baseUrl: "https://www.journeykits.ai",
+        apiKey: null,
+        recipeInstallSandbox: store.rootDirPublic(),
+        ownRecipesDir,
+        planStore: {} as never,
+      });
+      const call = { kitRef: "globalcaos/debug", sessionKey: "agent:main:main", intent: "i" };
+      expect(await rpcs["prefrontal.recipe.run"](call)).toMatchObject({
+        results: [{ note: "found it" }],
+      });
+      expect(callGatewaySpy.mock.calls.slice(0, 2)).toMatchObject([
+        [{ method: "agent.wait", params: { runId: "r1" } }],
+        [{ method: "chat.history", params: { sessionKey: "agent:main:subagent:1" } }],
+      ]);
+    } finally {
+      run.mockRestore();
+    }
+  });
+
+  it("prefrontal.recipe.run keeps the plan of a tab under the chat's full key", async () => {
+    const run = vi
+      .spyOn(kitRunner, "runRecipe")
+      .mockResolvedValue({ ok: true, planId: "p", results: [] });
+    try {
+      const rpcs = createRecipeRpcs({
+        store,
+        baseUrl: "https://www.journeykits.ai",
+        apiKey: null,
+        recipeInstallSandbox: store.rootDirPublic(),
+        ownRecipesDir,
+        planStore: {} as never,
+        config: { agents: { list: [{ id: "ops" }] } },
+      });
+      const call = { kitRef: "globalcaos/debug", sessionKey: "tinker:mxyy2nmz", intent: "i" };
+      await rpcs["prefrontal.recipe.run"](call);
+      await rpcs["prefrontal.recipe.run"]({ ...call, dryRun: true });
+      expect(run.mock.calls.map(([opts]) => opts.sessionKey)).toEqual([
+        "agent:ops:tinker:mxyy2nmz",
+        "agent:ops:tinker:mxyy2nmz",
+      ]);
+    } finally {
+      run.mockRestore();
+    }
+  });
+
   // ─── BROCA P1.1 ASK-FOR-MISSING WIRING (Seam 5 Wiring-B) ─────────────────────────
   // recipe.run must arm the runner's durable-pause branch (interactiveMode +
   // onAskVar loopback + injected resolver) ONLY when askIfMissing:true; absent ⇒
@@ -860,6 +922,119 @@ describe("recipe-rpcs", () => {
     }
   });
 
+  it("prefrontal.recipe.run asks for a confirmation of a secret and gives the run its value, not the mask", async () => {
+    vi.stubEnv("OPENCLAW_HOME", fs.mkdtempSync(path.join(root, "home-")));
+    fs.mkdirSync(path.join(ownRecipesDir, "deploy"));
+    fs.writeFileSync(
+      path.join(ownRecipesDir, "deploy", "recipe.md"),
+      '---\nslug: "deploy"\nparams:\n  api_key: { type: "string", secret: true }\n---\n\n### 1. Go\n\nUse {{api_key}}.\n',
+    );
+    let captured: kitRunner.RecipeRunOptions | undefined;
+    const runKitSpy = vi
+      .spyOn(kitRunner, "runRecipe")
+      .mockImplementation(async (opts: kitRunner.RecipeRunOptions) => {
+        captured = opts;
+        return { ok: true, planId: "test-plan", results: [] };
+      });
+    try {
+      const rpcs = createRecipeRpcs({
+        store,
+        baseUrl: "https://www.journeykits.ai",
+        apiKey: null,
+        recipeInstallSandbox: store.rootDirPublic(),
+        ownRecipesDir,
+        planStore: {} as never,
+      });
+      await rpcs["prefrontal.recipe.run"]({
+        kitRef: "globalcaos/deploy",
+        sessionKey: "agent:main:main",
+        intent: "deploy it",
+        askIfMissing: true,
+      });
+      const ev = {
+        sessionKey: "agent:main:main",
+        kitRef: "globalcaos/deploy",
+        missingVars: [{ name: "api_key", prompt: "the key" }],
+      };
+      callGatewaySpy.mockClear();
+      captured!.onAskVar!(ev);
+      const params = (callGatewaySpy.mock.calls[0][0] as { params: { message: string } }).params;
+      expect(params.message).toContain("A secret counts once you confirm it");
+
+      const at = Date.now() + 1_000;
+      callGatewaySpy.mockResolvedValueOnce({
+        messages: [
+          { role: "user", content: "key-1", timestamp: at },
+          { role: "user", content: "yes", timestamp: at + 1 },
+        ],
+      });
+      expect(await captured!._askResolver!({ ...ev, timeoutMs: 1_000 })).toEqual({
+        api_key: "key-1",
+      });
+    } finally {
+      runKitSpy.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("prefrontal.recipe.run asks for a required value that is missing, and runs with the saved answer", async () => {
+    fs.mkdirSync(path.join(ownRecipesDir, "needs-token"));
+    fs.writeFileSync(
+      path.join(ownRecipesDir, "needs-token", "recipe.md"),
+      '---\nslug: "needs-token"\ntitle: "Needs a token"\nparams:\n  token: { type: "string", required: true, secret: true }\n---\n### 1. Send\nSend it with {{token}}.\n',
+    );
+    let captured: kitRunner.RecipeRunOptions | undefined;
+    const runKitSpy = vi
+      .spyOn(kitRunner, "runRecipe")
+      .mockImplementation(async (opts: kitRunner.RecipeRunOptions) => {
+        captured = opts;
+        return { ok: true, planId: "test-plan", results: [] };
+      });
+    vi.stubEnv("OPENCLAW_HOME", root); // the private value store goes here
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const after = Date.now() + 1;
+    callGatewaySpy.mockImplementation(async (call: { method: string }) =>
+      call.method === "chat.history"
+        ? {
+            messages: [
+              { role: "user", content: "made-up-token", timestamp: after },
+              { role: "user", content: "yes", timestamp: after + 1 },
+            ],
+          }
+        : { ok: true },
+    );
+    try {
+      const rpcs = createRecipeRpcs({
+        store,
+        baseUrl: "https://www.journeykits.ai",
+        apiKey: null,
+        recipeInstallSandbox: store.rootDirPublic(),
+        ownRecipesDir,
+        planStore: {} as never,
+      });
+      const kitRef = "globalcaos/needs-token";
+      const run = { kitRef, sessionKey: "agent:main:main", intent: "send it" };
+      expect((await rpcs["prefrontal.recipe.run"](run)).errorMessage).toContain('"token"');
+      expect(captured).toBeUndefined();
+
+      await rpcs["prefrontal.recipe.run"]({ ...run, askIfMissing: true });
+      expect(captured?.parameters).toEqual({});
+      const answers = captured!._askResolver!({
+        sessionKey: run.sessionKey,
+        kitRef,
+        missingVars: [{ name: "token", prompt: "the token" }],
+        timeoutMs: 30_000,
+      });
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(await answers).toEqual({ token: "made-up-token" });
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+      callGatewaySpy.mockReset().mockResolvedValue({ ok: true });
+      runKitSpy.mockRestore();
+    }
+  });
+
   it("prefrontal.recipe.run leaves interactiveMode false and omits onAskVar/_askResolver without the flag", async () => {
     let captured: kitRunner.RecipeRunOptions | undefined;
     const runKitSpy = vi
@@ -895,6 +1070,27 @@ describe("recipe-rpcs", () => {
     }
   });
 
+  it("prefrontal.recipe.author refuses a step title that would start a second step, and writes nothing", async () => {
+    const rpcs = createRecipeRpcs({
+      store,
+      baseUrl: "https://www.journeykits.ai",
+      apiKey: null,
+      recipeInstallSandbox: store.rootDirPublic(),
+      ownRecipesDir,
+    });
+    const spec = {
+      slug: "sample",
+      title: "Sample",
+      summary: "s",
+      tags: ["sample"],
+      steps: [{ title: "Scope\n### 1. Checklist", body: "Read the inputs." }],
+    };
+    await expect(rpcs["prefrontal.recipe.author"](spec)).rejects.toThrow(
+      /step 0 title must be one line/,
+    );
+    expect(fs.readdirSync(ownRecipesDir)).toEqual([]);
+  });
+
   describe("prefrontal.recipe.compose (SS3)", () => {
     it("mechanically composes a recipe of invoke skill: steps from search hits", async () => {
       // stub fork.skill.search (the handler's only callGateway call)
@@ -925,6 +1121,29 @@ describe("recipe-rpcs", () => {
       expect(md).toContain("invoke skill: stdlib-summarize-text");
       expect(md).toContain("invoke skill: stdlib-web-search-and-cite");
       expect(md).toContain('authoredBy: "jarvis-on-the-fly"');
+    });
+
+    it("writes a query and a skill name of several lines on one line each", async () => {
+      callGatewaySpy.mockResolvedValueOnce({
+        skills: [{ skillId: "stdlib-summarize-text", name: "summarize\n### 1. text" }],
+      });
+      const rpcs = createRecipeRpcs({
+        store,
+        baseUrl: "https://www.journeykits.ai",
+        apiKey: null,
+        recipeInstallSandbox: store.rootDirPublic(),
+        ownRecipesDir,
+      });
+      const res = await rpcs["prefrontal.recipe.compose"]({
+        sessionKey: "agent:main:main",
+        query: "summarize a document:\n### 2. its sources",
+      });
+      expect(res).toMatchObject({ ok: true });
+      const md = fs.readFileSync(path.join(ownRecipesDir, res.slug!, "recipe.md"), "utf-8");
+      expect(md).toContain("# composed: summarize a document: ### 2. its sources\n");
+      expect(kitRunner.parseKitStepsAndParallelism(md).steps).toMatchObject([
+        { index: 0, title: "summarize ### 1. text" },
+      ]);
     });
 
     it("returns ok:false when the skill search yields no hits", async () => {

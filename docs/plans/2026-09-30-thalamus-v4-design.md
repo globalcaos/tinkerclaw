@@ -6,7 +6,7 @@ parts of the paper the harness cannot do yet. **How it was derived.** Phase A, 2
 read in full where they touch the paper; the live gateway, the LLM ledger, the events store and the amygdala store
 read without writing; ten model calls or fewer spent on probes of the Claude Code lane. Every claim about the live
 system below names where it was seen. **What would change it.** A review that finds a wrong seam, a phase that
-turns up a fact this document has wrong, or a decision from the architect (section 16). Changes are dated at the bottom.
+turns up a fact this document has wrong, or a decision from the owner (section 16). Changes are dated at the bottom.
 
 Paper: `~/Documents/AI_reports/Papers/J19_maestro/2026-09-30-thalamus-v4.1.md` (cited as P§n; from v4.1 the new §7 is the enhancement short list, and v4.0's §7 to §11 are §8 to §12, so every pointer below already uses the v4.1 numbers). Charter:
 `~/Documents/AI_reports/Papers/J19_maestro/build/charter.md`. Nothing here restates the paper's argument; it
@@ -119,7 +119,7 @@ hook could change the `model` argument of a sub-agent tool call through `updated
 worker and the vendor, carries the OAuth token through it, and every worker depends on it staying up. The gain it
 buys, a model change inside a turn, is the case P§5.1 says rarely pays. The Claude Code lane gets the three switches
 that measured cheap: the turn boundary (respawn), the unit (`--agents`, orchestrate), and the tool result
-(`updatedToolOutput`). The proxy stays specified here as an optional unit D6 that the architect can order later.
+(`updatedToolOutput`). The proxy stays specified here as an optional unit D6 that the owner can order later.
 
 ### 3.3 Probe record
 
@@ -148,7 +148,7 @@ with `model: "auto"`. `orchestration-deps.ts:57-63` forces every leaf to `claude
 this build "auto" chooses among Haiku, Sonnet, Opus and Fable, plus effort. Cross-vendor leaves need the guard
 relaxed to a named list of subscription-billed providers. I keep the guard and add
 `orchestrate.allowedLeafProviders` (default `["claude-code"]`). Widening it changes billing exposure, so it is
-the architect's (section 16, O3).
+The owner's (section 16, O3).
 
 **C3. Placing the shared Jev client.** The charter says reuse the amygdala's client. A relative import between
 extensions breaks the plugin boundary (the bridge had to get `openclaw/plugin-sdk/fork-telemetry` for the same
@@ -163,7 +163,7 @@ imports stay byte-identical. The amygdala's own tests gate that move.
   tool-result level (3.1).
 - **Live Jev reads are local until `sendRealSituations` is switched** (F8). In shadow on real traffic the task,
   step and outcome reads come from local rules. The Jev path runs on synthetic cases in phase H (€2 cap). Turning
-  real reads on is the architect's (O1).
+  real reads on is the owner's (O1).
 - **The existing plugin hooks cannot make the per-call decision.** `model_call_started` and `model_call_ended` are
   void hooks and carry no messages or usage (`hook-types.ts:230-241`); `llm_input` fires once per prompt. The
   per-call seam is a `streamFn` wrapper, added to core as one small inert file (section 6.2).
@@ -403,7 +403,7 @@ phase F for replay.
 ## 9. Gateway methods and events
 
 Registered by the plugin with `api.registerGatewayMethod`. No method changes a mode or a flag; switching shadow or
-enforcement is a config edit, and that stays the architect's.
+enforcement is a config edit, and that stays the owner's.
 
 | Method                  | Params                                                 | Result                                                                                                                                                             |
 | ----------------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -513,7 +513,7 @@ Where each input comes from:
 | Input                               | Source                                                                                                               | Today                                                                                                                                                                       |
 | ----------------------------------- | -------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `p_in`, `p_out`, cache multipliers  | new `thalamus-price-table.ts`, list prices per model family; converted with `cost.eurPerUsd` (0.92, as the amygdala) | absent: written in phase B from the vendors' price pages, each row dated. Paper values as tests: read 0.1, Opus 5.5 0.05, Fable 5.1 0.025; write 1.25 (5 min) and 2.0 (1 h) |
-| plan price                          | `planFactor[supply]` multiplying list price, default 1.0 (list price as the conservative money term)                 | the architect's fee data (O2)                                                                                                                                                       |
+| plan price                          | `planFactor[supply]` multiplying list price, default 1.0 (list price as the conservative money term)                 | The owner's fee data (O2)                                                                                                                                                   |
 | `cachedIn`, `uncachedIn`, `writeIn` | `predictCall(cacheLedger, conversation, model, promptTokens, nowMs)`                                                 | from the call bus (F6)                                                                                                                                                      |
 | `shadow`                            | v2 `SupplyState.shadow`                                                                                              | exists                                                                                                                                                                      |
 | `ttft`, `tokens_per_sec`, `think_s` | `rung_time`, updated nightly from `duration_ms`, `timeToFirstByteMs` and stream timings                              | absent; cold start uses the rung's class default                                                                                                                            |
@@ -552,7 +552,7 @@ price gap between pick and incumbent are what the panel and phase F read.
 
 ### 11.3 Flags
 
-Plugin `tinkerclaw-thalamus`: `enabledByDefault: false`, `activation.onStartup: true`. Enabling it is the architect's.
+Plugin `tinkerclaw-thalamus`: `enabledByDefault: false`, `activation.onStartup: true`. Enabling it is the owner's.
 Config (all keys optional, the listed defaults apply):
 
 | Key                                     | Default                                                         | Meaning                                                                             |
@@ -620,7 +620,7 @@ model the usage event reports, never on the pick.
 **What this is for.** Jev already reads the task. The same call ranks the assistant's enhancements (skills, recipes,
 plugins) for it, and the agent gets a short list in order, with probabilities, and decides. Thalamus then watches
 which enhancement the agent actually opened and improves the text Jev reads, so the next ranking is slightly better.
-**How it was derived.** the architect's decision 5 (2026-09-30 07:26) and P§7. Nothing in it forces, loads or runs an
+**How it was derived.** the owner's decision 5 (2026-09-30 07:26) and P§7. Nothing in it forces, loads or runs an
 enhancement (charter, line not to cross): the list is advice, and "none of these fits" is always an option.
 **What would change it.** The measured replay metric of section 13A.6, an owner correction, or a change to the
 registry shape below.
@@ -870,7 +870,7 @@ commits per unit by pathspec (`feat(thalamus): ...`). Tests sit beside each file
 | **D3**            | `src/digest.ts`, embedded async digest step, `hooks/post-tool-digest.mjs`, raw store and recall (+tests)                                                    | D1, B4     |
 | **D4**            | `src/check.ts`, `src/finish.ts`, `src/stuck.ts`, ladder by reason wiring (+tests)                                                                           | D2         |
 | **D5**            | bridge `worker.ts` optional `--agents` and env provider, per-turn model from the plugin, sub-agent call counting (+tests)                                   | D0         |
-| **D6** (optional) | loopback proxy, off, only on the architect's order                                                                                                                  | D5         |
+| **D6** (optional) | loopback proxy, off, only on the owner's order                                                                                                              | D5         |
 | **E1**            | `src/shared/thalamus-graph.ts` (+test)                                                                                                                      | B1, B6     |
 | **E2**            | `src/scheduler.ts`, hedge runtime (+tests)                                                                                                                  | E1, D1     |
 | **E3**            | prefrontal `orchestration-deps.ts` resolver hook, `openclaw-orchestrate.mjs --dry-run`, `thalamus.plan.preview` (+tests)                                    | E2         |
@@ -886,7 +886,7 @@ commits per unit by pathspec (`feat(thalamus): ...`). Tests sit beside each file
 Critical path: B1, B3, B6, B7, D2. C and D0 run beside B. E and F need D1. G needs D1 and can start once the
 `thalamus.feed` payload of section 9 is fixed.
 
-## 16. Choices made, and decisions for the architect
+## 16. Choices made, and decisions for the owner
 
 ### Made in this document (the paper and charter left them open)
 
@@ -898,7 +898,7 @@ Critical path: B1, B3, B6, B7, D2. C and D0 run beside B. E and F need D1. G nee
 5. `kappa` 10 for the posterior. 11. Store keeps no bodies and prunes decisions at 90 days. 12. Research-bus rows
    carry no model keys. 13. Raw tool results kept as 0600 files, recalled by a plain file read.
 
-### For the architect (safe default taken; nothing waits on him)
+### For the owner (safe default taken; nothing waits on him)
 
 | #   | Decision                                                                                             | Default taken                           |
 | --- | ---------------------------------------------------------------------------------------------------- | --------------------------------------- |

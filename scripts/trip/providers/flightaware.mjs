@@ -1,5 +1,5 @@
 import { utcToLocal } from "../lib/time.mjs";
-// FORK 2026-10-19 (the architect: phone app) — FlightAware public flight page, no key.
+// FORK 2026-10-19 (the owner: phone app) — FlightAware public flight page, no key.
 // /live/flight/<ICAO ident> inlines `var trackpollBootstrap = {...};` with the current leg plus an
 // activityLog of recent and upcoming days (each with gates, terminals, scheduled/estimated/actual
 // epochs). Verified 2026-10-19 on live flights: one with upcoming days listed, one airborne.

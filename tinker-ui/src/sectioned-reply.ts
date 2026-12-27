@@ -43,7 +43,7 @@ export type SectionedReply = {
 // header is no longer a recognised section; it falls through to `other`/answer.
 const ANS_MARKER_RE =
   /(^|\n|[.!?])\s*#{0,4}\s*(?:\*\*|__)?\s*💬\s*(?:\*\*|__)?\s*ANSWER:?(?:\*\*|__)?:?\s*/i;
-// FORK 2026-10-01 (the architect) — the curiosity sense adds its extra information in its own bubble with a
+// FORK 2026-10-01 — the curiosity sense adds its extra information in its own bubble with a
 // yellow border, after the answer and before the reflection. Same tolerance as the markers around it.
 const DEE_MARKER_RE =
   /(^|\n|[.!?])\s*#{0,4}\s*(?:\*\*|__)?\s*✨\s*(?:\*\*|__)?\s*DEEPER:?(?:\*\*|__)?:?\s*/i;
@@ -299,7 +299,7 @@ function findConclusionAnchor(text: string): number {
 // Measured over the 45 most recently active sessions: 24 folds fired, 23 of them hid MORE than they
 // showed (worst: 11,059 chars hidden behind 435 shown), and the narration char-share of the hidden
 // head was BELOW 0.1 in 24 of 24. Not one fold in the sample was hiding actual narration. Among them
-// is the exact case the 2026-08-09 fork note recorded and only half-fixed: "the architect — you're right,
+// is the exact case the 2026-08-09 fork note recorded and only half-fixed: "Alex — you're right,
 // and the sharpest evidence is from tonight's own wind-down" — 4,177 hidden, 2,178 shown.
 //
 // So the anchor stays as the WHERE and gains a WHETHER: fold only when the head is predominantly the
@@ -496,7 +496,7 @@ export function renderSectionedReply(
   const deeperCard = !radarCard && sec.deeper ? trailingCard(sec.deeper) : null;
   if (sec.deeper) {
     const deeperBody = deeperCard ? sec.deeper.slice(0, deeperCard.at).trim() : sec.deeper;
-    // Expanded, not folded: this is the part the architect asked to SEE (2026-10-01).
+    // Expanded, not folded: this is the part the owner asked to SEE (2026-10-01).
     if (deeperBody) {
       h +=
         `<div class="msg assistant msg-deeper"${idAttrs("deeper")}>` +

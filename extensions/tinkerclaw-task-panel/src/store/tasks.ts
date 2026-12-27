@@ -116,7 +116,7 @@ export type TaskEventKind =
   | "context_added"
   | "imported";
 
-function todayISO(): string {
+export function todayISO(): string {
   const now = new Date();
   const y = now.getFullYear();
   const m = String(now.getMonth() + 1).padStart(2, "0");
@@ -142,11 +142,13 @@ function recordEvent(
   );
 }
 
+/** Adds a task, or changes a known one (same id): what the caller does not give stays as it is (`updateTask` clears). */
 export function addTask(cfg: ControlPanelResolvedConfig, input: TaskAddInput): TaskRow {
   const db = getDb(cfg);
   const now = ensureUnixMs();
   const id =
     input.id?.trim() || `task-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  const known = getTaskById(cfg, id) !== null;
 
   db.prepare(
     `INSERT INTO task (
@@ -162,19 +164,19 @@ export function addTask(cfg: ControlPanelResolvedConfig, input: TaskAddInput): T
     )
     ON CONFLICT(id) DO UPDATE SET
       text = excluded.text,
-      context_md = excluded.context_md,
-      source_ref = excluded.source_ref,
+      context_md = COALESCE(excluded.context_md, task.context_md),
+      source_ref = COALESCE(excluded.source_ref, task.source_ref),
       briefing_pass_id = COALESCE(excluded.briefing_pass_id, task.briefing_pass_id),
-      priority_axis = excluded.priority_axis,
-      priority_rank = excluded.priority_rank,
-      due_date = excluded.due_date,
-      est_minutes = excluded.est_minutes,
-      hands = excluded.hands,
-      operator_id = excluded.operator_id,
-      inferred_signal_json = excluded.inferred_signal_json,
-      metadata_json = excluded.metadata_json,
-      recurrence_rule_text = excluded.recurrence_rule_text,
-      recurrence_parent_id = excluded.recurrence_parent_id,
+      priority_axis = COALESCE(excluded.priority_axis, task.priority_axis),
+      priority_rank = COALESCE(@new_rank, task.priority_rank),
+      due_date = COALESCE(excluded.due_date, task.due_date),
+      est_minutes = COALESCE(excluded.est_minutes, task.est_minutes),
+      hands = COALESCE(excluded.hands, task.hands),
+      operator_id = COALESCE(excluded.operator_id, task.operator_id),
+      inferred_signal_json = COALESCE(excluded.inferred_signal_json, task.inferred_signal_json),
+      metadata_json = COALESCE(excluded.metadata_json, task.metadata_json),
+      recurrence_rule_text = COALESCE(excluded.recurrence_rule_text, task.recurrence_rule_text),
+      recurrence_parent_id = COALESCE(excluded.recurrence_parent_id, task.recurrence_parent_id),
       updated_at = @now
     `,
   ).run({
@@ -186,21 +188,27 @@ export function addTask(cfg: ControlPanelResolvedConfig, input: TaskAddInput): T
     briefing_pass_id: input.briefing_pass_id ?? null,
     priority_axis: input.priority_axis ?? null,
     priority_rank: input.priority_rank ?? 50,
+    new_rank: input.priority_rank ?? null,
     due_date: input.due_date ?? null,
     est_minutes: input.est_minutes ?? null,
     hands: input.hands ?? null,
     operator_id: input.operator_id ?? null,
     inferred_signal_json:
-      input.inferred_signal === undefined ? null : JSON.stringify(input.inferred_signal),
-    metadata_json: input.metadata === undefined ? null : JSON.stringify(input.metadata),
+      input.inferred_signal == null ? null : JSON.stringify(input.inferred_signal),
+    metadata_json: input.metadata == null ? null : JSON.stringify(input.metadata),
     recurrence_rule_text: input.recurrence_rule_text ?? null,
     recurrence_parent_id: input.recurrence_parent_id ?? null,
     now,
   });
 
-  recordEvent(db, id, "created", { source: input.source ?? "manual" });
   const row = getTaskById(cfg, id);
   if (!row) throw new Error(`[task-panel] addTask: failed to read back inserted row ${id}`);
+  recordEvent(db, id, known ? "imported" : "created", {
+    source: input.source ?? "manual",
+    // Whether this call set a day, and whether a briefing made it (`dayIsOf`).
+    briefing_pass_id: input.briefing_pass_id ?? undefined,
+    due_date: input.due_date ?? undefined,
+  });
   return row;
 }
 
@@ -275,7 +283,7 @@ export function listTasks(cfg: ControlPanelResolvedConfig, filter: TaskListFilte
   const rows = db
     .prepare(
       `SELECT * FROM task ${whereSql} ORDER BY
-         CASE status WHEN 'in_progress' THEN 0 WHEN 'open' THEN 1 WHEN 'resolved' THEN 2 WHEN 'dropped' THEN 3 ELSE 4 END,
+         CASE status WHEN 'in_progress' THEN 0 WHEN 'open' THEN 1 WHEN 'back_burner' THEN 2 WHEN 'resolved' THEN 3 WHEN 'dropped' THEN 4 ELSE 5 END,
          priority_axis,
          priority_rank,
          updated_at DESC
@@ -319,13 +327,22 @@ export function updateTask(cfg: ControlPanelResolvedConfig, input: TaskUpdateInp
     fields.push(`resolved_at = NULL`);
   }
 
-  if (fields.length === 1) {
+  if (fields.length === 1 && !input.note) {
     return existing;
   }
 
+  // "Snooze until tomorrow" on the page takes the day off the card with it. Nobody has chosen that, unless the day was
+  // the person's own: then the task stays theirs.
+  const bySnooze =
+    input.status === "back_burner" &&
+    input.due_date === null &&
+    dayIsOf(cfg, input.id) !== "person";
+
   db.prepare(`UPDATE task SET ${fields.join(", ")} WHERE id = @id`).run(params);
 
-  if (statusChanged) {
+  // Also for a status that the task had already, when it comes with a note: a task that a briefing had dropped can be
+  // dropped by the person too, and then it is theirs.
+  if (statusChanged || (input.status && input.note)) {
     recordEvent(db, input.id, "status_changed", {
       from: existing.status,
       to: input.status,
@@ -333,6 +350,13 @@ export function updateTask(cfg: ControlPanelResolvedConfig, input: TaskUpdateInp
     });
   } else if (input.note) {
     recordEvent(db, input.id, "note", { note: input.note });
+  }
+  if (input.due_date !== undefined && input.due_date !== existing.due_date) {
+    recordEvent(db, input.id, "rescheduled", {
+      from: existing.due_date,
+      to: input.due_date,
+      by_snooze: bySnooze || undefined,
+    });
   }
 
   const row = getTaskById(cfg, input.id);
@@ -383,10 +407,46 @@ export function rescheduleTask(
   return row;
 }
 
+/**
+ * Who last set the task's day or took it away. Undefined: nobody did, a snooze took the briefing's, or it was not noted.
+ * Before 2026-12-22 a briefing noted nothing, so the last note can tell of another day than the task has.
+ */
+export function dayIsOf(
+  cfg: ControlPanelResolvedConfig,
+  id: string,
+): "person" | "briefing" | undefined {
+  const last = getDb(cfg)
+    .prepare(
+      `SELECT CASE WHEN json_extract(payload_json, '$.by_snooze') THEN NULL
+         WHEN kind = 'rescheduled' AND json_extract(payload_json, '$.to') IS NOT
+           (SELECT due_date FROM task WHERE id = task_id) THEN NULL
+         WHEN kind = 'rescheduled' OR json_extract(payload_json, '$.briefing_pass_id') IS NULL THEN 'person'
+         ELSE 'briefing' END FROM task_event
+       WHERE task_id = ? AND (kind = 'rescheduled' OR json_extract(payload_json, '$.due_date') IS NOT NULL)
+       ORDER BY id DESC LIMIT 1`,
+    )
+    .pluck()
+    .get(id) as "person" | "briefing" | null | undefined;
+  return last ?? undefined;
+}
+
+/** Nothing of the task stays but its id, so that a briefing which names it again does not bring it back. */
 export function removeTask(cfg: ControlPanelResolvedConfig, id: string): boolean {
   const db = getDb(cfg);
-  const result = db.prepare(`DELETE FROM task WHERE id = ?`).run(id);
-  return result.changes > 0;
+  return db.transaction(() => {
+    const removed = db.prepare(`DELETE FROM task WHERE id = ?`).run(id).changes > 0;
+    if (removed) {
+      db.prepare(`INSERT OR REPLACE INTO task_removed (id, removed_at) VALUES (?, ?)`).run(
+        id,
+        ensureUnixMs(),
+      );
+    }
+    return removed;
+  })();
+}
+
+export function isRemovedTask(cfg: ControlPanelResolvedConfig, id: string): boolean {
+  return getDb(cfg).prepare(`SELECT 1 FROM task_removed WHERE id = ?`).get(id) !== undefined;
 }
 
 export type TaskProgress = {
@@ -398,23 +458,23 @@ export type TaskProgress = {
 
 export function getProgress(cfg: ControlPanelResolvedConfig, passId?: string | null): TaskProgress {
   const db = getDb(cfg);
-  let resolvedPassId = passId ?? null;
-  if (!resolvedPassId) {
-    // Latest delivered-to-user pass for today.
-    const today = todayISO();
-    const row = db
+  let passIds = passId ? [passId] : [];
+  if (!passId) {
+    // Every pass delivered to the user today, the latest first: a second briefing adds its tasks to the morning's.
+    const rows = db
       .prepare(
         `SELECT id FROM briefing_pass
          WHERE date = ? AND delivered_to_user_at IS NOT NULL
-         ORDER BY pass_number ASC LIMIT 1`,
+         ORDER BY pass_number DESC`,
       )
-      .get(today) as { id: string } | undefined;
-    resolvedPassId = row?.id ?? null;
+      .all(todayISO()) as Array<{ id: string }>;
+    passIds = rows.map((r) => r.id);
   }
 
-  if (!resolvedPassId) {
+  if (passIds.length === 0) {
     return { pass_id: null, denominator: 0, numerator: 0, by_axis: [] };
   }
+  const inPasses = `briefing_pass_id IN (${passIds.map(() => "?").join(",")})`;
 
   // FORK 2026-05-13 — dismiss/drop merged into a single "deleted" affordance
   // in the UI. Progress math collapses with it: deleted tasks (both legacy
@@ -426,22 +486,22 @@ export function getProgress(cfg: ControlPanelResolvedConfig, passId?: string | n
       `SELECT
          COUNT(*) FILTER (WHERE status NOT IN ('dropped','dismissed')) AS denom,
          COUNT(*) FILTER (WHERE status = 'resolved') AS num
-       FROM task WHERE briefing_pass_id = ?`,
+       FROM task WHERE ${inPasses}`,
     )
-    .get(resolvedPassId) as { denom: number; num: number };
+    .get(...passIds) as { denom: number; num: number };
 
   const byAxisRows = db
     .prepare(
       `SELECT COALESCE(priority_axis, 'unknown') AS axis,
          COUNT(*) FILTER (WHERE status NOT IN ('dropped','dismissed')) AS denom,
          COUNT(*) FILTER (WHERE status = 'resolved') AS num
-       FROM task WHERE briefing_pass_id = ?
+       FROM task WHERE ${inPasses}
        GROUP BY priority_axis`,
     )
-    .all(resolvedPassId) as Array<{ axis: TaskAxis | "unknown"; denom: number; num: number }>;
+    .all(...passIds) as Array<{ axis: TaskAxis | "unknown"; denom: number; num: number }>;
 
   return {
-    pass_id: resolvedPassId,
+    pass_id: passIds[0],
     denominator: overall.denom,
     numerator: overall.num,
     by_axis: byAxisRows.map((r) => ({

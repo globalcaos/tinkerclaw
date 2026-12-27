@@ -1,8 +1,18 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { runWithModelFallback } from "../../agents/model-fallback.js";
 import type { OpenClawConfig } from "../../config/config.js";
 import type { SessionEntry } from "../../config/sessions.js";
 import { createModelSelectionState, formatQuotaAwareAutoNotice } from "./model-selection.js";
+
+// The five-hour reserve (src/infra/thalamus-reserve.ts) has its own tests; these cases test routing without it.
+const reserveBefore = process.env.OPENCLAW_THALAMUS_FIVEH_RESERVE;
+beforeAll(() => {
+  process.env.OPENCLAW_THALAMUS_FIVEH_RESERVE = "off";
+});
+afterAll(() => {
+  if (reserveBefore === undefined) delete process.env.OPENCLAW_THALAMUS_FIVEH_RESERVE;
+  else process.env.OPENCLAW_THALAMUS_FIVEH_RESERVE = reserveBefore;
+});
 
 const quotaMocks = vi.hoisted(() => ({
   resolveQuotaAwareAutoModel: vi.fn(),

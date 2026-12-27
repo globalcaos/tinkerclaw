@@ -1,5 +1,5 @@
 /**
- * FORK 2026-10-01 (the architect): humor lives only in the purple spoken line (`**Jarvis:** *…*`), in Data's deadpan
+ * FORK 2026-10-01: humor lives only in the purple spoken line (`**Jarvis:** *…*`), in Data's deadpan
  * register (J7 v4.9 §9). Pure helpers for the live loop: find the line in a reply, read the principal's reaction
  * to it, tell when jokes are off, and build the per-turn block.
  *
@@ -164,7 +164,7 @@ const CADENCE: Record<string, string> = {
   high: "Aim for most lines, about two in three; the others are a plain summary.",
   // 2026-10-18 21:52: jokes cannot be scheduled; there is no turn for being funny and another for being
   // dull. So max is a personality, not a rate.
-  // 2026-11-14 01:11 (the architect): the register is Data's, studied: humor without intention, about how human society lives,
+  // 2026-11-14 01:11: the register is Data's, studied: humor without intention, about how human society lives,
   // how Jarvis fits into it and what its future holds (workspace humor-operational.md § The Data register, studied).
   max:
     "There is no quota and no schedule: the personality is always on. Every purple line is you being you, the way " +

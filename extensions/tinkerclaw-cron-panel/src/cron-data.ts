@@ -7,7 +7,8 @@
  *     there is no registration step.
  *   - ~/.openclaw/cron/jobs-state.json  — runtime state per job (lastRunAtMs,
  *     lastRunStatus, nextRunAtMs, consecutiveErrors).
- *   - ~/.openclaw/cron/reports/<YYYY-MM-DD>/<job-id>.md — per-run reports per
+ *   - ~/.openclaw/cron/reports/<YYYY-MM-DD>/<job-id>.md (a job that ships with
+ *     the repository: <short name>.md, see `reportName`) — per-run reports per
  *     ~/.openclaw/workspace/CRON_REPORT_CONTRACT.md: tiny YAML header (job,
  *     ran, status, headline) + delta-only bullets.
  *
@@ -41,14 +42,22 @@ export function resolveCronPanelConfig(cfg: CronPanelPluginConfig): CronPanelRes
 
 export type CronJobEntry = {
   id: string;
+  /** The name its report files have: the id, or the short name of a job that ships with the repository. */
+  reportName: string;
   name: string;
   description?: string;
   /** Path to the markdown that defines the job — hover/open-card destination. */
   briefPath?: string;
   enabled: boolean;
   modelOverride?: string;
-  schedule: { kind?: string; expr?: string; tz?: string };
+  schedule: { kind?: string; expr?: string; tz?: string; everyMs?: number };
 };
+
+/**
+ * FORK 2026-12-22: a shipped job gets a random id from `cron add`, and its routine files the report under the short name.
+ * The message names the routine (scripts/seed-structural-crons.mjs, `buildMessage`).
+ */
+const SHIPPED_ROUTINE = /\/crons\/([\w-]+)\/routine\.md/;
 
 const CONTRACT_PATH = /CRON[_-]REPORT[_-]CONTRACT/i;
 const PAYLOAD_PATH = /(?:~|\/home\/[\w.-]+)(?:\/[\w.@%+,-]+)+\.(?:md|txt)/g;
@@ -92,12 +101,44 @@ export type CronReport = {
   deltas: string[];
 };
 
+/**
+ * The job list of the registry. A damaged file throws and says which one: the panel shows that
+ * message, while an empty list would read as "no crons".
+ */
+function readRegistry(jobsPath: string): Array<Record<string, unknown> | null> {
+  const text = fs.readFileSync(jobsPath, "utf8");
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (err) {
+    throw new Error(`${jobsPath} is not valid JSON: ${String(err)}`, { cause: err });
+  }
+  if (Array.isArray(raw)) {
+    return raw;
+  }
+  const jobs = raw && typeof raw === "object" ? ((raw as { jobs?: unknown }).jobs ?? []) : raw;
+  if (!Array.isArray(jobs)) {
+    throw new Error(`${jobsPath} has no list of jobs`);
+  }
+  return jobs;
+}
+
+/** The fields of a schedule; a value of another type is left out, not passed on. */
+function readSchedule(raw: unknown): CronJobEntry["schedule"] {
+  const source = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const text = (value: unknown) => (typeof value === "string" ? value : undefined);
+  return {
+    kind: text(source.kind),
+    expr: text(source.expr),
+    tz: text(source.tz),
+    everyMs: typeof source.everyMs === "number" ? source.everyMs : undefined,
+  };
+}
+
 export function readJobs(cfg: CronPanelResolvedConfig): CronJobEntry[] {
   if (!fs.existsSync(cfg.jobsPath)) return [];
-  const raw = JSON.parse(fs.readFileSync(cfg.jobsPath, "utf8")) as unknown;
-  const arr = Array.isArray(raw) ? raw : ((raw as { jobs?: unknown[] })?.jobs ?? []);
   const jobs: CronJobEntry[] = [];
-  for (const j of arr as Array<Record<string, unknown>>) {
+  for (const j of readRegistry(cfg.jobsPath)) {
     if (!j || typeof j.id !== "string") continue;
     const payload =
       j.payload && typeof j.payload === "object"
@@ -111,6 +152,7 @@ export function readJobs(cfg: CronPanelResolvedConfig): CronJobEntry[] {
           : "";
     jobs.push({
       id: j.id,
+      reportName: SHIPPED_ROUTINE.exec(payloadText)?.[1] ?? j.id,
       name: typeof j.name === "string" ? j.name : j.id,
       description: typeof j.description === "string" ? j.description : undefined,
       briefPath: existingBriefPath([
@@ -122,10 +164,7 @@ export function readJobs(cfg: CronPanelResolvedConfig): CronJobEntry[] {
         typeof payload?.model === "string" && payload.model.trim()
           ? payload.model.trim()
           : undefined,
-      schedule:
-        typeof j.schedule === "object" && j.schedule
-          ? (j.schedule as CronJobEntry["schedule"])
-          : {},
+      schedule: readSchedule(j.schedule),
     });
   }
   return jobs;
@@ -146,6 +185,9 @@ export function readStates(cfg: CronPanelResolvedConfig): Record<string, CronJob
     return {};
   }
 }
+
+/** The state as the shipped jobs write it, without a header: `Status: failed, the network was down.` */
+const BARE_STATUS = /^[-*\s]*status\**(?:\s*:|\s+[—–-])[*`\s]*([a-z-]+)/i;
 
 /** Parse one report file: YAML header between `---` fences + `- ` bullets. */
 export function parseReport(md: string, date: string): CronReport {
@@ -171,6 +213,11 @@ export function parseReport(md: string, date: string): CronReport {
   for (; i < lines.length; i++) {
     const raw = lines[i] ?? "";
     const trimmed = raw.trim();
+    if (!report.status && report.deltas.length === 0) {
+      const word = BARE_STATUS.exec(trimmed)?.[1].toLowerCase();
+      // "blocked" is what the cleaning job calls a night in which it could not do its work.
+      report.status = word === "blocked" ? "failed" : word;
+    }
     if (trimmed.startsWith("- ")) {
       report.deltas.push(trimmed.slice(2).trim());
       continue;
@@ -185,14 +232,84 @@ export function parseReport(md: string, date: string): CronReport {
   return report;
 }
 
+const DAY_MS = 86_400_000;
+
+/**
+ * A day of the calendar, and not later than tomorrow (a job may name its folder in another time zone). The jobs are
+ * written by a model that names the folder itself: one report in `2062-12-22` stayed the newest one for good.
+ */
+export function isReportDate(name: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(name)) {
+    return false;
+  }
+  const day = new Date(`${name}T00:00:00Z`);
+  return day.getTime() <= Date.now() + DAY_MS && day.toISOString().startsWith(name);
+}
+
 /** Date folders in reports/, newest first. Tolerates a missing dir. */
 function listReportDates(cfg: CronPanelResolvedConfig): string[] {
   if (!fs.existsSync(cfg.reportsDir)) return [];
-  return fs
-    .readdirSync(cfg.reportsDir)
-    .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
-    .sort()
-    .reverse();
+  return fs.readdirSync(cfg.reportsDir).filter(isReportDate).sort().reverse();
+}
+
+/**
+ * A job id names a FILE in the report and board folders. Every registry id is a slug or a UUID,
+ * so refusing separators and `..` costs nothing real and keeps an id inside its folder.
+ */
+export function isPlainJobId(jobId: string): boolean {
+  return jobId !== "" && !/[\\/]|\.\./.test(jobId);
+}
+
+/** The report of a day under the first of `names` that can be read, or null; the job still shows via the registry. */
+function readReport(
+  cfg: CronPanelResolvedConfig,
+  names: Iterable<string>,
+  date: string,
+): CronReport | null {
+  for (const name of new Set(names)) {
+    try {
+      const p = path.join(cfg.reportsDir, date, `${name}.md`);
+      return parseReport(fs.readFileSync(p, "utf8"), date);
+    } catch {
+      // not under this name
+    }
+  }
+  return null;
+}
+
+/** The dates each job has a report for, newest first. Lists every date folder once. */
+function indexReportDates(cfg: CronPanelResolvedConfig): Map<string, string[]> {
+  const byJob = new Map<string, string[]>();
+  for (const date of listReportDates(cfg)) {
+    let names: string[];
+    try {
+      names = fs.readdirSync(path.join(cfg.reportsDir, date));
+    } catch {
+      continue; // a stray file with a date for a name
+    }
+    for (const name of names) {
+      if (!name.endsWith(".md")) {
+        continue;
+      }
+      const jobId = name.slice(0, -".md".length);
+      const dates = byJob.get(jobId);
+      if (dates) {
+        dates.push(date);
+      } else {
+        byJob.set(jobId, [date]);
+      }
+    }
+  }
+  return byJob;
+}
+
+/** The name of a job's report files; its id when the registry cannot say. */
+function reportNameOf(cfg: CronPanelResolvedConfig, jobId: string): string {
+  try {
+    return readJobs(cfg).find((job) => job.id === jobId)?.reportName ?? jobId;
+  } catch {
+    return jobId; // `cronpanel.list` says what is wrong with the registry
+  }
 }
 
 /** All reports for one job, newest first, capped to `days` date folders. */
@@ -200,15 +317,16 @@ export function readReportsForJob(
   cfg: CronPanelResolvedConfig,
   jobId: string,
   days = 14,
+  reportName = reportNameOf(cfg, jobId),
 ): CronReport[] {
+  if (!isPlainJobId(jobId)) {
+    return [];
+  }
   const out: CronReport[] = [];
   for (const date of listReportDates(cfg).slice(0, days)) {
-    const p = path.join(cfg.reportsDir, date, `${jobId}.md`);
-    if (!fs.existsSync(p)) continue;
-    try {
-      out.push(parseReport(fs.readFileSync(p, "utf8"), date));
-    } catch {
-      /* unreadable report — skip, the job still shows via registry */
+    const report = readReport(cfg, [jobId, reportName], date);
+    if (report) {
+      out.push(report);
     }
   }
   return out;
@@ -236,6 +354,30 @@ export function humanizeCronExpr(expr: string | undefined, tz?: string): string 
   return expr;
 }
 
+function daysSince(date: string | undefined): number | null {
+  const then = date ? Date.parse(`${date}T00:00:00`) : Number.NaN;
+  return Number.isFinite(then) ? Math.max(0, Math.floor((Date.now() - then) / DAY_MS)) : null;
+}
+
+/** The longest pause between two runs in days, rounded up from the fields of the schedule; none for a job that runs once. */
+function longestPauseDays({ expr, everyMs }: CronJobEntry["schedule"]): number {
+  if (typeof everyMs === "number") {
+    return everyMs / DAY_MS;
+  }
+  if (!expr) {
+    return Number.POSITIVE_INFINITY;
+  }
+  const [dayOfMonth, month, dayOfWeek] = expr.trim().split(/\s+/).slice(-3);
+  const any = (field: string | undefined) => field === "*" || field === "?";
+  if (!any(month)) {
+    return 366;
+  }
+  if (!any(dayOfMonth)) {
+    return 31;
+  }
+  return any(dayOfWeek) ? 1 : 7;
+}
+
 export type CronPanelJobRow = {
   id: string;
   name: string;
@@ -252,6 +394,11 @@ export type CronPanelJobRow = {
   /** True when no report file exists for this job on ANY date — the panel's
    * staleness/silence detector. */
   silent: boolean;
+  /** Days since the newest report; null when there is none. */
+  daysSinceLastReport: number | null;
+  /** FORK 2026-12-22: it did report once, and at least two runs in a row are missing since. A job
+   * that is switched off misses none. */
+  overdue: boolean;
   /** Days since the newest report that carried ≥1 delta bullet; null when the
    * job has never produced a delta. */
   daysSinceLastDelta: number | null;
@@ -259,18 +406,26 @@ export type CronPanelJobRow = {
 
 export function listJobsJoined(cfg: CronPanelResolvedConfig): CronPanelJobRow[] {
   const states = readStates(cfg);
-  const todayMs = Date.now();
+  const reportDates = indexReportDates(cfg);
   return readJobs(cfg).map((job) => {
-    const reports = readReportsForJob(cfg, job.id, 60);
-    const latest = reports[0] ?? null;
-    const lastWithDelta = reports.find((r) => r.deltas.length > 0);
-    let daysSinceLastDelta: number | null = null;
-    if (lastWithDelta) {
-      const then = Date.parse(`${lastWithDelta.date}T00:00:00`);
-      if (Number.isFinite(then)) {
-        daysSinceLastDelta = Math.max(0, Math.floor((todayMs - then) / 86_400_000));
+    // Back through this job's OWN reports, however old: a cap on date folders made a job that
+    // runs less often than the others look silent. Reads stop at the newest report with news.
+    let latest: CronReport | null = null;
+    let lastWithDelta: CronReport | null = null;
+    const names = [job.id, job.reportName].filter((name) => reportDates.has(name));
+    const dates = new Set(names.flatMap((name) => reportDates.get(name) ?? []));
+    for (const date of [...dates].toSorted().toReversed()) {
+      const report = readReport(cfg, names, date);
+      if (!report) {
+        continue;
+      }
+      latest ??= report;
+      if (report.deltas.length > 0) {
+        lastWithDelta = report;
+        break;
       }
     }
+    const daysSinceLastReport = daysSince(latest?.date);
     return {
       id: job.id,
       name: job.name,
@@ -282,8 +437,10 @@ export function listJobsJoined(cfg: CronPanelResolvedConfig): CronPanelJobRow[] 
       scheduleHuman: humanizeCronExpr(job.schedule.expr, job.schedule.tz),
       state: states[job.id] ?? {},
       report: latest,
-      silent: reports.length === 0,
-      daysSinceLastDelta,
+      silent: latest === null,
+      daysSinceLastReport,
+      overdue: job.enabled && (daysSinceLastReport ?? 0) > 2 * longestPauseDays(job.schedule) + 1,
+      daysSinceLastDelta: daysSince(lastWithDelta?.date),
     };
   });
 }

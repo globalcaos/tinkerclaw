@@ -21,13 +21,22 @@
  * See bible subagents-and-kits.md + tool-loop.md.
  */
 import { statSync } from "node:fs";
-import fs from "node:fs/promises";
 import { join, resolve as resolvePath } from "node:path";
 import { emitEvent } from "openclaw/plugin-sdk/fork-telemetry";
 import { parse as parseYaml } from "yaml";
+import { isActivePlan } from "./plan-store.js";
 import { publishRecipeIndex } from "./recipe-index-publish.js";
-import { collectRecipeTargetsSync, type RecipeFileTarget } from "./recipe-locate.js";
+import {
+  collectInstalledTargetsSync,
+  collectRecipeTargetsSync,
+  declaredSlug,
+  LOCAL_OWNER,
+  readFirstCandidate,
+  readRecipeText,
+  type RecipeFileTarget,
+} from "./recipe-locate.js";
 import { parseKitStepsAndParallelism, resolveRecipeOverlayDir } from "./recipe-runner.js";
+import { splitFrontmatter } from "./recipe-text.js";
 import type { EmbedFn } from "./semantic-matcher.js";
 
 export interface RecipeIndexEntry {
@@ -36,9 +45,12 @@ export interface RecipeIndexEntry {
    * Canonical kit owner. Combined with `slug` it forms the `owner/slug` recipeId
    * the fitness store (recipe-fitness.loadRecipeFitness) keys by exactly. Author-
    * owned kits default to 'globalcaos' (the same currentOwner constant used at
-   * index.ts + recipe-rpcs.ts); a kit's frontmatter `owner:` overrides it.
+   * index.ts + recipe-rpcs.ts); a kit's frontmatter `owner:` overrides it. An
+   * installed recipe goes by its folder instead, for `owner` and for `slug`.
    */
   owner: string;
+  /** Installed under `<owner>/<slug>`, so that is the reference the runner loads it by (see recipeRef). */
+  installed?: true;
   title: string;
   summary: string;
   tags: string[];
@@ -63,6 +75,11 @@ export interface RecipeIndexEntry {
   subdivision?: string;
   /** Absolute path to the kit.md, for lazy step parsing on a match. */
   path: string;
+}
+
+/** The reference that runs this recipe: what is not installed belongs to the local owner, whoever its text names. */
+export function recipeRef(entry: RecipeIndexEntry): string {
+  return `${entry.installed ? entry.owner : LOCAL_OWNER}/${entry.slug}`;
 }
 
 export interface RecipeMatch {
@@ -258,33 +275,28 @@ export function invalidateRecipeIndexCache(): void {
  * recipe.md FIRST per slug-dir, then fall back to kit.md, so newly authored
  * recipes win and old kit.md definitions keep loading without an on-disk move.
  */
-async function scanRecipeTargets(targets: RecipeFileTarget[]): Promise<RecipeIndexEntry[]> {
+async function scanRecipeTargets(
+  targets: Array<RecipeFileTarget & { owner?: string }>,
+): Promise<RecipeIndexEntry[]> {
   // The library layout (which files are recipes, what slug each carries, how
   // deep to look) is owned by recipe-locate.ts and shared with the runner's
   // loader and the read RPC — FORK 2026-09-02, after the third sighting of the
   // "resolver stops at <slug>/recipe.md" class (scanner 2026-08-22, then the
   // runner's loadRecipeText and prefrontal.recipe.read on 2026-09-02).
   const index: RecipeIndexEntry[] = [];
-  for (const { slug, candidates } of targets) {
-    let path = "";
-    let text: string | null = null;
-    for (const candidate of candidates) {
-      try {
-        text = await fs.readFile(candidate, "utf8");
-        path = candidate;
-        break;
-      } catch {
-        // try next filename
-      }
-    }
-    if (text === null) {
+  for (const { slug, candidates, owner } of targets) {
+    const file = await readFirstCandidate({ slug, candidates });
+    if (!file) {
       continue; // not a recipe dir (no recipe.md or kit.md)
     }
-    const fm = /^---\n([\s\S]+?)\n---\n/.exec(text);
-    if (!fm) continue;
+    const { path, text } = file;
+    const { yaml } = splitFrontmatter(text);
+    if (yaml === null) {
+      continue;
+    }
     let parsed: Record<string, unknown> | null;
     try {
-      parsed = parseYaml(fm[1]) as Record<string, unknown> | null;
+      parsed = parseYaml(yaml) as Record<string, unknown> | null;
     } catch {
       continue;
     }
@@ -308,11 +320,12 @@ async function scanRecipeTargets(targets: RecipeFileTarget[]): Promise<RecipeInd
         : [];
     const antiTriggers = (antiRaw as unknown[]).filter((t): t is string => typeof t === "string");
     index.push({
-      slug: typeof parsed.slug === "string" ? parsed.slug : slug,
+      slug: owner ? slug : (declaredSlug(text) ?? slug),
       // Frontmatter `owner:` wins; author-owned kits default to 'globalcaos' (the
       // same constant used at index.ts:currentOwner + recipe-rpcs.ts), so the
       // fitness lookup below hits the exact `owner/slug` recipeId key.
-      owner: typeof parsed.owner === "string" ? parsed.owner : "globalcaos",
+      owner: owner ?? (typeof parsed.owner === "string" ? parsed.owner : LOCAL_OWNER),
+      ...(owner ? { installed: true as const } : {}),
       title: typeof parsed.title === "string" ? parsed.title : slug,
       summary: typeof parsed.summary === "string" ? parsed.summary : "",
       tags,
@@ -330,25 +343,28 @@ async function scanRecipeTargets(targets: RecipeFileTarget[]): Promise<RecipeInd
   return index;
 }
 
+/** A folder of recipes in any layout of the library, or the folder of the installed ones (`<owner>/<slug>/`). */
+export type RecipeRoot = string | { installed: string };
+
 /**
  * FORK 2026-10-06 (Broca retrieval v2): the roots the matcher scans after the shipped
- * recipes dir. The overlay (`<OPENCLAW_HOME>/recipes`) holds recipes the runner can run
- * but the matcher never saw. Turn hook and both RPCs call this, not their own list.
- * Collision rule (the architect's ruling 2026-10-06): the overlay recipe wins over a shipped or
- * bridged one of the same slug, as it does in the runner; `loadRecipeIndex` applies it.
+ * recipes dir: what is installed (downloads and imported skills), then the overlay
+ * (`<OPENCLAW_HOME>/recipes`). Turn hook and both RPCs call this, not their own list.
+ * Collision rule (the owner's ruling 2026-10-06): the overlay recipe wins over a shipped or
+ * installed one of the same slug, as it does in the runner; `loadRecipeIndex` applies it.
  */
-export function recipeIndexExtraDirs(bridgedSkillsDir: string): string[] {
-  return [bridgedSkillsDir, resolveRecipeOverlayDir()];
+export function recipeIndexExtraDirs(recipeInstallSandbox: string): RecipeRoot[] {
+  return [{ installed: recipeInstallSandbox }, resolveRecipeOverlayDir()];
 }
 
 /**
- * Load the matcher's catalog. Scans `ownRecipesDir` plus any `extraDirs` (FORK
- * 2026-06-01 / U11: the bridged-skills dir where imported CC SKILL.md recipes
- * land), so imported recipes are matchable alongside the curated ones. A later
- * dir's entry wins on a slug collision (so a bridged recipe never shadows a
- * curated kit of the same slug — own-kits scan first), EXCEPT the overlay root
+ * Load the matcher's catalog. Scans `ownRecipesDir` plus any `extraDirs` (the
+ * installed recipes and the overlay, see recipeIndexExtraDirs), so installed recipes
+ * are matchable alongside the curated ones. The first dir's entry wins on a slug
+ * collision (an installed recipe never shadows a curated kit of the same slug —
+ * own-kits scan first), EXCEPT the overlay root
  * (`resolveRecipeOverlayDir()`): an overlay recipe is the owner's override and beats
- * a shipped or bridged one of the same slug, matching the runner's read order. Each
+ * a shipped or installed one of the same slug, matching the runner's read order. Each
  * such collision logs one line when the index is built. The cache key is the
  * combined mtime signature of every scanned dir, so a write to ANY of them
  * invalidates the cache (a missing dir contributes a stable "x" so its later
@@ -356,7 +372,7 @@ export function recipeIndexExtraDirs(bridgedSkillsDir: string): string[] {
  */
 export async function loadRecipeIndex(
   ownRecipesDir: string,
-  extraDirs: string[] = [],
+  extraDirs: RecipeRoot[] = [],
   log?: { info?: (m: string) => void },
 ): Promise<RecipeIndexEntry[]> {
   const dirs = [ownRecipesDir, ...extraDirs];
@@ -368,10 +384,13 @@ export async function loadRecipeIndex(
   // FORK 2026-11-29: the check runs on every prompt and usually finds nothing changed. It used to await one
   // readdir per directory and one stat per candidate in sequence (69 ms on the Spark for 308 recipes, each call a
   // round trip behind whatever else holds the loop). The same reads, synchronous: a few ms, same signature.
-  const scans: Array<{ dir: string; targets: RecipeFileTarget[] }> = [];
+  const scans: Array<{ dir: RecipeRoot; targets: RecipeFileTarget[] }> = [];
   const sigParts: string[] = [];
   for (const d of dirs) {
-    const targets = collectRecipeTargetsSync(d);
+    const targets =
+      typeof d === "string"
+        ? collectRecipeTargetsSync(d)
+        : collectInstalledTargetsSync(d.installed);
     scans.push({ dir: d, targets });
     for (const t of targets) {
       for (const c of t.candidates) {
@@ -393,11 +412,11 @@ export async function loadRecipeIndex(
     return cache.index;
   }
 
-  // own-recipes first so a bridged import cannot shadow a curated recipe.
+  // own-recipes first so an installed one cannot shadow a curated recipe.
   const overlayRoot = resolvePath(resolveRecipeOverlayDir());
   const bySlug = new Map<string, { entry: RecipeIndexEntry; overlay: boolean }>();
   for (const { dir, targets } of scans) {
-    const overlay = resolvePath(dir) === overlayRoot;
+    const overlay = typeof dir === "string" && resolvePath(dir) === overlayRoot;
     for (const entry of await scanRecipeTargets(targets)) {
       const held = bySlug.get(entry.slug);
       if (!held) {
@@ -506,15 +525,11 @@ export function scoreRecipe(
   feedback?: FitnessLookup,
   rating?: RatingLookup,
 ): number {
-  return scoreRecipeWith(promptScoring(prompt, promptTokens), kit, feedback, rating);
+  return withRating(relevanceOf(promptScoring(prompt, promptTokens), kit, feedback), kit, rating);
 }
 
-function scoreRecipeWith(
-  p: PromptScoring,
-  kit: RecipeIndexEntry,
-  feedback?: FitnessLookup,
-  rating?: RatingLookup,
-): number {
+/** The score before the rating. Whether a recipe matches, and how surely, is decided on this one. */
+function relevanceOf(p: PromptScoring, kit: RecipeIndexEntry, feedback?: FitnessLookup): number {
   let score = 0;
   const { lowPrompt, promptTokens } = p;
   const toks = kitTokensOf(kit);
@@ -555,15 +570,24 @@ function scoreRecipeWith(
       score -= 3; // exact single-word anti-trigger
     }
   }
+  if (score <= 0) {
+    return score; // a good history does not make a recipe fit a prompt that has no word for it
+  }
   // PRECEDENCE base → feedback → rating:
   // 1) Post-base-score empirical-fitness boost (base is the floor; delta is >= 0).
   // Key fitness by the EXACT canonical `owner/slug` recipeId so the store hits its
   // exact-key branch, not the lossy bare-slug suffix scan (which cross-pollutes
   // when two owners share a slug). Ratings stay keyed by bare slug.
   if (feedback) score += fitnessFeedbackDelta(feedback(kit.owner + "/" + kit.slug));
-  // 2) Clamped marketplace-rating tie-breaker LAST (±0.2 — weakest signal).
-  if (rating) score += ratingScoreDelta(rating(kit.slug));
   return score;
+}
+
+/** 2) Clamped marketplace-rating tie-breaker LAST (±0.2 — weakest signal): it orders what matched, no more. */
+function withRating(relevance: number, kit: RecipeIndexEntry, rating?: RatingLookup): number {
+  if (rating) {
+    return relevance + ratingScoreDelta(rating(kit.slug));
+  }
+  return relevance;
 }
 
 const DEFAULT_THRESHOLD = 3;
@@ -593,18 +617,20 @@ export function matchRecipesDetailed(
   const max = opts?.max ?? DEFAULT_MAX_KITS;
   const scoring = promptScoring(prompt, promptTokens);
   const scored = index
-    .map((entry) => ({
+    .map((entry) => ({ entry, relevance: relevanceOf(scoring, entry, opts?.feedback) }))
+    .filter((m) => m.relevance >= threshold)
+    .map(({ entry, relevance }) => ({
       entry,
-      score: scoreRecipeWith(scoring, entry, opts?.feedback, opts?.rating),
+      relevance,
+      score: withRating(relevance, entry, opts?.rating),
     }))
-    .filter((m) => m.score >= threshold)
     .sort((a, b) => b.score - a.score);
-  const matches = scored.slice(0, max);
+  const matches = scored.slice(0, max).map(({ entry, score }) => ({ entry, score }));
 
   let confidence: MatchConfidence = "none";
   if (matches.length > 0) {
-    const top = matches[0].score;
-    const second = matches[1]?.score ?? 0;
+    // The runner-up counts also when the caller asked for one result only.
+    const [top, second = 0] = scored.map((m) => m.relevance);
     // High: a clear leader well above the bar. Low: barely over bar or a tie.
     confidence = top >= threshold + 3 && top - second >= 2 ? "high" : "low";
   }
@@ -643,7 +669,7 @@ export async function buildMergedPlan(
     }
     let text: string;
     try {
-      text = await fs.readFile(entry.path, "utf8");
+      text = await readRecipeText(entry.path);
     } catch {
       return;
     }
@@ -651,7 +677,7 @@ export async function buildMergedPlan(
     for (const s of parsed.steps) {
       const norm = s.title
         .toLowerCase()
-        .replace(/[^a-z0-9]+/g, " ")
+        .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ") // letters of any script, with their marks
         .trim();
       if (seen.has(norm)) continue;
       seen.add(norm);
@@ -678,9 +704,9 @@ export interface SeedPlanDeps {
   runId: string;
   ownRecipesDir: string;
   /** FORK 2026-06-01 (U11): additional catalog dirs scanned alongside ownRecipesDir
-   * (e.g. the bridged-skills dir) so imported CC SKILL.md recipes are matchable at
-   * turn start. Omitted → own-kits only (historical behaviour). */
-  extraKitDirs?: string[];
+   * (recipeIndexExtraDirs) so installed recipes are matchable at turn start.
+   * Omitted → own-kits only (historical behaviour). */
+  extraKitDirs?: RecipeRoot[];
   planStore: {
     get: (sessionKey: string) => Promise<unknown | null>;
     set: (params: {
@@ -689,6 +715,8 @@ export interface SeedPlanDeps {
       runId: string;
       kitRef?: string;
       steps: Array<{ title: string }>;
+      /** The session's active plan stays, and the answer is null. */
+      unlessActive: true;
     }) => Promise<unknown>;
   };
   log?: { info?: (m: string) => void; warn?: (m: string) => void };
@@ -747,7 +775,7 @@ export interface SeedPlanOutcome {
 /**
  * Orchestration entry called from the before_prompt_build hook. Returns the
  * full outcome so the hook can emit provenance trails + inject guidance.
- * Never clobbers an existing in_progress plan.
+ * Never clobbers an active plan (running, or waiting for an answer).
  */
 export async function seedPlanFromPrompt(deps: SeedPlanDeps): Promise<SeedPlanOutcome> {
   const snippet = deps.prompt.replace(/\s+/g, " ").trim().slice(0, 120);
@@ -768,16 +796,16 @@ export async function seedPlanFromPrompt(deps: SeedPlanDeps): Promise<SeedPlanOu
     return empty({ skipped: "kit-completion" });
   }
 
-  // Respect an existing in_progress plan.
+  // Respect an active plan. This look only saves the matching; the write below checks again.
   let existing: unknown | null = null;
   try {
     existing = await deps.planStore.get(deps.sessionKey);
   } catch {
     existing = null;
   }
-  if (existing && (existing as { status?: string }).status === "in_progress") {
+  if (isActivePlan(existing as { status?: string } | null)) {
     deps.log?.info?.(
-      `[recipe-matcher] sessionKey=${deps.sessionKey} skipped — plan already in_progress`,
+      `[recipe-matcher] sessionKey=${deps.sessionKey} skipped — the session has an active plan`,
     );
     return empty({ skipped: "plan-in-progress" });
   }
@@ -827,7 +855,7 @@ export async function seedPlanFromPrompt(deps: SeedPlanDeps): Promise<SeedPlanOu
     }
   }
   // J13 / TINKER_UI_DESIGN_BIBLE/logging.md §4.12 `j.recipe.match` — ONE row per prompt that
-  // actually reached the matcher (a kit-completion re-injection, an in-progress plan or an empty
+  // actually reached the matcher (a kit-completion re-injection, an active plan or an empty
   // catalog returned above and writes nothing), emitted where the outcome is DECIDED rather than
   // at each return, so the closed label set can never drift from the branches below.
   //   label: no_match (nothing cleared threshold) · merged (several recipes, which
@@ -859,7 +887,12 @@ export async function seedPlanFromPrompt(deps: SeedPlanDeps): Promise<SeedPlanOu
 
   if (deps.allowSeed) {
     const allow = deps.allowSeed;
-    const allowed = matches.filter((m) => allow(m.entry.slug, confidence));
+    // Sure is only the clear leader of the lexical match. The embeddings may raise the blended
+    // confidence, but that is no curated trigger, and it says nothing about what came behind.
+    const sure = lexical.confidence === "high" ? lexical.matches[0].entry.slug : undefined;
+    const allowed = matches.filter((m) =>
+      allow(m.entry.slug, m.entry.slug === sure ? "high" : "low"),
+    );
     if (allowed.length === 0) {
       deps.log?.info?.(
         `[recipe-matcher] sessionKey=${deps.sessionKey} matched ${matches.map((m) => m.entry.slug).join("+")} but none is a high-confidence USE — no plan seeded`,
@@ -874,6 +907,8 @@ export async function seedPlanFromPrompt(deps: SeedPlanDeps): Promise<SeedPlanOu
         })),
         confidence,
         skipped: "not-a-high-use",
+        semanticInvoked,
+        recoveredBySemantic,
       });
     }
     matches = allowed;
@@ -889,16 +924,31 @@ export async function seedPlanFromPrompt(deps: SeedPlanDeps): Promise<SeedPlanOu
       matches: matchSummary,
       confidence,
       skipped: "zero-steps",
+      semanticInvoked,
+      recoveredBySemantic,
     });
   }
 
-  await deps.planStore.set({
+  // FORK 2026-12-22: matching takes a while, and a plan set in the meantime must not be replaced.
+  const written = await deps.planStore.set({
     sessionKey: deps.sessionKey,
     intent: plan.intent,
     runId: deps.runId,
     kitRef: plan.kitRefs.length === 1 ? plan.kitRefs[0] : undefined,
     steps: plan.steps,
+    unlessActive: true,
   });
+  if (written === null) {
+    deps.log?.info?.(
+      `[recipe-matcher] sessionKey=${deps.sessionKey} not seeded — a plan was set while matching`,
+    );
+    return empty({
+      catalogSize: index.length,
+      matches: matchSummary,
+      confidence,
+      skipped: "plan-in-progress",
+    });
+  }
   deps.log?.info?.(
     `[recipe-matcher] seeded plan sessionKey=${deps.sessionKey} kits=${plan.kitRefs.join("+")} ` +
       `steps=${plan.steps.length} conf=${confidence} scores=[${matchSummary.map((m) => `${m.slug}:${m.score}`).join(",")}]`,

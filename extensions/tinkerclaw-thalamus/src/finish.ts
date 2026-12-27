@@ -96,10 +96,10 @@ export function createFinishService(d: FinishServiceDeps) {
   };
 
   return {
-    /** A run ended: write down which writer would finish it. Calls nothing. */
-    observeEnd(runId: string): void {
+    /** A run ended with this text: write down which writer would finish it. Calls nothing. */
+    observeEnd(runId: string, content = ""): void {
       try {
-        const p = pick(runId, "");
+        const p = pick(runId, content);
         if (!p.run || !p.base) return;
         if (p.reason !== "picked" || !p.writer?.option) {
           record(runId, p.base.callIndex, `${runId}:finish`, false, p.reason);

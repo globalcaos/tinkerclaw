@@ -1,6 +1,6 @@
 // Same-site co-pilot for the shared tab via raw CDP (no Playwright needed).
 // Usage: node cdp-pilot.mjs <wsUrl> <read|nav|click> [arg]
-// HARD RULE (the architect): nav refuses any cross-origin target — cannot change websites at will.
+// HARD RULE: nav refuses any cross-origin target — cannot change websites at will.
 import { WebSocket } from "ws";
 const [, , WSURL, ACTION = "read", ARG = ""] = process.argv;
 const READER = `JSON.stringify({title:document.title,url:location.href,origin:location.origin,

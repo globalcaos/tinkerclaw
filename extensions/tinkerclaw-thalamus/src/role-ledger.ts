@@ -262,19 +262,19 @@ export function deriveRole(
   if (area !== null)
     return { ...none, role: "megachat", source: "area-root", area, rootSession: key };
 
+  const ticketOf = ticketRootOf(desk, key);
   const chain = desk.chains.find((c) => c.slave === key);
   if (chain) {
     const parent = chain.master ?? null;
-    return {
-      ...none,
-      role: "slave",
-      source: "chain-slave",
-      parentSession: parent,
-      ...inherit(parent),
-    };
+    const up = inherit(parent);
+    // A ticket chained under its own root is still that ticket: the root has none to hand down.
+    const place =
+      up.ticket === null && ticketOf
+        ? { area: ticketOf.area, rootSession: ticketOf.root, ticket: key }
+        : up;
+    return { ...none, role: "slave", source: "chain-slave", parentSession: parent, ...place };
   }
 
-  const ticketOf = ticketRootOf(desk, key);
   if (ticketOf)
     return {
       ...none,
@@ -369,11 +369,23 @@ export function createDeskReader(
   const requestsPath = join(dirname(statePath), "chain-requests.json");
   let key = "";
   let desk = EMPTY_DESK;
+  let state: unknown;
+  let requests: unknown;
   return () => {
-    const k = `${stamp(statePath)}|${stamp(requestsPath)}`;
+    const stateAt = stamp(statePath);
+    const requestsAt = stamp(requestsPath);
+    const k = `${stateAt}|${requestsAt}`;
     if (k !== key || (desk.expiresAt !== null && now() >= desk.expiresAt)) {
-      key = k;
-      desk = parseDesk(readJson(statePath), readJson(requestsPath), now());
+      const s = readJson(statePath);
+      const r = readJson(requestsPath);
+      // A file that is there but did not read (caught half-written, say) keeps its last content and is read again at
+      // the next call; an empty desk kept until the file changes would file every chat under no ticket.
+      const missed =
+        (s === undefined && stateAt !== null) || (r === undefined && requestsAt !== null);
+      if (s !== undefined || stateAt === null) state = s;
+      if (r !== undefined || requestsAt === null) requests = r;
+      key = missed ? "" : k;
+      desk = parseDesk(state, requests, now());
     }
     return desk;
   };
@@ -392,6 +404,7 @@ export function createCardsReader(
     const hit = cache.get(area);
     if (hit?.key === k) return hit.data;
     const data = readJson(path);
+    if (data === undefined) return hit?.data;
     cache.set(area, { key: k, data });
     return data;
   };
@@ -420,19 +433,39 @@ export type RoleLink = {
   session: string;
 };
 
-/** `openclaw-ticket.mjs send|read <key>` in a shell command: the keys as written. A shell variable is not a key. */
-export function ticketLinksOf(args: unknown): Array<{ key: string; kind: RoleLinkKind }> {
+/** Commands that only name, print, copy or search what stands in their arguments: none of it ran. */
+const NAMES_ONLY = new Set(
+  (
+    "[ awk cat chmod cp diff echo file find git grep head kill less ln ls mkdir mv pgrep pkill printf ps rg rm sed " +
+    "stat tail tee test touch wc which"
+  ).split(" "),
+);
+/** One command of a shell line: up to `;`, `&`, `|`, `(` or a line end that is not inside quotes. */
+const SHELL_PART = /(?:"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\[\s\S]|[^;&|(\n])+/g;
+
+/** The commands of a tool call's shell line that can run something, without the ones that only name files or text. */
+function commandsRun(args: unknown): string[] {
   if (!isRecord(args)) return [];
   const cmd = typeof args.command === "string" ? args.command : args.cmd;
   if (typeof cmd !== "string") return [];
+  return (cmd.match(SHELL_PART) ?? []).filter((part) => {
+    const first = /^\s*(?:\w+=\S*\s+)*(\S+)/.exec(part)?.[1] ?? "";
+    return !NAMES_ONLY.has(first.slice(first.lastIndexOf("/") + 1));
+  });
+}
+
+/** `openclaw-ticket.mjs send|read <key>` in a shell command, the tool's path quoted or not: the keys as written. A shell
+ *  variable is not a key. */
+export function ticketLinksOf(args: unknown): Array<{ key: string; kind: RoleLinkKind }> {
   const out: Array<{ key: string; kind: RoleLinkKind }> = [];
-  for (const m of cmd.matchAll(
-    /openclaw-ticket\.mjs\s+(send|read)\s+(?:"([^"]*)"|'([^']*)'|([^\s;&|()]+))/g,
-  )) {
-    const key = (m[2] ?? m[3] ?? m[4] ?? "").trim();
-    if (!key || key.startsWith("-") || /[$`]/.test(key)) continue;
-    out.push({ key, kind: m[1] === "send" ? "root-spec" : "root-verify" });
-  }
+  for (const part of commandsRun(args))
+    for (const m of part.matchAll(
+      /openclaw-ticket\.mjs['"]?\s+(send|read)\s+(?:"([^"]*)"|'([^']*)'|([^\s;&|()]+))/g,
+    )) {
+      const key = (m[2] ?? m[3] ?? m[4] ?? "").trim();
+      if (!key || key.startsWith("-") || /[$`]/.test(key)) continue;
+      out.push({ key, kind: m[1] === "send" ? "root-spec" : "root-verify" });
+    }
   return out;
 }
 
@@ -473,9 +506,7 @@ const CHECK =
   /(?:^|[\s;&|(])(?:vitest|jest|pytest|mocha|tsc|tsgo|eslint|oxlint|ruff|mypy|cargo\s+(?:test|build|check|clippy)|go\s+(?:test|build|vet)|(?:pnpm|npm|yarn|bun)\s+(?:run\s+|exec\s+)?(?:test|build|check|lint|typecheck|tsgo|vitest|tsc)|make\s+(?:test|check|build)|minion\s+test|[\w./-]*verify[\w.-]*|[\w./-]*(?:ui-)?tests?\.sh)(?=$|[\s;&|)])/i;
 
 export function isCheckCall(args: unknown): boolean {
-  if (!isRecord(args)) return false;
-  const cmd = typeof args.command === "string" ? args.command : args.cmd;
-  return typeof cmd === "string" && CHECK.test(cmd);
+  return commandsRun(args).some((part) => CHECK.test(part));
 }
 
 // ─── the effort handshake (lane L2's lifecycle event, PLAN.md contract) ────────────────────────────────────────
@@ -715,14 +746,19 @@ function groupLinks(
  * Fold call and run rows into one entry per objective (ticket). Calls and runs with no ticket are left to `byRole`.
  * `rootRuns` are the root chats' runs, read for the owner's wait: his prompt to the root's first answer after the
  * objective's work last ended. `root` brings the root's own specification and verification (review finding 4): a
- * root run that named ONE ticket counts toward it; a run that named several is listed under each with `shared` and
- * counted in none (see `sharedRootTotals`). Root runs that named no ticket stay out.
+ * root run that named ONE ticket counts toward it, with its calls and (`root.runs`) its own end, checks and verdict; a
+ * run that named several is listed under each with `shared` and counted in none (see `sharedRootTotals`). Root runs
+ * that named no ticket stay out.
  */
 export function assembleObjectives(
   calls: readonly RoleCallRow[],
   runs: readonly RoleRunRow[],
   rootRuns: readonly RootRunLite[],
-  root: { links: readonly RoleLink[]; calls: readonly RoleCallRow[] } = { links: [], calls: [] },
+  root: {
+    links: readonly RoleLink[];
+    calls: readonly RoleCallRow[];
+    runs?: readonly RoleRunRow[];
+  } = { links: [], calls: [] },
 ): LedgerObjective[] {
   const byTicket = new Map<string, { calls: RoleCallRow[]; runs: RoleRunRow[] }>();
   for (const c of calls) {
@@ -745,6 +781,7 @@ export function assembleObjectives(
     list.push(c);
     callsOfRun.set(c.runId, list);
   }
+  const rootRunOf = new Map((root.runs ?? []).map((r) => [r.runId, r]));
   for (const l of root.links)
     if (!byTicket.has(l.ticket)) byTicket.set(l.ticket, { calls: [], runs: [] });
   const out: LedgerObjective[] = [];
@@ -775,6 +812,7 @@ export function assembleObjectives(
       addRun(totals, r);
     }
     const rootLinks: Array<RootLinkEntry & { ts: number }> = [];
+    let linkPrompt = Infinity;
     let linkRoot: string | null = null;
     let linkArea: string | null = null;
     for (const [runId, lr] of linked) {
@@ -782,7 +820,9 @@ export function assembleObjectives(
       if (!kinds) continue;
       linkRoot ??= lr.session;
       const rc = callsOfRun.get(runId) ?? [];
-      linkArea ??= rc[0]?.area ?? null;
+      const rr = rootRunOf.get(runId);
+      linkArea ??= rc[0]?.area ?? rr?.area ?? null;
+      linkPrompt = Math.min(linkPrompt, rr?.ownerPromptTs ?? lr.ts);
       const shared = lr.kinds.size > 1;
       const sub = emptyTotals();
       for (const c of rc) addCall(sub, c);
@@ -795,11 +835,15 @@ export function assembleObjectives(
         usageUnknownCalls: sub.usageUnknownCalls,
         ts: lr.ts,
       });
-      if (!shared)
-        for (const c of rc) {
-          addCall(node(c), c);
-          addCall(totals, c);
-        }
+      if (shared) continue;
+      for (const c of rc) {
+        addCall(node(c), c);
+        addCall(totals, c);
+      }
+      if (rr) {
+        addRun(node(rr), rr);
+        addRun(totals, rr);
+      }
     }
     rootLinks.sort((a, b) => a.ts - b.ts || a.runId.localeCompare(b.runId));
     // Depth below the root: the root itself 0, the ticket chat 1, its children 2; a broken parent chain stops at 1.
@@ -822,11 +866,11 @@ export function assembleObjectives(
     // The owner's wait: the prompt in force when the objective's first call ran, to the root's FIRST answer to that
     // prompt that came after the objective's last run ended (review finding 4: an answer the root gave before the
     // ticket finished is not when he heard back). It says he heard back, not that the work was verified; a run still
-    // open, or no root answer after it, leaves it null.
-    const firstTs = Math.min(
-      ...g.calls.map((c) => c.startedAt ?? c.ts),
-      ...g.runs.map((r) => r.startTs ?? r.ts),
-    );
+    // open, or no root answer after it, leaves it null. A ticket only its root named so far takes the prompt of the
+    // first root run that named it, never a later one.
+    let firstTs = first ? Infinity : linkPrompt;
+    for (const c of g.calls) firstTs = Math.min(firstTs, c.startedAt ?? c.ts);
+    for (const r of g.runs) firstTs = Math.min(firstTs, r.startTs ?? r.ts);
     const prompted = g.runs.find((r) => r.ownerPromptTs !== null)?.ownerPromptTs ?? null;
     const inForce =
       rootKey === null
@@ -834,15 +878,18 @@ export function assembleObjectives(
         : rootRuns
             .filter(
               (r) =>
-                r.session === rootKey &&
-                r.ownerPromptTs !== null &&
-                r.ownerPromptTs <= (Number.isFinite(firstTs) ? firstTs : Infinity),
+                r.session === rootKey && r.ownerPromptTs !== null && r.ownerPromptTs <= firstTs,
             )
             .reduce<number | null>((m, r) => Math.max(m ?? 0, r.ownerPromptTs!), null);
     const promptTs = inForce ?? prompted;
+    // A call whose run has no row here: that run began before the window read and has not ended (an ended one is dated
+    // by its end), so the work is not over either.
+    const rows = new Set(g.runs.map((r) => r.runId));
     const ends = g.runs.map((r) => r.endTs);
     const lastEnd =
-      ends.length === 0 || ends.some((e) => e === null) ? null : Math.max(...(ends as number[]));
+      ends.length === 0 || ends.some((e) => e === null) || g.calls.some((c) => !rows.has(c.runId))
+        ? null
+        : (ends as number[]).reduce((m, e) => Math.max(m, e), -Infinity);
     const release =
       promptTs === null || rootKey === null || lastEnd === null
         ? null
@@ -879,11 +926,15 @@ export function assembleObjectives(
 export function sharedRootTotals(
   links: readonly RoleLink[],
   rootCalls: readonly RoleCallRow[],
+  rootRuns: readonly RoleRunRow[] = [],
 ): LedgerObjective["totals"] {
   const t = emptyTotals();
+  const runOf = new Map(rootRuns.map((r) => [r.runId, r]));
   for (const [runId, lr] of groupLinks(links)) {
     if (lr.kinds.size < 2) continue;
-    t.runs += 1;
+    const row = runOf.get(runId);
+    if (row) addRun(t, row);
+    else t.runs += 1;
     for (const c of rootCalls) if (c.runId === runId && c.role === "megachat") addCall(t, c);
   }
   return t;
@@ -940,8 +991,10 @@ export type RoleSink = {
   lastOwnerPrompt(session: string, atOrBeforeTs: number): number | null;
   /** A run's start as first seen, with its parent run fixed then; a later write never replaces either. */
   noteRoleRunStart(r: RoleRunStart): void;
-  /** The start a process wrote for this run (before a restart, say); undefined when none was written. */
-  roleRunStart(runId: string): { parentRun: string | null; startTs: number } | undefined;
+  /** The start a process wrote for this run (before a restart, say) and the effort it ran at; undefined when none was. */
+  roleRunStart(
+    runId: string,
+  ): { parentRun: string | null; startTs: number; effort: string | null } | undefined;
   /** A root run named a ticket (spec or verify). */
   insertRoleLink(l: RoleLink): void;
   /** Close every grade window due by `nowTs`: `ended-clean` where no verdict came. */
@@ -973,10 +1026,15 @@ type RunTrack = {
   links?: Array<{ key: string; kind: RoleLinkKind }>;
   ownerPromptTs?: number;
   effort?: EffortEvent;
+  /** The effort in the run's stored row, when another process saw the handshake. */
+  storedEffort?: string | null;
+  /** Its latest attempt ended. Every attempt of a retried run sends its own start and end. */
   ended: boolean;
 };
 
 const MAX_TRACKED_RUNS = 512;
+/** A run whose end never comes must not grow the map for ever. */
+const MAX_OPEN_RUNS = 4_096;
 const PLACE_TTL_MS = 30_000;
 const PROMPTS_KEPT = 8;
 
@@ -993,21 +1051,40 @@ export function createRoleRecorder(d: {
   const places = new Map<string, { at: number; place: RolePlace }>();
   const prompts = new Map<string, number[]>();
 
+  /** Room for a new run: the oldest ENDED one goes. An open one still has its checks, links and effort to report. */
+  const makeRoom = (): void => {
+    if (runs.size <= MAX_TRACKED_RUNS) return;
+    for (const [id, t] of runs) {
+      if (!t.ended) continue;
+      runs.delete(id);
+      if (runs.size <= MAX_TRACKED_RUNS) return;
+    }
+    while (runs.size > MAX_OPEN_RUNS) runs.delete(runs.keys().next().value as string);
+  };
+
   const track = (runId: string, at?: number): RunTrack => {
     let t = runs.get(runId);
     if (!t) {
       t = { startTs: at ?? d.now(), tools: 0, checks: 0, ended: false };
       runs.set(runId, t);
-      while (runs.size > MAX_TRACKED_RUNS) runs.delete(runs.keys().next().value as string);
+      makeRoom();
     } else if (at !== undefined && at < t.startTs) t.startTs = at;
     return t;
   };
 
+  let placesDesk: Desk | undefined;
   const placeOf = (session: string): RolePlace => {
+    // The desk first (the reader hands back the same object until something changed): a chat just made a ticket, or a
+    // request just expired, has a new place now, not when the cached one ages out.
+    const desk = d.reads.desk();
+    if (desk !== placesDesk) {
+      places.clear();
+      placesDesk = desk;
+    }
     const hit = places.get(session);
     const nowMs = d.now();
     if (hit && nowMs - hit.at < PLACE_TTL_MS) return hit.place;
-    const info = deriveRole(session, d.reads.desk(), d.reads.entryOf);
+    const info = deriveRole(session, desk, d.reads.entryOf);
     const cs = info.ticket && info.area ? cardStepOf(d.reads.cards(info.area), info.ticket) : null;
     const place: RolePlace = { ...info, card: cs?.card ?? null, step: cs?.step ?? null };
     places.set(session, { at: nowMs, place });
@@ -1044,6 +1121,7 @@ export function createRoleRecorder(d: {
     if (stored) {
       t.parentRun = stored.parentRun;
       t.startTs = stored.startTs;
+      t.storedEffort = stored.effort;
       return t.parentRun;
     }
     if (!t.session) return null;
@@ -1086,6 +1164,8 @@ export function createRoleRecorder(d: {
       explicitParentRun?: string,
     ): void {
       const t = track(runId, ts);
+      t.ended = false;
+      delete t.endTs;
       if (session && !t.session) t.session = canonKey(session);
       if (explicitParentRun && t.parentRun === undefined) t.parentRun = explicitParentRun;
       const explicit = t.parentRun;
@@ -1166,10 +1246,12 @@ export function createRoleRecorder(d: {
       safe(() => {
         const sink = d.sink();
         if (!sink) return;
-        const session = dec.session ? canonKey(dec.session) : null;
+        // A decision may carry no session; the run's own start named it.
+        const session = dec.session ? canonKey(dec.session) : (t.session ?? null);
         const place: RolePlace = session
           ? placeOf(session)
           : { ...deriveRole("", EMPTY_DESK, () => undefined), card: null, step: null };
+        const parentRun = ensureParent(e.runId, t, sink);
         const startedAt = e.startedAt ?? dec.ts;
         const dur = endedAt - startedAt;
         const u = e.usage ?? {
@@ -1185,12 +1267,12 @@ export function createRoleRecorder(d: {
           runId: e.runId,
           callIndex: e.callIndex,
           session: session ?? "",
-          parentRun: ensureParent(e.runId, t, sink),
+          parentRun,
           requestedModel: dec.chosen || null,
           requestedEffort: dec.chosenEffort || null,
           effectiveModel: e.observedModel ?? (e.modelKey || null),
           effectiveModelSource: e.observedModel ? "provider" : e.modelKey ? "route" : null,
-          effectiveEffort: t.effort?.effective ?? null,
+          effectiveEffort: t.effort ? t.effort.effective : (t.storedEffort ?? null),
           input: u.input,
           cacheRead: u.cacheRead,
           cacheWrite: u.cacheWrite,
@@ -1211,59 +1293,53 @@ export function createRoleRecorder(d: {
     onRunEnd(runId: string, session: string | undefined, ended: "end" | "error"): void {
       const t = track(runId);
       if (session) t.session ??= canonKey(session);
-      if (t.ended) return;
       t.ended = true;
       const endTs = d.now();
       t.endTs = endTs;
-      const snap = { ...t };
+      // Each end writes the row again, with all the run did until the write runs: the attempts before it, and a result that
+      // came right behind the end.
       safe(() => {
         const sink = d.sink();
-        if (!sink || !snap.session) return;
+        const own = t.session;
+        if (!sink || !own) return;
         const parentRun = ensureParent(runId, t, sink);
-        snap.startTs = t.startTs;
-        const place = placeOf(snap.session);
+        const place = placeOf(own);
         const area = place.rootSession !== null;
         const promptTs =
-          snap.ownerPromptTs ??
+          t.ownerPromptTs ??
           (place.role === "megachat"
-            ? promptInForce(snap.session!, snap.startTs)
+            ? promptInForce(own, t.startTs)
             : area
-              ? promptInForce(place.rootSession!, snap.startTs)
+              ? promptInForce(place.rootSession!, t.startTs)
               : null);
-        const sawTools = snap.tools > 0;
+        const sawTools = t.tools > 0;
         sink.upsertRoleRun({
           ...place,
           runId,
           ts: endTs,
-          session: snap.session!,
+          session: own,
           parentRun,
-          startTs: snap.startTs,
+          startTs: t.startTs,
           endTs,
           ended,
           // Never "done": null until a negative verdict or the window's close; `error` at once for an error end.
           outcome: ended === "error" ? "error" : null,
           outcomeReason: ended === "error" ? "lifecycle-error" : null,
           ownerCorrection: null,
-          gradeDueTs: ended === "end" && d.gradable(snap.session) ? endTs + GRADE_WINDOW_MS : null,
-          retries: sink.roleFailedStreak(snap.session!, snap.startTs),
-          toolCalls: sawTools ? snap.tools : null,
-          checks: sawTools ? snap.checks : null,
+          gradeDueTs: ended === "end" && d.gradable(own) ? endTs + GRADE_WINDOW_MS : null,
+          retries: sink.roleFailedStreak(own, t.startTs),
+          toolCalls: sawTools ? t.tools : null,
+          checks: sawTools ? t.checks : null,
           ownerPromptTs: promptTs,
-          ownerTurn: snap.ownerPromptTs !== undefined,
+          ownerTurn: t.ownerPromptTs !== undefined,
         });
         // A root run that named a ticket is that ticket's specification or verification cost.
         if (place.role === "megachat")
-          for (const l of snap.links ?? []) {
-            const ticket = resolveTicketKey(l.key, snap.session!);
+          for (const l of t.links ?? []) {
+            const ticket = resolveTicketKey(l.key, own);
             const tp = placeOf(ticket);
-            if (tp.ticket !== ticket || tp.rootSession !== snap.session) continue;
-            sink.insertRoleLink({
-              runId,
-              ticket,
-              kind: l.kind,
-              ts: snap.startTs,
-              session: snap.session!,
-            });
+            if (tp.ticket !== ticket || tp.rootSession !== own) continue;
+            sink.insertRoleLink({ runId, ticket, kind: l.kind, ts: t.startTs, session: own });
           }
         sink.settleRoleRunsDue(endTs);
       });

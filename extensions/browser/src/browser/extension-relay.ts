@@ -491,11 +491,48 @@ export async function ensureChromeExtensionRelayServer(opts: {
       });
     };
 
+    // FORK 2026-12-17 (bible M24): a client on `/cdp/page/<targetId>` is bound to that tab. It
+    // hears only that tab's target events, so a Playwright connection there attaches one page
+    // instead of every shared tab (13.4 s for 5 tabs on the Pi).
+    const boundTargetByClient = new WeakMap<WebSocket, string>();
+
+    const eventTargetId = (evt: CdpEvent): string | undefined => {
+      const params = (evt.params ?? {}) as {
+        targetId?: unknown;
+        targetInfo?: { targetId?: unknown };
+        sessionId?: unknown;
+      };
+      if (typeof params.targetInfo?.targetId === "string") {
+        return params.targetInfo.targetId;
+      }
+      if (typeof params.targetId === "string") {
+        return params.targetId;
+      }
+      const session =
+        typeof evt.sessionId === "string"
+          ? evt.sessionId
+          : typeof params.sessionId === "string"
+            ? params.sessionId
+            : undefined;
+      return session ? connectedTargets.get(session)?.targetId : undefined;
+    };
+
     const broadcastToCdpClients = (evt: CdpEvent) => {
       const msg = JSON.stringify(evt);
+      let evtTarget: string | undefined | null = null;
       for (const ws of cdpClients) {
         if (ws.readyState !== WebSocket.OPEN) {
           continue;
+        }
+        const bound = boundTargetByClient.get(ws);
+        if (bound) {
+          if (evtTarget === null) {
+            evtTarget = eventTargetId(evt);
+          }
+          // An event we cannot place still goes out: dropping it could starve the bound page.
+          if (evtTarget && evtTarget !== bound) {
+            continue;
+          }
         }
         ws.send(msg);
       }
@@ -573,6 +610,7 @@ export async function ensureChromeExtensionRelayServer(opts: {
     };
 
     const ensureTargetEventsForClient = (ws: WebSocket, mode: "autoAttach" | "discover") => {
+      const bound = boundTargetByClient.get(ws);
       // FORK 2026-04-30 (Bible §5.81f): replay BOTH Target.targetCreated AND
       // Target.attachedToTarget for every connected target on autoAttach.
       // chrome-devtools-mcp uses puppeteer's connectOverCDP, which calls
@@ -582,6 +620,9 @@ export async function ensureChromeExtensionRelayServer(opts: {
       // even though the relay is forwarding correctly — the chrome-mcp
       // attach times out waiting for tabs to become available.
       for (const target of connectedTargets.values()) {
+        if (bound && target.targetId !== bound) {
+          continue;
+        }
         // FORK 2026-04-30 (Bible §5.81f): Target.targetCreated announces a
         // target's EXISTENCE; Target.attachedToTarget announces ATTACHMENT.
         // Chrome distinguishes them via the `attached` flag — created with
@@ -1268,6 +1309,9 @@ export async function ensureChromeExtensionRelayServer(opts: {
         new URL(req?.url ?? "/", "http://relay").pathname,
       );
       const boundTargetId = pageMatch ? decodeURIComponent(pageMatch[1]) : undefined;
+      if (boundTargetId) {
+        boundTargetByClient.set(ws, boundTargetId);
+      }
 
       ws.on("message", async (data) => {
         let cmd: CdpCommand | null = null;
@@ -1305,7 +1349,11 @@ export async function ensureChromeExtensionRelayServer(opts: {
               routedCmd = { ...cmd, sessionId: bound.sessionId };
             }
           }
-          const result = await routeCdpCommand(routedCmd);
+          let result = await routeCdpCommand(routedCmd);
+          if (boundTargetId && cmd.method === "Target.getTargets") {
+            const all = (result as { targetInfos?: Array<{ targetId?: string }> }).targetInfos;
+            result = { targetInfos: (all ?? []).filter((t) => t.targetId === boundTargetId) };
+          }
 
           // FORK 2026-04-30 (Bible §5.81f): send the response BEFORE replaying
           // target events. Both Playwright and puppeteer set up their CDPSession

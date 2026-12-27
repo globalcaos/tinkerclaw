@@ -20,6 +20,7 @@ import type { MutationProposal } from "openclaw/plugin-sdk/fork-recipe-engine";
 import { proposeStepRewrites } from "openclaw/plugin-sdk/fork-recipe-engine";
 import type { ApplyProposalInput, ApplyResult } from "./recipe-apply.js";
 import { isApplyEnabled } from "./recipe-apply.js";
+import { normTitle } from "./recipe-extract.js";
 import { readStepStruggle, type StruggleReport } from "./step-struggle.js";
 
 export interface OptimizeDeps {
@@ -27,6 +28,11 @@ export interface OptimizeDeps {
   readArchivedPlans: (kitRef: string) => Promise<Plan[]>;
   /** The recipe's current version number (for MutationProposal.baseVersion). Default 1. */
   baseVersion?: number;
+  /**
+   * The titles of the recipe's steps today, in order. A plan row says only its place, so a run of a recipe
+   * with other steps would blame today's step at that place; such runs are left out.
+   */
+  stepTitles?: string[];
   /** Apply one proposal via the recipe-apply 5-rail path. Injected for testability. */
   applyProposal: (input: ApplyProposalInput) => Promise<ApplyResult>;
   /** Env for the kill-switch (RECIPE_AUTOAPPLY_ENABLED). Default process.env. */
@@ -73,7 +79,16 @@ function toApplyInput(p: MutationProposal): ApplyProposalInput {
  * kill-switch is on (proposes-only by default).
  */
 export async function optimizeRecipe(kitRef: string, deps: OptimizeDeps): Promise<OptimizeResult> {
-  const plans = await deps.readArchivedPlans(kitRef);
+  const sameTitles = (titles: string[], today: string[]) =>
+    titles.length === today.length && titles.every((t, i) => normTitle(t) === normTitle(today[i]));
+  const plans = (await deps.readArchivedPlans(kitRef)).filter(
+    (p) =>
+      !deps.stepTitles ||
+      sameTitles(
+        p.steps.map((s) => s.title),
+        deps.stepTitles,
+      ),
+  );
   const struggleBefore = readStepStruggle(kitRef, plans);
 
   const proposed = proposeStepRewrites({

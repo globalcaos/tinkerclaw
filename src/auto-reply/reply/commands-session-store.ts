@@ -1,6 +1,6 @@
 import type { SessionEntry } from "../../config/sessions.js";
 import { updateSessionStore } from "../../config/sessions.js";
-import { applyAbortCutoffToSessionEntry, type AbortCutoff } from "./abort-cutoff.js";
+import { markSessionStopped, type AbortCutoff } from "./abort-cutoff.js";
 import type { CommandHandler } from "./commands-types.js";
 
 type CommandParams = Parameters<CommandHandler>[0];
@@ -31,9 +31,7 @@ export async function persistAbortTargetEntry(params: {
     return false;
   }
 
-  entry.abortedLastRun = true;
-  applyAbortCutoffToSessionEntry(entry, abortCutoff);
-  entry.updatedAt = Date.now();
+  markSessionStopped(entry, abortCutoff);
   sessionStore[key] = entry;
 
   if (storePath) {
@@ -42,9 +40,7 @@ export async function persistAbortTargetEntry(params: {
       if (!nextEntry) {
         return;
       }
-      nextEntry.abortedLastRun = true;
-      applyAbortCutoffToSessionEntry(nextEntry, abortCutoff);
-      nextEntry.updatedAt = Date.now();
+      markSessionStopped(nextEntry, abortCutoff);
       store[key] = nextEntry;
     });
   }

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- FORK 2026-10-19 (the architect: phone app) — the Jarvis build talks plain HTTP only to the phone door on
+<!-- FORK 2026-10-19 (phone app) — the Jarvis build talks plain HTTP only to the phone door on
      the tailnet (WireGuard already encrypts it). Everything else must be HTTPS. A door on a new
      address needs its IP here, or a MagicDNS *.ts.net name. -->
 <network-security-config>

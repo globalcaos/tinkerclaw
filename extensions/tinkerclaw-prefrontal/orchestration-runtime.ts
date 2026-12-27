@@ -75,11 +75,39 @@ export function concurrencyCap(): number {
   return Math.max(1, Math.min(16, cores - 2));
 }
 
+/** Runs at most `size` tasks at once; the others wait and start in order. */
+function createLimiter(size: number) {
+  let free = size;
+  const waiting: Array<() => void> = [];
+  return async <T>(task: () => Promise<T>): Promise<T> => {
+    if (free > 0) {
+      free--;
+    } else {
+      await new Promise<void>((resolve) => waiting.push(resolve));
+    }
+    try {
+      return await task();
+    } finally {
+      const next = waiting.shift();
+      if (next) {
+        next();
+      } else {
+        free++;
+      }
+    }
+  };
+}
+
 export function createOrchestrationRuntime(deps: OrchestrationDeps) {
   const cap =
     typeof deps.maxInFlight === "number" && Number.isFinite(deps.maxInFlight)
       ? Math.max(1, Math.min(concurrencyCap(), Math.floor(deps.maxInFlight)))
       : concurrencyCap();
+  // The cap is on subagents, so it sits around the spawn: a script may start several parallel(),
+  // pipeline() and agent() calls side by side.
+  const inFlight = createLimiter(cap);
+  const spawn: OrchestrationDeps["spawn"] = (prompt, opts) =>
+    inFlight(() => deps.spawn(prompt, opts));
   /**
    * Spawn one subagent. Without a schema → its final text. With a schema → the
    * validated object (typed self-correction via SS1's bounded re-dispatch).
@@ -96,9 +124,9 @@ export function createOrchestrationRuntime(deps: OrchestrationDeps) {
       );
     }
     if (opts?.schema) {
-      return agentWithSchema((p) => deps.spawn(p, opts), prompt, opts.schema);
+      return agentWithSchema((p) => spawn(p, opts), prompt, opts.schema);
     }
-    const r = await deps.spawn(prompt, opts);
+    const r = await spawn(prompt, opts);
     return r.finalText;
   }
 
@@ -147,48 +175,26 @@ export function createOrchestrationRuntime(deps: OrchestrationDeps) {
   ): Promise<Array<Settled<unknown>>> {
     // At most `cap` items in flight; an item keeps its slot through all its stages. Before
     // 2026-10-09 every item started at once, so a 20-item pipeline asked for 20 subagents.
-    let free = cap;
-    const waiting: Array<() => void> = [];
-    const acquire = (): Promise<void> => {
-      if (free > 0) {
-        free--;
-        return Promise.resolve();
-      }
-      return new Promise<void>((resolve) => waiting.push(resolve));
-    };
-    const release = (): void => {
-      const next = waiting.shift();
-      if (next) {
-        next();
-      } else {
-        free++;
-      }
-    };
-    return Promise.all(
-      items.map(async (item, index): Promise<Settled<unknown>> => {
-        await acquire();
+    const itemsInFlight = createLimiter(cap);
+    const runItem = async (item: T, index: number): Promise<Settled<unknown>> => {
+      let cur: unknown = item;
+      for (const stage of stages) {
         try {
-          let cur: unknown = item;
-          for (const stage of stages) {
-            try {
-              cur = await stage(cur, item, index);
-            } catch (err) {
-              // drop this item (skip its remaining stages) but classify + attribute
-              // the failure instead of dropping a silent null.
-              const e = err as { kind?: ClassifiedError["kind"] };
-              return {
-                ok: false,
-                error: classifyError(e && e.kind ? e.kind : "execution-error", String(err)),
-                index,
-              };
-            }
-          }
-          return { ok: true, value: cur };
-        } finally {
-          release();
+          cur = await stage(cur, item, index);
+        } catch (err) {
+          // drop this item (skip its remaining stages) but classify + attribute
+          // the failure instead of dropping a silent null.
+          const e = err as { kind?: ClassifiedError["kind"] };
+          return {
+            ok: false,
+            error: classifyError(e && e.kind ? e.kind : "execution-error", String(err)),
+            index,
+          };
         }
-      }),
-    );
+      }
+      return { ok: true, value: cur };
+    };
+    return Promise.all(items.map((item, index) => itemsInFlight(() => runItem(item, index))));
   }
 
   /** Start a new phase (grouping label) — emitted to the onPhase sink. */

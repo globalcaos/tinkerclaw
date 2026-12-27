@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isGeneratedFile, isTestFile } from "./capability-coverage.mjs";
+import { isFinishedOneShot, isGeneratedFile, isTestFile } from "./capability-coverage.mjs";
 // Tests for the capability-coverage scorer's test-file filter. Dependency-free; run with:
 //   node --test scripts/bible/capability-coverage.test.mjs
 //
@@ -48,4 +48,30 @@ test("generated data files are not capabilities", () => {
     assert.equal(isGeneratedFile(name), true, name);
   for (const name of ["unroutable-models.ts", "generated-config.ts", "regenerate.ts"])
     assert.equal(isGeneratedFile(name), false, name);
+});
+
+// 2026-12-24: ten one-off jobs (kind "at", deleteAfterRun) that ran once and failed stayed in
+// jobs.json disabled, and each counted as BLIND. A finished one-off cannot go silent; a switched-off
+// recurring job, or a one-off that never ran, still can.
+test("a finished one-off job is not a capability; other switched-off jobs still are", () => {
+  const ran = { lastRunAtMs: 1797931501584 };
+  const oneShot = { enabled: false, deleteAfterRun: true, schedule: { kind: "at" } };
+  assert.equal(isFinishedOneShot(oneShot, ran), true, "ran once, failed, kept disabled");
+  assert.equal(isFinishedOneShot(oneShot, {}), false, "never ran");
+  assert.equal(isFinishedOneShot({ ...oneShot, enabled: true }, ran), false, "still enabled");
+  assert.equal(
+    isFinishedOneShot({ ...oneShot, deleteAfterRun: undefined }, ran),
+    false,
+    "not delete-after-run",
+  );
+  assert.equal(
+    isFinishedOneShot({ ...oneShot, schedule: { kind: "cron" } }, ran),
+    false,
+    "recurring",
+  );
+  assert.equal(
+    isFinishedOneShot({ ...oneShot, schedule: { kind: "every" } }, ran),
+    false,
+    "recurring",
+  );
 });

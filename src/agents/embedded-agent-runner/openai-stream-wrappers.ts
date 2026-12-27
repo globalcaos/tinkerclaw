@@ -308,6 +308,11 @@ export function createOpenAIThinkingLevelWrapper(
   }
   return (model, context, options) => {
     if (!shouldApplyOpenAIReasoningCompatibility(model)) {
+      if (thinkingLevel === "max" || thinkingLevel === "xhigh") {
+        console.error(
+          `[openai-effort] provider=${String(model.provider ?? "?")} model=${String(model.id ?? "?")} level=${thinkingLevel} sent=(not set: no reasoning compat)`,
+        );
+      }
       if (thinkingLevel === "off") {
         return underlying(model, context, options);
       }
@@ -329,6 +334,13 @@ export function createOpenAIThinkingLevelWrapper(
         payloadObj,
         thinkingLevel,
       });
+      // FORK 2026-12-18: the effort actually put on the wire, for the levels that have been dropped silently
+      // before (max → high at the profile, max → xhigh at the mapper). One line per request at xhigh/max only.
+      if (thinkingLevel === "max" || thinkingLevel === "xhigh") {
+        console.error(
+          `[openai-effort] provider=${String(model.provider ?? "?")} model=${String(model.id ?? "?")} level=${thinkingLevel} sent=${reasoningEffort}`,
+        );
+      }
       if (existingReasoning === "none") {
         payloadObj.reasoning = { effort: reasoningEffort };
         return;

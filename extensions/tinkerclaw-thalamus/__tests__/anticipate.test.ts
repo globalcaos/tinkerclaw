@@ -270,8 +270,10 @@ describe("rounds: does round 1 already know where to look", () => {
     });
     const r = anticipateReport(
       [
-        row({ rounds: 4 }),
-        row({ rounds: 1, pointerSkip: "index-building" }),
+        row({ rounds: 4, pointers: [] }),
+        row({ rounds: 1, pointers: [], pointerSkip: "index-building" }),
+        row({ rounds: 40, source: "cron", pointers: [], pointerSkip: "subagent-or-cron" }),
+        row({ rounds: 20, source: "" }),
         row({ rounds: 3, pointers: [p(false, 3)] }),
         row({ rounds: 5, pointers: [p(false)] }),
         row({ rounds: 1, pointers: [p(true, 1)] }),
@@ -279,8 +281,8 @@ describe("rounds: does round 1 already know where to look", () => {
       ],
       50,
     );
-    expect(r.tasks).toBe(5);
-    expect(r.none).toMatchObject({ tasks: 2, meanRounds: 2.5, oneRound: 0.5, pointerOpened: 0 });
+    expect(r.tasks).toBe(7);
+    expect(r.none).toMatchObject({ tasks: 1, meanRounds: 4, oneRound: 0, pointerOpened: 0 });
     expect(r.watched).toMatchObject({
       tasks: 2,
       meanRounds: 4,
@@ -289,7 +291,7 @@ describe("rounds: does round 1 already know where to look", () => {
       roundsBeforeOpen: 2,
     });
     expect(r.shown).toMatchObject({ tasks: 1, oneRound: 1, pointerOpened: 1, meanOpenRound: 1 });
-    expect(r.skips).toEqual({ "index-building": 1 });
+    expect(r.skips).toEqual({ "index-building": 1, "subagent-or-cron": 1 });
     expect(r.found).toEqual({ note: 3, chat: 0 });
   });
 });

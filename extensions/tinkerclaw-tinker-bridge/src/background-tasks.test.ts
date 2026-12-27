@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -26,10 +27,12 @@ import {
   BRIDGE_STOP_BACKGROUND_TASKS_SLOT,
   backgroundJobsFor,
   type BackgroundTaskHolder,
+  conversationInStore,
   publishBackgroundTasksSeam,
   sessionKeysMatch,
 } from "./background-tasks.js";
 import { setUnpromptedWakeSender } from "./unprompted-turn.js";
+import { type PoolWorker, SessionWorkerPool } from "./worker-pool.js";
 import { ClaudeCodeWorker, type WorkerSpawnParams } from "./worker.js";
 
 const T0 = 1_800_000_000_000;
@@ -72,6 +75,19 @@ beforeEach(() => {
 afterEach(() => {
   setUnpromptedWakeSender(null);
   vi.useRealTimers();
+});
+
+describe("a worker whose cut turn waits for a renewed login (2026-12-21)", () => {
+  it("counts as busy until the wait ends, so the pool neither stops nor respawns it", () => {
+    const { w } = idleWorker();
+    expect(w.isBusy()).toBe(false);
+    const release = w.holdForLogin();
+    expect(w.isBusy()).toBe(true);
+    expect(w.busyReason()).toBe("its turn waits for a renewed login");
+    release();
+    release();
+    expect(w.isBusy()).toBe(false);
+  });
 });
 
 describe("a worker's live background tasks", () => {
@@ -132,6 +148,136 @@ describe("the list the page polls", () => {
     expect(sessionKeysMatch("agent:main:fractal:p1", "agent:main:tinker:abc")).toBe(false);
     expect(sessionKeysMatch("agent:main:tinker:abcd", "tinker:abc")).toBe(false);
     expect(sessionKeysMatch(undefined, "tinker:abc")).toBe(false);
+  });
+
+  // FORK 2026-12-22 (bug id jobs-of-another-agent): each agent has a chat called "main".
+  it("takes a key without an agent for the default agent's, in the list and for Stop", async () => {
+    const stopped: string[] = [];
+    const worker = (agent: string) => ({
+      ...holder(`agent:${agent}:main`, [{ id: agent, description: "build", startedAt: T0 }]),
+      stopBackgroundTasks: async () => {
+        stopped.push(agent);
+        return { asked: 1, stopped: 1 };
+      },
+    });
+    const workers = [worker("main"), worker("work")];
+    let defaultAgent = "main";
+    publishBackgroundTasksSeam(
+      () => ({ all: () => workers }),
+      () => defaultAgent,
+    );
+    const seam = (slot: string) =>
+      (globalThis as Record<symbol, unknown>)[Symbol.for(slot)] as (key: string) => unknown;
+    const list = seam(BRIDGE_BACKGROUND_TASKS_SLOT);
+    expect(list("main")).toEqual([expect.objectContaining({ id: "main" })]);
+    expect(list("agent:work:main")).toEqual([expect.objectContaining({ id: "work" })]);
+    await seam(BRIDGE_STOP_BACKGROUND_TASKS_SLOT)("main");
+    expect(stopped).toEqual(["main"]);
+    defaultAgent = "work";
+    expect(list("main")).toEqual([expect.objectContaining({ id: "work" })]);
+  });
+
+  describe("after `/new`, which keeps the tab's key", () => {
+    const TAB = "agent:main:tinker:abc";
+    let dir: string;
+    beforeEach(() => {
+      dir = mkdtempSync(join(tmpdir(), "bg-tasks-store-"));
+    });
+    afterEach(() => rmSync(dir, { recursive: true, force: true }));
+    const store = () => join(dir, "sessions.json");
+    const tabIsIn = (sessionId: string) =>
+      writeFileSync(store(), JSON.stringify({ [TAB]: { sessionId, updatedAt: T0 } }));
+    /** The pool is the real one; each worker of it has one job, named after its conversation. */
+    function chat() {
+      const pool = new SessionWorkerPool({
+        sweepIntervalMs: 0,
+        freeMemBytes: () => 64 * 2 ** 30,
+        createWorker: ({ openclawSessionId, ...params }): PoolWorker => ({
+          ...holder(params.openclawSessionKey, [
+            { id: `job of ${openclawSessionId}`, description: "build", startedAt: T0 },
+          ]),
+          sessionKey: params.sessionKey,
+          openclawSessionId,
+          toolsOff: params.toolsOff,
+          sessionId: null,
+          isBusy: () => true,
+          kill: () => {},
+          on: () => {},
+        }),
+      });
+      publishBackgroundTasksSeam(
+        () => pool,
+        () => "main",
+        (key) => conversationInStore(key, store()),
+      );
+      const list = (globalThis as Record<symbol, unknown>)[
+        Symbol.for(BRIDGE_BACKGROUND_TASKS_SLOT)
+      ] as (key: string) => Array<{ id: string }>;
+      return {
+        jobs: () => list("tinker:abc").map((j) => j.id),
+        goesOn: (ended: string, next: string) => pool.conversationGoesOn(ended, next),
+        run: (openclawSessionId?: string) =>
+          pool.getOrCreate({
+            sessionKey: `key of ${openclawSessionId}`,
+            cwd: "/tmp",
+            openclawSessionKey: TAB,
+            openclawSessionId,
+          }),
+      };
+    }
+
+    // FORK 2026-12-22 (bug id old-jobs-after-new): the worker of the conversation the tab has left stays while its job
+    // runs, and the new conversation showed that job as its own; its Fractal waited for it.
+    it("leaves out the jobs of the conversation the tab has left, until it is back there", () => {
+      const { run, jobs } = chat();
+      tabIsIn("first");
+      run("first");
+      expect(jobs()).toEqual(["job of first"]);
+      tabIsIn("second");
+      expect(jobs()).toEqual([]);
+      run("second");
+      expect(jobs()).toEqual(["job of second"]);
+      tabIsIn("first");
+      expect(jobs()).toEqual(["job of first"]);
+    });
+
+    // FORK 2026-12-22 (bug id daily-reset-counts-as-new)
+    it("keeps the jobs of the evening after the gateway's own reset in the night, until the user types /new", () => {
+      const { run, jobs, goesOn } = chat();
+      run("evening");
+      tabIsIn("morning");
+      goesOn("evening", "morning");
+      expect(jobs()).toEqual(["job of evening"]);
+      run("morning");
+      expect(jobs()).toEqual(["job of evening", "job of morning"]);
+      tabIsIn("next day");
+      goesOn("morning", "next day");
+      expect(jobs()).toEqual(["job of evening", "job of morning"]);
+      tabIsIn("after /new");
+      expect(jobs()).toEqual([]);
+    });
+
+    // A plugin's side run (Skill Workshop's review of a turn) has the tab's key and a session id of its own.
+    it("keeps the chat's jobs while a side run uses the tab's key", () => {
+      const { run, jobs } = chat();
+      tabIsIn("first");
+      run("first");
+      run("review-1f0c");
+      expect(jobs()).toEqual(["job of first"]);
+    });
+
+    it("shows every job when nothing says which conversation it belongs to", () => {
+      const { run, jobs } = chat();
+      run("first");
+      expect(jobs()).toEqual(["job of first"]); // no store yet
+      writeFileSync(store(), "{");
+      expect(jobs()).toEqual(["job of first"]);
+      writeFileSync(store(), JSON.stringify({ "agent:main:main": { sessionId: "x" } }));
+      expect(jobs()).toEqual(["job of first"]);
+      tabIsIn("second");
+      run(undefined); // a worker of an older version names no conversation
+      expect(jobs()).toEqual(["job of undefined"]);
+    });
   });
 
   it("lists every live worker's tasks of that chat as background jobs, oldest first", () => {

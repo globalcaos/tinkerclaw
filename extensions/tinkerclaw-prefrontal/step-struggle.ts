@@ -21,9 +21,10 @@ import type { Plan, PlanStep } from "openclaw/plugin-sdk/fork-prefrontal-schema"
 
 /** One step's struggle profile aggregated across a recipe's archived runs. */
 export interface StepStruggle {
+  /** Where the newest run has the step. */
   stepIndex: number;
   title: string;
-  /** Runs in which this step was at least dispatched (status !== "pending"). */
+  /** Runs in which this step was dispatched. */
   runs: number;
   /** Runs in which this step did NOT cleanly succeed (error status OR an error envelope). */
   failures: number;
@@ -46,9 +47,10 @@ function stepFailed(step: PlanStep): boolean {
   return step.status === "error" || step.error !== undefined;
 }
 
-/** A step "ran" in a plan when it was at least dispatched (not still pending). */
+/** A step "ran" in a plan when it was at least dispatched: not still pending, and not left out by its
+ * `when:` guard, which the runner archives as `done` with this note. */
 function stepRan(step: PlanStep): boolean {
-  return step.status !== "pending";
+  return step.status !== "pending" && !step.note?.startsWith("skipped (when: ");
 }
 
 /**
@@ -74,19 +76,42 @@ export function deriveStruggleThreshold(recipeMeanFailureRate: number): number {
   return Math.min(0.9, Math.max(0.2, scaled));
 }
 
+/** What tells a plan's steps apart across runs: the title, numbered when a plan has it twice. */
+function stepKeys(plan: Plan): string[] {
+  const seen = new Map<string, number>();
+  return plan.steps.map(({ title }) => {
+    const n = (seen.get(title) ?? 0) + 1;
+    seen.set(title, n);
+    return `${n} ${title}`;
+  });
+}
+
 /**
  * Aggregate a recipe's archived plans into a per-step struggle report. The caller
  * passes the Plan[] already filtered to this kitRef. Pure: no fs, no throw on empty.
+ *
+ * The recipe may have been edited between two runs, so a step is counted under its title, not its
+ * place: by place, the failures of a step that moved would count against whatever stands there now.
+ * A step the newest run no longer has is left out.
  */
 export function readStepStruggle(kitRef: string, plans: Plan[]): StruggleReport {
-  // Accumulate per stepIndex. Title is taken from the first plan that has the step.
+  const newest = plans.reduce<Plan | undefined>(
+    (a, b) => (a && a.started > b.started ? a : b),
+    undefined,
+  );
+  const placeNow = new Map(newest ? stepKeys(newest).map((key, i) => [key, i]) : []);
+  // Accumulate per place in the newest run.
   const acc = new Map<
     number,
     { title: string; runs: number; failures: number; kinds: Map<string, number> }
   >();
   for (const plan of plans) {
-    plan.steps.forEach((step, i) => {
-      if (!stepRan(step)) return;
+    const keys = stepKeys(plan);
+    plan.steps.forEach((step, was) => {
+      const i = placeNow.get(keys[was]);
+      if (i === undefined || !stepRan(step)) {
+        return;
+      }
       const cur = acc.get(i) ?? { title: step.title, runs: 0, failures: 0, kinds: new Map() };
       cur.runs += 1;
       if (stepFailed(step)) {

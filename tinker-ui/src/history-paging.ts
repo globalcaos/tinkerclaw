@@ -670,6 +670,29 @@ export function archiveRowsAfterClear(
 }
 
 /**
+ * FORK 2026-12-19 — the owner thought an area mega-chat history was lost (13:24). A /clear at 09:03 had done what
+ * 5.75-A says: page wiped, session evicted, and the floor above (archiveRowsAfterClear) kept the cleared turns from
+ * paging back. Four hours later he wanted to read them. The floor stays; he lifts it on purpose, per tab, for ONE
+ * clear: `revealedAt` is the clear stamp he asked to see past. Only the archive that clear made (its reset instant
+ * within REVEAL_CLEAR_SLOP_MS of the stamp: the page stamps its click, then the gateway's reset instant) is served
+ * whole; an older archive (an earlier clear) still meets the floor, and a newer /clear has a new stamp, so the
+ * reveal no longer matches and the floor is back. The model's context is not touched: this is the page only.
+ */
+export const REVEAL_CLEAR_SLOP_MS = 60_000;
+export function clearFloorFor(
+  clearedAt: number | null,
+  revealedAt: number | null,
+  archiveResetAt: number | null,
+): number | null {
+  if (clearedAt === null || revealedAt === null || revealedAt !== clearedAt) {
+    return clearedAt;
+  }
+  return archiveResetAt !== null && Math.abs(archiveResetAt - clearedAt) <= REVEAL_CLEAR_SLOP_MS
+    ? null
+    : clearedAt;
+}
+
+/**
  * The client row that marks an archive on the page: below the archive it closes, labelled by what
  * it was (`kind`). A run boundary.
  */
@@ -1432,4 +1455,60 @@ export function removeRowsInPlace(page: unknown[], remove: ReadonlySet<unknown>)
     }
   }
   page.length = j;
+}
+
+export type ChatLoadOptions = { force?: boolean; catchUp?: boolean };
+
+/**
+ * Only the selected chat can owe a read on return. A switch already reads its own tail.
+ * Keep the reconnect flags and coalesce hidden events, without taking a cursor snapshot
+ * until the pane is visible. A pre-hide reply may predate those events: let it merge first.
+ */
+export function createChatHistoryDemand(deps: {
+  visible: (key: string) => boolean;
+  matches: (a: string, b: string) => boolean;
+  read: (opts: ChatLoadOptions) => Promise<void>;
+}) {
+  let owed: { key: string; opts: ChatLoadOptions } | undefined;
+  let reading: { key: string; opts: ChatLoadOptions; done: Promise<void> } | undefined;
+
+  function defer(key: string, opts: ChatLoadOptions = {}) {
+    const prior = owed && deps.matches(owed.key, key) ? owed.opts : undefined;
+    owed = {
+      key,
+      opts: { force: opts.force || prior?.force, catchUp: opts.catchUp || prior?.catchUp },
+    };
+    return owed;
+  }
+
+  /** A change to another tab needs only its badge. The selected but obscured tab also needs a tail. */
+  function changed(key: string, selected: string): boolean {
+    if (!deps.matches(key, selected)) return true;
+    if (deps.visible(selected)) return false;
+    defer(selected, reading && deps.matches(reading.key, selected) ? reading.opts : {});
+    return true;
+  }
+
+  async function load(key: string, opts: ChatLoadOptions = {}): Promise<void> {
+    const demand = defer(key, opts);
+    if (!deps.visible(key)) return;
+    owed = undefined;
+    const current = { ...demand, done: deps.read(demand.opts) };
+    reading = current;
+    try {
+      await current.done;
+    } finally {
+      if (reading === current) reading = undefined;
+    }
+  }
+
+  async function resume(key: string): Promise<void> {
+    if (!owed || !deps.matches(key, owed.key) || !deps.visible(key)) return;
+    if (reading && deps.matches(key, reading.key)) {
+      await reading.done.catch(() => undefined);
+    }
+    if (owed && deps.matches(key, owed.key) && deps.visible(key)) await load(key);
+  }
+
+  return { load, changed, resume };
 }

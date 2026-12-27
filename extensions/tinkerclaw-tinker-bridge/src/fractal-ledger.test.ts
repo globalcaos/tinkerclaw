@@ -1,7 +1,8 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   buildLedgerRow,
   checkClaims,
@@ -87,6 +88,29 @@ describe("collectWrites", () => {
   });
 });
 
+describe("checkClaims and a file the run wrote", () => {
+  it("looks for it where the run wrote it, not at a file of the same name elsewhere", async () => {
+    const deps = {
+      home: HOME,
+      repos: [],
+      bases: ["/other"],
+      pathExists: async (p: string) => p === "/other/src/file.ts" || p === "/work/b/src/kept.ts",
+    };
+    const claims = await checkClaims(
+      [
+        { ref: "src/file.ts", kind: "path" },
+        { ref: "src/kept.ts", kind: "path" },
+      ],
+      { writes: ["/work/src/file.ts", "/work/a/src/kept.ts", "/work/b/src/kept.ts"], commits: [] },
+      deps,
+    );
+    expect(claims.map((c) => [c.ref, c.ok, c.why])).toEqual([
+      ["src/file.ts", false, "written by this run, gone now"],
+      ["src/kept.ts", true, "written by this run"],
+    ]);
+  });
+});
+
 describe("parseCommitLines", () => {
   it("reads git's `[branch sha] subject` lines, root and detached commits included", () => {
     const out = [
@@ -120,6 +144,15 @@ describe("inferRepoFromCommand", () => {
       inferRepoFromCommand("cd /tmp && cd $HOME/src/jarvis-icu && git commit -am x", HOME),
     ).toBe("/home/tester/src/jarvis-icu");
     expect(inferRepoFromCommand("git commit -m x", HOME)).toBeUndefined();
+  });
+
+  it("reads a relative folder from the one the command runs in", () => {
+    const from = (command: string) => inferRepoFromCommand(command, HOME, "/work");
+    expect(from("cd tools && git commit -m x")).toBe("/work/tools");
+    expect(from("cd /srv && cd app && git -C sub commit -m x")).toBe("/srv/app/sub");
+    expect(from('cd "$DIR" && git commit -m x')).toBeUndefined();
+    expect(from("cd - && git commit -m x")).toBeUndefined();
+    expect(from("git commit -m x")).toBeUndefined();
   });
 });
 
@@ -395,6 +428,167 @@ describe("recordFractalLedger", () => {
       sessionKey: "agent:main:fractal:P2",
       stream: "fractal-check",
       data: row,
+    });
+  });
+
+  // FORK 2026-12-22: the rows of runs whose tool calls, folders and commits are not the plain case, against real git.
+  describe("what a run really did", () => {
+    let work: string;
+    beforeEach(() => {
+      work = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "fractal-ledger-work-")));
+      dirs.push(work);
+    });
+
+    const git = (repo: string, args: string[], when = new Date()) =>
+      execFileSync("git", ["-C", repo, ...args], {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_AUTHOR_NAME: "tester",
+          GIT_AUTHOR_EMAIL: "tester@example.com",
+          GIT_COMMITTER_NAME: "tester",
+          GIT_COMMITTER_EMAIL: "tester@example.com",
+          GIT_COMMITTER_DATE: when.toISOString(),
+        },
+      });
+    /** A commit in a repo made for the test, and the line git printed for it. */
+    const commitIn = (repo: string, subject: string, when?: Date) => {
+      if (!fs.existsSync(path.join(repo, ".git"))) {
+        fs.mkdirSync(repo, { recursive: true });
+        git(repo, ["init", "--quiet"]);
+        git(repo, ["checkout", "--quiet", "-b", "main"]);
+      }
+      const line = git(repo, ["commit", "--allow-empty", "-m", subject], when).split("\n", 1)[0];
+      return { line, sha: parseCommitLines(line)[0].sha };
+    };
+    /** The row of a run in `work` with these Bash calls and this final text. */
+    const rowOf = async (
+      calls: ToolBufferedEvent[],
+      finalText: string,
+      deps: Parameters<typeof recordFractalLedger>[1] = {},
+    ) =>
+      (await recordFractalLedger(
+        {
+          runId: "fractal-P4",
+          model: "claude-opus-5-5",
+          prompt: "",
+          finalText,
+          usage: { cacheRead: 0, cacheWrite: 0, input: 0, output: 0 },
+          durationMs: 1,
+          cwd: work,
+          toolEvents: calls,
+        },
+        {
+          stateDir: path.join(work, "state"),
+          home: HOME,
+          repos: [path.join(work, "known")],
+          bases: [],
+          emit: () => {},
+          ...deps,
+        },
+      )) as FractalLedgerRow;
+    const bash = (id: string, command: string, output: string): ToolBufferedEvent[] => [
+      { ...start(id, "Bash", { command }), startedAt: Date.now() - 5_000 } as ToolBufferedEvent,
+      result(id, output),
+    ];
+
+    it("does not take a branch whose name looks like a commit id for that commit", async () => {
+      const repo = path.join(work, "known");
+      const { sha } = commitIn(repo, "first");
+      const branch = sha.startsWith("abc1234") ? "def5678" : "abc1234";
+      git(repo, ["branch", branch]);
+      const row = await rowOf([], `Repaired in \`${branch}\`, after \`${sha}\`.`);
+      expect(row.claims).toMatchObject([
+        { ref: branch, ok: false },
+        { ref: sha, ok: true },
+      ]);
+    });
+
+    it.each(["tail -20 build.log", "git -c commit.gpgsign=false status; tail -20 build.log"])(
+      "does not take an old commit in a log it read for its own: %s",
+      async (command) => {
+        const old = commitIn(path.join(work, "known"), "prior", new Date("2026-10-01T08:00:00Z"));
+        const row = await rowOf(
+          bash("a", command, `building\n${old.line}\nfailed`),
+          `The build fails since \`${old.sha}\`.`,
+        );
+        expect(row.commits).toEqual([]);
+        expect(row.verdict).toBe("clean");
+        expect(row.claims).toMatchObject([{ ref: old.sha, ok: true, byThisRun: false }]);
+      },
+    );
+
+    it.each([
+      "git commit -m x",
+      'git -C "/my repo" -c user.name="a b" commit -am x',
+      "cd /srv && git --no-pager cherry-pick abc1234",
+      "git add a.ts && git commit -m x -- a.ts && git push",
+    ])("takes the word of git itself: %s", async (command) => {
+      const row = await rowOf(bash("a", command, "[main 1234abc] x"), "Done.");
+      expect(row.commits.map((c) => c.sha)).toEqual(["1234abc"]);
+    });
+
+    it("is not kept busy by a git command with many flags", () => {
+      const calls = bash("a", `git${" --flag".repeat(26)} status`, "[main 1234abc] x");
+      const started = performance.now();
+      collectCommits(calls);
+      expect(performance.now() - started).toBeLessThan(500);
+    });
+
+    it("counts a commit that a script made while the call ran", async () => {
+      const made = commitIn(path.join(work, "known"), "shipped");
+      const row = await rowOf(bash("a", "./ship.sh", made.line), "Shipped.");
+      expect(row.commits).toEqual([{ sha: made.sha, repo: path.join(work, "known") }]);
+      expect(row.verdict).toBe("acted");
+    });
+
+    it("finds a commit in the folder the worker runs in", async () => {
+      const made = commitIn(work, "fix");
+      const row = await rowOf(
+        bash("a", "git commit -m fix", made.line),
+        `Committed \`${made.sha}\`.`,
+      );
+      expect(row.commits).toEqual([{ sha: made.sha, repo: work }]);
+      expect(row.claims).toMatchObject([{ ok: true, why: "committed by this run" }]);
+      expect(row.verdict).toBe("acted");
+    });
+
+    it("finds a commit in a folder the command names from there", async () => {
+      const made = commitIn(path.join(work, "tools"), "fix");
+      const row = await rowOf(
+        bash("a", "cd tools && git commit -m fix", made.line),
+        `Committed \`${made.sha}\`.`,
+      );
+      expect(row.commits).toEqual([{ sha: made.sha, repo: path.join(work, "tools") }]);
+      expect(row.verdict).toBe("acted");
+    });
+
+    it("notes a file named from the folder the worker runs in as a file there", async () => {
+      const row = await rowOf(
+        [start("a", "Write", { file_path: "src/x.ts" }), result("a", "ok")],
+        "",
+      );
+      expect(row.writes).toEqual([path.join(work, "src/x.ts")]);
+    });
+
+    it("does not count a write that never got a result", async () => {
+      const file = path.join(work, "never.md");
+      const row = await rowOf([start("a", "Write", { file_path: file })], "I stopped there.");
+      expect(row.writes).toEqual([]);
+      expect(row.verdict).toBe("clean");
+    });
+
+    it("says how many claims it did not check", async () => {
+      const names = Array.from({ length: 101 }, (_, i) => `\`/data/file-${i}.md\``);
+      const pathExists = async (p: string) => p !== "/data/file-100.md";
+      const row = await rowOf([], names.join(" "), { pathExists });
+      expect(row.claims).toHaveLength(100);
+      expect(row).toMatchObject({ claimsSkipped: 1, verdict: "unverified" });
+      const all = await rowOf([], names.slice(0, 100).join(" "), { pathExists });
+      expect(all).not.toHaveProperty("claimsSkipped");
+      expect(all.verdict).toBe("clean");
     });
   });
 

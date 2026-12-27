@@ -1,0 +1,11 @@
+#!/bin/bash
+# Install as the nightly backup's dedicated --rsync-path on the gateway host.
+# The encrypted network transport runs separately from the low-priority sender.
+# Limit this pull to 24 MiB/s so the transport also leaves CPU for chat.
+if [[ $1 == --server && $2 == --sender ]]; then
+  set -- --server --sender --bwlimit=24576 "${@:3}"
+fi
+nice -n 19 ionice -c3 rsync "$@"
+rc=$?
+echo "$(date '+%F %T') rc=$rc wall=${SECONDS}s cpu_children_user_sys=$(times | tail -1 | tr ' ' ,)" >> "$HOME/.cache/backup-pull-pi.log"
+exit "$rc"

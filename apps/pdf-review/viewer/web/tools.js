@@ -1,4 +1,4 @@
-import { BASE } from "./base.js";
+import { dialog } from "./comment-box.js";
 // Left-hand tools and the Select tool (2026-11-10). Need: select with a drag, keep the selection visible
 // after release so it can be changed, and offer a comment icon and a highlight colour button beside it.
 // Replaces the 2026-10-23 tap-a-word Comment tool.
@@ -297,7 +297,7 @@ function closeHighlight() {
   if (entered) { entered = false; app.eventBus.dispatch("switchannotationeditormode", { source: app, mode: 0 }); }
   place();
 }
-// ---- one tap, or two (the architect 2026-11-15 17:01) ----
+// ---- one tap, or two (2026-11-15 17:01) ----
 // "A double click should just select the word and open the contextual menu, allowing me to extend the selection",
 // and "when I single-click an existing marking, with comment or not, the comment card should not open". So:
 // - a tap on a marking shows that marking's tools (the bar below), on the laptop too, with no tool, 💬 Comment,
@@ -561,119 +561,8 @@ document.addEventListener("selectionchange", () => {
 });
 
 
-// Keep the comment box on screen. pdf.js places it once, as a percentage of the window, with a width it
-// measured once; turning the phone from landscape to portrait left it half off the right edge with Add
-// out of reach (the architect 2026-10-23 11:42). On open and on every resize, pull it back inside the window.
-const dialog = document.getElementById("commentManagerDialog");
-function fitDialog() {
-  if (!dialog?.open) return;
-  const m = 8;
-  dialog.style.maxWidth = `${innerWidth - 2 * m}px`;
-  const r = dialog.getBoundingClientRect();
-  if (r.right > innerWidth - m || r.left < m) dialog.style.left = `${Math.max(m, innerWidth - m - r.width)}px`;
-  if (r.bottom > innerHeight - m || r.top < m) dialog.style.top = `${Math.max(m, innerHeight - m - r.height)}px`;
-  window.__clientLog?.("comment-box-fit", { w: innerWidth, h: innerHeight, box: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)] });
-}
-if (dialog) new MutationObserver(() => requestAnimationFrame(fitDialog)).observe(dialog, { attributes: true, attributeFilter: ["open"] });
-addEventListener("resize", () => requestAnimationFrame(fitDialog));
-visualViewport?.addEventListener("resize", () => requestAnimationFrame(fitDialog));
-
-// Voice notes (the architect 2026-10-28: "When I put a comment marker, I want to be able to input a voice note
-// that goes into the text box ... press and hold on the lock button"). Holding the phone's side key
-// runs the Jarvis app's speech recognizer; Tinker (phone/pdf-reader.ts pdfDictate) hands the words here
-// while this viewer sits in its reader layer. With the comment box open they are added at the cursor,
-// and the input event turns Done on, as typing would. Closed box: false, and Tinker sends a chat prompt.
-const commentText = document.getElementById("commentManagerTextInput");
-window.__pdfDictate = (text) => {
-  const t = String(text ?? "").trim();
-  // The Edit paragraph popup, when open, sits above everything and owns the cursor.
-  const box = document.querySelector(".epText") || (dialog?.open ? commentText : null);
-  if (!box || !t) return false;
-  const v = box.value;
-  const at = box.selectionStart ?? v.length;
-  const end = box.selectionEnd ?? at;
-  const before = v.slice(0, at);
-  const after = v.slice(end);
-  const add = (before && !/\s$/.test(before) ? " " : "") + t + (/^[^\s.,;:!?)]/.test(after) ? " " : "");
-  box.value = before + add + after;
-  box.selectionStart = box.selectionEnd = at + add.length;
-  box.dispatchEvent(new Event("input", { bubbles: true }));
-  box.focus();
-  window.__clientLog?.("comment-dictate", { chars: t.length });
-  return true;
-};
-
-// 🎤 in the comment box (2026-11-25): a voice note is transcribed and written into the comment. Tap to record, tap again to stop. The audio goes to
-// /api/transcribe (server.py, speech-to-text on the host) and the words land at the cursor through
-// __pdfDictate, as the side-key dictation does. The Jarvis app's WebView grants the mic to this origin.
-if (dialog && navigator.mediaDevices?.getUserMedia && window.MediaRecorder) {
-  const mic = document.createElement("button");
-  mic.type = "button";
-  mic.className = "secondaryButton pdfMic";
-  mic.title = "Record a voice note; it is written into the comment";
-  const show = (label, busy = false) => { mic.textContent = label; mic.disabled = busy; };
-  show("🎤");
-  const micRow = document.createElement("div");
-  micRow.className = "pdfMicRow";
-  micRow.append(mic);
-  commentText?.after(micRow);
-  let rec = null;
-  let tick = null;
-  mic.addEventListener("click", async () => {
-    if (rec) { rec.stop(); return; }
-    let stream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch (err) {
-      console.error("pdf comment mic", err);
-      window.__clientLog?.("comment-mic-denied", { msg: String(err?.message ?? err) });
-      show("🎤 no mic");
-      setTimeout(() => show("🎤"), 2500);
-      return;
-    }
-    const chunks = [];
-    const r = new MediaRecorder(stream);
-    rec = r;
-    r.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
-    const t0 = Date.now();
-    const clock = () => { const s = Math.floor((Date.now() - t0) / 1000); show(`⏹ ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`); };
-    clock();
-    tick = setInterval(clock, 500);
-    mic.classList.add("recording");
-    r.onstop = async () => {
-      clearInterval(tick);
-      stream.getTracks().forEach((t) => t.stop());
-      mic.classList.remove("recording");
-      rec = null;
-      show("✍️ …", true);
-      const blob = new Blob(chunks, { type: r.mimeType || "audio/webm" });
-      try {
-        const res = await fetch(BASE + "/api/transcribe", { method: "POST", body: blob, headers: { "Content-Type": blob.type } });
-        const out = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(out.error || `HTTP ${res.status}`);
-        const text = String(out.text || "").trim();
-        if (text && !window.__pdfDictate?.(text)) {
-          commentText.value = (commentText.value ? commentText.value + " " : "") + text;
-          commentText.dispatchEvent(new Event("input", { bubbles: true }));
-        }
-        window.__clientLog?.("comment-mic", { ms: Date.now() - t0, bytes: blob.size, chars: text.length });
-        show(text ? "🎤" : "🎤 heard nothing");
-      } catch (err) {
-        console.error("pdf comment transcribe", err);
-        window.__clientLog?.("comment-mic-failed", { msg: String(err?.message ?? err) });
-        show("🎤 failed");
-      }
-      mic.disabled = false;
-      if (mic.textContent !== "🎤") setTimeout(() => show("🎤"), 2500);
-    };
-    r.start();
-  });
-  // Closing the box mid-recording stops it; the words still arrive if the box is opened again.
-  new MutationObserver(() => { if (!dialog.open && rec) rec.stop(); }).observe(dialog, { attributes: true, attributeFilter: ["open"] });
-}
-
-// ---- ↶ Undo / ↷ Redo (the architect 2026-10-23 15:00: "I mistook the drawing button for the highlight button,
-// and now I cannot undo it. We need an undo and redo button on the page.") pdf.js keeps an undo history
+// ---- ↶ Undo / ↷ Redo (2026-10-23: a mark made with the wrong tool could not
+// be undone on a phone, so the page needs undo and redo buttons.) pdf.js keeps an undo history
 // for every mark (ink, highlight, comment, note) but only Ctrl+Z / Ctrl+Y reach it; a phone has neither.
 // The buttons send pdf.js's own "undo" / "redo" editing actions and grey out when there is nothing to do.
 function editBtn(id, text, title, action) {
@@ -746,6 +635,9 @@ function paintLocks() {
     const b = sec.nextElementSibling;
     if (b?.classList.contains("annotationCommentButton")) b.classList.toggle("applyLocked", on);
   }
+  // 2026-12-23: the Comments list too, so each locked comment there says where it went (autoreload.js paintWhere).
+  for (const li of document.querySelectorAll("#editorCommentsSidebarList li[data-uid]")) li.classList.toggle("applyLocked", lockedUid(li.dataset.uid));
+  window.__pdfApplyWhere?.();
 }
 let paintQueued = false;
 const lockWatch = new MutationObserver(() => { // pages and icons are drawn as he scrolls
@@ -758,6 +650,8 @@ async function applyLock() {
   for (const ed of allEditors()) { guardColour(ed); if (ed.hasComment) me.uids.add(ed.uid); }
   if (target && lockedEd(target)) closeHighlight();
   lockWatch.observe(container, { childList: true, subtree: true });
+  const list = document.getElementById("editorCommentsSidebarList");
+  if (list) lockWatch.observe(list, { childList: true });
   paintLocks();
   const doc = app.pdfDocument;
   try { // the saved markings that have no editor on the page
@@ -916,7 +810,7 @@ dialog?.addEventListener("close", async () => {
   window.__clientLog?.("comment-empty-unmarked", { sel: String(document.getSelection()).slice(0, 40) });
 });
 
-// ---- Selecting text on a phone (the architect 2026-10-23 15:00: "after I select something, no play button or
+// ---- Selecting text on a phone (2026-10-23 15:00: "after I select something, no play button or
 // comment button appears, only the typical cut-copy-paste menu ... when highlighting text, it is very
 // hard"). pdf.js shows its Highlight / Comment bar, and in Highlight mode turns the selection into a
 // highlight, only on the pointerup that ends the selecting gesture. On Android a long-press that becomes

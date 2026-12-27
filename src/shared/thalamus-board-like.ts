@@ -4,13 +4,18 @@
 // take a fake board in a test and does not import the gateway to name a type.
 
 import type { FrontierRung, RouteSuggestion } from "./thalamus-frontier.js";
+import type { QuotaOutlook } from "./thalamus-quota-share.js";
 import type { ThalamusRole } from "./thalamus-role-routing.js";
 import type { SupplyId, SupplyState } from "./thalamus-supply.js";
 
 export type ThalamusBoardLike = {
   rungs: FrontierRung[];
-  roleRungs?: (role: ThalamusRole) => (FrontierRung & { headroom?: number })[];
+  roleRungs?: (
+    role: ThalamusRole,
+  ) => (FrontierRung & { headroom?: number; extraUsage?: boolean })[];
   supplies: Map<SupplyId, SupplyState>;
+  /** What is left of each subscription until its resets (2026-12-21). Absent on an older or fake board = unknown. */
+  outlooks?: ReadonlyMap<SupplyId, QuotaOutlook>;
   contextWindowFor: (key: string) => number | undefined;
   /** The dial, 0 (budget) to 6 (smart). */
   dialIdx: number;

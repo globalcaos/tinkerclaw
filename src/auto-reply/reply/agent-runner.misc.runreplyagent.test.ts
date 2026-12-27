@@ -2546,7 +2546,7 @@ describe("runReplyAgent mid-turn rate-limit fallback", () => {
 describe("runReplyAgent ends its reply operation", () => {
   const SESSION_KEY = "agent:main:tinker:reset-probe";
 
-  function createRun() {
+  function createRun(opts?: Parameters<typeof runReplyAgent>[0]["opts"]) {
     const typing = createMockTypingController();
     const sessionCtx = {
       Provider: "webchat",
@@ -2587,6 +2587,7 @@ describe("runReplyAgent ends its reply operation", () => {
       shouldFollowup: false,
       isActive: false,
       isStreaming: false,
+      opts,
       typing,
       sessionCtx,
       sessionKey: SESSION_KEY,
@@ -2599,6 +2600,17 @@ describe("runReplyAgent ends its reply operation", () => {
       typingMode: "instant",
     });
   }
+
+  it("a prompt stopped before its turn began does not take the place of the next one's turn", async () => {
+    const next = replyRunRegistry.begin({
+      sessionKey: SESSION_KEY,
+      sessionId: "session-reset-probe",
+      resetTriggered: false,
+    });
+    await createRun({ abortSignal: AbortSignal.abort() });
+    expect(replyRunRegistry.get(SESSION_KEY)).toBe(next);
+    expect(runEmbeddedPiAgentMock).not.toHaveBeenCalled();
+  });
 
   it("leaves no reply operation behind after a turn that answered", async () => {
     runEmbeddedPiAgentMock.mockResolvedValueOnce({ payloads: [{ text: "done" }], meta: {} });

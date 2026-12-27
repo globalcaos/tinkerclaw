@@ -4,10 +4,12 @@ import {
   finishDetectorPass,
   sanitizeDiagnosticPayload,
   sanitizeDiagnosticPayloadWithoutDetector,
+  sanitizedPayloadBytesLowerBound,
 } from "../agents/payload-redaction.js";
 import { getQueuedFileWriter, type QueuedFileWriter } from "../agents/queued-file-writer.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { registerCache } from "../infra/cache-accounting.js";
+import { runSyncSection } from "../infra/main-thread-scope.js";
 import { parseBooleanValue } from "../utils/boolean.js";
 import { safeJsonStringify } from "../utils/safe-json.js";
 import { drainDeferredJobs, enqueueDeferred } from "./deferred-queue.js";
@@ -271,6 +273,13 @@ export function createTrajectoryRuntimeRecorder(
     enabled: true,
     filePath,
     recordEvent: (type, data) => {
+      // FORK 2026-12-25 (s20): an event whose data cannot fit under the byte limit, whatever masking does to its
+      // strings, is replaced by the stub here, before any string is read. Before this, context.compiled and
+      // prompt.submitted on a 3,600-message mega-chat masked 65 MB of text on the caller's tick, then ran the
+      // detector and the serialiser over it, only to write this same stub (about 1.4 s per run on the Spark).
+      // originalBytes is then a lower bound of the data, not the exact size of the line.
+      const dataFloor = data ? sanitizedPayloadBytesLowerBound(data) : 0;
+      const oversized = dataFloor > TRAJECTORY_RUNTIME_EVENT_MAX_BYTES;
       // The caller pays only for the structural part (a fresh copy without credential fields, image data and
       // Authorization/JWT/cookie values). The detector pass, the serialisation and the write run on a later tick,
       // in order (deferred-queue.ts). Nothing is written before the detector pass has run over the event.
@@ -290,29 +299,41 @@ export function createTrajectoryRuntimeRecorder(
         provider: params.provider,
         modelId: params.modelId,
         modelApi: params.modelApi,
-        data: data
-          ? (sanitizeDiagnosticPayloadWithoutDetector(data) as Record<string, unknown>)
-          : undefined,
+        data: oversized
+          ? {
+              truncated: true,
+              originalBytes: dataFloor,
+              originalBytesLowerBound: true,
+              limitBytes: TRAJECTORY_RUNTIME_EVENT_MAX_BYTES,
+              reason: "trajectory-event-size-limit",
+            }
+          : data
+            ? (sanitizeDiagnosticPayloadWithoutDetector(data) as Record<string, unknown>)
+            : undefined,
       };
-      enqueueDeferred(() => {
-        if (event.data) {
-          try {
-            event.data = finishDetectorPass(event.data) as Record<string, unknown>;
-          } catch (err) {
-            console.error("trajectory: the secret-detector pass failed on an event", err);
-            event.data = { redacted: "<redacted:detector-failed>" };
+      // FORK 2026-12-25 (s20): the deferred job is named for the stall watchdog (it runs on a later tick,
+      // outside any RPC or stage).
+      enqueueDeferred(() =>
+        runSyncSection("stage", `trajectory-write ${type}`, () => {
+          if (event.data && !oversized) {
+            try {
+              event.data = finishDetectorPass(event.data) as Record<string, unknown>;
+            } catch (err) {
+              console.error("trajectory: the secret-detector pass failed on an event", err);
+              event.data = { redacted: "<redacted:detector-failed>" };
+            }
           }
-        }
-        const line = safeJsonStringify(event);
-        if (!line) {
-          return;
-        }
-        const boundedLine = truncateOversizedTrajectoryEvent(event, line);
-        if (!boundedLine) {
-          return;
-        }
-        writer.write(`${boundedLine}\n`);
-      });
+          const line = safeJsonStringify(event);
+          if (!line) {
+            return;
+          }
+          const boundedLine = truncateOversizedTrajectoryEvent(event, line);
+          if (!boundedLine) {
+            return;
+          }
+          writer.write(`${boundedLine}\n`);
+        }),
+      );
     },
     flush: async () => {
       drainDeferredJobs();

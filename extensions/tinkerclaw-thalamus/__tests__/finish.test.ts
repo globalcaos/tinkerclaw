@@ -25,6 +25,7 @@ function setup(
     base?: Parameters<typeof callParams>[0];
     others?: number;
     preferred?: string[];
+    preferredEs?: string[];
     caller?: ModelCaller | null;
   } = {},
 ) {
@@ -33,7 +34,7 @@ function setup(
   const cfg = parseConfig({
     mode: o.mode ?? "enforce",
     enforce: { finish: o.flag ?? true },
-    finish: { preferred: { default: o.preferred ?? [GROK] } },
+    finish: { preferred: { default: o.preferred ?? [GROK], es: o.preferredEs ?? [] } },
   });
   const queue: Array<() => void> = [];
   const errors: unknown[] = [];
@@ -90,6 +91,16 @@ describe("shadow: which writer would finish the run, recorded, nothing called", 
     t.svc.observeEnd("run-1");
     t.flush();
     expect(rows(t)[0].detail).toMatchObject({ basis: "best-quality" });
+  });
+  it("names the writer preferred for the language of the reply, as the rewrite would pick it", () => {
+    const t = setup({ mode: "shadow", preferredEs: [OPUS] });
+    t.svc.observeEnd(
+      "run-1",
+      "El informe está listo y los datos son de la semana pasada, pero faltan las notas del equipo.",
+    );
+    t.flush();
+    expect(rows(t)[0]).toMatchObject({ reason: "would-write", model: OPUS });
+    expect(rows(t)[0].detail).toMatchObject({ basis: "preferred" });
   });
   it("a hand-picked model is recorded as such, and no writer is named", () => {
     const t = setup({ mode: "shadow", base: { handPicked: true } });

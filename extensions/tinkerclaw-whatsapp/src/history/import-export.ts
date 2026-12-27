@@ -26,6 +26,15 @@ const LINE_PATTERNS = [
   /^(\d{1,2}\/\d{1,2}\/\d{2,4}),\s*(\d{1,2}:\d{2})\s*-\s*([^:]+):\s*(.*)$/i,
 ];
 
+// A dated line with no "Sender:" is WhatsApp's own notice ("Ana added Ben"), not chat text.
+const NOTICE_PATTERNS = [
+  /^\[(\d{1,2}\/\d{1,2}\/\d{2,4}),\s*(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)\]\s*(.*)$/i,
+  /^(\d{1,2}\/\d{1,2}\/\d{2,4}),\s*(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)\s*-\s*(.*)$/i,
+];
+
+// Invisible marks an export puts before the date or its bracket: BOM, LRM, RLM, embedding controls.
+const LEADING_MARKS = /^[\uFEFF\u200E\u200F\u202A-\u202E]*(\[?)[\uFEFF\u200E\u200F\u202A-\u202E]*/;
+
 // System message patterns (to skip or mark)
 const SYSTEM_PATTERNS = [
   /created group/i,
@@ -47,7 +56,8 @@ interface ParsedLine {
   isSystem: boolean;
 }
 
-function parseLine(line: string): ParsedLine | null {
+function parseLine(rawLine: string): ParsedLine | null {
+  const line = rawLine.replace(LEADING_MARKS, "$1");
   for (const pattern of LINE_PATTERNS) {
     const match = line.match(pattern);
     if (match) {
@@ -56,10 +66,34 @@ function parseLine(line: string): ParsedLine | null {
       return { date, time, sender: sender.trim(), message: message.trim(), isSystem };
     }
   }
+  for (const pattern of NOTICE_PATTERNS) {
+    const match = line.match(pattern);
+    if (match) {
+      const [, date, time, message] = match;
+      return { date, time, sender: "", message: message.trim(), isSystem: true };
+    }
+  }
   return null;
 }
 
-function parseDateTime(date: string, time: string): number {
+/**
+ * One export uses one date order. A number above 12 settles it; without one, the US clock
+ * ("3:04 PM", upper case) means month first and anything else means day first.
+ */
+function usesMonthFirst(lines: ParsedLine[]): boolean {
+  for (const { date } of lines) {
+    const [first, second] = date.split("/").map(Number);
+    if (second > 12) {
+      return true;
+    }
+    if (first > 12) {
+      return false;
+    }
+  }
+  return lines.some(({ time }) => /[AP]M$/.test(time));
+}
+
+function parseDateTime(date: string, time: string, monthFirst: boolean): number {
   // Match date component regardless of 2-digit vs 4-digit year
   const dateFormats = [
     // 4-digit year: DD/MM/YYYY or M/D/YYYY
@@ -73,8 +107,10 @@ function parseDateTime(date: string, time: string): number {
   for (const fmt of dateFormats) {
     const match = date.match(fmt);
     if (match) {
-      // Assume DD/MM/YYYY (day-first) — most WhatsApp exports use European locale
       [, day, month, year] = match.map(Number) as [number, number, number, number];
+      if (monthFirst) {
+        [day, month] = [month, day];
+      }
       if (year < 100) {
         year += 2000;
       }
@@ -145,9 +181,19 @@ export async function importExportFile(filePath: string, chatName?: string): Pro
   // Generate a pseudo-JID for imported chats
   const chatJid = `import_${crypto.createHash("md5").update(derivedChatName.toLowerCase()).digest("hex").slice(0, 12)}@import.local`;
 
-  const messages: MessageRecord[] = [];
+  const parsedLines: ParsedLine[] = [];
   let currentMessage: ParsedLine | null = null;
   let continuationBuffer = "";
+  const finishCurrent = () => {
+    if (currentMessage) {
+      parsedLines.push({
+        ...currentMessage,
+        message: continuationBuffer
+          ? `${currentMessage.message}\n${continuationBuffer}`
+          : currentMessage.message,
+      });
+    }
+  };
 
   const fileStream = fs.createReadStream(filePath, { encoding: "utf-8" });
   const rl = readline.createInterface({ input: fileStream, crlfDelay: Infinity });
@@ -156,28 +202,7 @@ export async function importExportFile(filePath: string, chatName?: string): Pro
     const parsed = parseLine(line);
 
     if (parsed) {
-      // Save previous message if exists
-      if (currentMessage && !currentMessage.isSystem) {
-        const fullMessage = continuationBuffer
-          ? `${currentMessage.message}\n${continuationBuffer}`
-          : currentMessage.message;
-
-        const timestamp = parseDateTime(currentMessage.date, currentMessage.time);
-
-        messages.push({
-          id: generateMessageId(chatJid, timestamp, currentMessage.sender, fullMessage),
-          chat_jid: chatJid,
-          chat_name: derivedChatName,
-          sender_name: currentMessage.sender,
-          sender_jid: undefined,
-          from_me: false, // We can't determine this from exports reliably
-          timestamp,
-          message_type: "text",
-          text_content: fullMessage,
-          source: "import",
-        });
-      }
-
+      finishCurrent();
       currentMessage = parsed;
       continuationBuffer = "";
     } else if (currentMessage) {
@@ -187,23 +212,30 @@ export async function importExportFile(filePath: string, chatName?: string): Pro
   }
 
   // Don't forget the last message
-  if (currentMessage && !currentMessage.isSystem) {
-    const fullMessage = continuationBuffer
-      ? `${currentMessage.message}\n${continuationBuffer}`
-      : currentMessage.message;
+  finishCurrent();
 
-    const timestamp = parseDateTime(currentMessage.date, currentMessage.time);
-
+  const monthFirst = usesMonthFirst(parsedLines);
+  const repeats = new Map<string, number>();
+  const messages: MessageRecord[] = [];
+  for (const { date, time, sender, message, isSystem } of parsedLines) {
+    if (isSystem) {
+      continue;
+    }
+    const timestamp = parseDateTime(date, time, monthFirst);
+    // The same words sent twice in one minute are two messages; the first keeps the plain id.
+    const baseId = generateMessageId(chatJid, timestamp, sender, message);
+    const seen = repeats.get(baseId) ?? 0;
+    repeats.set(baseId, seen + 1);
     messages.push({
-      id: generateMessageId(chatJid, timestamp, currentMessage.sender, fullMessage),
+      id: seen === 0 ? baseId : `${baseId}_${seen + 1}`,
       chat_jid: chatJid,
       chat_name: derivedChatName,
-      sender_name: currentMessage.sender,
+      sender_name: sender,
       sender_jid: undefined,
-      from_me: false,
+      from_me: false, // We can't determine this from exports reliably
       timestamp,
       message_type: "text",
-      text_content: fullMessage,
+      text_content: message,
       source: "import",
     });
   }

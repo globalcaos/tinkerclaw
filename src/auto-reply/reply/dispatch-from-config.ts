@@ -15,6 +15,7 @@ import { applyMergePatch } from "../../config/merge-patch.js";
 import { parseSessionThreadInfoFast } from "../../config/sessions/thread-info.js";
 import type { SessionEntry } from "../../config/sessions/types.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { renderErrorEnvelopes } from "../../fork/turn-outcome.js";
 import { logVerbose } from "../../globals.js";
 import { fireAndForgetHook } from "../../hooks/fire-and-forget.js";
 import {
@@ -57,7 +58,13 @@ import {
   shouldCleanTtsDirectiveText,
   shouldAttemptTtsPayload,
 } from "../../tts/tts-config.js";
-import { INTERNAL_MESSAGE_CHANNEL, normalizeMessageChannel } from "../../utils/message-channel.js";
+import { normalizeDeliveryContext } from "../../utils/delivery-context.shared.js";
+import {
+  INTERNAL_MESSAGE_CHANNEL,
+  isDeliverableMessageChannel,
+  isInternalMessageChannel,
+  normalizeMessageChannel,
+} from "../../utils/message-channel.js";
 import type { BlockReplyContext } from "../get-reply-options.types.js";
 import { getReplyPayloadMetadata, type ReplyPayload } from "../reply-payload.js";
 import type { FinalizedMsgContext } from "../templating.js";
@@ -450,6 +457,10 @@ export async function dispatchReplyFromConfig(
   });
   const routeReplyTo = replyRoute.to;
   const deliveryChannel = shouldRouteToOriginating ? routeReplyChannel : currentSurface;
+  // FORK 2026-12-23: a failed turn's text is an error envelope that only the control UI draws as a
+  // card. Any other surface gets its plain line, before the text is spoken, previewed or sent.
+  const forSurface = (payload: ReplyPayload): ReplyPayload =>
+    isInternalMessageChannel(deliveryChannel) ? payload : renderErrorEnvelopes(payload);
   let normalizeReplyMediaPaths:
     | ReturnType<
         (typeof import("./reply-media-paths.runtime.js"))["createReplyMediaPathNormalizer"]
@@ -615,6 +626,21 @@ export async function dispatchReplyFromConfig(
     suppressHookUserDelivery,
     suppressHookReplyLifecycle,
   } = sourceReplyPolicy;
+  // The place this run is answered by itself, for a restart that cuts it (GetReplyOptions.answerTo). The reply route names it only
+  // if the answer goes to the route's own channel: a web prompt can carry the chat's phone address without being answered there.
+  const answerTo =
+    !suppressHookUserDelivery &&
+    routeReplyTo &&
+    deliveryChannel &&
+    deliveryChannel === normalizedRouteReplyChannel &&
+    isDeliverableMessageChannel(deliveryChannel)
+      ? normalizeDeliveryContext({
+          channel: deliveryChannel,
+          to: routeReplyTo,
+          accountId: replyRoute.accountId,
+          threadId: routeThreadId,
+        })
+      : undefined;
 
   let pluginFallbackReason:
     | "plugin-bound-fallback-missing-plugin"
@@ -803,8 +829,9 @@ export async function dispatchReplyFromConfig(
     // returns true before `options.deliver` ever runs, so it is not evidence of
     // delivery either.
     const sendFinalPayload = async (
-      payload: ReplyPayload,
+      reply: ReplyPayload,
     ): Promise<{ enqueuedFinal: boolean; crossChannelReroutes: number }> => {
+      const payload = forSurface(reply);
       if (resolveSendableOutboundReplyParts(payload).hasContent) {
         markInboundDedupeReplayUnsafe();
       }
@@ -1076,6 +1103,7 @@ export async function dispatchReplyFromConfig(
     });
     const suppressDefaultToolProgressMessages =
       params.replyOptions?.suppressDefaultToolProgressMessages === true;
+    const onPartialReplyFromReplyOptions = params.replyOptions?.onPartialReply;
     const onToolResultFromReplyOptions = params.replyOptions?.onToolResult;
     const onPlanUpdateFromReplyOptions = params.replyOptions?.onPlanUpdate;
     const onApprovalEventFromReplyOptions = params.replyOptions?.onApprovalEvent;
@@ -1086,6 +1114,27 @@ export async function dispatchReplyFromConfig(
     const replyConfig = withFullRuntimeReplyConfig(
       params.configOverride ? (applyMergePatch(cfg, params.configOverride) as OpenClawConfig) : cfg,
     );
+    const {
+      storePath: cutStorePath,
+      sessionKey: cutSessionKey,
+      entry: cutEntry,
+    } = sessionStoreEntry;
+    if (cutEntry?.status === "running" && cutStorePath && cutSessionKey) {
+      // Seconds after a restart the turn that it cut goes on first, when somebody else had asked for it.
+      const recovery = await import("../../agents/main-session-restart-recovery.js");
+      await recovery.letCutTurnGoFirst({
+        storePath: cutStorePath,
+        sessionKey: cutSessionKey,
+        answerTo,
+      });
+      if (params.replyOptions?.abortSignal?.aborted) {
+        // Stopped while it waited. The turn it waited for runs by now, and would take the text in.
+        commitInboundDedupeIfClaimed();
+        recordProcessed("completed", { reason: "stopped" });
+        markIdle("message_completed");
+        return { queuedFinal: false, counts: dispatcher.getQueuedCounts() };
+      }
+    }
     // FORK 2026-05-03: dichotomic-search markers — capture replyResolver
     // shape on entry/exit so we can see whether the agent actually produced
     // a reply payload and what kind/length came back.
@@ -1095,11 +1144,13 @@ export async function dispatchReplyFromConfig(
       {
         ...params.replyOptions,
         sourceReplyDeliveryMode,
+        answerTo,
         typingPolicy: typing.typingPolicy,
         suppressTyping: typing.suppressTyping,
-        onPartialReply: suppressAutomaticSourceDelivery
-          ? undefined
-          : params.replyOptions?.onPartialReply,
+        onPartialReply:
+          suppressAutomaticSourceDelivery || !onPartialReplyFromReplyOptions
+            ? undefined
+            : (partial: ReplyPayload) => onPartialReplyFromReplyOptions(forSurface(partial)),
         onReasoningStream: suppressAutomaticSourceDelivery
           ? undefined
           : params.replyOptions?.onReasoningStream,
@@ -1123,7 +1174,8 @@ export async function dispatchReplyFromConfig(
         onCompactionEnd: suppressAutomaticSourceDelivery
           ? undefined
           : params.replyOptions?.onCompactionEnd,
-        onToolResult: (payload: ReplyPayload) => {
+        onToolResult: (toolResult: ReplyPayload) => {
+          const payload = forSurface(toolResult);
           const run = async () => {
             markInboundDedupeReplayUnsafe();
             if (!suppressAutomaticSourceDelivery) {
@@ -1212,7 +1264,8 @@ export async function dispatchReplyFromConfig(
           }
           await maybeSendWorkingStatus(label);
         },
-        onBlockReply: (payload: ReplyPayload, context?: BlockReplyContext) => {
+        onBlockReply: (block: ReplyPayload, context?: BlockReplyContext) => {
+          const payload = forSurface(block);
           const run = async () => {
             if (
               payload.isReasoning !== true &&
@@ -1258,7 +1311,7 @@ export async function dispatchReplyFromConfig(
             // Channels that keep a live draft preview may need to rotate their
             // preview state at the logical block boundary before queued block
             // delivery drains asynchronously through the dispatcher.
-            const payloadMetadata = getReplyPayloadMetadata(payload);
+            const payloadMetadata = getReplyPayloadMetadata(block);
             const queuedContext =
               payloadMetadata?.assistantMessageIndex !== undefined
                 ? {

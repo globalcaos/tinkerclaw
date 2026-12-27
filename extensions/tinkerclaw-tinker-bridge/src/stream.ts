@@ -5,6 +5,7 @@
  * stream (the format OpenClaw's embedded runner consumes). Modeled on
  * extensions/ollama/src/stream.ts.
  */
+import { createHash } from "node:crypto";
 import type { StreamFn } from "@mariozechner/pi-agent-core";
 import {
   type AssistantMessage,
@@ -14,9 +15,13 @@ import {
   type Usage,
   createAssistantMessageEventStream,
 } from "@mariozechner/pi-ai";
-import { emitAgentEvent } from "openclaw/plugin-sdk/agent-harness-runtime";
+import { emitAgentEvent, isSubagentSessionKey } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
-import { buildErrorEnvelope } from "openclaw/plugin-sdk/fork-error-envelope";
+import {
+  buildErrorEnvelope,
+  outcomeFromEnvelope,
+  plainErrorText,
+} from "openclaw/plugin-sdk/fork-error-envelope";
 import {
   type CallPromptParts,
   type CallTelemetryEvent,
@@ -26,6 +31,7 @@ import {
   emitCallTelemetry,
   emitCompactionTelemetry,
 } from "openclaw/plugin-sdk/fork-telemetry";
+import { isSilentReplyPayloadText } from "openclaw/plugin-sdk/reply-chunking";
 import { createSubsystemLogger } from "openclaw/plugin-sdk/runtime-env";
 import { decideChannelReply, isChatChannelRun } from "./channel-reply.js";
 import {
@@ -34,7 +40,12 @@ import {
   describeCliCommandOutcome,
   extractCliCommand,
 } from "./cli-command.js";
-import { type CliContextReader, type CliContextSource, cliContextFor } from "./cli-context.js";
+import {
+  type CliContextCall,
+  type CliContextReader,
+  type CliContextSource,
+  cliContextFor,
+} from "./cli-context.js";
 import {
   DEFAULT_CWD,
   DEFAULT_DISALLOWED_TOOLS,
@@ -45,12 +56,28 @@ import {
 } from "./defaults.js";
 import type { EffortRecord } from "./effort-handshake.js";
 import { finalTextData } from "./final-text-event.js";
-import { forkParentRunId, forkSourceFor, noteRunWorker, type ForkSource } from "./fork-parent.js";
+import { keepFirstPrompt } from "./first-prompt.js";
+import {
+  carriesSubjectArc,
+  forkParentRunId,
+  forkSourceFor,
+  noteRunSession,
+  noteRunWorker,
+  type ForkSource,
+} from "./fork-parent.js";
 import type { FractalGuardMode } from "./fractal-guard.js";
 import { scheduleFractalLedger } from "./fractal-ledger.js";
 import { renderFreshStartRecap, renderOtherModelTurns } from "./fresh-start-recap.js";
 import { registerInflightWorker, unregisterInflightWorker } from "./inflight-worker-registry.js";
 import { scheduleLimitResume } from "./limit-resume.js";
+import {
+  isRevokedLoginNotice,
+  isRevokedLoginResult,
+  joinResults,
+  LOGIN_RENEWED_MESSAGE,
+  MAX_LOGIN_RESUMES,
+  waitForRenewedLogin,
+} from "./login-renewal.js";
 import type {
   CcContentBlock,
   CcStreamStdoutAssistantMessage,
@@ -62,6 +89,7 @@ import type {
 } from "./protocol.js";
 import { ensureAdoptionScan, markReattachClaimed, resumedTurnFields } from "./restart-reattach.js";
 import { getLatestResumeSessionIdByOpenclawSessionId, getResumeSessionId } from "./session-map.js";
+import { createSubagentLines } from "./subagent-lines.js";
 import { noteThalamusSubagentCall } from "./thalamus-worker-seam.js";
 import {
   claudeEffortForTurn,
@@ -71,11 +99,28 @@ import {
 import { expireToolEventsForRunLater, recordToolEvent } from "./tool-buffer.js";
 import { resolveTranscriptPath } from "./transcript-path.js";
 import { formatTurnContext, splitWorkerSystemPrompt } from "./turn-context.js";
-import { parseUnpromptedWakeMarker, UNPROMPTED_TURN_GONE_TEXT } from "./unprompted-turn.js";
+import {
+  parseUnpromptedWakeMarker,
+  UNPROMPTED_TURN_GONE_TEXT,
+  unpromptedTurnLostText,
+  wasUnpromptedTurnAnswered,
+} from "./unprompted-turn.js";
+import { acquireWorker, waitForPlaceMs, WorkerPoolFullError } from "./worker-admission.js";
 import { getPool } from "./worker-pool.js";
-import type { WorkerEvent } from "./worker.js";
+import type {
+  ClaudeCodeWorker,
+  WorkerEvent,
+  WorkerSpawnParams,
+  WorkerTurnParams,
+} from "./worker.js";
 
 const log = createSubsystemLogger("tinkerclaw-tinker-bridge");
+
+function logDroppedToolEvents(id: string, events: number): void {
+  log.warn(
+    `[tinker-bridge-tool] dropped ${events} buffered tool events of run ${id}: no turn-end drain came`,
+  );
+}
 
 export type CreateStreamFnInput = {
   sessionKey?: string;
@@ -160,8 +205,11 @@ export function flattenResultContent(content: string | CcContentBlock[]): string
 // prefix is trimmed; if the whole delta is a re-send, "" is returned (caller drops it). It is
 // deliberately conservative — it only acts on an overlap of at least `minLen` chars, so a delta that
 // legitimately opens with a short repeat ("Step 1:" / "Step 2:", a repeated word) is left untouched.
-// Source-agnostic and cross-block because it compares against the GLOBAL accumulator tail, not a
-// per-block buffer.
+//
+// FORK 2026-12-22 (bug id repeated-text-dropped): only for a block that came whole in one frame (unshownPart). It used to
+// read every piece of text, and a text may repeat itself: the second of two equal lines was gone from the answer, and gone
+// again when the CLI's final text brought it back. The doubled answers above came from two keys for one block, and that is
+// repaired at its root (createBlockKeyTracker).
 export function dedupStreamingOverlap(acc: string, delta: string, minLen = 60): string {
   if (!delta || acc.length < minLen || delta.length < minLen) {
     return delta;
@@ -173,6 +221,11 @@ export function dedupStreamingOverlap(acc: string, delta: string, minLen = 60): 
     }
   }
   return delta;
+}
+
+/** What of a block that came in one frame, with none of its pieces before it, the text of the turn does not hold yet. */
+function unshownPart(shown: string, block: string): string {
+  return block.length >= 60 && shown.includes(block) ? "" : dedupStreamingOverlap(shown, block);
 }
 
 // FORK 2026-04-20 (extended 2026-04-27): derive a stable per-session
@@ -259,17 +312,16 @@ function deriveSessionKey(
   if (!promptPart && !idPart) {
     return "agent:main:main";
   }
-  // djb2 hash over `${systemPrompt}\u0001${sessionId}` — the SOH separator
-  // keeps a 32KB persona prompt with a colliding hash from being mistaken
-  // for a 32KB persona prompt with a different sessionId.
+  // Hash over `${systemPrompt}\u0001${sessionId}`; the SOH separator keeps the
+  // end of the prompt from being read as part of the sessionId.
   // NOTE: promptPart is the STABLE PREFIX (see the 2026-07-29 block above), not
   // the whole system prompt — the volatile suffix is deliberately excluded.
-  let h = 5381;
-  const combined = `${promptPart}\u0001${idPart}`;
-  for (let i = 0; i < combined.length; i++) {
-    h = ((h << 5) + h + combined.charCodeAt(i)) | 0;
-  }
-  return `tinker-sp-${(h >>> 0).toString(16).padStart(8, "0")}`;
+  //
+  // FORK 2026-12-22 (bug id pool-key-32-bit): 128 bits of SHA-256. The key used to be a 32-bit
+  // djb2, in which two ids of one length that collide do so behind ANY shared prompt; a new
+  // conversation that met a live or a saved key ran in, or resumed, somebody else's conversation.
+  const digest = createHash("sha256").update(`${promptPart}\u0001${idPart}`).digest("hex");
+  return `tinker-sp-${digest.slice(0, 32)}`;
 }
 
 // FORK 2026-06-23 (BRIDGE FIX 2/3 — fast-fail init-only stall): pure decision
@@ -512,16 +564,23 @@ export function shouldFastFailInitStall(args: {
 // indistinguishable from a net that is not there.
 //
 // So: a third arm (CONTAINMENT) plus an explicit verdict for every turn.
-//   prefix          — the result extends what we streamed; append the tail.
+//   already-present — the whole result is in the stream, or its head is and the
+//                     rest differs; nothing to do.
+//   prefix          — the stream ends with the beginning of the result; append
+//                     the rest.
 //   diverged        — the result dwarfs the stream; the stream was a preamble.
 //   missing         — the result's head is NOWHERE in the stream, i.e. the final
 //                     answer never streamed. Append it. This is the arm that was
 //                     absent, and the only one that can make an invisible answer
 //                     visible.
-//   already-present — the result's head is in the stream; nothing to do.
 //   no-result       — claude-cli sent no result text at all.
 // (The caller also logs a sixth verdict, `error-envelope`, from the is_error
 // early-return, which replaces the accumulator wholesale and cannot recover.)
+//
+// FORK 2026-12-22 (bug id half-answer-taken-for-whole): the result is the LAST text of the turn, so it is looked for
+// behind the last tool. Measured against everything the turn wrote, an answer that broke off after a tool was no beginning
+// of the result (the narration stands before it) and its first 60 characters counted as all of it: the end was lost. And a
+// narration that names NO_REPLY hid the reply NO_REPLY, so a group chat got the narration.
 //
 // This function only ever APPENDS or does nothing — it has no arm that drops or
 // caps content. Pure and exported so every verdict is exercised without spawning
@@ -539,29 +598,52 @@ export type TailRecoverVerdict =
  */
 export const TAIL_RECOVER_HEAD_LEN = 60;
 
-export function classifyTailRecover(args: { streamed: string; result: string; headLen?: number }): {
+/** The longest end of `text`, from the start of a paragraph on, that `answer` begins with; "" when there is none. */
+function begunAnswer(text: string, answer: string): string {
+  let begun = text.trimStart();
+  while (begun && !answer.startsWith(begun)) {
+    const gap = begun.indexOf("\n\n");
+    begun = gap === -1 ? "" : begun.slice(gap).trimStart();
+  }
+  return begun;
+}
+
+export function classifyTailRecover(args: {
+  streamed: string;
+  result: string;
+  /** Where in `streamed` the turn's last tool started: what stands before it is narration. */
+  lastToolAt?: number;
+  headLen?: number;
+}): {
   verdict: TailRecoverVerdict;
   append: string;
 } {
   const { streamed, result } = args;
-  if (!result) {
+  const answer = result.trim();
+  if (!answer) {
     return { verdict: "no-result", append: "" };
   }
-  const streamedLen = streamed.length;
-  if (result.length > streamedLen && result.startsWith(streamed)) {
-    return { verdict: "prefix", append: result.slice(streamedLen) };
+  if (!streamed) {
+    return { verdict: "prefix", append: result };
   }
-  if (result.length > streamedLen * 2 + 50) {
-    return { verdict: "diverged", append: streamedLen > 0 ? `\n\n${result}` : result };
-  }
-  // CONTAINMENT. `head` is the WHOLE result when the result is shorter than the
-  // probe, which makes the test exact for the short finals that dominate the
-  // tool-loop shape (the 39-char "Blocked too. So here's where it stands.").
-  const head = result.slice(0, args.headLen ?? TAIL_RECOVER_HEAD_LEN);
-  if (streamed.includes(head)) {
+  const headLen = args.headLen ?? TAIL_RECOVER_HEAD_LEN;
+  const lastWords = streamed.slice(args.lastToolAt ?? 0);
+  // A text of this length is the answer wherever it stands. A shorter one may be a word of the narration.
+  if ((answer.length < headLen ? lastWords : streamed).includes(answer)) {
     return { verdict: "already-present", append: "" };
   }
-  return { verdict: "missing", append: streamedLen > 0 ? `\n\n${result}` : result };
+  const begun = begunAnswer(lastWords, answer);
+  if (begun) {
+    return { verdict: "prefix", append: answer.slice(begun.length) };
+  }
+  if (result.length > streamed.length * 2 + 50) {
+    return { verdict: "diverged", append: `\n\n${result}` };
+  }
+  // CONTAINMENT: the answer is there and differs further on.
+  if (lastWords.includes(answer.slice(0, headLen))) {
+    return { verdict: "already-present", append: "" };
+  }
+  return { verdict: "missing", append: `\n\n${result}` };
 }
 
 // FORK 2026-09-24 (TINKER_UI_DESIGN_BIBLE/context-window-panel.md §6.1 A8) — the cc-bridge
@@ -818,6 +900,85 @@ export function bridgeRefusalOutcome(): {
 }
 
 /**
+ * FORK 2026-12-22 (bug id error-without-text): why the CLI ended a turn in error. An `error_…` result has no `result` text:
+ * it lists its reasons in `errors` (the end of a long list is what stopped the turn), or gives only the subtype.
+ */
+function failureOf(result: CcStreamStdoutResult): string {
+  const said = typeof result.result === "string" ? result.result.trim() : "";
+  const { errors } = result as { errors?: unknown };
+  const reasons = Array.isArray(errors) ? errors.filter((e) => typeof e === "string") : [];
+  return said || reasons.join("\n").trim().slice(-4_000) || result.subtype;
+}
+
+/**
+ * FORK 2026-12-22 (bug id error-card-on-a-channel): how a failed turn says so. The web page draws the card. A chat on a
+ * channel draws none and was sent its JSON: there the turn says it in words, and core knows the failure by the typed
+ * `outcome` (turn-outcome.ts). A sub-agent keeps the card: its parent's notice is made from it
+ * (subagent-announce-outcome.ts).
+ */
+function showFailure(
+  card: ReturnType<typeof buildErrorEnvelope>,
+  run: { channel: string | undefined; sessionKey: string | undefined; saidBefore?: string },
+): { text: string; fields: { outcome?: ReturnType<typeof outcomeFromEnvelope> } } {
+  if (!isChatChannelRun(run.channel) || isSubagentSessionKey(run.sessionKey)) {
+    return { text: `__ERR_ENV__:${JSON.stringify(card)}`, fields: {} };
+  }
+  return {
+    text: `${run.saidBefore ? "\n\n" : ""}${plainErrorText(card)}`,
+    fields: { outcome: outcomeFromEnvelope(card) },
+  };
+}
+
+/** A Stop that no exit of the process reports, in the words of worker.ts onExit: the card then names the same cause. */
+function stoppedText(signal: AbortSignal): string {
+  const reason: unknown = signal.reason;
+  const cause = reason instanceof Error ? reason.message : typeof reason === "string" ? reason : "";
+  return `claude subprocess exited (code=143 signal=SIGTERM reason=[${cause.replace(/[\r\n\]]+/g, " ")}])`;
+}
+
+/**
+ * FORK 2026-12-22 (bug id prompt-lost-after-replay): one plain line, not an error card, for a turn that was cut and is
+ * followed by another in the same reply. A card would mark the whole reply as failed, the new answer in it too.
+ */
+function cutTurnNote(raw: string, shown: boolean): string {
+  return `⚠️ ${shown ? "The answer above" : "The turn before this message"} was cut: ${buildErrorEnvelope({ raw }).headline}`;
+}
+
+/** A worker's channel looks for the end of its process every 250 ms (worker-transport.ts). */
+const EXIT_LOOK_MS = 300;
+
+/**
+ * FORK 2026-12-22 (bug id prompt-lost-after-replay): the process of an adopted worker can have ended while no gateway ran,
+ * and the worker learns it only now that its answer has been read. The pool must know it too before it is asked for the
+ * worker of the next prompt: then it starts one with the chat's own setup. The adopted worker would start its next
+ * process without system prompt and tool list, which no restart hands on.
+ */
+async function exitSeen(worker: ClaudeCodeWorker): Promise<void> {
+  if (!worker.isAlive()) {
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      worker.off("exit", done);
+      resolve();
+    };
+    const timer = setTimeout(done, EXIT_LOOK_MS);
+    worker.on("exit", done);
+  });
+}
+
+/** FORK 2026-12-22: the call a `message_start` line opens, for the reader of the transcript (cli-context.ts compose). */
+function openedCall(line: CcStreamStdoutLine): CliContextCall {
+  const { event } = line as CcStreamStdoutStreamEvent;
+  const message = event?.message as { id?: unknown; model?: unknown } | undefined;
+  return {
+    id: typeof message?.id === "string" ? message.id : undefined,
+    model: typeof message?.model === "string" ? message.model : undefined,
+  };
+}
+
+/**
  * The stream fn's two hooks: `observe` every stdout line, `close` once the turn is over. A no-op
  * without a runId, like every other agent event this file emits. Calls are numbered by the owner's
  * allocateCallIndex on the cc-bridge lane: per RUN, so a retried attempt continues the numbering,
@@ -842,7 +1003,7 @@ export function createBridgeCallTelemetry(
   }
   const target = { runId, sessionKey };
   let compositionFailureLogged = false;
-  const withComposition = (event: CallTelemetryEvent): CallTelemetryEvent => {
+  const withComposition = (event: CallTelemetryEvent, call: CliContextCall): CallTelemetryEvent => {
     if (event.phase !== "usage" || !contextFor) {
       return event;
     }
@@ -856,7 +1017,7 @@ export function createBridgeCallTelemetry(
         return event;
       }
       reader.refresh();
-      const composition = reader.compose(billed);
+      const composition = reader.compose(billed, call);
       return composition ? { ...event, composition } : event;
     } catch (err) {
       if (!compositionFailureLogged) {
@@ -881,13 +1042,13 @@ export function createBridgeCallTelemetry(
         outputTokens: e.output,
       }),
   );
-  const publish = (events: CallTelemetryEvent[]) => {
+  const publish = (events: CallTelemetryEvent[], call: CliContextCall = {}) => {
     for (const event of events) {
-      emitCallTelemetry(target, withComposition(event));
+      emitCallTelemetry(target, withComposition(event, call));
     }
   };
   return {
-    observe: (line) => publish(tracker.observe(line, Date.now())),
+    observe: (line) => publish(tracker.observe(line, Date.now()), openedCall(line)),
     close: () => publish(tracker.close(Date.now())),
   };
 }
@@ -1030,6 +1191,7 @@ export function withCompactionShed(
 export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): StreamFn {
   return (model, context, options) => {
     const stream = createAssistantMessageEventStream();
+    let firstPromptGiven = () => {};
 
     const run = async () => {
       const modelInfo = { api: model.api, provider: model.provider, id: model.id };
@@ -1071,6 +1233,24 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
       const openclawSessionKey = pipedOptions.__openclawSessionKey;
       const openclawSessionId = pipedOptions.__openclawSessionId;
       const messageChannel = pipedOptions.__openclawMessageChannel;
+      // FORK 2026-12-22 (bug id first-prompt-lost-at-restart, first-prompt.ts): before the first thing this run waits for. A
+      // CLI command, a wake and a run without tools are no prompt of the chat.
+      // A continuation whose worker is gone (it died, or ran on the pipe transport) has no turn to
+      // take: the CLI session already holds the interrupted prompt, so it gets the resume text,
+      // never that prompt a second time.
+      const ownText = continuation?.fallbackText || extractUserText(context.messages ?? []);
+      const isPrompt =
+        extractCliCommand(ownText) === null &&
+        parseUnpromptedWakeMarker(ownText, runId) === null &&
+        pipedOptions.__openclawToolsOff !== true;
+      const firstPrompt = keepFirstPrompt({
+        conversation: isPrompt ? openclawSessionId : undefined,
+        sessionKey: openclawSessionKey,
+        runId,
+        messages: context.messages ?? [],
+        text: ownText,
+      });
+      firstPromptGiven = firstPrompt.given;
       // FORK 2026-06-11: per-run think level smuggled through pi-ai options
       // (mirrors the other __openclaw* fields). The cast is untyped, so this
       // name must match the writer EXACTLY or it silently flatlines.
@@ -1104,10 +1284,13 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
       // MAX_THINKING_TOKENS the worker pins for this run (undefined for
       // off/unset → reported as 0; always 0 on an adaptive-effort model, which
       // gets an `effort` instead). `hadRealThinking` distinguishes a genuine
-      // reasoning stream from the lone "[redacted reasoning]" placeholder
-      // (≤18 chars) pushed by the redacted_thinking arm.
+      // reasoning stream from the "[redacted reasoning]" placeholder pushed by
+      // the redacted_thinking arm.
+      // FORK 2026-12-22 (bug id redacted-counted-as-thinking): each piece says which of the two it is. The length said it
+      // before, and the placeholder is longer than the limit was.
       let lastEffortEmitAt = 0;
       let sawRedactedThinking = false;
+      let sawReadableThinking = false;
       const emitEffort = (final: boolean, extra?: Record<string, unknown>) => {
         if (!runId) {
           return;
@@ -1117,7 +1300,7 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
           return;
         }
         lastEffortEmitAt = now;
-        // FORK 2026-06-26 (eeg effort-truth, the architect): the EEG debugs the automatic
+        // FORK 2026-06-26 (eeg effort-truth): the EEG debugs the automatic
         // effort allocator (AUEFALAL) — it MUST graph the level actually REQUESTED,
         // not a guess re-derived from how much the model reasoned. The per-call
         // option is the first-choice source (an explicit /think pin — incl. "off" —
@@ -1143,7 +1326,7 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
           data: {
             phase: final ? "final" : "live",
             // FORK 2026-06-13 (eeg): self-describe the ACTUAL model running so the
-            // seismograph colours by the real model even in Auto (the architect 2026-06-13).
+            // seismograph colours by the real model even in Auto (2026-06-13).
             model: model.id,
             thinkLevel: effectiveThinkLevel ?? "off",
             configuredBudget: configuredBudget ?? 0,
@@ -1154,9 +1337,7 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
             ultracode: turnEffort?.ultracode ?? false,
             thinkSource: optionThinkSource ?? "",
             thinkingChars: accumulatedThinking.length,
-            hadRealThinking:
-              accumulatedThinking.length > 0 &&
-              !(sawRedactedThinking && accumulatedThinking.length <= 18),
+            hadRealThinking: sawReadableThinking,
             redacted: sawRedactedThinking,
             // FORK 2026-10-01 (bug-log [chat-divergence], cause 4): the frozen turn this run took
             // over, if any (resumeFields below), so a page that missed the run's start learns it.
@@ -1245,10 +1426,8 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
         narration: string,
       ) => {
         // FORK 2026-10-02 (channel-reply): the same textOffset recorded below, kept per call id
-        // (first sighting wins) so the turn end can split narration from the answer.
-        if (!toolTextOffsets.has(toolCallId)) {
-          toolTextOffsets.set(toolCallId, accumulatedText.length);
-        }
+        // so the turn end can split narration from the answer.
+        toolTextOffsets.set(toolCallId, accumulatedText.length);
         if (!runId) {
           return;
         }
@@ -1340,19 +1519,26 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
       let fork: ForkSource | null = null;
       if (forkParentRunId(runId)) {
         try {
+          // FORK 2026-12-17 (fork-parent.ts): a mega-chat root's reflection starts fresh on its subject's arc.
+          const subjectArc = carriesSubjectArc(extractUserText(context.messages ?? []));
           const hasOwnConversation =
             pool.get(sessionKey) !== undefined ||
-            getResumeSessionId(sessionKey) !== undefined ||
+            getResumeSessionId(sessionKey, openclawSessionId) !== undefined ||
             (openclawSessionId !== undefined &&
               getLatestResumeSessionIdByOpenclawSessionId(openclawSessionId) !== undefined);
           fork = forkSourceFor({
             runId,
             hasOwnConversation,
+            subjectArc,
             claudeSessionOf: (key) => pool.get(key)?.sessionId ?? getResumeSessionId(key),
           });
           if (fork) {
             log.info(
               `[fork-parent] run ${runId} forks run ${fork.parentRunId}'s CLI session ${fork.resumeSessionId} (worker ${fork.parentWorkerKey}) sessionKey=${sessionKey}`,
+            );
+          } else if (subjectArc && !hasOwnConversation) {
+            log.info(
+              `[fork-parent] run ${runId} carries a mega-chat subject arc; starting fresh, no fork sessionKey=${sessionKey}`,
             );
           } else if (!hasOwnConversation) {
             log.warn(
@@ -1365,7 +1551,7 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
           );
         }
       }
-      const worker = pool.getOrCreate({
+      const wanted: WorkerSpawnParams = {
         sessionKey,
         binary: opts.binary,
         cwd,
@@ -1389,7 +1575,18 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
         openclawSessionKey,
         ...(fork ? { resumeSessionId: fork.resumeSessionId, forkSession: true } : {}),
         ...(opts.fractalGuard ? { fractalGuard: opts.fractalGuard } : {}),
-      });
+      };
+      // FORK 2026-12-22 (worker-admission.ts): with every worker busy the run waits here for a place. No `await`
+      // without a wait: from here to worker.send() nothing may run in between, or a run that starts in the same
+      // tick takes this worker's place for free.
+      const pickWorker = (how?: { goesOn: true }) =>
+        acquireWorker(() => pool.getOrCreate(wanted, how), {
+          signal: options?.signal,
+          waitMs: waitForPlaceMs(openclawSessionKey),
+          who: `run ${runId ?? "?"} of ${openclawSessionKey ?? sessionKey}`,
+        });
+      const admitted = pickWorker();
+      let worker = admitted instanceof Promise ? await admitted : admitted;
       noteRunWorker(runId, sessionKey);
       // FORK 2026-09-30 (lifecycles.md L4b): the worker still holds the turn a restart froze
       // (adopted at boot, file transport). This run takes it instead of starting a new one.
@@ -1400,8 +1597,12 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
       // turn from its first byte; without the name the webchat anchored the replay to no prompt, or
       // to one sent after the restart, and the answer appeared twice. Read before resumeTurn, which
       // clears the turn.
-      const resumeFields = resumedTurnFields(resumingTurn ? (worker.frozenTurn?.() ?? null) : null);
+      // FORK 2026-12-22 (first-prompt.ts): the same for the run of a prompt that this one brings along.
+      const resumeFields = resumedTurnFields(
+        resumingTurn ? (worker.frozenTurn?.() ?? null) : firstPrompt.before,
+      );
       if (resumingTurn) {
+        firstPrompt.beforeGiven();
         log.info(
           `[reattach] run ${runId ?? "?"} takes the frozen turn of run ${resumeFields.resumesRunId ?? "?"} (started ${resumeFields.resumesTurnStartedAt ?? "?"}) sessionKey=${sessionKey}`,
         );
@@ -1461,6 +1662,8 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
       let accumulatedText = "";
       let accumulatedThinking = "";
       const toolTextOffsets = new Map<string, number>();
+      // FORK 2026-12-24 (silent tail): set at the end of a turn that ran tools and then only wrote the silent token.
+      let silentTail: { tools: number } | undefined;
       // FORK 2026-06-25 (metadata completeness — forward the thinking signature):
       // Claude's stream closes each extended-thinking block with a `signature_delta`
       // (and the cumulative `assistant` message's thinking block carries the same
@@ -1474,6 +1677,11 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
       // signature slot, so this only enriches the FINAL/persisted message — which
       // is the part that matters for continuity.)
       let accumulatedThinkingSignature = "";
+      // FORK 2026-12-23 (owner, worker cards): the turn's effort at its START, not only on visible thinking and at
+      // the result line. A turn busy in tools sent nothing until it ended, so its card showed no effort while it ran
+      // (my09ko4s 16:05: Thalamus chose medium, the card stayed blank). The later live and final events still follow
+      // and correct the label if the level changes.
+      emitEffort(false);
       // FORK (2026-04-22): tool_use blocks from claude-cli are NOT materialized
       // into the final AssistantMessage.content. claude-cli executes tools
       // internally and the UI learns about them through its own session-log
@@ -1567,21 +1775,26 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
         stream.push({ type: "text_start", contentIndex: textIndex(), partial: buildPartial() });
         recordPush();
       };
-      const pushTextEnd = () => {
+      // FORK 2026-12-22 (bug id error-card-graded-as-answer): the reply that pushTextEnd reports for a turn that ends in an
+      // error card. The card is no reply and a broken-off answer is none either; when somebody stopped the turn, what
+      // Claude wrote until then is. Read before the card is appended.
+      const replyOfFailedTurn = () =>
+        options?.signal?.aborted ? accumulatedText.slice(turnFrom.text) : "";
+      const pushTextEnd = (reply: string = accumulatedText) => {
         if (!textStarted || textEnded) {
           return;
         }
         textEnded = true;
         // 2026-12-11: tell the bus how the turn's reply ended (final-text-event.ts), once, for Thalamus live grading.
-        if (runId && accumulatedText.trim()) {
+        if (runId && reply.trim()) {
           log.info(
-            `final_text emit runId=${runId} len=${accumulatedText.length} sessionKey=${openclawSessionKey ?? "?"}`,
+            `final_text emit runId=${runId} len=${reply.length} sessionKey=${openclawSessionKey ?? "?"}`,
           );
           emitAgentEvent({
             runId,
             sessionKey: openclawSessionKey,
             stream: "lifecycle",
-            data: finalTextData(accumulatedText),
+            data: finalTextData(reply, silentTail),
           });
         }
         if (log.debug) {
@@ -1649,10 +1862,11 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
       // them behind TINKER_DUPREP_TRACE=1; the WARN-level duprep tripwires below
       // stay unconditional.
       const duprepTrace = process.env.TINKER_DUPREP_TRACE === "1";
-      const pushThinkingDelta = (delta: string) => {
+      const pushThinkingDelta = (delta: string, placeholder = false) => {
         pushStart();
         pushThinkingStart();
         accumulatedThinking += delta;
+        sawReadableThinking ||= delta !== "" && !placeholder;
         emitEffort(false);
         if (duprepTrace)
           log.info(
@@ -1674,55 +1888,18 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
           pushThinkingEnd();
         }
         pushTextStart();
-        // FORK 2026-05-28 — defense-in-depth assistant-cumulative blocker.
-        // The block-scoped guard at the assistant handler (lines 661-672)
-        // depends on blockTextSeen index alignment between content_block_delta
-        // (keyed by Anthropic's ev.index) and the assistant handler (keyed by
-        // message.content[] array position). When claude-cli reorders blocks
-        // or omits earlier blocks (e.g. thinking) from in-progress assistant
-        // messages, the keys diverge, prev resolves to "" (too short for the
-        // 60-char gate), and the cumulative re-emits content already pushed
-        // via content_block_delta — the user sees the answer parroted twice
-        // in the same bubble with no separator (observed 2026-05-28 12:32:01
-        // sessionKey=tinker-sp-4b620f70). Catch it here at the actual push site
-        // against the GLOBAL accumulator: if the delta's 60-char head is
-        // already present anywhere in what we've accumulated for this turn,
-        // it's the upstream SDK quirk. Scoped to assistant_cumulative ONLY —
-        // the content_block_delta source can legitimately repeat 60-char
-        // openings (e.g. "Step 1: ..." / "Step 2: ...").
-        if (source === "assistant_cumulative" && delta.length >= 60) {
-          const head = delta.slice(0, 60);
-          if (accumulatedText.length >= 60 && accumulatedText.includes(head)) {
-            log.warn(
-              `[duprep] WARN BLOCKED duplicate assistant_cumulative emit (head already in accumulator) sessionKey=${sessionKey} delta.len=${delta.length} accumulated.len=${accumulatedText.length} head.sample=${JSON.stringify(head.slice(0, 60).replace(/\n/g, "↵"))}`,
-            );
-            return;
-          }
-        }
-        // FORK 2026-06-19 (bug B) — replaces the old WARN-only "duplicate delta detected" probe with
-        // an ACTUAL fix: trim/drop any streaming-restart overlap where this delta re-sends the tail of
-        // what we've already accumulated (the partial / offset / cross-block re-sends the per-block
-        // 60-char prefix guard above missed). Conservative (60-char minimum) so legit short repeats
-        // stay. See dedupStreamingOverlap. The 2026-05-28 assistant_cumulative head-anywhere BLOCKED
-        // guard above still runs first for the clean full-block-restart case.
-        const deduped = dedupStreamingOverlap(accumulatedText, delta);
-        if (deduped.length !== delta.length) {
-          log.warn(
-            `[duprep] WARN trimmed streaming-overlap sessionKey=${sessionKey} source=${source} removed=${delta.length - deduped.length} kept=${deduped.length}`,
-          );
-        }
-        if (!deduped) {
+        if (!delta) {
           return;
         }
-        accumulatedText += deduped;
+        accumulatedText += delta;
         if (duprepTrace)
           log.info(
-            `[duprep] text_delta source=${source} sessionKey=${sessionKey} contentIndex=${textIndex()} delta.len=${deduped.length} accumulated.len=${accumulatedText.length} preview=${JSON.stringify(previewDelta(deduped))}`,
+            `[duprep] text_delta source=${source} sessionKey=${sessionKey} contentIndex=${textIndex()} delta.len=${delta.length} accumulated.len=${accumulatedText.length} preview=${JSON.stringify(previewDelta(delta))}`,
           );
         stream.push({
           type: "text_delta",
           contentIndex: textIndex(),
-          delta: deduped,
+          delta,
           partial: buildPartial(),
         });
         recordPush();
@@ -1747,15 +1924,14 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
       // `/compact` only). Such a turn goes out as the bare command: the chat-row contract further
       // down is for the model, and appended to `/compact` it would become the compaction's
       // summarization instructions. worker.send asks the same predicate for its stdin line.
-      // A continuation whose worker is gone (it died, or ran on the pipe transport) has no turn to
-      // take: the CLI session already holds the interrupted prompt, so it gets the resume text,
-      // never that prompt a second time.
-      const rawUserText =
-        continuation && !resumingTurn && continuation.fallbackText
-          ? continuation.fallbackText
-          : extractUserText(context.messages ?? []);
+      const rawUserText = resumingTurn ? extractUserText(context.messages ?? []) : firstPrompt.text;
       const cliCommand = extractCliCommand(rawUserText);
       const turnStartedAt = Date.now();
+      // FORK 2026-12-22 (bug id prompt-lost-after-replay): a run that shows the turn a restart froze may have a turn of its
+      // own after it (promptAfter below). Each is judged by its own text: `turnFrom` is where the open one starts.
+      let frozenTurnOpen = resumingTurn;
+      let turnFrom = { text: 0, thinking: 0 };
+      let oldAnswerSpeaks = false;
       let linesSeen = 0;
       let lastProgressLogAt = 0;
       let lastLineAt = turnStartedAt;
@@ -1765,13 +1941,18 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
       // instead of overshooting by up to a full 45s window. The original 45s
       // silent-WARN still uses lastLineAt so its cadence is unchanged.
       let fastFailFired = false;
+      let failsInWords = false;
+      let answered = false;
       // FORK 2026-10-09: the init window counts only time the worker could run. While a restart
       // drain holds the unit frozen the clock restarts on every tick, so a turn the drain releases
       // in this process (drainRelease) still gets its full window after the thaw.
       let initClockAt = turnStartedAt;
+      // FORK 2026-12-22: the same while this run is in no turn (inTurn): it waits for the turn of another run on its worker,
+      // for a renewed login (login-renewal.ts), or for a place in the pool.
+      let waiting = true;
       const watchdog = setInterval(() => {
         const silentMs = Date.now() - lastLineAt;
-        if (silentMs > 45_000) {
+        if (!waiting && silentMs > 45_000) {
           log.warn(
             `claude silent for ${Math.round(silentMs / 1000)}s (sessionKey=${sessionKey}, lines=${linesSeen}, text.len=${accumulatedText.length}, thinking.len=${accumulatedThinking.length})`,
           );
@@ -1782,7 +1963,7 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
         // safe — see shouldFastFailInitStall. Killing the worker reuses the
         // proven SIGTERM teardown so `worker.send` rejects and the existing catch
         // surfaces a normal timeout-style error envelope.
-        const held = worker.isHeld?.() === true;
+        const held = waiting || worker.isHeld?.() === true;
         if (held) {
           initClockAt = Date.now();
         }
@@ -1792,14 +1973,14 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
           shouldFastFailInitStall({
             elapsedMs,
             held,
-            textLen: accumulatedText.length,
-            thinkingLen: accumulatedThinking.length,
+            textLen: accumulatedText.length - turnFrom.text,
+            thinkingLen: accumulatedThinking.length - turnFrom.thinking,
             linesSeen,
             // A6 (i): a `/compact` turn is a compaction from its first line; any other turn is one
             // while the CLI's `compacting` status is latched. (compactionLines is declared below;
             // the first tick runs 15 s after run() passed every declaration, and the only await in
             // run() is worker.send.)
-            compacting: cliCommand !== null || compactionLines.isCompacting(),
+            compacting: (cliCommand !== null && !frozenTurnOpen) || compactionLines.isCompacting(),
           })
         ) {
           fastFailFired = true;
@@ -1890,18 +2071,11 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
       // FORK 2026-09-24 (A3): the CLI's own compactions, read by handleLine's `system` arm. ONE
       // reader per turn, never one per stream fn: this stream fn serves every session, and a latch
       // shared between them would hide one session's start behind another's.
-      const compactionLines = createCompactionLineReader();
+      let compactionLines = createCompactionLineReader();
       // FORK 2026-09-25 (A6 (i)): the last compaction end this turn heard, quoted by a command
       // turn's outcome line (describeCliCommandOutcome). Set by handleLine's `system` arm.
       let lastCompactionEnd: CliCompactionEnd | null = null;
-      const onStreamLine = (evt: WorkerEvent) => {
-        if (evt.type !== "stream_line") {
-          return;
-        }
-        const line = evt.line;
-        if (!line || typeof line !== "object") {
-          return;
-        }
+      const onStreamLine = (line: CcStreamStdoutLine) => {
         linesSeen++;
         lastLineAt = Date.now();
         if (linesSeen === 1) {
@@ -1915,6 +2089,17 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
           lastProgressLogAt = lastLineAt;
         }
         callTelemetry.observe(line);
+        if (
+          !frozenTurnOpen &&
+          (line.type === "stream_event" || line.type === "assistant" || line.type === "user")
+        ) {
+          firstPrompt.given(); // it answers, so the prompt is in its own transcript
+        }
+        // FORK 2026-12-21: the turn may still go on (login-renewal.ts). When it cannot, the error
+        // envelope below says so, from the result line.
+        if (isRevokedLoginNotice(line)) {
+          return;
+        }
         handleLine(line);
       };
 
@@ -1923,9 +2108,22 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
       // bridge persists every turn as `stop`, so without this a refusal reached the chat as an
       // ordinary (often empty or thinking-only) answer.
       let lastTopLevelStopReason: string | undefined;
+      const subagentLines = createSubagentLines();
       const handleLine = (line: CcStreamStdoutLine) => {
         const t = (line as { type?: string }).type;
         lastTopLevelStopReason = topLevelStopReasonOf(line) ?? lastTopLevelStopReason;
+        // FORK 2026-12-22: of a subagent only the tool calls are shown (subagent-lines.ts).
+        // FORK 2026-12-22 (bug id subagent-line-in-text): the CLI passes on what a sub-agent does also while Claude still
+        // writes. Only its tools are shown; the text around them goes on in its block, with the words for the next tool.
+        const subagentCalls = subagentLines.toolCalls(line);
+        if (subagentCalls) {
+          for (const call of subagentCalls) {
+            emitToolStart(call.id, call.name, call.input, call.narration);
+            // The turn's own words do not end there, so a channel's answer is not cut at it.
+            toolTextOffsets.delete(call.id);
+          }
+          return;
+        }
         if (t === "stream_event") {
           const ev = (line as CcStreamStdoutStreamEvent).event;
           if (!ev) {
@@ -2078,6 +2276,7 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
                   blockTextSeen.set(key, cumulative);
                   continue;
                 }
+                let fresh = delta;
                 // First-ever delta of a text block the turn has not streamed
                 // before means the model has just resumed emitting prose (after
                 // a tool_use chain, or in a brand-new assistant message) — clear
@@ -2092,18 +2291,28 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
                 // boundary; the raw index is not.
                 if (prev === "") {
                   pendingToolNarration = "";
-                  // FORK 2026-05-28 — same boundary, also fire the bubble
-                  // break for the UI. Covers the path where claude-cli's
-                  // cumulative `assistant` message arrives without prior
-                  // fine-grained content_block_delta events (block index
-                  // advances only via this loop iteration).
-                  if (activeTextBlockIndex !== null && activeTextBlockIndex !== key) {
+                  // FORK 2026-12-22 (bug id repeated-text-dropped): none of its pieces came, so the CLI got this message
+                  // whole, as it does after a stream that broke off. That stream showed the beginning, and only the rest
+                  // follows it. The guard that stood here since 2026-05-28 dropped the block for its first 60 characters.
+                  fresh = unshownPart(accumulatedText.slice(turnFrom.text), delta);
+                  if (fresh !== delta) {
+                    log.warn(
+                      `[duprep] WARN a block came whole and part of it is shown already sessionKey=${sessionKey} block.len=${delta.length} kept=${fresh.length}`,
+                    );
+                  } else if (activeTextBlockIndex !== null && activeTextBlockIndex !== key) {
+                    // FORK 2026-05-28 — same boundary, also fire the bubble
+                    // break for the UI. Covers the path where claude-cli's
+                    // cumulative `assistant` message arrives without prior
+                    // fine-grained content_block_delta events (block index
+                    // advances only via this loop iteration).
                     emitTextBlockBreak(activeTextBlockIndex, key);
                     pushBlockSeparator();
                   }
                   activeTextBlockIndex = key;
                 }
-                pushTextDelta(delta, "assistant_cumulative");
+                if (fresh) {
+                  pushTextDelta(fresh, "assistant_cumulative");
+                }
                 pendingToolNarration += delta;
                 blockTextSeen.set(key, cumulative);
               }
@@ -2133,7 +2342,7 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
               // block index — same dedupe contract as the `thinking` arm.
               if (!blockThinkingSeen.has(key)) {
                 sawRedactedThinking = true;
-                pushThinkingDelta("[redacted reasoning]");
+                pushThinkingDelta("[redacted reasoning]", true);
                 blockThinkingSeen.set(key, "[redacted reasoning]");
               }
             } else if (typed.type === "tool_use" && typeof typed.id === "string") {
@@ -2141,13 +2350,17 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
               // the UI shows a tool row with the narration as its title. The
               // block is NOT added to the final AssistantMessage.content — it
               // only lives as a UI-side event (see buildContent for rationale).
-              emitToolStart(
-                typed.id,
-                typeof typed.name === "string" ? typed.name : "unknown",
-                typed.input,
-                pendingToolNarration.trim(),
-              );
-              pendingToolNarration = "";
+              // FORK 2026-12-22: a frame that comes again starts nothing, and
+              // leaves the narration to the tool it was written for.
+              if (!toolTextOffsets.has(typed.id)) {
+                emitToolStart(
+                  typed.id,
+                  typeof typed.name === "string" ? typed.name : "unknown",
+                  typed.input,
+                  pendingToolNarration.trim(),
+                );
+                pendingToolNarration = "";
+              }
             } else if ((typed.type as string) === "server_tool_use") {
               // FORK 2026-06-11: server-side tools (web_search / web_fetch)
               // surface as `server_tool_use` blocks carrying the lowercase
@@ -2158,7 +2371,7 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
               // discriminant (that file is owned by another unit), so read
               // the fields through a widened view.
               const stu = typed as unknown as { id?: unknown; name?: unknown; input?: unknown };
-              if (typeof stu.id === "string") {
+              if (typeof stu.id === "string" && !toolTextOffsets.has(stu.id)) {
                 emitToolStart(
                   stu.id,
                   typeof stu.name === "string" ? stu.name : "unknown",
@@ -2226,6 +2439,10 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
                 lastCompactionEnd = event;
               }
             }
+          } else {
+            // FORK 2026-12-22 (bug id compaction-unseen-without-run-id): nobody to tell, but the stall watchdog asks this
+            // reader in every call.
+            compactionLines.read(line);
           }
           return;
         }
@@ -2257,13 +2474,291 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
         "no silent kickoff.",
       ].join("\n");
       const userText = cliCommand === null ? rawUserText + NARRATION_USER_DIRECTIVE : cliCommand;
+      // FORK 2026-12-22 (bug id steered-prompt-without-context): what the CLI reads, also when the prompt joins a turn
+      // that still runs (steer).
+      const promptText =
+        (cliCommand === null ? formatTurnContext(workerPrompt.volatile) : "") + userText;
       // FORK 2026-10-01 (bug-log [monitor-notify-idle-session-lost]; unprompted-turn.ts): a run a
-      // worker's wake started. It takes the turn the CLI started on its own, below.
+      // worker's wake started. It takes the turn the CLI started on its own, below. The one who keeps that turn is this
+      // run's worker unless the pool key moved since; then it is found by the turn's id, among the workers of this
+      // conversation.
+      const holderOf = (id: string): ClaudeCodeWorker | null =>
+        worker.unpromptedTurn?.(id)?.id === id
+          ? worker
+          : (pool.findUnpromptedHolder?.(id, { openclawSessionKey, openclawSessionId }) ?? null);
       const wakeId =
-        cliCommand === null && !resumingTurn ? parseUnpromptedWakeMarker(rawUserText) : null;
+        cliCommand === null
+          ? parseUnpromptedWakeMarker(rawUserText, runId, (id) => holderOf(id) !== null)
+          : null;
       log.info(
         `turn start sessionKey=${sessionKey} userText.len=${userText.length} systemPrompt.len=${(context.systemPrompt ?? "").length}${cliCommand === null ? "" : ` cliCommand=${cliCommand.split(/\s/, 1)[0]}`}`,
       );
+
+      /**
+       * FORK 2026-12-22 (bug id run-hears-another-turn): one turn of this run on a worker. A worker gives every line to all
+       * who listen, also the lines of a turn that another run has open there, or that the CLI starts on its own. So a run
+       * listens from the moment its turn opens until that turn has its result. Before and after, it waits.
+       */
+      const inTurn = async (
+        on: ClaudeCodeWorker,
+        turn: (opens: () => void) => Promise<CcStreamStdoutResult>,
+      ): Promise<CcStreamStdoutResult> => {
+        // What the CLI printed in one go behind a result line. It is this turn's only when that result did not end the turn
+        // (worker.ts, early-empty-result), and that shows after the last of those lines.
+        let behind: CcStreamStdoutLine[] | null = null;
+        const hear = (line: CcStreamStdoutLine) => {
+          if (behind) {
+            behind.push(line);
+            return;
+          }
+          onStreamLine(line);
+          if (line.type === "result") {
+            behind = [];
+            setImmediate(hearBehind);
+          }
+        };
+        const hearBehind = (last?: CcStreamStdoutResult) => {
+          const lines = behind ?? [];
+          behind = null;
+          (last ? lines.slice(0, lines.indexOf(last) + 1) : lines).forEach(hear);
+        };
+        const listen = (evt: WorkerEvent) => {
+          if (evt.type === "stream_line" && evt.line && typeof evt.line === "object") {
+            hear(evt.line);
+          }
+        };
+        try {
+          const ended = await turn(() => {
+            waiting = false;
+            lastLineAt = Date.now();
+            initClockAt = lastLineAt;
+            on.on("stream_line", listen);
+          });
+          hearBehind(ended);
+          // FORK 2026-12-22 (fork-parent.ts, bug id fork-of-a-rewound-chat): the conversation it ended in, for a reflection.
+          noteRunSession(runId, on.sessionId);
+          return ended;
+        } finally {
+          on.off("stream_line", listen);
+          waiting = true;
+        }
+      };
+
+      // FORK 2026-12-22 (bug id prompt-lost-after-replay): what every turn of this run takes to its worker, in one place: its
+      // prompt, that prompt behind a replayed turn (promptAfter), and the message after a login renewal.
+      const sendTurn = (turn: Pick<WorkerTurnParams, "userText" | "onEffort" | "missedTurns">) =>
+        inTurn(worker, (onOpen) =>
+          worker.send({
+            ...turn,
+            onOpen,
+            signal: options?.signal,
+            // FORK 2026-10-01: recorded with the turn in meta.json, so that a restart's next
+            // gateway can name the run this turn belonged to (resumedTurnFields above).
+            ...(runId ? { runId } : {}),
+            // FORK 2026-10-09 (effort per turn): an adaptive-effort worker applies the turn's
+            // level and ultracode on its live process before the prompt (applyTurnEffort).
+            thinkLevel: optionThinkLevel,
+            ultracode: optionUltracode,
+            ...(optionThinkSource ? { thinkSource: optionThinkSource } : {}),
+            // FORK 2026-11-13 (bug-log.md `fresh-session-no-recap`): OpenClaw sent the chat's whole history
+            // and only the last prompt goes to the CLI. A worker that could not resume the chat's session
+            // asks for the last turns as text and puts them in front of this prompt.
+            freshRecap: (why) =>
+              renderFreshStartRecap(context.messages ?? [], why, {
+                currentUserText: rawUserText,
+                ...(openclawSessionKey ? { sessionKey: openclawSessionKey } : {}),
+              }),
+          }),
+        );
+      const sendPrompt = () =>
+        sendTurn({
+          userText: promptText,
+          // FORK 2026-12-13 (Thalamus role review L2): the turn's effort record (effort-handshake.ts) on the
+          // bus as lifecycle phase "effort", the path final-text takes, so Thalamus stores what the turn really
+          // ran. Bound to THIS run: a late answer is still booked on it, never on a later run.
+          ...(runId ? { onEffort: effortEventSink(runId, openclawSessionKey) } : {}),
+          // FORK 2026-11-30 (bug-log.md `model-switch-context-lost`): turns another provider ran in this chat
+          // after this bridge's last reply reached the gateway transcript only; they go in front as text.
+          missedTurns: () =>
+            renderOtherModelTurns(context.messages ?? [], modelInfo.provider, {
+              ...(openclawSessionKey ? { sessionKey: openclawSessionKey } : {}),
+            }),
+        });
+
+      // FORK 2026-12-21 (bug-log.md `login-renewal-kills-running-turns`, login-renewal.ts): a login renewal voided
+      // the key a turn ran on. The CLI is alive and its session whole, so the turn goes on there, with `message`, once
+      // the new key is on disk. Not for a worker on a bridge seat's own key (loginOf is undefined): the login file does
+      // not feed it. Not for a wake another worker answered: the session is there, not here.
+      const goOnAfterRenewal = async (
+        ended: CcStreamStdoutResult,
+        message: string,
+      ): Promise<CcStreamStdoutResult> => {
+        let finalLine = ended;
+        const triedKeys = new Set<string>();
+        while (
+          triedKeys.size < MAX_LOGIN_RESUMES &&
+          isRevokedLoginResult(finalLine) &&
+          pool.loginOf?.(sessionKey) !== undefined
+        ) {
+          const cut = finalLine;
+          const cutAt = Date.now();
+          const session = worker.sessionId;
+          // No turn is open on the worker while it waits. The hold keeps the pool from stopping it, and what the CLI
+          // prints on its own meanwhile belongs to that turn of its own: send() replays it if it is still running.
+          const release = worker.holdForLogin?.();
+          let newKey: string | null = null;
+          try {
+            newKey = await waitForRenewedLogin({ triedKeys, signal: options?.signal });
+          } finally {
+            release?.();
+          }
+          if (options?.signal?.aborted) {
+            // A Stop during the wait ends the turn as a Stop during a request does.
+            worker.kill("SIGTERM", options.signal.reason);
+            throw new Error(stoppedText(options.signal));
+          }
+          // A CLI that died meanwhile would come back as a new process, perhaps without this conversation.
+          const gone = worker.sessionId !== session || worker.isAlive?.() === false;
+          if (newKey === null || gone) {
+            log.warn(
+              `[login-renewal] ${gone ? "the worker died or changed session" : "no new key"} after ${Math.round((Date.now() - cutAt) / 1000)}s; the turn ends sessionKey=${sessionKey}`,
+            );
+            break;
+          }
+          triedKeys.add(newKey);
+          log.info(
+            `[login-renewal] the login was renewed under a running turn; it goes on with the new key after ${Date.now() - cutAt}ms sessionKey=${sessionKey} num_turns=${cut.num_turns}`,
+          );
+          finalLine = joinResults(cut, await sendTurn({ userText: message }));
+        }
+        return finalLine;
+      };
+
+      // FORK 2026-04-27: claude-cli's stream emits a `result` line at the
+      // end of every successful turn with `result_text` containing the
+      // FULL final assistant output. In dense tool chains the post-tool
+      // summary often arrives only via this `result_text` and never
+      // appears as a separate `assistant.content` text block — so the
+      // streamed `accumulatedText` ends at the preamble (~120 chars)
+      // while `result.result` carries the actual answer (1KB+ or more).
+      //
+      // FORK 2026-08-28 — the decision now lives in `classifyTailRecover`
+      // (pure, unit-tested, append-only) and the verdict is ALWAYS logged. The
+      // old inline version had two arms and NO else, so on a tool-loop turn —
+      // where `accumulatedText` is every step's narration concatenated and is
+      // LONGER than the final answer — it fell through in silence: 130
+      // completed turns in a 5h window, `grep -c 'tail-recover'` = 0. The added
+      // `missing` arm is the one that matters: it appends `result.result` when
+      // the answer's head appears NOWHERE in what we streamed. `result.result`
+      // is claude-cli's own final text, independent of every accumulator bug
+      // upstream of it, which is why this is the right place for the net.
+      // Nothing is ever dropped or capped here — the only actions are "append"
+      // and "do nothing".
+      // FORK 2026-12-22: compared with the text of its own turn (turnFrom), never with that of the turn before it, and there
+      // with what stands behind the last tool.
+      const addMissingText = (result: CcStreamStdoutResult, cliOutcome: string | null) => {
+        const resTxt = typeof result.result === "string" ? result.result : "";
+        const streamed = accumulatedText.slice(turnFrom.text);
+        const tailRecover =
+          cliOutcome === null
+            ? classifyTailRecover({
+                streamed,
+                result: resTxt,
+                lastToolAt: Math.max(turnFrom.text, ...toolTextOffsets.values()) - turnFrom.text,
+              })
+            : {
+                verdict: "cli-command" as const,
+                append: streamed ? `\n\n${cliOutcome}` : cliOutcome,
+              };
+        // UNCONDITIONAL: one line per turn that reached a result, so "it did
+        // nothing" is a RECORDED verdict rather than an absence of evidence.
+        // Do not put this behind an `if` — that is exactly how the old net
+        // managed to be inert for 130 turns without anyone noticing.
+        log.info(
+          `[tail-recover] verdict=${tailRecover.verdict} streamed=${streamed.length} result=${resTxt.length} append=${tailRecover.append.length} sessionKey=${sessionKey}`,
+        );
+        if (tailRecover.verdict === "missing") {
+          log.warn(
+            `[tail-recover] WARN final answer absent from the stream — appending result.result sessionKey=${sessionKey} streamed=${streamed.length} result=${resTxt.length} head.sample=${JSON.stringify(resTxt.slice(0, 60).replace(/\n/g, "↵"))}`,
+          );
+        }
+        if (tailRecover.append) {
+          pushTextDelta(tailRecover.append, `tail_recover_${tailRecover.verdict}`);
+        }
+      };
+
+      /**
+       * A run can show two turns, one below the other. The first is over: whole, or `cut` says what stopped it. Whether it
+       * ends with an answer decides what a channel gets.
+       */
+      let letGoOfFirstTurn: (() => void) | undefined;
+      const closeFirstTurn = (ended: CcStreamStdoutResult | null, cut: string | null) => {
+        if (ended && cut === null) {
+          addMissingText(ended, null);
+          letGoOfFirstTurn = worker.keepLastTurn?.();
+        } else {
+          pushBlockSeparator();
+          pushTextDelta(cutTurnNote(cut ?? "", accumulatedText !== ""), "cut-turn-note");
+        }
+        const lastWords = accumulatedText.slice(Math.max(0, ...toolTextOffsets.values()));
+        oldAnswerSpeaks = lastWords.trim() !== "" && !isSilentReplyPayloadText(lastWords);
+        pushBlockSeparator();
+      };
+      /** The second one begins, and is judged by its own text. */
+      const beginSecondTurn = () => {
+        fastFailFired = false;
+        turnFrom = { text: accumulatedText.length, thinking: accumulatedThinking.length };
+        linesSeen = 0;
+        lastTopLevelStopReason = undefined;
+        lastCompactionEnd = null;
+        pendingToolNarration = "";
+      };
+
+      /**
+       * FORK 2026-12-22 (bug id prompt-lost-after-replay): this run shows the turn a restart froze, and its own prompt could
+       * not join that turn: it had already ended, or the prompt is a CLI command. That was only logged, and the chat showed
+       * the old answer and nothing of the new prompt. Now the prompt goes out when the old turn is over, and the reply holds
+       * both answers, the old one first.
+       */
+      const promptAfter = async (
+        frozenTurn: Promise<CcStreamStdoutResult>,
+      ): Promise<CcStreamStdoutResult> => {
+        let old: CcStreamStdoutResult | null = null;
+        let cut: string | null = null;
+        try {
+          old = await frozenTurn;
+          cut = old.is_error ? failureOf(old) : null;
+        } catch (err) {
+          if (options?.signal?.aborted) {
+            throw err; // a Stop ends the run, with the prompt that waits in it
+          }
+          cut = formatErrorMessage(err);
+        }
+        if (cut !== null) {
+          log.warn(
+            `[reattach] the resumed turn was cut; the prompt behind it goes out now: ${cut} sessionKey=${sessionKey}`,
+          );
+        }
+        closeFirstTurn(old, cut);
+
+        await exitSeen(worker);
+        // FORK 2026-12-23 (bug id first-answer-lost-at-second-restart): in the same process, when only the instructions have changed
+        // since it started. Its metadata names the answer above, which the chat stores when this run ends; it would go with it.
+        const picked = pickWorker({ goesOn: true });
+        const next = picked instanceof Promise ? await picked : picked;
+        if (next !== worker) {
+          if (openclawSessionId) {
+            unregisterInflightWorker(openclawSessionId, worker);
+            registerInflightWorker(openclawSessionId, next);
+          }
+          worker = next;
+          compactionLines = createCompactionLineReader(); // its latch was about the old process
+        }
+        frozenTurnOpen = false;
+        beginSecondTurn();
+        const own = await goOnAfterRenewal(await sendPrompt(), cliCommand ?? LOGIN_RENEWED_MESSAGE);
+        return old ? joinResults(old, own) : own;
+      };
 
       // FORK 2026-04-19: emit `start` immediately so the UI thinking
       // indicator fires while claude is doing tool calls / thinking —
@@ -2273,7 +2768,6 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
       pushStart();
 
       try {
-        worker.on("stream_line", onStreamLine);
         // FORK (P4): mark this worker as the live turn for the session so a
         // mid-answer steered message folds into THIS turn via worker.steer
         // (live claude-cli stdin). Cleared in the finally whether send resolves
@@ -2281,46 +2775,67 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
         if (openclawSessionId) {
           registerInflightWorker(openclawSessionId, worker);
         }
-        let finalLine: Awaited<ReturnType<typeof worker.send>>;
+        let finalLine: CcStreamStdoutResult;
         try {
           if (resumingTurn) {
             // FORK 2026-09-30 (L4b): replay the frozen turn from its start, then thaw it.
             markReattachClaimed(openclawSessionKey);
-            const resumed = worker.resumeTurn({ signal: options?.signal });
-            if (!continuation) {
+            // FORK 2026-12-22 (bug id background-reply-lost): this run is the wake for an answer Claude gave by itself before
+            // the frozen turn. Nobody asks for it again, and it goes when the worker's process ends, so it comes first.
+            let answerWoken: CcStreamStdoutResult | null = null;
+            if (wakeId !== null && worker.unpromptedTurn?.(wakeId)?.finished) {
+              answerWoken = await inTurn(worker, (opens) => {
+                opens();
+                return worker.takeUnpromptedTurn({ id: wakeId, signal: options?.signal });
+              });
+              closeFirstTurn(answerWoken, answerWoken.is_error ? failureOf(answerWoken) : null);
+              beginSecondTurn();
+            }
+            const frozenTurn = inTurn(worker, (opens) => {
+              opens();
+              return worker.resumeTurn({ signal: options?.signal });
+            }).then((ended) => goOnAfterRenewal(ended, LOGIN_RENEWED_MESSAGE));
+            // FORK 2026-12-22: a wake is no news to the CLI (steer() swallows one too), so it is not sent. The same for the
+            // prompt of that very turn, dispatched again after the restart (prompt-ledger-replay.ts).
+            const itsOwnTurn = runId !== undefined && runId === resumeFields.resumesRunId;
+            if (answerWoken) {
+              finalLine = joinResults(answerWoken, await frozenTurn);
+            } else if (continuation || wakeId !== null || itsOwnTurn) {
+              firstPrompt.given(); // it has no prompt of its own, or that of the frozen turn
+              finalLine = await frozenTurn;
+            } else {
               // The architect's own prompt reached this worker before recovery did: it joins the
               // resumed turn, as any prompt sent mid-turn does.
-              const steered = worker.steer(userText);
-              log.info(`[reattach] a new prompt joined the resumed turn (steered=${steered})`);
+              const steered = worker.steer(promptText);
+              if (steered) {
+                firstPrompt.given();
+              }
+              log.info(
+                `[reattach] a new prompt ${steered ? "joined the resumed turn" : "goes out after the resumed turn"}`,
+              );
+              finalLine = await (steered ? frozenTurn : promptAfter(frozenTurn));
             }
-            finalLine = await resumed;
           } else if (wakeId !== null) {
-            // The CLI has already answered: it is sent nothing. The holder is this run's worker
-            // unless the pool key moved since; then it is found by the turn's id.
-            const holder =
-              worker.unpromptedTurn?.()?.id === wakeId
-                ? worker
-                : (pool.findUnpromptedHolder?.(wakeId) ?? null);
+            // The CLI has already answered: it is sent nothing.
+            const holder = holderOf(wakeId);
             if (holder) {
               log.info(
                 `[unprompted-turn] run ${runId ?? "?"} takes ${wakeId} sessionKey=${sessionKey}${holder === worker ? "" : ` (held by ${holder.sessionKey})`}`,
               );
-              if (holder !== worker) {
-                holder.on("stream_line", onStreamLine);
-              }
-              try {
-                finalLine = await holder.takeUnpromptedTurn({
-                  id: wakeId,
-                  signal: options?.signal,
-                });
-              } finally {
-                if (holder !== worker) {
-                  holder.off("stream_line", onStreamLine);
-                }
+              finalLine = await inTurn(holder, (opens) => {
+                opens();
+                return holder.takeUnpromptedTurn({ id: wakeId, signal: options?.signal });
+              });
+              if (holder === worker) {
+                finalLine = await goOnAfterRenewal(finalLine, LOGIN_RENEWED_MESSAGE);
               }
             } else {
+              // 2026-12-22 (bug-log `bg-wake-lost-as-answered`): only a turn this gateway saw joined
+              // or taken has its answer above. Any other is lost (its worker stopped, often in a
+              // restart): the chat is told so, and the ledger's settle then records a true reply.
+              const answeredAbove = wasUnpromptedTurnAnswered(wakeId);
               log.warn(
-                `[unprompted-turn] run ${runId ?? "?"}: ${wakeId} is gone (a prompt joined it, or its worker stopped); nothing sent to the CLI sessionKey=${sessionKey}`,
+                `[unprompted-turn] run ${runId ?? "?"}: ${wakeId} is gone (${answeredAbove ? "a prompt joined it or a run took it; answer above" : "LOST: its worker stopped or a newer turn replaced it; the chat is told to ask again"}); nothing sent to the CLI sessionKey=${sessionKey}`,
               );
               finalLine = {
                 type: "result",
@@ -2329,48 +2844,23 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
                 is_error: false,
                 num_turns: 0,
                 duration_ms: 0,
-                result: UNPROMPTED_TURN_GONE_TEXT,
+                result: answeredAbove
+                  ? UNPROMPTED_TURN_GONE_TEXT
+                  : unpromptedTurnLostText(rawUserText),
               };
             }
           } else {
-            finalLine = await worker.send({
-              userText:
-                (cliCommand === null ? formatTurnContext(workerPrompt.volatile) : "") + userText,
-              signal: options?.signal,
-              // FORK 2026-10-01: recorded with the turn in meta.json, so that a restart's next
-              // gateway can name the run this turn belonged to (resumedTurnFields above).
-              ...(runId ? { runId } : {}),
-              // FORK 2026-10-09 (effort per turn): an adaptive-effort worker applies the turn's
-              // level and ultracode on its live process before the prompt (applyTurnEffort).
-              thinkLevel: optionThinkLevel,
-              ultracode: optionUltracode,
-              ...(optionThinkSource ? { thinkSource: optionThinkSource } : {}),
-              // FORK 2026-12-13 (Thalamus role review L2): the turn's effort record (effort-handshake.ts) on the
-              // bus as lifecycle phase "effort", the path final-text takes, so Thalamus stores what the turn really
-              // ran. Bound to THIS run: a late answer is still booked on it, never on a later run.
-              ...(runId ? { onEffort: effortEventSink(runId, openclawSessionKey) } : {}),
-              // FORK 2026-11-13 (bug-log.md `fresh-session-no-recap`): OpenClaw sent the chat's whole history
-              // and only the last prompt goes to the CLI. A worker that could not resume the chat's session
-              // asks for the last turns as text and puts them in front of this prompt.
-              freshRecap: (why) =>
-                renderFreshStartRecap(context.messages ?? [], why, {
-                  currentUserText: rawUserText,
-                  ...(openclawSessionKey ? { sessionKey: openclawSessionKey } : {}),
-                }),
-              // FORK 2026-11-30 (bug-log.md `model-switch-context-lost`): turns another provider ran in this chat
-              // after this bridge's last reply reached the gateway transcript only; they go in front as text.
-              missedTurns: () =>
-                renderOtherModelTurns(context.messages ?? [], modelInfo.provider, {
-                  ...(openclawSessionKey ? { sessionKey: openclawSessionKey } : {}),
-                }),
-            });
+            finalLine = await goOnAfterRenewal(
+              await sendPrompt(),
+              cliCommand ?? LOGIN_RENEWED_MESSAGE,
+            );
           }
         } finally {
+          letGoOfFirstTurn?.();
           if (openclawSessionId) {
             unregisterInflightWorker(openclawSessionId, worker);
           }
         }
-        worker.off("stream_line", onStreamLine);
         clearInterval(watchdog);
         clearInterval(heartbeat);
 
@@ -2388,7 +2878,7 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
         // result is reconciled (lines below + the error path), so text_end
         // always carries the final accumulated text.
 
-        const result = finalLine as CcStreamStdoutResult;
+        const result = finalLine;
         const usage = buildUsage(result.usage);
 
         log.info(
@@ -2474,8 +2964,13 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
         // startsWith check missed it; the text then rendered as markdown,
         // which stripped the `__ERR_ENV__` underscores as emphasis syntax.
         // Now we RESET accumulated text and emit a clean final message.
-        if (result.is_error && typeof result.result === "string" && result.result.trim()) {
-          const rawErr = result.result.trim();
+        // FORK 2026-12-22 (bug id error-without-text): an error without a text ended as a normal answer, half a sentence or
+        // nothing. What it streamed is no error prose, so it stays and the envelope goes below it, as for a turn that
+        // broke off (the catch below). A CLI command has its own outcome line.
+        const errorText = typeof result.result === "string" ? result.result.trim() : "";
+        if (result.is_error && (errorText || cliCommand === null)) {
+          const stopped = !errorText && options?.signal?.aborted ? options.signal : null;
+          const rawErr = stopped ? stoppedText(stopped) : failureOf(result);
           // FORK 2026-08-28 — this path returns BEFORE the tail-recover
           // reconciliation below and deliberately REPLACES accumulatedText with
           // the envelope, so no recovery is possible or wanted here. Log the
@@ -2495,8 +2990,19 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
               durationMs: result.duration_ms,
             },
           });
-          accumulatedText = `__ERR_ENV__:${JSON.stringify(envelope)}`;
-          accumulatedThinking = "";
+          if (errorText) {
+            // FORK 2026-12-22: but the answer of a turn before this one stays (promptAfter).
+            accumulatedText = accumulatedText.slice(0, turnFrom.text);
+            accumulatedThinking = accumulatedThinking.slice(0, turnFrom.thinking);
+          }
+          const reply = replyOfFailedTurn();
+          const failure = showFailure(envelope, {
+            channel: messageChannel,
+            sessionKey: openclawSessionKey,
+            saidBefore: accumulatedText,
+          });
+          failsInWords = failure.fields.outcome !== undefined;
+          accumulatedText += failure.text;
           // FORK 2026-10-09: a usage limit that names its reset arms one wake for this Tinker chat
           // at reset + 2 min (limit-resume.ts). This arm ends the turn as a normal `done`, so the
           // runner's own rate-limit retry never sees it; without this, the chat waited for a
@@ -2510,7 +3016,7 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
           });
           const finalMessage: AssistantMessage = {
             role: "assistant",
-            content: [{ type: "text", text: accumulatedText }],
+            content: buildContent(),
             stopReason: "stop",
             api: modelInfo.api,
             provider: modelInfo.provider,
@@ -2518,36 +3024,16 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
             usage,
             timestamp: Date.now(),
           };
+          Object.assign(finalMessage, failure.fields);
           // pi-agent-core honors the finalMessage from a "done" event and
           // replaces any partial streamed content with it. No need to keep
           // flushing text_start/end events — the message_end event drives
           // the UI's final render.
-          pushTextEnd();
+          pushTextEnd(reply);
           stream.push({ type: "done", reason: "stop", message: finalMessage });
           return;
         }
 
-        // FORK 2026-04-27: claude-cli's stream emits a `result` line at the
-        // end of every successful turn with `result_text` containing the
-        // FULL final assistant output. In dense tool chains the post-tool
-        // summary often arrives only via this `result_text` and never
-        // appears as a separate `assistant.content` text block — so the
-        // streamed `accumulatedText` ends at the preamble (~120 chars)
-        // while `result.result` carries the actual answer (1KB+ or more).
-        //
-        // FORK 2026-08-28 — the decision now lives in `classifyTailRecover`
-        // (pure, unit-tested, append-only) and the verdict is ALWAYS logged. The
-        // old inline version had two arms and NO else, so on a tool-loop turn —
-        // where `accumulatedText` is every step's narration concatenated and is
-        // LONGER than the final answer — it fell through in silence: 130
-        // completed turns in a 5h window, `grep -c 'tail-recover'` = 0. The added
-        // `missing` arm is the one that matters: it appends `result.result` when
-        // the answer's head appears NOWHERE in what we streamed. `result.result`
-        // is claude-cli's own final text, independent of every accumulator bug
-        // upstream of it, which is why this is the right place for the net.
-        // Nothing is ever dropped or capped here — the only actions are "append"
-        // and "do nothing".
-        const resTxt = typeof result.result === "string" ? result.result : "";
         // FORK 2026-09-25 (context-window-panel.md §6.1 A6 (i)): a command turn answers with ONE
         // line built from what the CLI reported (describeCliCommandOutcome), never with nothing.
         // A text-less `stop` message is an EMPTY RESPONSE to the embedded runner
@@ -2561,31 +3047,10 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
             : describeCliCommandOutcome({
                 command: cliCommand,
                 compaction: lastCompactionEnd,
-                resultText: resTxt,
+                resultText: typeof result.result === "string" ? result.result : "",
                 isError: result.is_error === true,
               });
-        const tailRecover =
-          cliOutcome === null
-            ? classifyTailRecover({ streamed: accumulatedText, result: resTxt })
-            : {
-                verdict: "cli-command" as const,
-                append: accumulatedText ? `\n\n${cliOutcome}` : cliOutcome,
-              };
-        // UNCONDITIONAL: one line per turn that reached a result, so "it did
-        // nothing" is a RECORDED verdict rather than an absence of evidence.
-        // Do not put this behind an `if` — that is exactly how the old net
-        // managed to be inert for 130 turns without anyone noticing.
-        log.info(
-          `[tail-recover] verdict=${tailRecover.verdict} streamed=${accumulatedText.length} result=${resTxt.length} append=${tailRecover.append.length} sessionKey=${sessionKey}`,
-        );
-        if (tailRecover.verdict === "missing") {
-          log.warn(
-            `[tail-recover] WARN final answer absent from the stream — appending result.result sessionKey=${sessionKey} streamed=${accumulatedText.length} result=${resTxt.length} head.sample=${JSON.stringify(resTxt.slice(0, 60).replace(/\n/g, "↵"))}`,
-          );
-        }
-        if (tailRecover.append) {
-          pushTextDelta(tailRecover.append, `tail_recover_${tailRecover.verdict}`);
-        }
+        addMissingText(result, cliOutcome);
 
         const finalMessage: AssistantMessage = {
           role: "assistant",
@@ -2609,20 +3074,45 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
         // the contract has the model write before each tool. The text stays whole here (Tinker
         // slices it at the offsets); the stamp tells the runner which part to deliver. One log
         // line per chat-channel turn, so a `source=empty-final-segment` case can be counted.
+        // The silent-tail check below reads the real tool offsets of this text (develop, 2026-12-24).
+        const decision = decideChannelReply({
+          text: accumulatedText,
+          toolTextOffsets: [...toolTextOffsets.values()],
+        });
         if (isChatChannelRun(messageChannel)) {
-          const decision = decideChannelReply({
+          const offsets = [...toolTextOffsets.values()];
+          const channelDecision = decideChannelReply({
             text: accumulatedText,
-            toolTextOffsets: [...toolTextOffsets.values()],
+            // FORK 2026-12-22: with the answer of a turn before this one above it (promptAfter), the channel gets both, so
+            // the cut is at the last tool of that turn. One with nothing to say is left out like narration.
+            // Channel delivery only: the silent-tail ledger mark keeps the real offsets (a made-up offset would mark a
+            // turn with no tool as silent after tools).
+            toolTextOffsets:
+              turnFrom.text === 0
+                ? offsets
+                : oldAnswerSpeaks
+                  ? offsets.filter((at) => at < turnFrom.text)
+                  : [...offsets, turnFrom.text],
           });
-          const line = `[channel-reply] verdict=${decision.verdict} source=${decision.source} channel=${messageChannel} tools=${toolTextOffsets.size} narration=${decision.narrationChars} final=${decision.finalChars} sessionKey=${openclawSessionKey ?? sessionKey}`;
-          if (decision.source === "empty-final-segment") {
+          const line = `[channel-reply] verdict=${channelDecision.verdict} source=${channelDecision.source} channel=${messageChannel} tools=${toolTextOffsets.size} narration=${channelDecision.narrationChars} final=${channelDecision.finalChars} sessionKey=${openclawSessionKey ?? sessionKey}`;
+          if (channelDecision.source === "empty-final-segment") {
             log.warn(line);
           } else {
             log.info(line);
           }
-          if (decision.stamp) {
-            Object.assign(finalMessage, { channelReply: decision.stamp });
+          if (channelDecision.stamp) {
+            Object.assign(finalMessage, { channelReply: channelDecision.stamp });
           }
+        }
+        // FORK 2026-12-24 (silent tail): such a webchat text is all narration and no result, and nothing after this
+        // line can tell. The text stays as it is; the final-text event (pushTextEnd below) carries the mark to the
+        // ledger, whose prompts all run as webchat or as a chat channel. A run with no channel (a cron job that
+        // delivers nowhere) ends silent by design.
+        if (messageChannel === "webchat" && decision.verdict === "silent") {
+          silentTail = { tools: toolTextOffsets.size };
+          log.info(
+            `[silent-tail] runId=${runId ?? "?"} tools=${silentTail.tools} narration=${decision.narrationChars} sessionKey=${openclawSessionKey ?? sessionKey}`,
+          );
         }
 
         if (log.debug) {
@@ -2631,9 +3121,9 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
           );
         }
         pushTextEnd();
+        answered = accumulatedText.trim() !== "";
         stream.push({ type: "done", reason: "stop", message: finalMessage });
       } catch (err) {
-        worker.off("stream_line", onStreamLine);
         clearInterval(watchdog);
         clearInterval(heartbeat);
         const rawErr = formatErrorMessage(err);
@@ -2656,6 +3146,7 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
         // reformat `rawErr` on its way in, or the cause is lost.
         const envelope = buildErrorEnvelope({
           raw: rawErr,
+          ...(err instanceof WorkerPoolFullError ? err.card : {}),
           sessionKey,
           llm: {
             provider: modelInfo.provider,
@@ -2664,19 +3155,26 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
         });
         pushStart();
         pushTextStart();
-        const envelopeText = `__ERR_ENV__:${JSON.stringify(envelope)}`;
-        accumulatedText += envelopeText;
+        const failure = showFailure(envelope, {
+          channel: messageChannel,
+          sessionKey: openclawSessionKey,
+          saidBefore: accumulatedText,
+        });
+        failsInWords = failure.fields.outcome !== undefined;
+        const reply = replyOfFailedTurn();
+        accumulatedText += failure.text;
         stream.push({
           type: "text_delta",
           contentIndex: textIndex(),
-          delta: envelopeText,
+          delta: failure.text,
           partial: buildPartial(),
         });
-        pushTextEnd();
+        pushTextEnd(reply);
         stream.push({
           type: "done",
           reason: "stop",
           message: {
+            ...failure.fields,
             role: "assistant",
             content: buildContent(),
             stopReason: "stop",
@@ -2694,21 +3192,24 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
         // FORK 2026-12-09 (gateway RAM, lane CHURN): the turn-end drain normally takes this run's
         // buffered tool events within seconds; if it never comes, drop them after the grace instead
         // of keeping them for the life of the process (tool-buffer.ts).
-        expireToolEventsForRunLater(runId, {
-          onDrop: (id, events) =>
-            log.warn(
-              `[tinker-bridge-tool] dropped ${events} buffered tool events of run ${id}: no turn-end drain came`,
-            ),
-        });
+        // 2026-12-22 (bug-log `tool-buffer-timer-retains-turn`): a module-level callback. An arrow
+        // made here closes over this function's scope, and the 30-minute timer kept that scope (the
+        // turn's whole `context.messages`) alive after the turn.
+        expireToolEventsForRunLater(runId, { onDrop: logDroppedToolEvents });
         // FORK 2026-05-11: matching lifecycle:end so the TUI's activeRuns
         // entry is evicted (sessions / model / prefrontal panels go idle).
-        if (runId) {
+        // FORK 2026-12-23 (bug id error-card-on-a-channel): it comes before the runner has read the last message, and closes the
+        // live chat. For a failure told in words the runner's own end is the one: it brings the words and their outcome.
+        // Not after a Stop or a time limit: the runner has left by then, and without this end the chat stays "at work".
+        // `answered`: a gateway that is on its way out stores every other end as cut (core's session-lifecycle-state.ts).
+        if (runId && (!failsInWords || options?.signal?.aborted)) {
           emitAgentEvent({
             runId,
             sessionKey: openclawSessionKey,
             stream: "lifecycle",
             data: {
               phase: "end",
+              ...(answered ? { answered } : {}),
               endedAt: Date.now(),
               model: model.id,
               modelProvider: model.provider,
@@ -2725,22 +3226,26 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
     // ended and the turn hung until the gateway's timeout (stream.setup-throw.test.ts). A rejection
     // now ends the turn with the same error envelope a failed turn carries.
     queueMicrotask(() => {
-      run().catch((err: unknown) => {
+      const ended = run().catch((err: unknown) => {
         const rawErr = formatErrorMessage(err);
         log.error(`claude-code turn failed before it started: ${rawErr}`);
+        const { __openclawSessionKey: chat, __openclawMessageChannel: channel } = (options ??
+          {}) as { __openclawSessionKey?: string; __openclawMessageChannel?: string };
         const envelope = buildErrorEnvelope({
           raw: rawErr,
-          sessionKey: (options as { __openclawSessionKey?: string } | undefined)
-            ?.__openclawSessionKey,
+          ...(err instanceof WorkerPoolFullError ? err.card : {}),
+          sessionKey: chat,
           llm: { provider: model.provider, model: model.id },
         });
+        const failure = showFailure(envelope, { channel, sessionKey: chat });
         try {
           stream.push({
             type: "done",
             reason: "stop",
             message: {
+              ...failure.fields,
               role: "assistant",
-              content: [{ type: "text", text: `__ERR_ENV__:${JSON.stringify(envelope)}` }],
+              content: [{ type: "text", text: failure.text }],
               stopReason: "stop",
               api: model.api,
               provider: model.provider,
@@ -2752,6 +3257,12 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
           stream.end();
         } catch (pushErr) {
           log.error(`could not end the failed turn's stream: ${formatErrorMessage(pushErr)}`);
+        }
+      });
+      void ended.then(() => {
+        // A run that a stopping gateway cuts leaves its first prompt for the next one.
+        if (!getPool().going) {
+          firstPromptGiven();
         }
       });
     });

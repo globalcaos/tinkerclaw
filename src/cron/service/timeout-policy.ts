@@ -13,6 +13,13 @@ export const DEFAULT_JOB_TIMEOUT_MS = 10 * 60_000; // 10 minutes
  */
 export const AGENT_TURN_SAFETY_TIMEOUT_MS = 60 * 60_000; // 60 minutes
 
+/**
+ * Longest wait for an agent turn to start. Its chat may be busy with another turn, or every run slot
+ * taken, and the job's own timeout only starts with the turn. What it waits for is usually one agent
+ * turn, hence the same ceiling.
+ */
+export const AGENT_TURN_START_WAIT_MS = AGENT_TURN_SAFETY_TIMEOUT_MS;
+
 export function resolveCronJobTimeoutMs(job: CronJob): number | undefined {
   // Both payload kinds may carry an explicit ceiling. A systemEvent aimed at the main
   // session wakes a real agent turn (often one that spawns and awaits a subagent), so

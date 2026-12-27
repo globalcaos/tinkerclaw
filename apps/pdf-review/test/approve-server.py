@@ -75,7 +75,7 @@ The first paragraph, read and approved long ago.
 - an old item of the list
 """
 
-# The book chapters' rule (book1/bible/assemble.py mark_new), small: a unit not in the approved text prints blue.
+# The book's chapters' rule (book1/bible/assemble.py mark_new), small: a unit not in the approved text prints blue.
 PAINT = r'''import re, sys
 from pathlib import Path
 UNIT = re.compile(r"\n\n|\n(?=[-*] |\d+\. )")
@@ -335,8 +335,11 @@ The last paragraph, new as well.
         check("undo: a second undo is refused (409)", code == 409, f"{code} {r}")
         code, r = call("POST", f"/api/approve{q}", {"items": [{"index": it["index"], "old": it["old"]} for it in zitems]})
         token2 = r.get("undo")
+        # Force two saves in one filesystem tick, even on a host with a finer clock.
+        stamp = (t / "zmarked.md").stat()
         mine = (t / "zmarked.md").read_text(encoding="utf-8") + "\nA line he added afterwards.\n"
         (t / "zmarked.md").write_text(mine, encoding="utf-8")
+        os.utime(t / "zmarked.md", ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
         code, r = call("POST", f"/api/approve{q}", {"undo": token2})
         check("undo: refused once the text changed since (409), and his change stays", code == 409
               and (t / "zmarked.md").read_text(encoding="utf-8") == mine, f"{code} {r}")

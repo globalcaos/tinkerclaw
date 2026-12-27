@@ -7,10 +7,15 @@
  *
  * Grammar (SS2a): OR of AND of factors; each factor optionally `not`-prefixed;
  * a factor is `<operand> <op> <operand>` or a bare `<operand>` (truthiness).
- * Operand = a `steps.<n>.out[.path]` reference (numeric) or a JSON literal.
- * Ops: == != < <= > >=. Boolean keywords and/or/not split on surrounding spaces
- * (a string literal containing " and "/" or " is an accepted SS2a limitation).
+ * Operand = a `steps.<n>.out[.path]` reference (numeric) or a JSON literal. A reference in single quotes, which no literal
+ * has, stood in quotes in the recipe: beside a text its value counts as text, like that of a parameter in quotes, and in an
+ * order both count as numbers when they are.
+ * Ops: == != < <= > >=. Boolean keywords and/or/not split on surrounding spaces.
+ * What a step did not give is null: a field it left out, or all of it when its own guard left it out. Null is neither
+ * smaller nor greater than anything.
+ * Whatever is inside a JSON literal is text: a filter puts the data of an item there.
  */
+import { isDeepStrictEqual } from "node:util";
 import { dotGet, parseStepRef } from "./recipe-types.js";
 
 export class WhenEvalError extends Error {
@@ -20,95 +25,169 @@ export class WhenEvalError extends Error {
   }
 }
 
-const REF_RE = /^steps\.\d+\.out(?:\..+)?$/;
-const TWO_CHAR_OPS = ["==", "!=", "<=", ">="] as const;
-const ONE_CHAR_OPS = ["<", ">"] as const;
+const REF_RE = /^('?)(steps\.\d+\.out(?:\..+?)?)\1$/;
+const OPS = ["==", "!=", "<=", ">=", "<", ">"] as const; // the two-character ones first
 
-/** Every `steps.<n>.out…` token in an expression (for the seed-time compile check). */
+/** `expr` with its JSON strings, lists and objects blanked out, every other character at its place. */
+function withoutLiterals(expr: string): string {
+  const flat = expr.replace(/"(?:[^"\\]|\\.)*"/g, (text) => "_".repeat(text.length));
+  let depth = 0;
+  let out = "";
+  for (let i = 0; i < flat.length; i++) {
+    if (flat[i] === "[" || flat[i] === "{") {
+      depth++;
+    }
+    out += depth > 0 ? "_" : flat[i];
+    if ((flat[i] === "]" || flat[i] === "}") && depth > 0) {
+      depth--;
+    }
+  }
+  return out;
+}
+
+/** Split at a word of the grammar, not at the same word inside a literal. */
+function splitAt(expr: string, word: " and " | " or "): string[] {
+  const visible = withoutLiterals(expr);
+  const parts: string[] = [];
+  let from = 0;
+  for (let at = visible.indexOf(word); at !== -1; at = visible.indexOf(word, from)) {
+    parts.push(expr.slice(from, at));
+    from = at + word.length;
+  }
+  return [...parts, expr.slice(from)];
+}
+
+/** Every comparison of an expression, whatever decides between them. */
+const factorsOf = (expr: string): string[] =>
+  splitAt(expr, " or ").flatMap((orTerm) => splitAt(orTerm, " and "));
+
+/** Every `steps.<n>.out…` operand of an expression (for the seed-time compile check). */
 export function collectWhenRefs(expr: string): string[] {
-  return expr.split(/\s+/).filter((tok) => REF_RE.test(tok));
+  return factorsOf(expr)
+    .flatMap((factor) => {
+      const { left, right } = parseFactor(factor);
+      return right === undefined ? [left] : [left, right];
+    })
+    .flatMap((operand) => REF_RE.exec(operand)?.[2] ?? []);
 }
 
 function resolveOperand(token: string, outputs: Map<number, unknown>): unknown {
   const t = token.trim();
-  if (t === "") throw new WhenEvalError("empty operand in when: expression");
-  if (REF_RE.test(t)) {
-    const ref = parseStepRef(t);
+  if (t === "") {
+    throw new WhenEvalError("an operand is empty");
+  }
+  const [, , named] = REF_RE.exec(t) ?? [];
+  if (named) {
+    const ref = parseStepRef(named);
     if (!ref) throw new WhenEvalError(`bad step reference: ${t}`);
     if (!outputs.has(ref.stepNumber)) {
-      throw new WhenEvalError(
-        `when: references step ${ref.stepNumber} which has no typed output yet`,
-      );
+      throw new WhenEvalError(`step ${ref.stepNumber} has no value to read here`);
     }
-    return dotGet(outputs.get(ref.stepNumber), ref.path);
+    return dotGet(outputs.get(ref.stepNumber), ref.path) ?? null;
   }
   try {
     return JSON.parse(t);
   } catch {
-    throw new WhenEvalError(
-      `when: operand is neither a steps.<n>.out ref nor a JSON literal: ${t}`,
-    );
+    // Without the operand: a filled-in parameter can be a secret.
+    throw new WhenEvalError("an operand is neither a steps.<n>.out ref nor a JSON literal");
   }
 }
 
-function deepEq(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
-  return JSON.stringify(a) === JSON.stringify(b);
+/** The `value` of an operand for a comparison with `other`. */
+function besideText(operand: string, value: unknown, other: unknown): unknown {
+  const isText = typeof value === "string" || value === null;
+  return operand.startsWith("'") && typeof other === "string" && !isText
+    ? JSON.stringify(value)
+    : value;
 }
 
-function ordered(a: unknown, b: unknown, op: string): boolean {
+const isNumeric = (value: unknown): boolean =>
+  typeof value === "string"
+    ? value.trim() !== "" && Number.isFinite(Number(value))
+    : typeof value === "number";
+
+/** `isQuoted` says that one of the two is a step value in quotes: then "12" is more than "5". */
+function ordered(a: unknown, b: unknown, op: string, isQuoted = false): boolean {
+  if (a === null || b === null) {
+    return false;
+  }
+  if (isQuoted && isNumeric(a) && isNumeric(b)) {
+    return ordered(Number(a), Number(b), op);
+  }
   if (typeof a === "number" && typeof b === "number") {
     return op === "<" ? a < b : op === "<=" ? a <= b : op === ">" ? a > b : a >= b;
   }
   if (typeof a === "string" && typeof b === "string") {
     return op === "<" ? a < b : op === "<=" ? a <= b : op === ">" ? a > b : a >= b;
   }
-  throw new WhenEvalError(`when: ${op} requires two numbers or two strings`);
+  throw new WhenEvalError(`${op} requires two numbers or two strings`);
 }
 
-function findOp(factor: string): { op: string; idx: number } | null {
-  for (const op of TWO_CHAR_OPS) {
-    const idx = factor.indexOf(op);
-    if (idx > 0) return { op, idx };
-  }
-  for (const op of ONE_CHAR_OPS) {
-    const idx = factor.indexOf(op);
-    if (idx > 0) return { op, idx };
-  }
-  return null;
+interface Factor {
+  negate: boolean;
+  left: string;
+  op?: string;
+  right?: string;
 }
 
-function evalFactor(factor: string, outputs: Map<number, unknown>): boolean {
+function parseFactor(factor: string): Factor {
   let body = factor.trim();
   let negate = false;
   while (body.startsWith("not ")) {
     negate = !negate;
     body = body.slice(4).trim();
   }
-  const found = findOp(body);
+  const visible = withoutLiterals(body);
+  const op = OPS.find((candidate) => visible.indexOf(candidate) > 0);
+  if (!op) {
+    return { negate, left: body };
+  }
+  const at = visible.indexOf(op);
+  return { negate, left: body.slice(0, at).trim(), op, right: body.slice(at + op.length).trim() };
+}
+
+function evalFactor(factor: string, outputs: Map<number, unknown>): boolean {
+  const { negate, left, op, right } = parseFactor(factor);
+  const first = resolveOperand(left, outputs);
   let result: boolean;
-  if (!found) {
-    result = Boolean(resolveOperand(body, outputs));
+  if (op === undefined || right === undefined) {
+    result = Boolean(first);
   } else {
-    const left = resolveOperand(body.slice(0, found.idx), outputs);
-    const right = resolveOperand(body.slice(found.idx + found.op.length), outputs);
+    const second = resolveOperand(right, outputs);
+    const a = besideText(left, first, second);
+    const b = besideText(right, second, first);
     result =
-      found.op === "=="
-        ? deepEq(left, right)
-        : found.op === "!="
-          ? !deepEq(left, right)
-          : ordered(left, right, found.op);
+      op === "==" || op === "!="
+        ? (a === b || isDeepStrictEqual(a, b)) === (op === "==") // === for 0 and -0
+        : ordered(
+            a,
+            b,
+            op,
+            [left, right].some((operand) => operand.startsWith("'")),
+          );
   }
   return negate ? !result : result;
+}
+
+/** Why an expression cannot be evaluated when each of the `steps` gave null, or undefined when it can. */
+export function whenError(expr: string, steps: Iterable<number>): string | undefined {
+  const outputs = new Map(Array.from(steps, (n) => [n, null]));
+  try {
+    factorsOf(expr).forEach((factor) => evalFactor(factor, outputs));
+    return undefined;
+  } catch (err) {
+    return (err as Error).message;
+  }
 }
 
 /** Evaluate a `when:` expression against a 1-based step-number → typed-output map. */
 export function evaluateWhen(expr: string, outputs: Map<number, unknown>): boolean {
   const trimmed = expr.trim();
-  if (trimmed === "") throw new WhenEvalError("empty when: expression");
+  if (trimmed === "") {
+    throw new WhenEvalError("the expression is empty");
+  }
   // OR of AND of factors; `and` binds tighter than `or`.
-  return trimmed
-    .split(" or ")
-    .some((orTerm) => orTerm.split(" and ").every((factor) => evalFactor(factor, outputs)));
+  return splitAt(trimmed, " or ").some((orTerm) =>
+    splitAt(orTerm, " and ").every((factor) => evalFactor(factor, outputs)),
+  );
 }

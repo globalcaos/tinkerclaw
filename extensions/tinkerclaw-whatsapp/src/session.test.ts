@@ -384,6 +384,40 @@ describe("web session", () => {
     openMock.restore();
   });
 
+  it("flushes a save that is queued while an earlier one is being written", async () => {
+    const authDir = createTempAuthDir("openclaw-wa-late-save");
+    const written: string[] = [];
+    let releaseFirst: () => void = () => {};
+    const onError = vi.fn();
+    enqueueCredsSave(
+      authDir,
+      () =>
+        new Promise<void>((resolve) => {
+          releaseFirst = () => {
+            written.push("first");
+            resolve();
+          };
+        }),
+      onError,
+    );
+    await flushCredsUpdate();
+
+    const flushed = waitForCredsSaveQueue(authDir);
+    enqueueCredsSave(
+      authDir,
+      async () => {
+        await flushCredsUpdate();
+        written.push("second");
+      },
+      onError,
+    );
+    releaseFirst();
+    await flushed;
+
+    expect(written).toEqual(["first", "second"]);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
   it("lets different authDir queues flush independently", async () => {
     let inFlightA = 0;
     let inFlightB = 0;

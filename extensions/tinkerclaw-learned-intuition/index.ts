@@ -450,7 +450,7 @@ function writePersonalityNudge(nudge: PersonalityNudge): void {
 /**
  * The git cache counts recent commits per target; its filesystem watcher is OFF (FORK 2026-10-18,
  * TINKER_UI_DESIGN_BIBLE/bug-log.md `freeze-stuck-freezing`). It used to watch every file under
- * ~/src (342,100 entries that day, mostly ~/src/tinkerclaw-wt worktrees) in every process that loads
+ * the source folder (342,100 entries that day, mostly worktrees) in every process that loads
  * this plugin, and its error handler swallowed the ENOSPC, so it took inotify watches until none
  * were left: gateway 291,747 + one terminal `openclaw` 226,771 of 524,288. systemd could then not
  * watch new units, and a restart froze a chat's worker that nothing thawed. All it bought was
@@ -496,7 +496,7 @@ function loadAmygdalaConfig(modelsDir: string): AmygdalaConfig {
       // AEGIS tool-gate (that stays observe-only via cfg.observeOnly).
       // FORK 2026-06-04: bumped personality 0.15 → 0.5 for the narration-canary
       // experiment — narration_discipline nudge is the visible tell that the
-      // whole personality pipeline is live (the architect's instrument). Prudence stays
+      // whole personality pipeline is live (the owner's instrument). Prudence stays
       // 0.15 (observe-only safety gate).
       alpha_prudence: 0.15,
       alpha_personality: 0.5,
@@ -646,14 +646,30 @@ export default definePluginEntry({
     // every tinker-bridge spawn. Done at register() so the artifacts exist before the
     // next worker spawns. Best-effort: a write failure must not break the gate.
     try {
-      // One amygdala (2026-10-15, the architect): the pre-execution hook now ships with tinkerclaw-amygdala
-      // (hooks/hard-rules.mjs, registered first in its hook settings). This plugin no longer installs one: two
-      // copies would run the hard rules twice. The snapshot still writes policy.json and drops the old settings.
-      const snap = writePolicySnapshot(dataDir, { hookEnforcement: false });
+      // One amygdala (2026-10-15): the pre-execution hook ships with tinkerclaw-amygdala
+      // (hooks/hard-rules.mjs, registered first in its hook settings). While that plugin is not switched off and
+      // its settings file is on disk, tinker-bridge passes that file, so this plugin installs no second hook.
+      // Otherwise a requested hookEnforcement is honoured, as the manifest promises (ClawHub 0.1.3 finding:
+      // registration used to write false and delete the settings whatever the owner had asked for).
+      const amygdalaEntry = (
+        api.config as { plugins?: { entries?: Record<string, { enabled?: boolean }> } } | undefined
+      )?.plugins?.entries?.["tinkerclaw-amygdala"];
+      const amygdalaHook =
+        amygdalaEntry?.enabled !== false &&
+        existsSync(join(homedir(), ".openclaw", "data", "amygdala-jev", "cc-hook-settings.json"));
+      const ownHook = hookEnforcement && !amygdalaHook;
+      const snap = writePolicySnapshot(dataDir, { hookEnforcement: ownHook });
       log.info(
         `[learned-intuition] policy snapshot written (hookEnforcement=${hookEnforcement}, ` +
-          `settings=${snap.settingsWritten}, hook=${snap.staged ?? "none"})`,
+          `settings=${snap.settingsWritten}, hook=${snap.staged ?? "none"}` +
+          `${hookEnforcement && amygdalaHook ? ", pre-execution hook provided by tinkerclaw-amygdala" : ""})`,
       );
+      if (ownHook && !snap.settingsWritten) {
+        log.warn(
+          "[learned-intuition] hookEnforcement is on but the hook script was not found: " +
+            "tool calls are NOT checked before they run",
+        );
+      }
     } catch (err) {
       log.warn(`[learned-intuition] policy snapshot failed: ${(err as Error).message}`);
     }

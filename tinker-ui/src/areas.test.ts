@@ -16,11 +16,14 @@ import {
   emptyAreaBook,
   isButlerTicket,
   isRootSession,
+  keepNewerStoredBook,
   MAIN_AREA_ID,
   moveArea,
   newerBook,
   ownerReviewIds,
+  markRootCleared,
   parseAreaBook,
+  rootClearedAt,
   placeArea,
   pruneTabs,
   removeArea,
@@ -51,6 +54,7 @@ function book(over: Partial<AreaBook> = {}): AreaBook {
     tabs: { "tab-a": "work" },
     chats: { "agent:main:tinker:b": "family" },
     roots: {},
+    fixed: [],
     ...over,
   };
 }
@@ -73,6 +77,7 @@ describe("parseAreaBook", () => {
       tabs: {},
       chats: {},
       roots: {},
+      fixed: [],
     });
     for (const raw of [
       undefined,
@@ -403,7 +408,7 @@ describe("the chats of an area", () => {
 });
 
 describe("areaGroups", () => {
-  it("lists the areas holding an open chat, in area order, each with its chats in tab order", () => {
+  it("lists every area in area order, each with its open chats in tab order, an area with none too", () => {
     const b = book({ tabs: { t1: "family", t3: "work" }, chats: {} });
     const tabs = [
       { id: "tab-main", sessionKey: "agent:main:main" },
@@ -416,8 +421,12 @@ describe("areaGroups", () => {
       ["work", "Work", ["t3"]],
       ["family", "Family", ["t1"]],
     ]);
-    expect(areaGroups(book({ tabs: {}, chats: {} }), [{ id: "t9" }]).map((g) => g.id)).toEqual([
-      "main",
+    expect(
+      areaGroups(book({ tabs: {}, chats: {} }), [{ id: "t9" }]).map((g) => [g.id, g.tabIds]),
+    ).toEqual([
+      ["main", ["t9"]],
+      ["work", []],
+      ["family", []],
     ]);
   });
 });
@@ -660,5 +669,121 @@ describe("butler tickets and the owner's review set", () => {
     expect(s.review).toEqual(["t-root"]);
     expect(s.chats).toBe(4);
     expect(areaLine(s).text).toBe("1 to review");
+  });
+});
+
+describe("permanent areas (FORK 2026-12-17)", () => {
+  // `family` is permanent in a book that stored it last.
+  const kept = () => parseAreaBook(serializeAreaBook(book({ fixed: ["family"] })));
+  const ids = (b: AreaBook) => b.areas.map((a) => a.id);
+
+  it("puts a permanent area right after Main and keeps the list through a write", () => {
+    expect(ids(kept())).toEqual(["main", "family", "work"]);
+    expect(kept().fixed).toEqual(["family"]);
+    expect(
+      parseAreaBook(serializeAreaBook(book({ fixed: ["main", "gone", "work", "work"] }))).fixed,
+    ).toEqual(["work"]);
+  });
+
+  it("is never deleted, renamed or moved, and nothing goes before it", () => {
+    const b = kept();
+    expect(removeArea(b, "family", T + 1)).toBe(b);
+    expect(renameArea(b, "family", { name: "Home" }, T + 1)).toBe(b);
+    expect(moveArea(b, "family", 1, T + 1)).toBe(b);
+    expect(moveArea(b, "work", -1, T + 1)).toBe(b);
+    expect(placeArea(b, "family", null, T + 1)).toBe(b);
+    expect(placeArea(b, "work", "family", T + 1)).toBe(b);
+  });
+
+  it("leaves the other areas as they were", () => {
+    expect(ids(removeArea(kept(), "work", T + 1))).toEqual(["main", "family"]);
+  });
+});
+
+describe("mega-chat clear stamps (2026-12-17)", () => {
+  const base = () =>
+    parseAreaBook(
+      JSON.stringify({
+        v: 1,
+        at: 10,
+        on: true,
+        areas: [
+          { id: "main", name: "Main", icon: "🏠" },
+          { id: "w", name: "W", icon: "📁" },
+        ],
+        tabs: {},
+        chats: {},
+        roots: { w: "agent:main:tinker:root1" },
+      }),
+    );
+
+  it("a book that never saw a clear serializes as before, with no cleared field", () => {
+    expect(serializeAreaBook(base())).not.toContain("cleared");
+  });
+
+  it("stamps a root, survives a round trip, and replaces the click stamp with the gateway's", () => {
+    const b1 = markRootCleared(base(), "tinker:root1", 500, 1000);
+    expect(b1.at).toBeGreaterThan(10);
+    expect(rootClearedAt(b1, "agent:main:tinker:root1")).toBe(500);
+    const b2 = markRootCleared(b1, "agent:main:tinker:root1", 480, 1001);
+    expect(rootClearedAt(parseAreaBook(serializeAreaBook(b2)), "tinker:root1")).toBe(480);
+    expect(markRootCleared(b2, "agent:main:tinker:root1", 480, 1002)).toBe(b2);
+  });
+
+  it("ignores a session that is no root, and drops stamps of keys that are no longer roots", () => {
+    expect(markRootCleared(base(), "agent:main:tinker:other", 500, 1000)).toEqual(base());
+    const raw = JSON.parse(serializeAreaBook(markRootCleared(base(), "tinker:root1", 500, 1000)));
+    raw.roots = { w: "agent:main:tinker:root2" };
+    expect(rootClearedAt(parseAreaBook(JSON.stringify(raw)), "tinker:root1")).toBeNull();
+  });
+});
+
+// FORK 2026-12-19 (Zen: with the area tabs on, the strip filled for seconds with chats she had closed) — a window that
+// hydrated an older desk file put an older or empty book in the shared store, and the page took it as "area tabs off".
+describe("keepNewerStoredBook: an older or missing stored book never switches a page's areas off", () => {
+  // Her desk in shape: 20 areas, 36 chats filed in them (37 tabs with Main).
+  const desk = (): AreaBook => {
+    let book = switchAreas(emptyAreaBook(), true, 1_000);
+    for (let i = 1; i < 20; i++) {
+      book = addArea(book, { name: `Area ${i}`, icon: "📁" }, 1_000 + i).book;
+    }
+    const ids = book.areas.map((a) => a.id).filter((id) => id !== MAIN_AREA_ID);
+    for (let i = 0; i < 36; i++) {
+      book = assignChat(
+        book,
+        { tabId: `tab-open-${i}`, sessionKey: `tinker:o${i}` },
+        ids[i % ids.length],
+        2_000 + i,
+      );
+    }
+    return book;
+  };
+
+  it("keeps the page's book over an empty store, an older book and a broken one, and says to write it back", () => {
+    const held = desk();
+    expect(held.areas).toHaveLength(20);
+    expect(Object.keys(held.tabs)).toHaveLength(36);
+    const olderOff = serializeAreaBook({ ...held, at: held.at - 1, on: false });
+    for (const raw of ["", olderOff, "{not json", serializeAreaBook(emptyAreaBook())]) {
+      const next = keepNewerStoredBook(held, raw);
+      expect(next.book).toBe(held);
+      expect(next.book.on).toBe(true);
+      expect(next.stale).toBe(true);
+    }
+  });
+
+  it("takes a stored book at least as new, including the owner switching the area tabs off", () => {
+    const held = desk();
+    const off = switchAreas(held, false, held.at + 5);
+    const next = keepNewerStoredBook(held, serializeAreaBook(off));
+    expect(next).toEqual({ book: off, stale: false });
+    expect(keepNewerStoredBook(held, serializeAreaBook(held)).stale).toBe(false);
+  });
+
+  it("a page with no book yet takes whatever is stored, and an empty store is the empty book", () => {
+    const fresh = emptyAreaBook();
+    const book = desk();
+    expect(keepNewerStoredBook(fresh, serializeAreaBook(book))).toEqual({ book, stale: false });
+    expect(keepNewerStoredBook(fresh, "")).toEqual({ book: emptyAreaBook(), stale: false });
   });
 });

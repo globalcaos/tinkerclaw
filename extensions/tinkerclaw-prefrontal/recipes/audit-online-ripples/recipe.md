@@ -42,7 +42,6 @@ parallelism:
     - [4]
     - [5]
     - [6]
-    - [7]
 ---
 
 # Audit Online-Presence Ripples & Staleness

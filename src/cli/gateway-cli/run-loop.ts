@@ -1,5 +1,9 @@
 import net from "node:net";
 import { SERVICE_STOP_TIMEOUT_SEC } from "../../daemon/systemd-unit.js";
+import {
+  clearGatewayShutdownState,
+  markGatewayShuttingDown,
+} from "../../gateway/gateway-shutdown-state.js";
 import type { startGatewayServer } from "../../gateway/server.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 import { acquireGatewayLock } from "../../infra/gateway-lock.js";
@@ -393,13 +397,20 @@ export async function runGatewayLoop(params: {
         // tearing down the server so buffered messages are delivered.
         if (isRestart) {
           const [
-            { abortEmbeddedPiRun, getActiveEmbeddedRunCount, waitForActiveEmbeddedRuns },
+            {
+              abortEmbeddedPiRun,
+              endRunsBeforeRestart,
+              getActiveEmbeddedRunCount,
+              waitForActiveEmbeddedRuns,
+            },
             { getActiveBundledRuntimeDepsInstallCount, waitForBundledRuntimeDepsInstallIdle },
             { getActiveTaskCount, markGatewayDraining, waitForActiveTasks },
+            { restartKeepsThisProcess },
           ] = await Promise.all([
             loadEmbeddedRunsModule(),
             loadBundledRuntimeDepsActivityModule(),
             loadCommandQueueModule(),
+            loadProcessRespawnModule(),
           ]);
           const createStillPendingDrainLogger = () =>
             setInterval(() => {
@@ -410,7 +421,13 @@ export async function runGatewayLoop(params: {
 
           // Reject new enqueues immediately during the drain window so
           // sessions get an explicit restart error instead of silent task loss.
-          markGatewayDraining();
+          // FORK 2026-12-23: not when this process stays and only a start is under way. That start goes on, and only the next one
+          // would let work in again and take the mark of the signal away.
+          if (server || !restartKeepsThisProcess()) {
+            markGatewayDraining();
+          } else {
+            clearGatewayShutdownState();
+          }
           const activeTasks = getActiveTaskCount();
           const activeRuns = getActiveEmbeddedRunCount();
           const activeRuntimeDepsInstalls = getActiveBundledRuntimeDepsInstallCount();
@@ -443,7 +460,12 @@ export async function runGatewayLoop(params: {
               gatewayLog.warn("drain timeout reached; proceeding with restart");
               // Final best-effort abort to avoid carrying active runs into the
               // next lifecycle when drain time budget is exhausted.
-              abortEmbeddedPiRun(undefined, { mode: "all" });
+              // FORK 2026-12-23 (bug-log `pipe-turn-cut-at-the-signal`): these runs are cut, and the close handler marks that too
+              // late for them. A start under way goes on, as above.
+              if (server || !restartKeepsThisProcess()) {
+                markGatewayShuttingDown();
+              }
+              await endRunsBeforeRestart({ processStays: restartKeepsThisProcess() });
             }
           }
         }
@@ -466,8 +488,18 @@ export async function runGatewayLoop(params: {
     })();
   };
 
+  // FORK 2026-12-23 (bug-log `pipe-turn-cut-at-the-signal`): these two signals end workers at once: a plugin that listens to them
+  // too, and the supervisor, which sends them to the whole service. Their turns end long before the close handler runs, so the mark
+  // is set here. A SIGUSR1 restart cuts nothing yet: its drain lets the turns end by themselves.
+  const markAtSignal = () => {
+    // Not for one that `request` ignores while no server is open: a start under way goes on, and nobody would take the mark away.
+    if (server || !shuttingDown) {
+      markGatewayShuttingDown();
+    }
+  };
   const onSigterm = () => {
     gatewayLog.info("signal SIGTERM received");
+    markAtSignal();
     void (async () => {
       const { consumeGatewayRestartIntentSync } = await loadRestartModule();
       request(consumeGatewayRestartIntentSync() ? "restart" : "stop", "SIGTERM");
@@ -475,6 +507,7 @@ export async function runGatewayLoop(params: {
   };
   const onSigint = () => {
     gatewayLog.info("signal SIGINT received");
+    markAtSignal();
     request("stop", "SIGINT");
   };
   const onSigusr1 = () => {
@@ -523,14 +556,18 @@ export async function runGatewayLoop(params: {
       // deferral timers and reloads the task registry from durable state so
       // cancelled/completed work is not kept alive by old in-memory maps.
       const [
+        { abortEmbeddedPiRun },
         { resetAllLanes },
         { resetGatewayRestartStateForInProcessRestart },
         { reloadTaskRegistryFromStore },
       ] = await Promise.all([
+        loadEmbeddedRunsModule(),
         loadCommandQueueModule(),
         loadRestartModule(),
         loadRuntimeInternalModule(),
       ]);
+      // FORK 2026-12-22: the next process could not be started, so this one goes on, with the runs that were to outlive it.
+      abortEmbeddedPiRun(undefined, { mode: "all" });
       resetAllLanes();
       resetGatewayRestartStateForInProcessRestart();
       reloadTaskRegistryFromStore();

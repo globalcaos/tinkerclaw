@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import { loadJsonFile, saveJsonFile } from "../infra/json-file.js";
-import { writeJsonAtomic } from "../infra/json-files.js";
-import { safeParseJson } from "../utils.js";
+import { JsonFileReadError, writeJsonAtomic } from "../infra/json-files.js";
 
 /** Read small JSON blobs synchronously for token/state caches. */
 export { loadJsonFile };
@@ -9,24 +8,25 @@ export { loadJsonFile };
 /** Persist small JSON blobs synchronously with restrictive permissions. */
 export { saveJsonFile };
 
-/** Read JSON from disk and fall back cleanly when the file is missing or invalid. */
+// FORK 2026-12-23: a damaged file rejects; when it read as the fallback, it was saved back empty.
+/** Read JSON from disk. The fallback stands in for a missing file only. */
 export async function readJsonFileWithFallback<T>(
   filePath: string,
   fallback: T,
 ): Promise<{ value: T; exists: boolean }> {
+  let raw: string;
   try {
-    const raw = await fs.promises.readFile(filePath, "utf-8");
-    const parsed = safeParseJson<T>(raw);
-    if (parsed == null) {
-      return { value: fallback, exists: true };
-    }
-    return { value: parsed, exists: true };
+    raw = await fs.promises.readFile(filePath, "utf-8");
   } catch (err) {
-    const code = (err as { code?: string }).code;
-    if (code === "ENOENT") {
+    if ((err as { code?: string }).code === "ENOENT") {
       return { value: fallback, exists: false };
     }
-    return { value: fallback, exists: false };
+    throw new JsonFileReadError(filePath, "read", err);
+  }
+  try {
+    return { value: (JSON.parse(raw) as T | null) ?? fallback, exists: true };
+  } catch (err) {
+    throw new JsonFileReadError(filePath, "parse", err);
   }
 }
 

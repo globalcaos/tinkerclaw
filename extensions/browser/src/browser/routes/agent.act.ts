@@ -61,6 +61,8 @@ async function readExistingSessionLocationHref(params: {
     userDataDir: params.userDataDir,
     targetId: params.targetId,
     fn: "() => window.location.href",
+    repeatSafe: true,
+    source: "act.read-location",
   });
   if (typeof currentUrl !== "string") {
     throw new Error("Location probe returned a non-string result");
@@ -255,6 +257,8 @@ async function waitForExistingSessionCondition(params: {
         userDataDir: params.userDataDir,
         targetId: params.targetId,
         fn: "() => window.location.href",
+        repeatSafe: true,
+        source: "act.read-location",
       });
       ready = typeof currentUrl === "string" && matchBrowserUrlPattern(params.url, currentUrl);
     }

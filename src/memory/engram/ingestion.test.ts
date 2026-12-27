@@ -6,6 +6,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { buildErrorEnvelope, plainErrorText } from "../../fork/error-envelope.js";
+import { outcomeFromEnvelope } from "../../fork/turn-outcome.js";
 import { createArtifactStore } from "./artifact-store.js";
 import { createEventStore, generateULID } from "./event-store.js";
 import {
@@ -82,6 +84,26 @@ describe("ingestion never stores the same event twice", () => {
     const b = makePipeline().ingestToolResult("Bash", big, 2);
     expect(b.id).toBe(a.id);
     expect(makePipeline().eventStore.readByKind("artifact_reference")).toHaveLength(1);
+  });
+
+  // FORK 2026-12-22 (bug id error-card-on-a-channel)
+  it("a failure that a chat on a channel says in words is not stored, an answer in front of it is", async () => {
+    const card = buildErrorEnvelope({ raw: "API Error: the safeguards flagged this message" });
+    const failed = (content: string) => ({
+      role: "assistant",
+      content,
+      outcome: outcomeFromEnvelope(card),
+    });
+    const p = makePipeline();
+    await p.ingest([
+      failed(plainErrorText(card)),
+      failed(`Two of three are sent.\n\n${plainErrorText(card)}`),
+      { role: "assistant", content: "⚠️ The second belt is hot." },
+    ]);
+    expect(p.eventStore.readAll().map((e) => e.content.split("\n")[0])).toEqual([
+      "Two of three are sent.",
+      "⚠️ The second belt is hot.",
+    ]);
   });
 
   it("different content is still stored", () => {

@@ -52,6 +52,9 @@ export function parsePlanRequest(raw: Record<string, unknown>): ParsedPlan {
     return { ok: false, error: `units: at most ${MAX_PLAN_UNITS}` };
   const task = obj(raw.task);
   const taskUrgency = pick(task.urgency, URGENCIES, "today");
+  // Clipped, two plans that differ only past the limit would be recorded over each other.
+  if (typeof raw.planId === "string" && raw.planId.length > MAX_ID)
+    return { ok: false, error: `planId: at most ${MAX_ID} characters` };
   const units: Unit[] = [];
   for (const [i, r] of unitsRaw.entries()) {
     const u = obj(r);
@@ -59,6 +62,7 @@ export function parsePlanRequest(raw: Record<string, unknown>): ParsedPlan {
     if (!id) return { ok: false, error: `units[${i}]: an id is required` };
     const text = typeof u.task === "string" ? u.task.slice(0, MAX_TASK) : "";
     const shared = obj(u.sharedStart);
+    const estIn = tokens(u.estIn, Math.max(1, Math.ceil(text.length / 4) + 500));
     units.push({
       id,
       task: text,
@@ -66,11 +70,17 @@ export function parsePlanRequest(raw: Record<string, unknown>): ParsedPlan {
       inputs: names(u.inputs),
       outputs: names(u.outputs),
       writes: names(u.writes),
-      estIn: tokens(u.estIn, Math.max(1, Math.ceil(text.length / 4) + 500)),
+      estIn,
       estOut: tokens(u.estOut, 1500),
       ...(DEPTHS.includes(u.depth as Depth) ? { depth: u.depth as Depth } : {}),
       ...(typeof shared.id === "string" && shared.id
-        ? { sharedStart: { id: shared.id.slice(0, MAX_ID), tokens: tokens(shared.tokens, 0) } }
+        ? {
+            // A shared start is a part of the input: it cannot be longer than it.
+            sharedStart: {
+              id: shared.id.slice(0, MAX_ID),
+              tokens: Math.min(estIn, tokens(shared.tokens, 0)),
+            },
+          }
         : {}),
       model: "auto",
       urgency: pick(u.urgency, URGENCIES, taskUrgency),
@@ -80,10 +90,7 @@ export function parsePlanRequest(raw: Record<string, unknown>): ParsedPlan {
   return {
     ok: true,
     req: {
-      id:
-        typeof raw.planId === "string" && raw.planId
-          ? raw.planId.slice(0, MAX_ID)
-          : `preview:${Date.now()}`,
+      id: typeof raw.planId === "string" && raw.planId ? raw.planId : `preview:${Date.now()}`,
       units,
       task: {
         kind: (typeof task.kind === "string" && task.kind ? task.kind : "general") as TaskDomain,

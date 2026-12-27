@@ -1,0 +1,14 @@
+# The rare full search (plumber.py full, 2026-12-25): every store again with its own state, for rows changed in place, old
+# rows, raw database bytes and a rule that was added. One slice a day, at most 2.5 h; a slice stops by itself before 01:30
+# or when the nightly pass, the requests scan or a backup starts. Between cycles (7 days) it reads nothing.
+[Unit]
+Description=Secret Keeper full search, one slice
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/src/tinkerclaw/extensions/tinkerclaw-secret-keeper/scrubber/plumber.py full
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=idle
+MemoryMax=600M
+TimeoutStartSec=4h

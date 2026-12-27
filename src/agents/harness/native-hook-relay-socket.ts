@@ -11,18 +11,8 @@
 // id, event, raw payload), the gateway answers through the same `invokeNativeHookRelay` the
 // `nativeHook.invoke` RPC uses, and the client prints the answer.
 //
-// WHEN THE GATEWAY DOES NOT ANSWER (review 2026-12-08). The deadline (`--timeout`) counts from the
-// client's own process start. Two cases, two answers:
-//   - the gateway is gone (no socket, connection refused or closed, relay id unknown): the relay's
-//     own "unavailable" answer, a refusal for PreToolUse, as the CLI gave. Nothing is left to own
-//     the turn, so its tools stop.
-//   - the gateway is up but answered too late (its event loop stalled past the deadline): the call
-//     is ALLOWED, with a line on stderr and in `relay-timeouts.log` beside the socket. A refusal
-//     must be the gateway's decision; a stall the owner did not cause is not one. The guards that
-//     ride this relay today (heavy-command placement) protect the machine's load, not a secret,
-//     and a stall of several seconds happens several times a minute on a loaded reference Pi:
-//     denying on it would fail GPT tool calls at random. No tool is exempt; a guard that must hold
-//     through a stall belongs in the sandbox or the tool itself, not in a hook.
+// The deadline includes client startup. A missed deadline, missing socket or unknown
+// registration must produce the same refusal. A late answer cannot authorize a call.
 //
 // AUTH. The socket lives in a 0700 directory under $XDG_RUNTIME_DIR and is itself 0600: only the
 // owner's processes reach it, and those can already read the gateway token in the config. The
@@ -53,6 +43,23 @@ export type NativeHookRelaySocketDeps = {
   fallbacks: Record<string, NativeHookRelaySocketAnswer>;
   env?: NodeJS.ProcessEnv;
   pid?: number;
+  /** Told after every answer, with its timing, so the owner can log refusals and late answers. */
+  onServed?: (served: NativeHookRelaySocketServed) => void;
+};
+
+/** One answered request. Client times are this host's clock, so they compare with ours. */
+export type NativeHookRelaySocketServed = {
+  provider: unknown;
+  relayId: unknown;
+  event: unknown;
+  ok: boolean;
+  error?: string;
+  /** When the hook client process started (its deadline counts from here); absent from old clients. */
+  clientStartedAt?: number;
+  /** When the client wrote the request; absent from old clients. */
+  sentAt?: number;
+  receivedAt: number;
+  answeredAt: number;
 };
 
 export type NativeHookRelaySocketHandle = {
@@ -157,6 +164,39 @@ export function ensureNativeHookRelaySocket(
 }
 
 function serveConnection(socket: net.Socket, deps: NativeHookRelaySocketDeps): void {
+  const served = (
+    request: {
+      provider?: unknown;
+      relayId?: unknown;
+      event?: unknown;
+      clientStartedAt?: unknown;
+      sentAt?: unknown;
+    },
+    receivedAt: number,
+    ok: boolean,
+    error?: string,
+  ) => {
+    if (!deps.onServed) {
+      return;
+    }
+    const time = (value: unknown) =>
+      typeof value === "number" && Number.isFinite(value) ? value : undefined;
+    try {
+      deps.onServed({
+        provider: request.provider,
+        relayId: request.relayId,
+        event: request.event,
+        ok,
+        error,
+        clientStartedAt: time(request.clientStartedAt),
+        sentAt: time(request.sentAt),
+        receivedAt,
+        answeredAt: Date.now(),
+      });
+    } catch {
+      // A logging failure must never change an answer that has already gone out.
+    }
+  };
   let buffered = "";
   let answered = false;
   socket.setEncoding("utf8");
@@ -181,7 +221,15 @@ function serveConnection(socket: net.Socket, deps: NativeHookRelaySocketDeps): v
     if (newline < 0) {
       return;
     }
-    let request: { provider?: unknown; relayId?: unknown; event?: unknown; rawPayload?: unknown };
+    const receivedAt = Date.now();
+    let request: {
+      provider?: unknown;
+      relayId?: unknown;
+      event?: unknown;
+      rawPayload?: unknown;
+      clientStartedAt?: unknown;
+      sentAt?: unknown;
+    };
     try {
       request = JSON.parse(buffered.slice(0, newline)) as typeof request;
     } catch {
@@ -196,9 +244,15 @@ function serveConnection(socket: net.Socket, deps: NativeHookRelaySocketDeps): v
         rawPayload: request.rawPayload,
       })
       .then(
-        (response) => answer({ ok: true, response }),
-        (error: unknown) =>
-          answer({ ok: false, error: error instanceof Error ? error.message : String(error) }),
+        (response) => {
+          answer({ ok: true, response });
+          served(request, receivedAt, true);
+        },
+        (error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error);
+          answer({ ok: false, error: message });
+          served(request, receivedAt, false, message);
+        },
       );
   });
 }
@@ -237,15 +291,13 @@ const fallback = (why) => {
   process.stderr.write("native hook relay unavailable: " + why + "\\n");
   finish(FALLBACK[event] ?? { stdout: "", stderr: "", exitCode: 0 });
 };
-// A gateway that is up but did not answer in time (a stalled event loop) lets the call through and
-// says so; a refusal is only ever the gateway's own answer, or its absence (socket gone, relay gone).
-const allowOnTimeout = () => {
-  const line = new Date().toISOString() + " " + provider + " " + event + " relay=" + relayId + " waited_ms=" + (Date.now() - startedAt) + " answer=allow (gateway did not answer in time)";
-  process.stderr.write("native hook relay timed out; allowed: " + line + "\\n");
+const denyOnTimeout = () => {
+  const line = new Date().toISOString() + " " + provider + " " + event + " relay=" + relayId + " waited_ms=" + (Date.now() - startedAt) + " answer=deny (gateway did not answer in time)";
+  process.stderr.write("native hook relay timed out; denied: " + line + "\\n");
   try {
     if (socketPath) fs.appendFileSync(path.join(path.dirname(socketPath), "relay-timeouts.log"), line + "\\n", { mode: 0o600 });
   } catch {}
-  finish({ stdout: "", stderr: "", exitCode: 0 });
+  fallback("deadline exceeded");
 };
 const readStdin = async () => {
   const chunks = [];
@@ -275,7 +327,7 @@ const askOnce = (line) =>
       settle(reject, e);
     }, Math.max(1, deadline - Date.now()));
     sock.setEncoding("utf8");
-    sock.on("connect", () => sock.write(line + "\\n"));
+    sock.on("connect", () => sock.write(line() + "\\n"));
     sock.on("data", (d) => {
       buf += d;
       const nl = buf.indexOf("\\n");
@@ -289,21 +341,16 @@ const askOnce = (line) =>
     sock.on("error", (e) => settle(reject, e));
     sock.on("close", () => settle(reject, new Error("closed without an answer")));
   });
-let input;
 try {
   const raw = await readStdin();
-  input = raw.trim() ? JSON.parse(raw) : null;
-} catch (e) {
-  process.stderr.write("failed to read native hook input: " + (e && e.message ? e.message : String(e)) + "\\n");
-  process.exit(1);
-}
-try {
+  const input = raw.trim() ? JSON.parse(raw) : null;
   if (!socketPath || !provider || !relayId || !event) throw new Error("missing --socket/--provider/--relay-id/--event");
-  const line = JSON.stringify({ provider, relayId, event, rawPayload: input });
+  const request = { provider, relayId, event, rawPayload: input, clientStartedAt: startedAt };
   let answer;
   for (;;) {
     try {
-      answer = await askOnce(line);
+      // Stamped at the write, so the gateway's loopWaitMs is its own delay, not our connect.
+      answer = await askOnce(() => JSON.stringify({ ...request, sentAt: Date.now() }));
       break;
     } catch (e) {
       const code = e && e.code;
@@ -317,7 +364,7 @@ try {
   if (answer && answer.ok && answer.response) finish(answer.response);
   else fallback((answer && answer.error) || "no answer");
 } catch (e) {
-  if (e && e.code === "RELAY_TIMEOUT") allowOnTimeout();
+  if (e && e.code === "RELAY_TIMEOUT") denyOnTimeout();
   else fallback(e && e.message ? e.message : String(e));
 }
 `;

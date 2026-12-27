@@ -8,9 +8,16 @@ import {
   type TaskRanking,
 } from "openclaw/plugin-sdk/fork-thalamus";
 import { createTestPluginApi } from "openclaw/plugin-sdk/plugin-test-api";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { callGateway } from "openclaw/plugin-sdk/testing";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import register from "../index.js";
 import { invalidateRecipeIndexCache } from "../recipe-matcher.js";
+
+// No gateway runs here: a test says what a call to it answers.
+vi.mock("openclaw/plugin-sdk/testing", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("openclaw/plugin-sdk/testing")>()),
+  callGateway: vi.fn(),
+}));
 
 // Broca retrieval v2, phase E: the matcher hook reads the one ranked result per task. The real plugin is registered with a
 // test api and the real before_prompt_build hook is called, in a temp OPENCLAW_HOME with one recipe the lexical matcher finds.
@@ -54,6 +61,38 @@ let events: Array<{
 }>;
 const logs: string[] = [];
 
+/** Registers the plugin with this config and answers its matcher hook. */
+function registerMatcher(pluginConfig: Record<string, unknown> = {}): typeof hook {
+  const hooks: Array<{
+    name: string;
+    fn: (e: unknown, c: unknown) => Promise<unknown>;
+    priority?: number;
+  }> = [];
+  const api = createTestPluginApi({
+    id: "tinkerclaw-prefrontal",
+    logger: {
+      debug() {},
+      info: (m: string) => void logs.push(m),
+      warn: (m: string) => void logs.push(`WARN ${m}`),
+      error: (m: string) => void logs.push(`ERROR ${m}`),
+    } as never,
+    config: {
+      plugins: { entries: { "tinkerclaw-prefrontal": { config: pluginConfig } } },
+    } as never,
+    on: ((name: string, fn: never, opts?: { priority?: number }) =>
+      void hooks.push({ name, fn, priority: opts?.priority })) as never,
+    broadcast: ((_ev: string, payload: never) => void events.push(payload)) as never,
+  } as never);
+  (api as unknown as { broadcast: unknown }).broadcast = (_ev: string, payload: never) =>
+    void events.push(payload);
+  register(api as never);
+  const matcher = hooks
+    .filter((h) => h.name === "before_prompt_build")
+    .find((h) => h.priority === 20);
+  if (!matcher) throw new Error("the matcher hook was not registered");
+  return matcher.fn as never;
+}
+
 beforeAll(async () => {
   prevHome = process.env.OPENCLAW_HOME;
   prevUserHome = process.env.HOME;
@@ -68,34 +107,23 @@ beforeAll(async () => {
     path.join(home, "recipes", "trip-planner-recipe", "recipe.md"),
     `---\nslug: "trip-planner-recipe"\ntitle: "Plan a family trip"\nsummary: "flights and a motorhome for the family holiday"\ntriggers: ["plan a family trip", "motorhome holiday", "family holiday flights"]\n---\n### 1. Pick dates\nbody\n### 2. Flights\nbody\n`,
   );
+  for (const [slug, title, triggers] of [
+    [
+      "shed-build-recipe",
+      "Build a garden shed",
+      '["build a garden shed", "garden shed concrete base"]',
+    ],
+    ["shed-paint-recipe", "Paint a garden shed", '["paint the garden shed"]'],
+  ]) {
+    await fs.mkdir(path.join(home, "recipes", slug), { recursive: true });
+    await fs.writeFile(
+      path.join(home, "recipes", slug, "recipe.md"),
+      `---\nslug: "${slug}"\ntitle: "${title}"\nsummary: "a shed in the garden"\ntriggers: ${triggers}\n---\n### 1. Start\nbody\n### 2. Finish\nbody\n`,
+    );
+  }
   invalidateRecipeIndexCache();
   events = [];
-  const hooks: Array<{
-    name: string;
-    fn: (e: unknown, c: unknown) => Promise<unknown>;
-    priority?: number;
-  }> = [];
-  const api = createTestPluginApi({
-    id: "tinkerclaw-prefrontal",
-    logger: {
-      debug() {},
-      info: (m: string) => void logs.push(m),
-      warn: (m: string) => void logs.push(`WARN ${m}`),
-      error: (m: string) => void logs.push(`ERROR ${m}`),
-    } as never,
-    config: { plugins: { entries: {} } } as never,
-    on: ((name: string, fn: never, opts?: { priority?: number }) =>
-      void hooks.push({ name, fn, priority: opts?.priority })) as never,
-    broadcast: ((_ev: string, payload: never) => void events.push(payload)) as never,
-  } as never);
-  (api as unknown as { broadcast: unknown }).broadcast = (_ev: string, payload: never) =>
-    void events.push(payload);
-  register(api as never);
-  const matcher = hooks
-    .filter((h) => h.name === "before_prompt_build")
-    .find((h) => h.priority === 20);
-  if (!matcher) throw new Error("the matcher hook was not registered");
-  hook = matcher.fn as never;
+  hook = registerMatcher();
   // the plan store must be under the temp home, never the live workspace
   expect(logs.find((l) => l.includes("planRootDir="))).toContain(home);
 });
@@ -105,7 +133,8 @@ afterAll(async () => {
   vi.restoreAllMocks();
   if (prevUserHome === undefined) delete process.env.HOME;
   else process.env.HOME = prevUserHome;
-  await fs.rm(home, { recursive: true, force: true });
+  // The catalog is published in the background and may still be writing below this folder.
+  await fs.rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
 });
 
 const TRIP = "Plan a family trip with a motorhome holiday and flights to Scotland in August";
@@ -121,6 +150,64 @@ const tinker = {
 };
 const trail = (kind: string) =>
   events.filter((e) => e.data?.phase === "prefrontal-trail-event" && e.data.kind === kind);
+
+describe("the effort guidance", () => {
+  const DEEP =
+    "Refactor the billing module across every service, then migrate the invoices, and then verify the totals";
+  const mainChat = { sessionKey: "agent:main:main", trigger: "user" };
+
+  it("goes with a complex request in the main chat, and stops when its flag is off", async () => {
+    const on = await hook({ prompt: DEEP, messages: [] }, { ...mainChat, runId: "r-effort-on" });
+    expect(on?.prependContext).toContain("<effort_adaptation");
+    const off = await registerMatcher({ featureFlags: { effortRouting: false } })(
+      { prompt: DEEP, messages: [] },
+      { ...mainChat, runId: "r-effort-off" },
+    );
+    expect(off?.prependContext ?? "").not.toContain("<effort_adaptation");
+  });
+});
+
+describe("a recipe that only the semantic lane found", () => {
+  const noAnswer = async () => {
+    throw new Error("gateway timeout");
+  };
+  const errorAnswer = async () => ({ embeddings: [], error: "no provider" });
+
+  it.each([
+    ["gets no answer", noAnswer],
+    ["is answered with an error", errorAnswer],
+  ])("is reported again when the request that told of it %s", async (_how, failing) => {
+    const forgetLane = () =>
+      Reflect.deleteProperty(globalThis, Symbol.for("openclaw.prefrontalSemanticLane.v1"));
+    forgetLane();
+    vi.stubEnv("PREFRONTAL_SEMANTIC_MATCH_ENABLED", "true");
+    onTestFinished(() => {
+      forgetLane();
+      vi.unstubAllEnvs();
+      vi.mocked(callGateway).mockReset();
+    });
+    const reported: number[] = [];
+    vi.mocked(callGateway).mockImplementation((async (request: {
+      params: { texts: string[]; prevRecovered: number };
+    }) => {
+      const { texts, prevRecovered } = request.params;
+      reported.push(prevRecovered);
+      // The first request finds one recipe, the second one fails.
+      return reported.length === 2
+        ? failing()
+        : {
+            embeddings: texts.map((text, i) =>
+              i === 0 || text.includes("Build a garden shed") ? [1, 0] : [0, 1],
+            ),
+          };
+    }) as never);
+
+    for (const runId of ["r-lane-1", "r-lane-2", "r-lane-3"]) {
+      await hook({ prompt: "Put up a hut for the bikes", messages: [] }, { ...tinker, runId });
+    }
+    expect(reported).toEqual([0, 1, 1]);
+  });
+});
 
 describe("the matcher hook on the shared ranking", () => {
   it("runs for a Tinker tab (it used to return for anything not ending :main), with no ranker: lexical, as before", async () => {
@@ -224,6 +311,65 @@ describe("the matcher hook on the shared ranking", () => {
       expect(ctx).not.toContain("<recipe_gap");
       expect(ctx).toContain("Inspiration: trip-planner-recipe (§ Flights) · source: Jev");
       expect(trail("matched")).toHaveLength(0);
+    } finally {
+      off();
+    }
+  });
+
+  it("names the recipe that seeded the plan, not one that scored higher and was ruled out", async () => {
+    const folder = path.join(home, "recipes", "motorhome-rental");
+    await fs.mkdir(folder);
+    await fs.writeFile(
+      path.join(folder, "recipe.md"),
+      `---\nslug: "motorhome-rental"\ntitle: "Rent a motorhome"\nsummary: "pick one and book it"\ntriggers: ["motorhome holiday", "family trip"]\n---\n### 1. Compare\nbody\n`,
+    );
+    invalidateRecipeIndexCache();
+    const off = registerTaskRanker(async () =>
+      ranked([entry("recipe:motorhome-rental", "USE", "jev", 0.9)], [], "jev"),
+    );
+    try {
+      events.length = 0;
+      const out = await hook({ prompt: TRIP, messages: [] }, { ...tinker, runId: "r-lower" });
+      const file = path.join(folder, "recipe.md");
+      expect(out?.prependContext).toContain(
+        `<active_recipe kits="motorhome-rental" steps="1" title="Rent a motorhome" path="${file}">`,
+      );
+      const payload = trail("matched")[0].data!.payload!;
+      const matches = payload.matches as Array<{ slug: string; score: number }>;
+      expect(matches[0].slug).toBe("trip-planner-recipe");
+      expect(payload).toMatchObject({
+        recipeId: "motorhome-rental",
+        recipeTitle: "Rent a motorhome",
+        recipePath: file,
+        score: matches.find((m) => m.slug === "motorhome-rental")!.score,
+      });
+    } finally {
+      off();
+      await fs.rm(folder, { recursive: true });
+      invalidateRecipeIndexCache();
+    }
+  });
+
+  it("names the recipe it seeded, not a better-scored one the ranking refused", async () => {
+    const off = registerTaskRanker(async () =>
+      ranked([entry("recipe:shed-paint-recipe", "USE", "jev", 0.92)], [], "jev"),
+    );
+    try {
+      events.length = 0;
+      const out = await hook(
+        {
+          prompt: "Build a garden shed on a concrete base, then paint the garden shed",
+          messages: [],
+        },
+        { ...tinker, runId: "r-second" },
+      );
+      expect(trail("matched")[0]?.data?.payload).toMatchObject({
+        recipeId: "shed-paint-recipe",
+        recipeTitle: "Paint a garden shed",
+      });
+      expect(out?.prependContext).toContain(`kits="shed-paint-recipe"`);
+      expect(out?.prependContext).toContain(`title="Paint a garden shed"`);
+      expect(out?.prependContext).not.toContain("Build a garden shed on");
     } finally {
       off();
     }

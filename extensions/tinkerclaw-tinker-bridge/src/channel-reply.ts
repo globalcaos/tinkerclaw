@@ -64,9 +64,10 @@ export function decideChannelReply(params: {
     };
   }
   const lastTool = Math.max(...offsets);
-  // Blocks are joined by a blank line, so the text after the last tool opens with it.
-  const tail = text.slice(lastTool);
-  const from = lastTool + tail.length - tail.trimStart().length;
+  // Blocks are joined by a blank line, so the text after the last tool opens with it. FORK 2026-12-22 (bug id
+  // channel-reply-indent): only empty lines are skipped; the first line's indentation is part of the answer.
+  const emptyLines = /^(?:[ \t]*\r?\n)*/.exec(text.slice(lastTool))?.[0] ?? "";
+  const from = lastTool + emptyLines.length;
   const narration = text.slice(0, from);
   const finalSegment = text.slice(from);
   const sizes = { narrationChars: narration.length, finalChars: finalSegment.length };

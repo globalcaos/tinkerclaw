@@ -16,8 +16,30 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import zlib from "node:zlib";
+import {
+  applyPageCsp,
+  BASE_CSP,
+  createCspReportHandler,
+  CSP_REPORT_PATH,
+} from "../extensions/tinkerclaw-tinker/page-csp-api.mjs";
 import { checkoutDrift } from "./lib/checkout-drift.mjs";
+import { pickDiagramFile } from "./lib/diagram-file.mjs";
 import { createTrailReader, jobTrailBody, shownInChat } from "./lib/longjob-trail.mjs";
+import {
+  AREA_BOOK_CHOICE,
+  isPlainObject,
+  mergeUiStatePost,
+  parseBook,
+  parseSeenMap,
+  sanitize,
+  seenRaised,
+  serializeSeenMap,
+  TAB_SEEN_CHOICE,
+  uiStatePostError,
+} from "./lib/ui-state-merge.mjs";
+import { startWorkerEffortStore } from "./lib/worker-effort-store.mjs";
+
+export { keepMissingBookFields } from "./lib/ui-state-merge.mjs";
 
 const PORT = Number(process.env.TINKER_PROD_PORT || 18793);
 const GW_HOST = process.env.TINKER_GATEWAY_HOST || "127.0.0.1";
@@ -29,7 +51,6 @@ const LEGACY_STATE_FILE = path.join(HOME, ".openclaw", "data", "tinker-ui-state.
 const TINKERCLAW_ROOT = path.resolve(HOME, "src/tinkerclaw");
 const WORKSPACE_KITS = path.join(HOME, ".openclaw/workspace/kits");
 const MAX_UI_STATE_BODY = 256 * 1024;
-const MAX_TABS = 200;
 const NODE_BIN_DIR = path.dirname(process.execPath);
 const MAX_REBUILD_LOG = 80;
 const rebuildJobs = {
@@ -65,6 +86,14 @@ function readGatewayToken() {
 }
 
 const TOKEN = readGatewayToken();
+// FORK 2026-12-22 (owner 12:47): hears every run's effort report, so a page opened fresh can show it.
+const workerEffortStore = startWorkerEffortStore({
+  gwHost: GW_HOST,
+  gwPort: GW_PORT,
+  token: TOKEN,
+  file: path.join(HOME, ".openclaw", "data", "worker-effort.json"),
+  log: (line) => console.error(`[tinker-prod-ui] ${line}`),
+});
 if (!TOKEN) {
   console.error("[tinker-prod-ui] no gateway token in openclaw.json — refusing to start");
   process.exit(1);
@@ -102,139 +131,10 @@ function json(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-function isPlainObject(v) {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
-function pickTyped(src, kind) {
-  const out = Object.create(null);
-  for (const [k, v] of Object.entries(src)) {
-    if (typeof v === kind) out[k] = v;
-  }
-  return out;
-}
-
-function pickTabs(v) {
-  if (v === undefined) return undefined;
-  if (!Array.isArray(v)) return [];
-  return v.filter(isPlainObject).slice(0, MAX_TABS);
-}
-
-// FORK 2026-09-21 — closed-tab tombstones (tab id → closedAt ms). The one section that is
-// UNIONED instead of replaced: tab ids are never reused, so a tombstone is always right, and
-// union is what stops a stale writer (second window, old bundle, lost debounce) from
-// resurrecting a closed tab. Mirrors unionClosedTabs in tinker-ui/src/panels/ui-state.ts.
-const MAX_CLOSED_TABS = 500;
-function unionClosedTabs(...maps) {
-  const all = Object.create(null);
-  for (const map of maps) {
-    if (!isPlainObject(map)) continue;
-    for (const [id, at] of Object.entries(map)) {
-      if (typeof at === "number" && Number.isFinite(at)) all[id] = Math.max(all[id] ?? 0, at);
-    }
-  }
-  const newest = Object.entries(all)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, MAX_CLOSED_TABS);
-  return Object.fromEntries(newest);
-}
-function withoutClosedTabs(tabs, closed) {
-  return tabs.filter(
-    (t) => typeof t.id !== "string" || t.id === "tab-main" || typeof closed[t.id] !== "number",
-  );
-}
-
-// FORK 2026-11-14 — the unread glow's SEEN stamps (tinker-ui/src/tab-attention.ts; ui-state choice
-// "tab:seen": chat session key → { s: seen up to, f?: a final the page recorded itself }).
-// the architect: a chat opened on the phone stayed green on the laptop, and the other way round. Both
-// devices write this one desk file, but each page sent its whole snapshot, so the file took the
-// last writer's stamps (a page that had not seen the chat could even lower one), and an open page
-// never learnt what the other had seen. Now the stamps are MERGED like the tombstones above (per
-// chat the later `s` and the later `f`; both only ever rise), and a write that raises one is pushed
-// to every open page of the desk (pushTabSeen). Mirrors parseSeenMap and mergeSeenMaps in
-// tinker-ui/src/tab-attention.ts.
-const TAB_SEEN_CHOICE = "tab:seen";
-const MAX_SEEN = 200;
-function seenStamp(x) {
-  return typeof x === "number" && Number.isFinite(x) && x > 0 ? x : undefined;
-}
-function parseSeenMap(raw) {
-  const out = Object.create(null);
-  let parsed;
-  try {
-    parsed = typeof raw === "string" ? JSON.parse(raw) : null;
-  } catch {
-    return out;
-  }
-  if (!isPlainObject(parsed)) return out;
-  for (const [key, v] of Object.entries(parsed)) {
-    const s = seenStamp(v?.s);
-    if (!key || s === undefined) continue;
-    const f = seenStamp(v?.f);
-    out[key] = f === undefined ? { s } : { s, f };
-  }
-  return out;
-}
-/** Per chat the later stamps, for the MAX_SEEN chats seen last (a page keeps only its open tabs). */
-function mergeSeenMaps(...maps) {
-  const all = Object.create(null);
-  for (const map of maps) {
-    for (const [key, rec] of Object.entries(map)) {
-      const s = Math.max(all[key]?.s ?? 0, rec.s);
-      const f = Math.max(all[key]?.f ?? 0, rec.f ?? 0);
-      all[key] = f > 0 ? { s, f } : { s };
-    }
-  }
-  const out = Object.create(null);
-  const newest = Object.entries(all)
-    .sort((a, b) => b[1].s - a[1].s)
-    .slice(0, MAX_SEEN);
-  for (const [key, rec] of newest) out[key] = rec;
-  return out;
-}
-/** The chats whose stamps `after` raised over `before` (a chat new to the file counts). */
-function seenRaised(before, after) {
-  return Object.keys(after).filter(
-    (key) =>
-      !before[key] || after[key].s > before[key].s || (after[key].f ?? 0) > (before[key].f ?? 0),
-  );
-}
-/** As the page stores it (serializeSeenMap): keys sorted, so equal maps are equal strings. */
-function serializeSeenMap(map) {
-  const out = Object.create(null);
-  for (const key of Object.keys(map).sort()) out[key] = map[key];
-  return JSON.stringify(out);
-}
 function tabSeenEvent(map) {
   return `event: tab-seen\ndata: ${serializeSeenMap(map)}\n\n`;
 }
 
-// FORK 2026-12-05 (mega-chat phase 2) — the AREA BOOK (tinker-ui/src/areas.ts): which area of focus each chat belongs
-// to, one choice holding a whole document stamped `at`. A page posts its whole snapshot, so a page that has not re-read
-// the file yet would overwrite a newer book another device (or a writer sorting the chats) put there, and a page with
-// no book at all would delete it. Between the file's and a POST's book the higher `at` stays; the page adopts it on
-// its next re-read (newerBook in areas.ts, the same rule).
-const AREA_BOOK_CHOICE = "areas:book";
-function parseBook(raw) {
-  if (typeof raw !== "string") return null;
-  try {
-    const book = JSON.parse(raw);
-    return isPlainObject(book) && book.v === 1 ? book : null;
-  } catch {
-    return null;
-  }
-}
-/** The posted book with every top-level field of the stored book it lacks put back, or null when it lacks none. */
-export function keepMissingBookFields(beforeRaw, afterRaw) {
-  const before = parseBook(beforeRaw);
-  const after = parseBook(afterRaw);
-  if (!before || !after || beforeRaw === afterRaw) return null;
-  const fields = Object.keys(before).filter((k) => !(k in after));
-  if (fields.length === 0) return null;
-  const merged = { ...after };
-  for (const k of fields) merged[k] = before[k];
-  return { raw: JSON.stringify(merged), fields };
-}
 // Which page moved an area's mega-chat: one journal line per write that changes the roots.
 // Read with: journalctl _SYSTEMD_USER_UNIT=tinker-prod-ui.service | grep 'ui-state] roots'
 function logRootChange(beforeRaw, afterRaw, build) {
@@ -246,22 +146,8 @@ function logRootChange(beforeRaw, afterRaw, build) {
     .map((id) => `${id}:${a[id] ?? "-"}→${b[id] ?? "-"}`);
   if (moved.length) console.log(`[ui-state] roots ${moved.join(" ")} build=${build}`);
 }
-function areaBookAt(raw) {
-  if (typeof raw !== "string") return -1;
-  try {
-    const book = JSON.parse(raw);
-    return isPlainObject(book) &&
-      book.v === 1 &&
-      typeof book.at === "number" &&
-      Number.isFinite(book.at)
-      ? book.at
-      : -1;
-  } catch {
-    return -1;
-  }
-}
 
-// FORK 2026-09-21 — tab-resurrection tracing (the architect: closed tabs came back after a rebuild).
+// FORK 2026-09-21 — tab-resurrection tracing (the owner: closed tabs came back after a rebuild).
 // One journal line per POST that changes the durable tab list: which tabs it added or removed,
 // which the tombstones dropped, and which bundle sent it (X-Tinker-Build). A write-back from a
 // stale window or an old bundle shows up here as an "added" tab from an older build.
@@ -316,17 +202,6 @@ function logChainChange(req, beforeRaw, afterRaw) {
       (removed.length ? `-[${removed.join(", ")}]` : "") +
       (added.length ? ` +[${added.join(", ")}]` : ""),
   );
-}
-
-function sanitize(src) {
-  const tabs = pickTabs(src.tabs);
-  return {
-    ...(isPlainObject(src.closedTabs) ? { closedTabs: unionClosedTabs(src.closedTabs) } : {}),
-    collapsed: pickTyped(isPlainObject(src.collapsed) ? src.collapsed : {}, "boolean"),
-    flags: pickTyped(isPlainObject(src.flags) ? src.flags : {}, "boolean"),
-    choices: pickTyped(isPlainObject(src.choices) ? src.choices : {}, "string"),
-    ...(tabs === undefined ? {} : { tabs }),
-  };
 }
 
 function emptyState() {
@@ -437,18 +312,9 @@ async function handleUiState(req, res) {
     json(res, 400, { error: "Invalid JSON" });
     return true;
   }
-  if (!isPlainObject(parsed)) {
-    json(res, 400, { error: "Snapshot must be an object" });
-    return true;
-  }
-  for (const key of ["collapsed", "flags", "choices"]) {
-    if (parsed[key] !== undefined && !isPlainObject(parsed[key])) {
-      json(res, 400, { error: `${key} must be an object` });
-      return true;
-    }
-  }
-  if (parsed.tabs !== undefined && !Array.isArray(parsed.tabs)) {
-    json(res, 400, { error: "tabs must be an array" });
+  const postError = uiStatePostError(parsed);
+  if (postError) {
+    json(res, 400, { error: postError });
     return true;
   }
   const current = readState(STATE_FILE);
@@ -458,43 +324,27 @@ async function handleUiState(req, res) {
     });
     return true;
   }
-  const snapshot = sanitize(parsed);
-  if (snapshot.tabs === undefined && current.state.tabs !== undefined) {
-    snapshot.tabs = current.state.tabs;
-  }
-  const closedTabs = unionClosedTabs(current.state.closedTabs, snapshot.closedTabs);
-  const sentTabs = snapshot.tabs;
-  if (Object.keys(closedTabs).length > 0) {
-    snapshot.closedTabs = closedTabs;
-    if (snapshot.tabs !== undefined) snapshot.tabs = withoutClosedTabs(snapshot.tabs, closedTabs);
-  }
+  // FORK 2026-12-19 — every write rule (tabs kept when omitted, tombstones unioned, seen stamps merged, the newer area
+  // book kept with its missing fields) lives in scripts/lib/ui-state-merge.mjs, shared with the gateway plugin's
+  // /tinker/api/ui-state, which wrote bodies verbatim until then. The 20:02-build note for keepMissingBookFields: a
+  // page on an OLDER build writes the book with only the fields it knows, so a field the stored book has is kept.
+  const { snapshot, sentTabs, seenBefore, seenAfter, bookBefore, keptBook, keptChats } =
+    mergeUiStatePost(current.state, parsed);
   logTabChange(req, current.state.tabs, sentTabs, snapshot.tabs);
   logChainChange(
     req,
     current.state.choices?.[LOOP_CHAINS_CHOICE],
     snapshot.choices[LOOP_CHAINS_CHOICE],
   );
-  // FORK 2026-11-14 — seen stamps are merged, never replaced (TAB_SEEN_CHOICE above).
-  const seenBefore = parseSeenMap(current.state.choices[TAB_SEEN_CHOICE]);
-  const seenAfter = mergeSeenMaps(seenBefore, parseSeenMap(snapshot.choices[TAB_SEEN_CHOICE]));
-  if (Object.keys(seenAfter).length > 0) {
-    snapshot.choices[TAB_SEEN_CHOICE] = serializeSeenMap(seenAfter);
-  }
-  // FORK 2026-12-05 — the newer area book stays (AREA_BOOK_CHOICE above).
-  const bookBefore = current.state.choices?.[AREA_BOOK_CHOICE];
-  if (areaBookAt(bookBefore) > areaBookAt(snapshot.choices[AREA_BOOK_CHOICE])) {
-    snapshot.choices[AREA_BOOK_CHOICE] = bookBefore;
-  }
-  // FORK 2026-12-05 — a page on an OLDER build writes the book with only the fields it knows. The 20:02 build had no
-  // `roots`: any change it made stamped a newer `at`, won the rule above and dropped every area's mega-chat, so the
-  // current page made a second one (journal 23:19:19 old build wrote, 23:20:47 a second root for the same area). A field the
-  // stored book has and the posted book lacks is kept; a newer build always writes every field it knows, even empty.
   const bookBuild = req.headers["x-tinker-build"] ?? "pre-trace-bundle";
-  const keptBook = keepMissingBookFields(bookBefore, snapshot.choices[AREA_BOOK_CHOICE]);
   if (keptBook) {
-    snapshot.choices[AREA_BOOK_CHOICE] = keptBook.raw;
     console.log(
       `[ui-state] area book: kept ${keptBook.fields.join(", ")} that build=${bookBuild} does not write`,
+    );
+  }
+  if (keptChats) {
+    console.log(
+      `[ui-state] area book: kept ${keptChats.keys.length} chat area(s) build=${bookBuild} did not know: ${keptChats.keys.join(" ")}`,
     );
   }
   logRootChange(bookBefore, snapshot.choices[AREA_BOOK_CHOICE], bookBuild);
@@ -873,6 +723,20 @@ function uiBuildEvent(bundle, cause = null) {
   return `event: ui-build\ndata: ${JSON.stringify({ bundle, cause })}\n\n`;
 }
 
+// FORK 2026-12-26 — which device each open page is on. On 26 Dec the census said "2 of 2 pages on
+// this build" while his phone app sat in the background holding an older kept copy: an app page closes
+// its stream when hidden, so it was not counted, and the first thing he saw on opening it was the old
+// page. The census now names every page's device and build, and remembers the phone app's last page.
+function pageDevice(req) {
+  const ua = String(req.headers["user-agent"] ?? "");
+  if (/JarvisApp\//.test(ua)) return "phone app";
+  if (/Android|iPhone|iPad|Mobile/.test(ua)) return "phone browser";
+  return "computer";
+}
+
+/** The phone app's page when it last closed its stream ({have, since, closedAt}), or null. */
+let lastAppPage = null;
+
 function pageCensus() {
   const bundle = servedBundle();
   const runs = [...uiPages].map((p) => p.have);
@@ -880,7 +744,15 @@ function pageCensus() {
     open: runs.length,
     onServed: runs.filter((h) => h === bundle).length,
     stale: runs.filter((h) => h !== bundle),
+    list: [...uiPages].map((p) => ({ device: p.device, have: p.have, since: p.since })),
+    lastAppPage,
   };
+}
+
+function censusFor(census, own) {
+  if (own) return census;
+  const { list: _list, lastAppPage: _last, ...counts } = census;
+  return counts;
 }
 
 function handleUiEvents(req, res) {
@@ -893,7 +765,7 @@ function handleUiEvents(req, res) {
   // FORK 2026-11-14 — `seat`: the desk this page writes (a door sets it; none = the owner desk), so
   // seen stamps reach only the pages of the same desk.
   const seat = seatIdFromReq(req);
-  const page = { res, have: have.slice(0, 120), since: Date.now(), seat };
+  const page = { res, have: have.slice(0, 120), since: Date.now(), seat, device: pageDevice(req) };
   uiPages.add(page);
   // FORK 2026-10-03: a page that connects after a push still learns its cause, but only for the
   // build that push announced; for any other build the honest answer is "unknown" (null).
@@ -915,6 +787,9 @@ function handleUiEvents(req, res) {
   req.on("close", () => {
     clearInterval(ping);
     uiPages.delete(page);
+    if (page.device === "phone app") {
+      lastAppPage = { have: page.have, since: page.since, closedAt: Date.now() };
+    }
   });
 }
 
@@ -1006,7 +881,28 @@ function sha256OfFile(file) {
 }
 
 const SELF_FILE = fileURLToPath(import.meta.url);
-const SERVER_SOURCE_HASH = sha256OfFile(SELF_FILE);
+// FORK 2026-12-18 (topic blocks) — the modules this server imports from the mega-chat extension's lib/ (the tasks
+// board, pending decisions, bring-up, Zen, the area Gantt) are its code too. Before, only this file was hashed, so a
+// rebuild that changed task-cards-api.mjs left the old module running until a manual restart: the topic map the page
+// needed was on disk and never served.
+const SERVER_LIB_DIR = path.join(ROOT, "extensions", "tinkerclaw-megachat", "lib");
+function serverCodeHash() {
+  const h = crypto.createHash("sha256");
+  h.update(sha256OfFile(SELF_FILE));
+  h.update(sha256OfFile(path.join(path.dirname(SELF_FILE), "lib", "diagram-file.mjs")));
+  let names = [];
+  try {
+    names = fs
+      .readdirSync(SERVER_LIB_DIR)
+      .filter((n) => n.endsWith(".mjs") && !n.includes(".test."))
+      .sort();
+  } catch {}
+  for (const n of names) {
+    h.update(`${n}:${sha256OfFile(path.join(SERVER_LIB_DIR, n))}`);
+  }
+  return h.digest("hex");
+}
+const SERVER_SOURCE_HASH = serverCodeHash();
 const REBUILD_STATE_DIR = path.join(
   process.env.XDG_STATE_HOME || path.join(HOME, ".local/state"),
   "tinkerclaw",
@@ -1072,7 +968,7 @@ function restoreRebuildResults() {
 }
 
 function restartSelfIfChanged(kind) {
-  const onDisk = sha256OfFile(SELF_FILE);
+  const onDisk = serverCodeHash();
   if (!onDisk || onDisk === SERVER_SOURCE_HASH) return;
   appendRebuildLog(
     kind,
@@ -1311,7 +1207,7 @@ async function handleRebuild(kind, req, res) {
   return true;
 }
 
-// FORK 2026-09-25 (the architect): the ⏸ / ▶ buttons next to SESSIONS drive the host's freeze-thaw
+// FORK 2026-09-25: the ⏸ / ▶ buttons next to SESSIONS drive the host's freeze-thaw
 // skill. They live here, not in the gateway, because pause STOPS the gateway and play has to
 // work while it is down. The skill is private to the host; when its script is absent the
 // status says available:false and the page hides both buttons.
@@ -1429,7 +1325,7 @@ async function handleFreezeThaw(action, req, res) {
       return true;
     }
     // The script hands itself to a transient systemd unit, so it outlives the gateway stop.
-    // --force: a click on this page is the architect's own hand. The boot/thaw guard exists to stop a
+    // --force: a click on this page is the owner's own hand. The boot/thaw guard exists to stop a
     // RESUMED AGENT from freezing the laptop again, not him.
     run = await runFreezeThaw(
       "python3",
@@ -1810,10 +1706,22 @@ function pageSettings() {
   }
 }
 
+/** The plugin's `csp` setting: "enforce" turns the page's full policy on (page-csp-api.mjs). */
+function cspSetting() {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(HOME, ".openclaw", "openclaw.json"), "utf8"));
+    return cfg?.plugins?.entries?.["tinkerclaw-tinker"]?.config?.csp;
+  } catch {
+    return undefined;
+  }
+}
+
+const handleCspReport = createCspReportHandler((line) => console.log(line));
+
 function serveIndex(res) {
   const raw = fs.readFileSync(path.join(DIST, "index.html"), "utf8");
   const config = JSON.stringify({ token: TOKEN, ...pageSettings() }).replace(/</g, "\\u003c");
-  const tag = `<script>window.__TINKER_CONFIG=${config}</script>`;
+  const tag = `<script nonce="${applyPageCsp(res, cspSetting())}">window.__TINKER_CONFIG=${config}</script>`;
   const html = raw.includes("__TINKER_CONFIG") ? raw : raw.replace("</head>", `${tag}\n</head>`);
   res.writeHead(200, {
     "Content-Type": "text/html; charset=utf-8",
@@ -1902,18 +1810,47 @@ function proxyToPdfReview(req, res, url) {
 // door like /pdf/. Its page finds its own base from its URL. It answers button presses only from its own
 // origin, so the Origin header is rewritten to it: the door and Tinker have already admitted the caller.
 const ZEN_MAIL_PORT = Number(process.env.ZEN_MAIL_PORT || 18804);
+const ZEN_WORLDS_PATH = "/api/zen-worlds";
+const PAIRED_WORLDS = GANTT_AREA_ENABLED || process.env.ZEN_MAIL_PAIRED_WORLDS === "1";
 
 function proxyToZenMail(req, res, url) {
+  const upstreamPath = url.pathname.slice("/zen".length) || "/";
+  if (PAIRED_WORLDS) {
+    // Compare the normalized route, not the query or the spelling used by the browser. The
+    // paired data endpoint is private; only the authenticated bridge may call it.
+    let normalized;
+    try {
+      normalized = path.posix.normalize(
+        decodeURIComponent(upstreamPath)
+          .replaceAll("\\", "/")
+          .replace(/;[^/]*|[\t\r\n]/g, ""),
+      );
+    } catch {
+      return json(res, 400, { ok: false, error: "Invalid Zen route" });
+    }
+    if (/^\/api\/worlds(?:\/|$)/i.test(normalized)) {
+      return json(res, 404, {
+        ok: false,
+        error: "Worlds data is only available on the paired route",
+      });
+    }
+  }
   const headers = { ...req.headers, host: `127.0.0.1:${ZEN_MAIL_PORT}` };
   delete headers.authorization;
+  delete headers["proxy-authorization"];
   delete headers.cookie;
+  delete headers["x-jarvis-device"];
+  delete headers["x-tinker-seat"];
+  for (const name of Object.keys(headers)) {
+    if (name.startsWith("x-zen-internal") || name.startsWith("x-zen-device")) delete headers[name];
+  }
   if (headers.origin) headers.origin = `http://127.0.0.1:${ZEN_MAIL_PORT}`;
   delete headers.referer;
   const pReq = http.request(
     {
       hostname: "127.0.0.1",
       port: ZEN_MAIL_PORT,
-      path: (url.pathname.slice("/zen".length) || "/") + url.search,
+      path: upstreamPath + url.search,
       method: req.method,
       headers,
     },
@@ -1931,12 +1868,12 @@ function proxyToZenMail(req, res, url) {
   req.pipe(pReq);
 }
 
-// FORK 2026-10-25 (the architect: a running long job is a row in the chat, where the thinking indicator is, not a
+// FORK 2026-10-25 (the owner: a running long job is a row in the chat, where the thinking indicator is, not a
 // card pasted into a reply). The page asks for THIS chat's running jobs and draws them itself. Read-only;
 // only `lj-<id>` dirs whose state.json moved in the last 6 h are opened (a worker writes every few seconds,
 // so a dead one drops off), and only jobs whose `session` is the asking chat's come back. Same-origin only:
 // no CORS header, unlike the per-id route below, which a sandboxed card frame has to reach.
-// FORK 2026-10-27 (the architect: a running job shows as busy on every tab, not only the one on screen): `?all=1`
+// FORK 2026-10-27 (the owner: a running job shows as busy on every tab, not only the one on screen): `?all=1`
 // returns every chat's running jobs in one read, each naming its chat in `session`; the page keeps that
 // census and every tab asks it. An older page still sends `?session=`.
 const LONGJOB_ROOT = path.join(HOME, ".openclaw", "canvas", "documents");
@@ -1952,18 +1889,18 @@ function longjobSessionMatches(jobSession, asked) {
   );
 }
 
-async function handleLongjobList(url, res) {
-  const session = url.searchParams.get("session") || "";
-  const all = url.searchParams.get("all") === "1";
-  if (!session && !all) {
-    json(res, 400, { error: "session or all=1 required" });
-    return;
-  }
+// Worlds must distinguish a healthy empty read from an incomplete one; the chat list
+// keeps its existing best-effort behavior when a card disappears or cannot be read.
+async function readRunningLongjobs(matches, { complete = false } = {}) {
   const now = Date.now();
   let names = [];
   try {
+    if (complete && !(await fs.promises.lstat(LONGJOB_ROOT)).isDirectory()) {
+      throw new Error("Invalid longjob directory");
+    }
     names = await fs.promises.readdir(LONGJOB_ROOT);
   } catch (err) {
+    if (complete) throw err;
     if (err?.code !== "ENOENT") {
       console.error("[tinker-prod-ui] longjob list: readdir failed", err);
     }
@@ -1973,24 +1910,146 @@ async function handleLongjobList(url, res) {
     if (!/^lj-[a-z0-9][a-z0-9-]{0,63}$/.test(name)) {
       continue;
     }
-    const file = path.join(LONGJOB_ROOT, name, "state.json");
+    const dir = path.join(LONGJOB_ROOT, name);
+    const file = path.join(dir, "state.json");
     try {
-      const st = await fs.promises.stat(file);
+      if (complete && !(await fs.promises.lstat(dir)).isDirectory()) {
+        throw new Error("Invalid longjob card directory");
+      }
+      const st = await (complete ? fs.promises.lstat(file) : fs.promises.stat(file));
+      if (complete && (!st.isFile() || st.size > 1_000_000)) {
+        throw new Error("Invalid longjob state file");
+      }
       if (now - st.mtimeMs > LONGJOB_LIST_MAX_AGE_MS) {
         continue;
       }
-      const job = shownInChat(JSON.parse(await fs.promises.readFile(file, "utf8")));
-      if (job?.status === "running" && (all || longjobSessionMatches(job.session, session))) {
+      const raw = JSON.parse(await fs.promises.readFile(file, "utf8"));
+      if (
+        complete &&
+        (typeof raw?.status !== "string" ||
+          (raw.status === "running" && raw.id !== name && raw.id !== name.slice(3)))
+      ) {
+        throw new Error("Invalid longjob state");
+      }
+      const job = shownInChat(raw);
+      if (job?.status === "running" && matches(job, raw)) {
         jobs.push(job);
       }
-    } catch {
+    } catch (err) {
+      if (complete) throw err;
       // missing or mid-rename state file: it is read again on the next poll
     }
   }
   jobs.sort(
     (a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0) || String(a.id).localeCompare(String(b.id)),
   );
+  return jobs;
+}
+
+// FORK 2026-12-22 (owner 12:14: the strip's stop buttons move into the Workers rail): ■ on one long job's helper row.
+// `longjob.mjs stop --id <id> --no-wake`: the job ends and records ⏹; its chat is not woken, because a job's wake text
+// usually says "continue", which would start again what he has just stopped. Page-only, as the other buttons.
+const LONGJOB_CLI = path.join(HOME, ".claude", "skills", "longjob", "scripts", "longjob.mjs");
+async function handleLongjobStop(req, res) {
+  if (req.method !== "POST") {
+    json(res, 405, { error: "Method not allowed" });
+    return;
+  }
+  if (!isPageCaller(req, "longjob-stop")) {
+    json(res, 403, { error: "A long job can only be stopped from the Tinker page" });
+    return;
+  }
+  let id = "";
+  try {
+    id = String(JSON.parse((await readRequestBody(req, 4096)).toString("utf-8"))?.id ?? "");
+  } catch {
+    json(res, 400, { error: "body must be JSON with an id" });
+    return;
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(id)) {
+    json(res, 400, { error: "not a long job id" });
+    return;
+  }
+  execFile(
+    process.execPath,
+    [
+      LONGJOB_CLI,
+      "stop",
+      "--id",
+      id,
+      "--no-wake",
+      "--why",
+      "stopped by the owner from the Workers rail",
+    ],
+    { timeout: 30_000 },
+    (err, stdout, stderr) => {
+      if (err) {
+        console.error("[longjob-stop]", id, err, String(stderr).slice(-400));
+        json(res, 500, {
+          error: String(stderr || err.message)
+            .trim()
+            .slice(-300),
+        });
+        return;
+      }
+      json(res, 200, { ok: true, id, out: String(stdout).trim().slice(-300) });
+    },
+  );
+}
+
+async function handleLongjobList(url, res) {
+  const session = url.searchParams.get("session") || "";
+  const all = url.searchParams.get("all") === "1";
+  if (!session && !all) {
+    json(res, 400, { error: "session or all=1 required" });
+    return;
+  }
+  const jobs = await readRunningLongjobs(
+    (job) => all || longjobSessionMatches(job.session, session),
+  );
   json(res, 200, { jobs });
+}
+
+async function worldsJobsForSessions(keys) {
+  const allowed = new Set(keys);
+  // The mapped chat and original launcher must both be in scope. Never infer an
+  // association from suffixes, nested agent entries, or a chat override alone.
+  const jobs = await readRunningLongjobs(
+    (job, raw) =>
+      allowed.has(job.session) &&
+      allowed.has(raw.session) &&
+      (raw.chat === undefined || typeof raw.chat === "string") &&
+      (raw.acct === undefined || typeof raw.acct === "string"),
+    { complete: true },
+  );
+  const timestamp = (at) => (typeof at === "number" || typeof at === "string" ? at : undefined);
+  return jobs.map(
+    ({
+      id,
+      session,
+      status,
+      label,
+      updatedAt,
+      finishedAt,
+      startedAt,
+      acct,
+      zen,
+      project,
+      link,
+    }) => ({
+      id,
+      session,
+      status,
+      label: typeof label === "string" ? label : undefined,
+      acct,
+      zen: typeof zen === "string" ? zen : undefined,
+      project: typeof project === "string" ? project : undefined,
+      updatedAt: timestamp(updatedAt),
+      finishedAt: timestamp(finishedAt),
+      startedAt: timestamp(startedAt),
+      link: typeof link?.href === "string" ? { href: link.href } : undefined,
+    }),
+  );
 }
 
 // FORK 2026-11-14 — the owner asked to see the work hidden behind a long job's row. The agents behind a long job
@@ -2182,6 +2241,66 @@ try {
   );
 }
 
+let zenBridge = null;
+if (GANTT_AREA_ENABLED) {
+  try {
+    const { createZenBridge } = await import(
+      pathToFileURL(path.join(MEGACHAT_DIR, "lib", "zen-bridge.mjs")).href
+    );
+    const { readWorldRecords } = await import(
+      pathToFileURL(path.join(MEGACHAT_DIR, "lib", "zen-records.mjs")).href
+    );
+    zenBridge = createZenBridge({
+      deskFile: LEGACY_STATE_FILE,
+      isOwner: isBringUpOwner,
+      zenPort: ZEN_MAIL_PORT,
+      settingsFile: path.join(
+        process.env.ZEN_MAIL_DATA ?? path.join(HOME, ".local", "share", "zen-mail"),
+        "settings.json",
+      ),
+      jobRoot: LONGJOB_ROOT,
+      readRecords: (options) =>
+        readWorldRecords({ ...options, jobsForSessions: worldsJobsForSessions }),
+    });
+  } catch (err) {
+    console.error(
+      `[zen-worlds] off: ${MEGACHAT_ID}/lib/zen-bridge.mjs did not load (${err?.code ?? err?.message ?? err})`,
+    );
+  }
+}
+
+async function handleZenWorlds(req, res, url) {
+  if (req.url !== ZEN_WORLDS_PATH) {
+    return json(res, 404, { ok: false, error: "Not found" });
+  }
+  if (req.method !== "POST") {
+    res.setHeader("Allow", "POST");
+    return json(res, 405, { ok: false, error: "POST required" });
+  }
+  const site = req.headers["sec-fetch-site"];
+  if (
+    (site !== undefined && site !== "same-origin") ||
+    req.headers.origin !== `http://${req.headers.host}` ||
+    !isPageCaller(req, "zen-worlds") ||
+    !(await isBringUpOwner(req))
+  ) {
+    return json(res, 403, { ok: false, error: "Only the paired owner page can open Worlds" });
+  }
+  if (!/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] ?? "")) {
+    return json(res, 415, { ok: false, error: "JSON required" });
+  }
+  if (!GANTT_AREA_ENABLED || !megachatOn() || !zenBridge) {
+    return json(res, 503, { ok: false, error: "Paired Worlds is off" });
+  }
+  try {
+    await zenBridge.handle(req, res, url);
+  } catch {
+    // Do not leak body, settings, or the internal response in a proxy error.
+    if (res.headersSent) res.destroy();
+    else json(res, 502, { ok: false, error: "Worlds could not load" });
+  }
+}
+
 const TASKS_PATHS = new Set([
   "/api/tasks",
   "/api/tasks/seen",
@@ -2206,8 +2325,16 @@ try {
 const server = http.createServer((req, res) => {
   const url = new URL(req.url ?? "/", `http://127.0.0.1:${PORT}`);
   const pathname = url.pathname;
+  if (pathname === ZEN_WORLDS_PATH) {
+    void handleZenWorlds(req, res, url);
+    return;
+  }
   if (pathname === "/api/longjob/list") {
     void handleLongjobList(url, res);
+    return;
+  }
+  if (pathname === "/api/longjob/stop") {
+    void handleLongjobStop(req, res);
     return;
   }
   // FORK 2026-10-21: on a phone the progress bar reported its server as unreachable. A
@@ -2242,6 +2369,15 @@ const server = http.createServer((req, res) => {
       return;
     }
     void handleLongjobTrail(ljTrail[1], url, req, res);
+    return;
+  }
+  // FORK 2026-12-23: what the page's policy stopped, or would stop. A sandboxed card reports with Origin "null".
+  if (pathname === CSP_REPORT_PATH) {
+    if (req.headers.origin !== "null" && !isOwnPage(req)) {
+      json(res, 403, { error: "not from this page" });
+      return;
+    }
+    void handleCspReport(req, res);
     return;
   }
   // FORK 2026-11-14: the routes that write files, run a script, carry the gateway Bearer or borrow
@@ -2346,13 +2482,24 @@ const server = http.createServer((req, res) => {
     void handleOwnUsage(url, req, res);
     return;
   }
+  // FORK 2026-12-22 (owner 12:47): the last effort each chat's run reported, for worker cards on a fresh page.
+  if (pathname === "/api/worker-effort") {
+    if (!isOwnPage(req)) {
+      json(res, 403, { error: "only this server's own page may read worker efforts" });
+      return;
+    }
+    json(res, 200, { sessions: workerEffortStore.snapshot() });
+    return;
+  }
   // FORK 2026-09-30: hot deploys: what this server
   // serves NOW. Every open page compares it with the bundle it runs and reloads onto a new one.
   if (pathname === "/api/ui-build") {
     json(res, 200, {
       bundle: servedBundle(),
       server: SERVER_SOURCE_HASH.slice(0, 12),
-      pages: pageCensus(),
+      // FORK 2026-12-26: the per-page devices and the phone app's last page are the owner's: only his
+      // own page sees them (a seat page or a paired door gets the counts only).
+      pages: censusFor(pageCensus(), isOwnPage(req) && !seatIdFromReq(req)),
       // FORK 2026-10-03: the last build pushed to open pages and the rebuild behind it.
       lastPush,
     });
@@ -2421,8 +2568,9 @@ const server = http.createServer((req, res) => {
     res.end("Not found");
     return;
   }
+  res.setHeader("Content-Security-Policy", BASE_CSP);
   let rel = pathname.slice("/tinker".length) || "/";
-  if (rel === "/") {
+  if (rel === "/" || rel === "/index.html") {
     serveIndex(res);
     return;
   }
@@ -2434,9 +2582,12 @@ const server = http.createServer((req, res) => {
     return;
   }
   try {
-    const stat = fs.statSync(filePath);
+    // A top-level picture may also sit in ~/.openclaw/tinker/diagrams; the newest copy wins (lib/diagram-file.mjs).
+    const picked = pickDiagramFile(rel, DIST);
+    const servePath = picked?.file ?? filePath;
+    const stat = picked?.stat ?? fs.statSync(filePath);
     if (stat.isFile()) {
-      const data = fs.readFileSync(filePath);
+      const data = fs.readFileSync(servePath);
       const headers = {
         "Content-Type": CONTENT_TYPES[ext] ?? "application/octet-stream",
         "Cache-Control": rel.startsWith("/assets/")
@@ -2449,7 +2600,7 @@ const server = http.createServer((req, res) => {
         data.length > 1400 &&
         /\bgzip\b/.test(String(req.headers["accept-encoding"] ?? ""))
       ) {
-        body = gzipOnce(filePath, stat, data);
+        body = gzipOnce(servePath, stat, data);
         headers["Content-Encoding"] = "gzip";
         headers.Vary = "Accept-Encoding";
       }

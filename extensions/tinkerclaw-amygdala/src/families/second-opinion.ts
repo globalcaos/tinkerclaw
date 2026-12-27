@@ -135,10 +135,33 @@ export function parseReadingNotes(text: string): {
   return { readings, ...(pick ? { pick } : {}), sources };
 }
 
+/** One way to write a path: lower case, `~/` spelled out, no `./` or `../` in front, no dot or slash behind. */
+const plainPath = (raw: string, home: string): string =>
+  norm(raw.startsWith("~/") ? `${home}${raw.slice(1)}` : raw)
+    .replace(/^(?:\.{1,2}\/)+/, "")
+    .replace(/[./]+$/, "");
+
+/** Can both name one file? They do when they are equal, or when one ends in the other (`src/a.ts` in `/w/src/a.ts`). */
+const oneFile = (a: string, b: string): boolean =>
+  a === b || a.endsWith(`/${b.replace(/^\//, "")}`) || b.endsWith(`/${a.replace(/^\//, "")}`);
+
+/** The words of the steps that can name a file: a path, a name with a dot, or a long enough bare one (`Makefile`). */
+function fileWords(ran: readonly string[], home: string): string[] {
+  const words =
+    ran
+      .join("\n")
+      .replace(/\$\{?\w+\}?/g, " ")
+      .match(/[~\w.@+/-]+/g) ?? [];
+  return words
+    .filter((w) => /[/.]/.test(w) || w.length >= 6)
+    .map((w) => plainPath(w, home))
+    .filter(Boolean);
+}
+
 /**
- * The sources that check out, as keys (`file:<name>` / `quote:<words>`), one per independent source: a file counts when
+ * The sources that check out, as keys (`file:<path>` / `quote:<words>`), one per independent source: a file counts when
  * a call in this turn names it (opened, read, searched), a quote when its words are in the request, the conversation or
- * the standing facts. Two sources from the same file are one.
+ * the standing facts. Two sources from the same file are one; two files of the same name are two.
  */
 export function verifiedSources(
   sources: readonly string[],
@@ -146,23 +169,21 @@ export function verifiedSources(
   heard: string,
   home: string,
 ): string[] {
-  const steps = norm(ran.join("\n"));
+  const steps = fileWords(ran, home);
   const said = norm(heard);
+  const files: string[] = [];
   const keys: string[] = [];
   for (const src of sources) {
     let key: string | undefined;
     for (const m of src.matchAll(PATH_IN)) {
-      const raw = m[0];
-      const abs = raw.startsWith("~/") ? `${home}${raw.slice(1)}` : raw;
-      const base = raw.split("/").pop() ?? raw;
-      const opened =
-        steps.includes(norm(raw)) ||
-        steps.includes(norm(abs)) ||
-        (base.length >= 6 && steps.includes(norm(base)));
-      if (opened) {
-        key = `file:${norm(base)}`;
-        break;
-      }
+      const cited = plainPath(m[0], home);
+      const opened = steps.find((w) => oneFile(w, cited));
+      if (!opened) continue;
+      // The longer of the two says where the file is; the shorter may be its bare name.
+      const file = opened.length > cited.length ? opened : cited;
+      key = `file:${files.find((f) => oneFile(f, file)) ?? file}`;
+      files.push(file);
+      break;
     }
     if (!key) {
       for (const m of src.matchAll(QUOTE_IN)) {
@@ -242,7 +263,8 @@ export function createSecondOpinionFamily(_deps: FamilyDeps): Family {
       if (seam === "prompt") {
         // Only words a person typed can be misread: a job's wake-up, a reflection, a cron brief, a subagent's task
         // and the gateway's own one-shots carry no request of his (2026-11-20: 355 of 532 screens in a week were those).
-        if (!hasText(s.request) || !isTypedRequest(s)) return ids;
+        // Nor does a prompt that only allows an upload: the doubt about his last request stays (context.ts `keepReading`).
+        if (!hasText(s.request) || !isTypedRequest(s) || state.readingKept) return ids;
         ids.push("misreading-screen");
         // A clash needs something earlier to clash with.
         if (hasText(s.exchange ?? { value: null }) || (s.standingFacts.value ?? []).length > 0)

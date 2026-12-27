@@ -113,7 +113,12 @@ export async function compactEmbeddedPiSession(
   const enqueueGlobal =
     params.enqueue ??
     ((task, opts) => enqueueCommandInLane(globalLane, task, { ...opts, priority: lanePriority }));
-  return enqueueCommandInLane(sessionLane, () =>
+  // FORK 2026-12-24 (s17 review round 3, §2.4): the chat's own lane gets the same class as the global one. Runs enter
+  // the session lane with a class since round 2 (run.ts); a compaction that entered at Normal was overtaken by the
+  // owner's next prompt (Owner), so a `/compact` he queued ran after the prompt he typed second.
+  const enqueueSession = <T>(task: () => Promise<T>) =>
+    enqueueCommandInLane(sessionLane, task, { priority: lanePriority });
+  return enqueueSession(() =>
     enqueueGlobal(async () => {
       let checkpointSnapshot: CapturedCompactionCheckpointSnapshot | null = null;
       let checkpointSnapshotRetained = false;

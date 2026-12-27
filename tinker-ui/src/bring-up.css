@@ -33,6 +33,7 @@
   font: inherit;
   color: var(--accent, var(--text));
   background: none;
+  text-decoration: none;
   border: 1px solid transparent;
   border-radius: 6px;
   padding: 1px 6px;
@@ -45,6 +46,9 @@
   outline: none;
 }
 .bring-up--touch .bring-up__btn {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
   min-height: 36px;
   padding: 4px 10px;
 }

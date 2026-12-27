@@ -119,6 +119,28 @@ describe("inbound DMs delivered on a LID, resolved through whatsmeow_lid_map", (
     await listener.close();
   });
 
+  it.each([
+    ["the owner's own chat", OWNER_PN, OWNER_LID],
+    ["a contact's chat", ALLOWED_PN, ALLOWED_LID],
+  ])("drops the echo of its own send when it comes back on a LID: %s", async (_label, pn, lid) => {
+    useConfig([`+${OWNER_PN}`, `+${ALLOWED_PN}`]);
+    const { sock } = installLidStore();
+    const onMessage = vi.fn(async (_msg: unknown) => undefined);
+    const { listener } = await startInboxMonitor(onMessage as InboxOnMessage);
+    const echoId = nextId("echo");
+    sock.sendMessage.mockResolvedValueOnce({ key: { id: echoId } });
+    await listener.sendMessage(`+${pn}`, "done");
+
+    const echo = dm({ remoteJid: `${lid}@lid`, text: "done", fromMe: true });
+    echo.messages[0].key.id = echoId;
+    sock.ev.emit("messages.upsert", echo);
+    await settleInboundWork();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(onMessage).not.toHaveBeenCalled();
+    await listener.close();
+  });
+
   it("lets a contact listed in allowFrom only by their LID through", async () => {
     useConfig([`+${OWNER_PN}`, `${ALLOWED_LID}@lid`]);
     const { sock } = installLidStore();

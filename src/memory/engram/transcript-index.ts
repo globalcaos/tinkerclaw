@@ -4,7 +4,7 @@
  * WHY. The pull tool used to search the per-session engram store, which keeps assistant text
  * only: 123 of 1,901 transcript messages for one Tinker chat, 51 of 6,211 for another, and no
  * user message or tool output at all (J1 gap note §2, M1/M6). A recall that cannot return what
- * the architect said, or what a command printed, cannot replace a turn that compaction evicted.
+ * The owner said, or what a command printed, cannot replace a turn that compaction evicted.
  *
  * WHAT. The gateway transcripts (`<agent>/sessions/<sessionId>.jsonl`, the files `chat.history`
  * and therefore `sessions_history` read) already hold every user turn, every assistant reply and,
@@ -108,7 +108,7 @@ const DEFAULT_LIMIT = 10;
 const MAX_LIMIT = 50;
 const MAX_QUERY_TERMS = 12;
 
-// The two blocks appended after the architect's own words in a Tinker prompt. Same patterns as the
+// The two blocks appended after the owner's own words in a Tinker prompt. Same patterns as the
 // amygdala's `stripWrapper` (extensions/tinkerclaw-amygdala/src/situation.ts APPENDED_BLOCKS):
 // indexing the Fractal doctrine would make every prompt before 2026-10-08 match its words.
 const USER_APPENDED_BLOCKS = [

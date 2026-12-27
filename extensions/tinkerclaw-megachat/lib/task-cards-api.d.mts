@@ -22,6 +22,7 @@ export declare function createTasksApi(opts: {
   longjobRoot?: string;
   sessionsFile?: string;
   domainsDir?: string;
+  topicsDir?: string;
   pollMs?: number;
   debounceMs?: number;
 }): TasksApi;
@@ -29,8 +30,10 @@ export declare function createLiveness(opts?: {
   home?: string;
   sessionsFile?: string;
   longjobRoot?: string;
-}): { parses: number; at(now: number): LiveOf };
+  minionJobs?: () => Promise<Set<string>>;
+}): { parses: number; at(now: number): LiveOf; refresh(now?: number): Promise<void> };
 export declare function bookAreas(desk: unknown): { id: string; name: string }[];
+export declare function parseTopics(doc: unknown): Record<string, string> | null;
 export declare function parseDomains(
   doc: unknown,
 ): { domains: Family[]; lanes: Record<string, string> } | null;

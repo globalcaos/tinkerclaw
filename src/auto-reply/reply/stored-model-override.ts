@@ -13,6 +13,8 @@ export type StoredModelOverride = {
    * user's). model-selection.ts treats only the auto-sourced one as non-explicit.
    */
   overrideSource?: "auto" | "user";
+  /** "agent" when an agent wrote the pin (code rule, 2026-12-17); absent on the owner's own pick. */
+  pinnedBy?: "agent";
 };
 
 function resolveParentSessionKeyCandidate(params: {
@@ -47,6 +49,7 @@ export function resolveStoredModelOverride(params: {
       ...direct,
       source: "session",
       overrideSource: params.sessionEntry?.modelOverrideSource,
+      ...(params.sessionEntry?.modelOverrideBy === "agent" ? { pinnedBy: "agent" as const } : {}),
     };
   }
   const parentKey = resolveParentSessionKeyCandidate({
@@ -65,5 +68,10 @@ export function resolveStoredModelOverride(params: {
   if (!parentOverride) {
     return null;
   }
-  return { ...parentOverride, source: "parent", overrideSource: parentEntry?.modelOverrideSource };
+  return {
+    ...parentOverride,
+    source: "parent",
+    overrideSource: parentEntry?.modelOverrideSource,
+    ...(parentEntry?.modelOverrideBy === "agent" ? { pinnedBy: "agent" as const } : {}),
+  };
 }

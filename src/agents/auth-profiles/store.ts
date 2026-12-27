@@ -1,6 +1,7 @@
 import fs from "node:fs";
+import { formatErrorMessage } from "../../infra/errors.js";
 import { withFileLock } from "../../infra/file-lock.js";
-import { saveJsonFile } from "../../infra/json-file.js";
+import { loadJsonFile, saveJsonFile } from "../../infra/json-file.js";
 import { scopedToolBuildRead } from "../tool-build-read-scope.js";
 import {
   AUTH_STORE_LOCK_OPTIONS,
@@ -18,6 +19,7 @@ import {
 import {
   applyLegacyAuthStore,
   buildPersistedAuthProfileSecretsStore,
+  coercePersistedAuthProfileStore,
   loadLegacyAuthProfileStore,
   loadPersistedAuthProfileStore,
   mergeAuthProfileStores,
@@ -25,12 +27,13 @@ import {
 } from "./persisted.js";
 import {
   clearRuntimeAuthProfileStoreSnapshots as clearRuntimeAuthProfileStoreSnapshotsImpl,
+  fillResolvedSecretRefs,
   getRuntimeAuthProfileStoreSnapshot,
   hasRuntimeAuthProfileStoreSnapshot,
   replaceRuntimeAuthProfileStoreSnapshots as replaceRuntimeAuthProfileStoreSnapshotsImpl,
   setRuntimeAuthProfileStoreSnapshot,
 } from "./runtime-snapshots.js";
-import { savePersistedAuthProfileState } from "./state.js";
+import { loadPersistedAuthProfileState, savePersistedAuthProfileState } from "./state.js";
 import type { AuthProfileStore } from "./types.js";
 
 type LoadAuthProfileStoreOptions = {
@@ -42,6 +45,8 @@ type LoadAuthProfileStoreOptions = {
 type SaveAuthProfileStoreOptions = {
   filterExternalAuthProfiles?: boolean;
   syncExternalCli?: boolean;
+  /** Only for the doctor, which has read the old format and keeps a copy. */
+  replaceOldFormat?: boolean;
 };
 
 const loadedAuthStoreCache = new Map<
@@ -54,8 +59,75 @@ const loadedAuthStoreCache = new Map<
   }
 >();
 
+/**
+ * FORK 2026-12-22 (bug-log `damaged-login-file-overwritten`): each login file as it was last read or written whole. A
+ * file that is there but does not parse is cut, half written by another program, or has a typo, and every login of a
+ * person may still be in it. It was taken for a missing one, and written over.
+ */
+const wholeStores = new Map<string, AuthProfileStore>();
+/** The change of a damaged file that was named in the log, so that each one is named once. */
+const reportedDamageMtimeMs = new Map<string, number | null>();
+
 function cloneAuthProfileStore(store: AuthProfileStore): AuthProfileStore {
   return structuredClone(store);
+}
+
+/** It parses and has entries, but is no store: the old flat format, for one. Nobody but the doctor can read the logins. */
+function isInOldFormat(raw: unknown): boolean {
+  const isEntry = (value: unknown): value is object => typeof value === "object" && value !== null;
+  return isEntry(raw) && !("profiles" in raw) && Object.values(raw).some(isEntry);
+}
+
+/** Only reads: the logins from before the damage, or none. */
+function readDamagedAuthProfileStore(authPath: string, agentDir?: string): AuthProfileStore {
+  const whole = wholeStores.get(authPath);
+  const mtimeMs = readAuthStoreMtimeMs(authPath);
+  if (reportedDamageMtimeMs.get(authPath) !== mtimeMs) {
+    reportedDamageMtimeMs.set(authPath, mtimeMs);
+    log.warn(
+      whole
+        ? "the login file cannot be read; the logins read before stay in use"
+        : "the login file cannot be read, so it gives no logins (`openclaw doctor` converts one in the old format)",
+      { authPath },
+    );
+  }
+  return {
+    ...(whole ? cloneAuthProfileStore(whole) : { version: AUTH_STORE_VERSION, profiles: {} }),
+    ...loadPersistedAuthProfileState(agentDir),
+  };
+}
+
+/**
+ * Before a login file is written. A process that has read the file whole writes the logins back, next to a copy of the
+ * damaged text. One that has not, such as a command in the terminal, would leave only the login it adds. False for a
+ * note of use, which changes no login: another program can be in the middle of writing the file.
+ */
+function mayWriteAuthStoreFile(authPath: string, store: AuthProfileStore): boolean {
+  const text = fs.existsSync(authPath) ? fs.readFileSync(authPath, "utf8") : "{}";
+  const whole = wholeStores.get(authPath);
+  try {
+    if (isInOldFormat(JSON.parse(text))) {
+      throw new Error("It is in the old format. Run `openclaw doctor --fix`.");
+    }
+    return true;
+  } catch (err) {
+    if (JSON.stringify(whole?.profiles) === JSON.stringify(store.profiles)) {
+      return false;
+    }
+    if (!text.trim()) {
+      return true;
+    }
+    if (!whole) {
+      throw new Error(
+        `${authPath} cannot be read, so nothing was written to it. Repair it, or move it away. (${formatErrorMessage(err)})`,
+        { cause: err },
+      );
+    }
+  }
+  const copy = `${authPath}.damaged-${new Date().toISOString().replaceAll(/[:.]/g, "-")}`;
+  fs.copyFileSync(authPath, copy);
+  log.warn("the damaged login file was written again from the logins in memory", { copy });
+  return true;
 }
 
 function resolveRuntimeAuthProfileStore(agentDir?: string): AuthProfileStore | null {
@@ -137,6 +209,8 @@ export async function updateAuthProfileStoreWithLock(params: {
       // Locked writers must reload from disk, not from any runtime snapshot.
       // Otherwise a live gateway can overwrite fresher CLI/config-auth writes
       // with stale in-memory auth state during usage/cooldown updates.
+      // A replacement or deletion can share the cached file's modification time.
+      loadedAuthStoreCache.delete(authPath);
       const store = loadAuthProfileStoreForAgent(params.agentDir);
       const shouldSave = params.updater(store);
       if (shouldSave) {
@@ -144,7 +218,8 @@ export async function updateAuthProfileStoreWithLock(params: {
       }
       return store;
     });
-  } catch {
+  } catch (err) {
+    log.warn("the login store was not changed", { authPath, reason: formatErrorMessage(err) });
     return null;
   }
 }
@@ -189,6 +264,7 @@ function loadAuthProfileStoreForAgent(
   }
   const asStore = loadPersistedAuthProfileStore(agentDir);
   if (asStore) {
+    wholeStores.set(authPath, cloneAuthProfileStore(asStore));
     if (!readOnly) {
       writeCachedAuthProfileStore({
         authPath,
@@ -199,6 +275,19 @@ function loadAuthProfileStoreForAgent(
     }
     return asStore;
   }
+
+  if (authMtimeMs !== null) {
+    const raw = loadJsonFile(authPath);
+    if (raw === undefined || isInOldFormat(raw)) {
+      return readDamagedAuthProfileStore(authPath, agentDir);
+    }
+    if (coercePersistedAuthProfileStore(raw)) {
+      return loadAuthProfileStoreForAgent(agentDir, options); // written whole since it was read above
+    }
+  }
+
+  // What follows is for an agent without a login file, or with one that holds none (`{}`), and writes one.
+  wholeStores.delete(authPath);
 
   // Fallback: inherit auth-profiles from main agent if subagent has none
   if (agentDir && !readOnly) {
@@ -324,11 +413,11 @@ export function ensureAuthProfileStoreWithoutExternalProfiles(
   const authPath = resolveAuthStorePath(agentDir);
   const mainAuthPath = resolveAuthStorePath();
   if (!agentDir || authPath === mainAuthPath) {
-    return store;
+    return fillResolvedSecretRefs(store);
   }
 
   const mainStore = loadAuthProfileStoreForAgent(undefined, options);
-  return mergeAuthProfileStores(mainStore, store);
+  return fillResolvedSecretRefs(mergeAuthProfileStores(mainStore, store));
 }
 
 export function findPersistedAuthProfileCredential(params: {
@@ -400,16 +489,22 @@ export function saveAuthProfileStore(
       agentDir,
     });
   });
-  saveJsonFile(authPath, payload);
+  const written = options?.replaceOldFormat || mayWriteAuthStoreFile(authPath, store);
+  if (written) {
+    saveJsonFile(authPath, payload);
+  }
   savePersistedAuthProfileState(store, agentDir);
   const runtimeStore = cloneAuthProfileStore(store);
-  writeCachedAuthProfileStore({
-    authPath,
-    authMtimeMs: readAuthStoreMtimeMs(authPath),
-    stateMtimeMs: readAuthStoreMtimeMs(statePath),
-    store: runtimeStore,
-  });
+  wholeStores.set(authPath, cloneAuthProfileStore(store));
+  if (written) {
+    writeCachedAuthProfileStore({
+      authPath,
+      authMtimeMs: readAuthStoreMtimeMs(authPath),
+      stateMtimeMs: readAuthStoreMtimeMs(statePath),
+      store: runtimeStore,
+    });
+  }
   if (hasRuntimeAuthProfileStoreSnapshot(agentDir)) {
-    setRuntimeAuthProfileStoreSnapshot(runtimeStore, agentDir);
+    setRuntimeAuthProfileStoreSnapshot(fillResolvedSecretRefs(runtimeStore), agentDir);
   }
 }

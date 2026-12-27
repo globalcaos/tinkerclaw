@@ -37,7 +37,7 @@ nudging until the task is truly finished, then goes silent.
 - Anything end-to-end where "I'll do X next" without doing it would slip through.
 - When the user explicitly asks you to oversee, see it through, or not stop until done.
 
-(Since 2026-10-05 the runtime does NOT engage this loop by itself: the architect switched the
+(Since 2026-10-05 the runtime does NOT engage this loop by itself: the owner switched the
 auto-arming off. Start it on purpose, when he asks you to see something through, with
 the `fork.overseer.activate` RPC (`sessionKey`, `task`); `fork.overseer.deactivate` stops it.)
 

@@ -1,4 +1,4 @@
-// Client log (2026-10-22, the architect: "Riddle the code with log messages"). The phone's WebView showed
+// Client log (2026-10-22, asked for: log messages throughout the code). The phone's WebView showed
 // "1 of 15" and no page while every desktop test drew fine, and nothing on the Pi could say why.
 // Every viewer now reports what it sees to POST /api/clientlog, which the server writes to
 // ~/.local/state/pdf-review.log as "CLIENT <id> <event> <json>". Read it with:

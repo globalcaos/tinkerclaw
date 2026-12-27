@@ -25,18 +25,85 @@
 // (`isTicketOf`, the same reading as butler-contract.ts), and the wake uses the conversation-loop skill's
 // wake-on-finish.mjs from the TinkerClaw checkout.
 
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import { isPayPerTokenModel } from "openclaw/plugin-sdk/fork-thalamus";
 import { callGateway } from "openclaw/plugin-sdk/testing";
-import { butlerContractFor, readDesk, ticketContractFor } from "./butler-contract.js";
+import { areaNotesBlock } from "./area-notes.js";
+import {
+  butlerContractFor,
+  defaultTicketToolPath,
+  readAreaView,
+  readDesk,
+  rootAreaOf,
+  ticketContractFor,
+} from "./butler-contract.js";
 import { registerGatewayRoutes } from "./gateway-routes.js";
 import { startReminderLoop } from "./lib/megachat-reminder.mjs";
+import { nodeCommand } from "./lib/node-command.mjs";
 import { createLiveness } from "./lib/task-cards-api.mjs";
 import { registerStuckGuard } from "./stuck-guard-hooks.js";
 import { findTicketCli, rearmTicketWakes } from "./wake-rearm.js";
 
+// FORK 2026-12-22 (docket clearing, owner 2026-12-22 09:19): when a ticket's turn ends, its area's Docket is cleared
+// on proof (cli/docket-clear.mjs run; an area writes only when switched on, else the pass only reports). Detached, at
+// most once per area every 5 minutes; the CLI's own lock stops two passes at once. A nightly timer runs every area.
+const CLEAR_EVERY_MS = 5 * 60_000;
+const lastClear = new Map<string, number>();
+function runDocketClear(
+  areaId: string,
+  log: { info?: (s: string) => void; warn?: (s: string) => void },
+): void {
+  const now = Date.now();
+  if (now - (lastClear.get(areaId) ?? 0) < CLEAR_EVERY_MS) {
+    return;
+  }
+  lastClear.set(areaId, now);
+  // Beside the ticket tool: this code runs as a chunk at the top of dist/ (bug-log `wake-rearm-path-in-a-build`).
+  const ticket = findTicketCli();
+  const cli = ticket ? path.join(path.dirname(ticket), "docket-clear.mjs") : "";
+  if (!cli || !fs.existsSync(cli)) {
+    log.warn?.(`[docket-clear] ${cli} missing`);
+    return;
+  }
+  try {
+    const child = spawn(process.execPath, [cli, "run", "--area", areaId], {
+      detached: true,
+      stdio: "ignore",
+    });
+    child.on("error", (e) => log.warn?.(`[docket-clear] ${areaId}: ${e?.message ?? e}`));
+    child.unref();
+    log.info?.(`[docket-clear] pass started area=${areaId}`);
+  } catch (e) {
+    log.warn?.(`[docket-clear] ${areaId}: ${(e as Error)?.message ?? e}`);
+  }
+}
+
 // FORK 2026-12-12 (mega-chat reminder): one loop per process; a registry rebuild calls register() again.
 const REMINDER_LOOP = Symbol.for("openclaw.tinkerclaw-megachat.reminder-loop");
+
+/**
+ * Said after the owner's words in an area root's turn (the long contract comes before them). 2026-12-17: the
+ * exploration gate never sees Claude Code's Bash, so a read before the hand-over is asked only on `exec`.
+ */
+export const ROOT_FRONT_DESK =
+  "<megachat_front_desk>For work that needs a ticket: on Claude Code (shell tool `Bash`) your first tool call is the hand-over, no read before it; on `exec`, one native read of a handoff input first. Then delegate or send immediately. On receipt, reply with the ticket and end. Leave sweeps for maintenance and ticket wakes. Follow all required checks and approvals.</megachat_front_desk>";
+
+/** A tool call that starts a sub-agent: the native spawn tool, or the shell helper that does the same. */
+// oxlint-disable-next-line typescript-eslint/no-explicit-any
+export function isSubagentSpawn(event: any): boolean {
+  const name = String(event?.toolName ?? "");
+  if (name === "sessions_spawn") {
+    return true;
+  }
+  if (name !== "exec" && name !== "bash" && name !== "Bash") {
+    return false;
+  }
+  const command = String(event?.params?.command ?? event?.args?.command ?? "");
+  return /openclaw-spawn-subagent\.mjs/.test(command);
+}
 
 export default function register(api: OpenClawPluginApi) {
   const log = api.logger ?? { info: console.log, warn: console.warn, error: console.error };
@@ -69,7 +136,8 @@ export default function register(api: OpenClawPluginApi) {
         log.info?.(
           `[butler] contract kind=ticket area=${ticket.areaId} source=before_prompt_build/${trigger || "none"}`,
         );
-        return { prependContext: ticket.block };
+        const notes = desk ? areaNotesBlock(desk.path, ticket.areaId) : "";
+        return { prependContext: notes ? `${ticket.block}\n\n${notes}` : ticket.block };
       }
       log.info?.(
         `[butler] contract kind=butler area=${contract.areaId} tickets=${contract.tickets} sheet=${contract.sheet} source=before_prompt_build/${trigger || "none"}`,
@@ -79,11 +147,51 @@ export default function register(api: OpenClawPluginApi) {
           `[butler] ${sessionKey} is the root of area ${contract.areaId} and also an end of a master-slave chain; both contracts injected`,
         );
       }
-      return { prependContext: contract.block };
+      // FORK 2026-12-19 (13:32: "/clear … not summary, not eviction, just clear"): the summary carry
+      // of 12-17 (clear-carry.ts) is gone. A cleared root starts from its contract, its notes and his words.
+      const notes = desk ? areaNotesBlock(desk.path, contract.areaId) : "";
+      const prependContext = notes ? `${contract.block}\n\n${notes}` : contract.block;
+      // FORK 2026-12-15: the front-desk rule again AFTER his words. A model reads the end of the prompt last and
+      // weighs it most; the long contract sits before his ask (Astra 6.3 read 10-29 files per ask in one area root).
+      return { prependContext, appendContext: ROOT_FRONT_DESK };
     },
     { priority: 30 },
   );
-  log.info?.("[megachat] butler and ticket contracts registered");
+  // FORK 2026-12-15: an empty tool path made every contract null without a word for four days (12-11 to 12-15).
+  const ticketTool = defaultTicketToolPath();
+  if (ticketTool) {
+    log.info?.(`[megachat] butler and ticket contracts registered (ticket tool ${ticketTool})`);
+  } else {
+    log.warn?.(
+      "[megachat] ticket tool openclaw-ticket.mjs NOT FOUND: no area root gets its butler contract and no ticket its block (set OPENCLAW_TICKET_BIN)",
+    );
+  }
+
+  // FORK 2026-12-15 (standing order of 2026-12-13 16:25, now in code): a sub-agent spawned from an area's root chat
+  // wakes that chat at each finish and holds it while the owner types (one area root, 12-15 morning: 42 such wakes, 38.6 min).
+  // The root hands work to a ticket instead. Only the root chat is refused; tickets and other chats spawn as before.
+  api.on(
+    "before_tool_call",
+    // oxlint-disable-next-line typescript-eslint/no-explicit-any
+    (event: any, ctx: any) => {
+      const sessionKey: string = ctx?.sessionKey ?? "";
+      if (!sessionKey || sessionKey.includes(":subagent:") || !isSubagentSpawn(event)) {
+        return undefined;
+      }
+      const desk = readDesk();
+      const view = desk ? readAreaView(desk.state, desk.requests) : null;
+      const areaId = view ? rootAreaOf(view, sessionKey) : null;
+      if (!areaId) {
+        return undefined;
+      }
+      log.info?.(`[butler] refused ${event?.toolName} in root ${sessionKey} (area ${areaId})`);
+      return {
+        block: true,
+        blockReason: `This chat is the mega-chat (root) of area ${areaId}: it does not spawn sub-agents. Hand the work to a ticket in one call: \`${nodeCommand(ticketTool || "openclaw-ticket.mjs")} delegate "<title>" <brief file> --ask "<his words>"\` (a new subject) or \`send <key> <brief file> --ask "…"\` (a ticket already on it), then reply in one or two lines.`,
+      };
+    },
+    { priority: 30 },
+  );
 
   // A ticket's wake that a reboot or a crash killed is armed again from its record (wake-rearm.ts says when).
   api.on("gateway_start", async () => {
@@ -118,6 +226,7 @@ export default function register(api: OpenClawPluginApi) {
     callGateway,
     liveness: createLiveness(),
     ticketCli: findTicketCli() || "openclaw-ticket.mjs",
+    clearArea: (areaId) => runDocketClear(areaId, log),
   });
   log.info?.("[megachat] stuck guard registered");
   registerGatewayRoutes(api);

@@ -43,7 +43,7 @@ enum JarvisAddress {
     static let deviceCookie = "jarvis_device"
     static let hostedOrigin = "https://agent.example.com"
 
-    /// "100.64.0.10" or "http://100.64.0.10:18794/tinker/" -> "http://100.64.0.10:18794".
+    /// "100.64.0.1" or "http://100.64.0.1:18794/tinker/" -> "http://100.64.0.1:18794".
     static func normalizeOrigin(_ raw: String?) -> String? {
         let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }

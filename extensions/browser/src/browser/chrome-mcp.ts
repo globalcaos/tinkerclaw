@@ -7,6 +7,15 @@ import { normalizeOptionalString, readStringValue } from "openclaw/plugin-sdk/te
 import { resolvePreferredOpenClawTmpDir } from "../infra/tmp-openclaw-dir.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { asRecord } from "../record-shared.js";
+import {
+  BROWSER_RECOVER_MAX_ATTEMPTS,
+  browserRecoverDelayMs,
+  classifyBrowserFailure,
+  decideBrowserRecovery,
+  formatBrowserRecoverLine,
+  type BrowserFailureKind,
+  type BrowserRecoverPhase,
+} from "./browser-recover.js";
 import type { ChromeMcpSnapshotNode } from "./chrome-mcp.snapshot.js";
 import type { BrowserTab } from "./client.types.js";
 import { BrowserProfileUnavailableError, BrowserTabNotFoundError } from "./errors.js";
@@ -29,12 +38,20 @@ type ChromeMcpSession = {
   client: Client;
   transport: StdioClientTransport;
   ready: Promise<void>;
+  // Set when the session was torn down on purpose because a caller gave up on it (the outer
+  // timer fired). A call still running on it must not retry: nobody is waiting for the answer.
+  abandoned?: string;
 };
 
 type ChromeMcpCallOptions = {
   ephemeral?: boolean;
   timeoutMs?: number;
   signal?: AbortSignal;
+  // Who called, for the [browser-recover] log line. Defaults to the tool name.
+  source?: string;
+  // The caller knows this call only reads the page (e.g. a location.href probe), so a failure
+  // after it was sent may be repeated even when the tool itself is not on the read-only list.
+  repeatSafe?: boolean;
 };
 
 export type ChromeMcpProfileOptions = {
@@ -484,6 +501,22 @@ async function waitForChromeMcpReady(
   }
 }
 
+function logDeadSessionDropped(profileName: string): void {
+  // The chrome-devtools-mcp subprocess exited between calls. Nothing was sent on it, so the
+  // caller just gets a fresh session; this line is the only trace that it happened.
+  log.warn(
+    formatBrowserRecoverLine({
+      kind: "transport_closed",
+      attempt: 1,
+      action: "lease",
+      source: "chrome-mcp.session-cache",
+      profile: profileName,
+      phase: "attach",
+      outcome: "dropped_dead_session",
+    }),
+  );
+}
+
 async function getSession(
   profileName: string,
   profileOptions?: ChromeMcpOptionsInput,
@@ -497,6 +530,7 @@ async function getSession(
   if (session && session.transport.pid === null) {
     sessions.delete(cacheKey);
     session = undefined;
+    logDeadSessionDropped(profileName);
   }
   if (!session) {
     let pending = pendingSessions.get(cacheKey);
@@ -541,6 +575,7 @@ async function getExistingSession(
   if (session && session.transport.pid === null) {
     sessions.delete(cacheKey);
     session = undefined;
+    logDeadSessionDropped(profileName);
   }
   if (session) {
     try {
@@ -622,6 +657,27 @@ async function leaseSession(
   };
 }
 
+function dropSession(lease: ChromeMcpSessionLease): void {
+  if (lease.temporary) {
+    return;
+  }
+  // Transport-identity check prevents clobbering a replacement session created concurrently.
+  const cur = sessions.get(lease.cacheKey);
+  if (cur?.transport === lease.session.transport) {
+    sessions.delete(lease.cacheKey);
+    void lease.session.client.close().catch(() => {});
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// FORK 2026-12-17 — self-recovery. A transient failure (timeout, dead transport, failed attach)
+// drops the session and, when it is safe, tries again on a fresh one before any error reaches the
+// agent. "Safe" means the request never reached the browser (attach phase) or the tool only reads
+// the page. An action that may already have acted (click, fill, evaluate…) is never repeated blind:
+// the error says so, and that the next call reconnects by itself. See browser-recover.ts.
 async function callTool(
   profileName: string,
   profileOptions: ChromeMcpOptionsInput | undefined,
@@ -631,67 +687,74 @@ async function callTool(
 ): Promise<ChromeMcpToolResult> {
   const timeoutMs = options.timeoutMs;
   const signal = options.signal;
+  const source = options.source ?? name;
+  const max = BROWSER_RECOVER_MAX_ATTEMPTS;
   if (signal?.aborted) {
     throw signal.reason ?? new Error("aborted");
   }
 
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const lease = await leaseSession(profileName, profileOptions, options);
-    const rawCall = lease.session.client.callTool({
-      name,
-      arguments: args,
-    }) as Promise<ChromeMcpToolResult>;
-
-    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-    let abortListener: (() => void) | undefined;
-    const racers: Array<Promise<ChromeMcpToolResult> | Promise<never>> = [rawCall];
-
-    if (timeoutMs !== undefined && timeoutMs > 0) {
-      racers.push(
-        new Promise<never>((_, reject) => {
-          timeoutHandle = setTimeout(() => {
-            reject(
-              new Error(
-                `Chrome MCP "${name}" timed out after ${timeoutMs}ms. Session reset for reconnect.`,
-              ),
-            );
-          }, timeoutMs);
-        }),
-      );
-    }
-
-    if (signal) {
-      racers.push(
-        new Promise<never>((_, reject) => {
-          abortListener = () => reject(signal.reason ?? new Error("aborted"));
-          signal.addEventListener("abort", abortListener, { once: true });
-        }),
-      );
-    }
-
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= max; attempt += 1) {
+    const startedAt = Date.now();
+    let phase: BrowserRecoverPhase = "attach";
+    let lease: ChromeMcpSessionLease | undefined;
     let result: ChromeMcpToolResult;
     try {
-      result = racers.length === 1 ? await rawCall : await Promise.race(racers);
+      lease = await leaseSession(profileName, profileOptions, options);
+      phase = "call";
+      result = await raceToolCall(lease, name, args, timeoutMs, signal);
     } catch (err) {
-      void rawCall.catch(() => {});
-      // Transport/connection error, timeout, or abort: tear down session so it reconnects.
-      // Transport-identity check prevents clobbering a replacement session created concurrently.
-      if (!lease.temporary) {
-        const cur = sessions.get(lease.cacheKey);
-        if (cur?.transport === lease.session.transport) {
-          sessions.delete(lease.cacheKey);
-          await lease.session.client.close().catch(() => {});
+      lastErr = err;
+      if (lease) {
+        dropSession(lease);
+      }
+      const kind: BrowserFailureKind = signal?.aborted ? "aborted" : classifyBrowserFailure(err);
+      const abandoned = lease?.session.abandoned;
+      const decision = abandoned
+        ? "give_up"
+        : decideBrowserRecovery({
+            kind,
+            phase,
+            tool: name,
+            repeatSafe: options.repeatSafe,
+            attempt,
+            maxAttempts: max,
+          });
+      const delayMs = decision === "retry" ? browserRecoverDelayMs(attempt) : undefined;
+      log.warn(
+        formatBrowserRecoverLine({
+          kind,
+          attempt,
+          maxAttempts: max,
+          action: name,
+          source,
+          profile: profileName,
+          phase,
+          outcome: abandoned ? `abandoned_by_caller(${abandoned})` : decision,
+          delayMs,
+          ms: Date.now() - startedAt,
+          error: err,
+        }),
+      );
+      if (decision === "retry") {
+        await sleep(delayMs ?? 0);
+        if (signal?.aborted) {
+          throw signal.reason ?? new Error("aborted");
         }
+        continue;
+      }
+      if (decision === "not_repeated") {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `${msg.replace(/\.?$/, ".")} The browser session was reset and the next browser call reconnects by itself. ` +
+            `"${name}" was not repeated automatically because it may already have acted on the page; ` +
+            `check the page, then repeat it if it is still needed.`,
+          err instanceof Error ? { cause: err } : undefined,
+        );
       }
       throw err;
     } finally {
-      if (timeoutHandle !== undefined) {
-        clearTimeout(timeoutHandle);
-      }
-      if (signal && abortListener) {
-        signal.removeEventListener("abort", abortListener);
-      }
-      if (lease.temporary) {
+      if (lease?.temporary) {
         await lease.session.client.close().catch(() => {});
       }
     }
@@ -701,22 +764,99 @@ async function callTool(
     if (result.isError) {
       const message = extractToolErrorMessage(result, name);
       if (shouldReconnectForToolError(name, message)) {
-        if (!lease.temporary) {
-          const cur = sessions.get(lease.cacheKey);
-          if (cur?.transport === lease.session.transport) {
-            sessions.delete(lease.cacheKey);
-            await lease.session.client.close().catch(() => {});
-          }
-        }
-        if (attempt === 0) {
+        dropSession(lease);
+        if (attempt === 1) {
+          log.warn(
+            formatBrowserRecoverLine({
+              kind: "stale_target",
+              attempt,
+              maxAttempts: max,
+              action: name,
+              source,
+              profile: profileName,
+              phase: "call",
+              outcome: "retry",
+              error: message,
+            }),
+          );
           continue;
         }
       }
       throw new Error(message);
     }
+    if (attempt > 1) {
+      log.info(
+        formatBrowserRecoverLine({
+          kind: "ok",
+          attempt,
+          maxAttempts: max,
+          action: name,
+          source,
+          profile: profileName,
+          outcome: "recovered",
+          ms: Date.now() - startedAt,
+        }),
+      );
+    }
     return result;
   }
-  throw new Error(`Chrome MCP tool "${name}" failed after reconnect.`);
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error(`Chrome MCP tool "${name}" failed after reconnect.`);
+}
+
+async function raceToolCall(
+  lease: ChromeMcpSessionLease,
+  name: string,
+  args: Record<string, unknown>,
+  timeoutMs: number | undefined,
+  signal: AbortSignal | undefined,
+): Promise<ChromeMcpToolResult> {
+  const rawCall = lease.session.client.callTool({
+    name,
+    arguments: args,
+  }) as Promise<ChromeMcpToolResult>;
+
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  let abortListener: (() => void) | undefined;
+  const racers: Array<Promise<ChromeMcpToolResult> | Promise<never>> = [rawCall];
+
+  if (timeoutMs !== undefined && timeoutMs > 0) {
+    racers.push(
+      new Promise<never>((_, reject) => {
+        timeoutHandle = setTimeout(() => {
+          reject(
+            new Error(
+              `Chrome MCP "${name}" timed out after ${timeoutMs}ms. Session reset for reconnect.`,
+            ),
+          );
+        }, timeoutMs);
+      }),
+    );
+  }
+
+  if (signal) {
+    racers.push(
+      new Promise<never>((_, reject) => {
+        abortListener = () => reject(signal.reason ?? new Error("aborted"));
+        signal.addEventListener("abort", abortListener, { once: true });
+      }),
+    );
+  }
+
+  try {
+    return racers.length === 1 ? await rawCall : await Promise.race(racers);
+  } catch (err) {
+    void rawCall.catch(() => {});
+    throw err;
+  } finally {
+    if (timeoutHandle !== undefined) {
+      clearTimeout(timeoutHandle);
+    }
+    if (signal && abortListener) {
+      signal.removeEventListener("abort", abortListener);
+    }
+  }
 }
 
 async function withTempFile<T>(fn: (filePath: string) => Promise<T>): Promise<T> {
@@ -764,6 +904,39 @@ export function getChromeMcpPid(profileName: string): number | null {
 
 export async function closeChromeMcpSession(profileName: string): Promise<boolean> {
   return await closeChromeMcpSessionsForProfile(profileName);
+}
+
+// FORK 2026-12-17 — called when a caller's own timer gave up on a request to this profile. The
+// chrome-devtools-mcp server runs one tool call at a time, so a call that never returns (an async
+// evaluate whose promise never settles) blocks every later call on that session. Mark it abandoned
+// (its own call must not retry) and close it, so the next request starts on a fresh session.
+export async function abandonChromeMcpSessions(
+  profileName: string,
+  reason: string,
+  source: string,
+): Promise<number> {
+  let count = 0;
+  for (const [key, session] of Array.from(sessions.entries())) {
+    if (cacheKeyMatchesProfileName(key, profileName)) {
+      session.abandoned = reason;
+      sessions.delete(key);
+      count += 1;
+      void session.client.close().catch(() => {});
+    }
+  }
+  log.warn(
+    formatBrowserRecoverLine({
+      kind: "timeout",
+      attempt: 1,
+      maxAttempts: 1,
+      action: reason,
+      source,
+      profile: profileName,
+      phase: "outer",
+      outcome: count > 0 ? `session_reset(${count})` : "no_session",
+    }),
+  );
+  return count;
 }
 
 export async function stopAllChromeMcpSessions(): Promise<void> {
@@ -1128,6 +1301,9 @@ export async function evaluateChromeMcpScript(params: {
   targetId: string;
   fn: string;
   args?: string[];
+  // Set only by internal callers whose script just reads the page (location probes).
+  repeatSafe?: boolean;
+  source?: string;
 }): Promise<unknown> {
   const result = await callTool(
     params.profileName,
@@ -1138,6 +1314,7 @@ export async function evaluateChromeMcpScript(params: {
       function: params.fn,
       ...(params.args?.length ? { args: params.args } : {}),
     },
+    { repeatSafe: params.repeatSafe, source: params.source ?? "evaluate" },
   );
   return extractJsonMessage(result);
 }

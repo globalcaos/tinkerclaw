@@ -169,7 +169,7 @@ function todayBody(p: PanelInput, s: StatusView | null): string {
   return `${rows}<div class="amy-muted amy-small">${quiet} steps proceeded without a word.</div>`;
 }
 
-/** "Curiosity: did it …?" → the paper's name in bold, then the question (the architect 2026-10-01: find them by the paper). */
+/** "Curiosity: did it …?" → the paper's name in bold, then the question (2026-10-01: find them by the paper). */
 function nameHtml(name: string): string {
   const i = name.indexOf(": ");
   return i > 0
@@ -177,7 +177,7 @@ function nameHtml(name: string): string {
     : esc(name);
 }
 
-/** A prompt's name; with a file it opens that .md through the app's `.fs-link` handler (the architect 2026-09-30). */
+/** A prompt's name; with a file it opens that .md through the app's `.fs-link` handler (2026-09-30). */
 function promptName(q: QuestionRow): string {
   if (!q.file) return `<span class="amy-qname">${nameHtml(q.name)}</span>`;
   return (
@@ -186,7 +186,7 @@ function promptName(q: QuestionRow): string {
   );
 }
 
-/** Rows under a header per family, as the J11 paper groups them (the architect 2026-10-01); the gateway sends them in order. */
+/** Rows under a header per family, as the J11 paper groups them (2026-10-01); the gateway sends them in order. */
 function questionsBody(p: PanelInput): string {
   let family: string | undefined;
   const rows = p.questions

@@ -233,6 +233,21 @@ describe("adaptCorePromptForClaudeCode: Tooling", () => {
     );
     expect(open).toContain("Agent tool runs a sub-agent inside this CLI");
   });
+
+  // FORK 2026-12-22: Claude never sees a tool that `--disallowedTools` names, so ToolSearch cannot load it.
+  it("names a gateway tool that the host switched off as off, never as one to call", () => {
+    const off = (disallowedTools: string[]) =>
+      section(adaptCorePromptForClaudeCode(PROMPT, { cwd: WORKSPACE, disallowedTools }), "Tooling");
+    const one = off(["mcp__jarvis__message"]);
+    expect(one).not.toContain("mcp__jarvis__message");
+    expect(one).toContain("- mcp__jarvis__web_search: ");
+    expect(one.split("\n")).toContain("Switched off on this host: message.");
+    for (const all of ["mcp__jarvis", "mcp__jarvis__*"]) {
+      expect(off([all])).not.toContain("mcp__jarvis__");
+      expect(off([all])).not.toContain("ToolSearch");
+      expect(off([all])).toMatch(/^Switched off on this host: web_search, .*\bwiki_search\.$/m);
+    }
+  });
 });
 
 describe("adaptCorePromptForClaudeCode: Tool Call Style", () => {

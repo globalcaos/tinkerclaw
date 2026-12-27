@@ -16,6 +16,8 @@ import {
   emitAgentEvent,
   registerAgentRunContext,
 } from "../infra/agent-events.js";
+import { bridgeReattachFor } from "../infra/bridge-reattach.js";
+import { noteCronAutoPick } from "../infra/cron-auto-picks.js";
 import { formatErrorMessage } from "../infra/errors.js";
 import { buildOutboundSessionContext } from "../infra/outbound/session-context.js";
 import { thalamusRouteUnavailable } from "../infra/thalamus-billing.js";
@@ -26,6 +28,7 @@ import {
   runRoleShadow,
   subagentPairCandidates,
 } from "../infra/thalamus-role-shadow.js";
+import { pickByShare } from "../infra/thalamus-share-pick.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { normalizeAgentId } from "../routing/session-key.js";
 import { resolveAgentIdFromSessionKey } from "../routing/session-key.js";
@@ -36,7 +39,18 @@ import { applyModelOverrideToSessionEntry } from "../sessions/model-overrides.js
 import { resolveSendPolicy } from "../sessions/send-policy.js";
 import { toGptBoardKey } from "../shared/gpt-runtime.js";
 import { normalizeOptionalString } from "../shared/string-coerce.js";
-import { THALAMUS_ROLE_PAIRS } from "../shared/thalamus-role-routing.js";
+import { isReadOnlyToolSet } from "../shared/thalamus-advisor.js";
+import {
+  codeRuleOn,
+  codeSessionMarked,
+  codeWaitText,
+  isCodeGradeKey,
+  isCodeWork,
+  markCodeSession,
+  codeKeys,
+  quotaShareOn,
+} from "../shared/thalamus-code-rule.js";
+import { rolePair } from "../shared/thalamus-role-routing.js";
 import { sanitizeForLog } from "../terminal/ansi.js";
 import { createTrajectoryRuntimeRecorder } from "../trajectory/runtime.js";
 import { resolveMessageChannel } from "../utils/message-channel.js";
@@ -65,6 +79,7 @@ import { chooseAutoEffort } from "./effort-allocator.js";
 import { classifyEmbeddedPiRunResultForModelFallback } from "./embedded-agent-runner/result-fallback-classifier.js";
 import { AGENT_LANE_SUBAGENT } from "./lanes.js";
 import { LiveSessionModelSwitchError } from "./live-model-switch.js";
+import { LOCAL_MODEL_HOST_DOWN_COPY, resolveLocalModelHostState } from "./local-model-host.js";
 import { loadModelCatalog } from "./model-catalog.js";
 import { runWithModelFallback } from "./model-fallback.js";
 import {
@@ -558,7 +573,10 @@ async function agentCommandInternal(
         throw acpError;
       }
 
-      attemptExecutionRuntime.emitAcpLifecycleEnd({ runId });
+      attemptExecutionRuntime.emitAcpLifecycleEnd({
+        runId,
+        answered: visibleTextAccumulator.finalize() !== "" && stopReason !== "cancelled",
+      });
 
       const finalTextRaw = visibleTextAccumulator.finalizeRaw();
       const finalText = visibleTextAccumulator.finalize();
@@ -771,6 +789,18 @@ async function agentCommandInternal(
       allowAnyModel = allowed.allowAny ?? false;
     }
 
+    // FORK 2026-12-25 (bug-log `resume-on-another-model`): recovery's run goes on with the cut turn on the model that turn ran on
+    // (opts.resumeModel, read by the gateway from its own store). A GPT turn came back on Opus because the session's pin said Opus.
+    // Neither the pin nor the quota share re-picks this one run; a model this agent may not use is not taken.
+    const resumeRef =
+      opts.resumeModel && !hasExplicitRunOverride
+        ? normalizeModelRef(opts.resumeModel.provider, opts.resumeModel.model)
+        : undefined;
+    const keepsRunModel = Boolean(
+      resumeRef &&
+      (allowAnyModel || allowedModelKeys.has(modelKey(resumeRef.provider, resumeRef.model))),
+    );
+
     const spawnSite =
       sessionEntry?.thalamusSpawnSite ??
       (sessionEntry?.spawnDepth &&
@@ -779,10 +809,70 @@ async function agentCommandInternal(
         : undefined);
     const managedSpawn =
       !hasExplicitRunOverride &&
+      !keepsRunModel &&
       storedModelOverrideSource === "auto" &&
       spawnSite &&
       (sessionEntry?.thalamusSpawnSite || modelChoiceOwned(spawnSite));
-    if (managedSpawn && spawnSite && sessionEntry && sessionStore && sessionKey) {
+    // CODE RUNS ON OPUS OR ASTRA (2026-12-21, owner order; src/shared/thalamus-code-rule.ts). A code run of a managed
+    // spawn, or of a session an agent pinned, stays on the one it is on while that one has subscription room; else the
+    // quota share picks. Never Sol, Terra, Grok or Sonnet. When neither can run, the run waits and says so.
+    // FORK 2026-12-18 (src/shared/thalamus-advisor.ts): a run whose tools are read-only is an advisor, never code labour.
+    const codeRun =
+      !hasExplicitRunOverride &&
+      !keepsRunModel &&
+      !isReadOnlyToolSet(opts.toolsAllow) &&
+      codeRuleOn() &&
+      Boolean(managedSpawn || sessionEntry?.modelOverrideBy === "agent") &&
+      Boolean(sessionKey) &&
+      (isCodeWork(opts.message ?? body) || codeSessionMarked(sessionKey));
+    if (codeRun && sessionEntry && sessionStore && sessionKey) {
+      markCodeSession(sessionKey);
+      const current = modelKey(
+        sessionEntry.providerOverride?.trim() || defaultProvider,
+        sessionEntry.modelOverride || defaultModel,
+      );
+      const allowed = (key: string) => allowAnyModel || allowedModelKeys.has(key);
+      if (
+        !isCodeGradeKey(current) ||
+        thalamusRouteUnavailable(cfg, current, true, Date.now()) ||
+        !allowed(current)
+      ) {
+        const pick = pickByShare({
+          // A running child: the reserve is kept for exactly this (2026-12-25 review B1).
+          reserve: false,
+          cfg,
+          keys: codeKeys(),
+          role: "worker",
+          promptText: opts.message ?? body,
+          allowed,
+        });
+        if ("none" in pick) {
+          throw new Error(`${codeWaitText(pick.none)}; send it again when a seat has room.`);
+        }
+        const ref = parseModelRef(pick.key, defaultProvider);
+        if (ref) {
+          const { updated } = applyModelOverrideToSessionEntry({
+            entry: sessionEntry,
+            selection: ref,
+            selectionSource: "auto",
+          });
+          if (!thinkOnce && !thinkOverride && pick.effort) {
+            resolvedThinkLevel = normalizeThinkLevel(pick.effort);
+          }
+          noteCronAutoPick(sessionKey, {
+            key: pick.key,
+            effort: pick.effort ?? "",
+            reason: `code share: ${pick.why} (was ${current})`,
+            kind: "quota-share",
+          });
+          console.log(
+            `[thalamus-auto] code session=${sessionKey} from=${current} chose=${pick.key} switch=quota-share ${pick.why}`,
+          );
+          if (updated)
+            await persistSessionEntry({ sessionStore, sessionKey, storePath, entry: sessionEntry });
+        }
+      }
+    } else if (managedSpawn && spawnSite && sessionEntry && sessionStore && sessionKey) {
       const role =
         spawnSite === "subagent" && (sessionEntry.spawnDepth ?? 1) <= 1 ? "worker" : "slave";
       const current = modelKey(
@@ -790,11 +880,17 @@ async function agentCommandInternal(
         sessionEntry.modelOverride ?? "",
       );
       if (
-        !THALAMUS_ROLE_PAIRS[role].includes(toGptBoardKey(current)) ||
-        thalamusRouteUnavailable(cfg, current, true) ||
+        // An orchestrate leaf keeps the model it was priced to (2026-12-21): a cheap lookup is not moved to Astra max.
+        (spawnSite === "subagent" && !rolePair(role).includes(toGptBoardKey(current))) ||
+        thalamusRouteUnavailable(cfg, current, true, Date.now()) ||
         (!allowAnyModel && !allowedModelKeys.has(current))
       ) {
-        const replacement = pickOwnedModel(spawnSite, { prompt: opts.message ?? body, role });
+        // A child already running: the five-hour reserve is kept for exactly this, so it does not bind the re-pick.
+        const replacement = pickOwnedModel(spawnSite, {
+          prompt: opts.message ?? body,
+          role,
+          reserve: false,
+        });
         const ref = replacement && parseModelRef(replacement.model, defaultProvider);
         if (!ref || (!allowAnyModel && !allowedModelKeys.has(modelKey(ref.provider, ref.model)))) {
           throw new Error("No eligible subscription model for this subagent.");
@@ -866,7 +962,15 @@ async function agentCommandInternal(
       });
       const enforced = shadow.apply?.candidate;
       // Enforce and no pin, read again here: the hook's answer alone never moves a pick (review B1).
-      if (enforced && shadow.apply && sessionStore && !pinned && roleEnforceOn(cfg)) {
+      if (
+        enforced &&
+        shadow.apply &&
+        sessionStore &&
+        !pinned &&
+        !codeRun &&
+        !keepsRunModel &&
+        roleEnforceOn(cfg)
+      ) {
         const ref =
           enforced.runtimeKey !== liveRef
             ? parseModelRef(enforced.runtimeKey, defaultProvider)
@@ -918,9 +1022,61 @@ async function agentCommandInternal(
       const normalizedStored = normalizeModelRef(candidateProvider, storedModelOverride);
       const key = modelKey(normalizedStored.provider, normalizedStored.model);
       if (allowAnyModel || allowedModelKeys.has(key)) {
-        provider = normalizedStored.provider;
-        model = normalizedStored.model;
+        // FORK 2026-12-20 (local-model-host.ts): a run resumed after a restart takes this path, not chat.send's.
+        const host =
+          hasExplicitRunOverride || keepsRunModel
+            ? "up"
+            : await resolveLocalModelHostState({
+                cfg,
+                provider: normalizedStored.provider,
+                model: normalizedStored.model,
+                sessionKey,
+                sessionFile: sessionEntry?.sessionFile,
+              });
+        if (host === "keep-local") {
+          throw new Error(
+            `${LOCAL_MODEL_HOST_DOWN_COPY}; no cloud model has answered in this chat`,
+          );
+        }
+        if (host === "up") {
+          provider = normalizedStored.provider;
+          model = normalizedStored.model;
+        }
       }
+    }
+    // A subagent completion can wake the headless requester directly, bypassing chat.send.
+    // Re-evaluate each wake without persisting an override or changing the owner's picker.
+    const headlessShare =
+      sessionKey === "agent:main:orchestrator" &&
+      !hasExplicitRunOverride &&
+      !keepsRunModel &&
+      !hasStoredOverride &&
+      process.env.OPENCLAW_THALAMUS_ROUTING !== "off" &&
+      quotaShareOn();
+    if (headlessShare) {
+      const pick = pickByShare({
+        cfg,
+        keys: rolePair("worker"),
+        role: "worker",
+        promptText: opts.message ?? body,
+        allowed: (key) => allowAnyModel || allowedModelKeys.has(key),
+        // The completion wake of a fan-out already running: the five-hour reserve is kept for exactly this.
+        reserve: false,
+      });
+      if ("none" in pick || pick.extraUsage) {
+        throw new Error("No eligible subscription model for the headless requester.");
+      }
+      const ref = parseModelRef(pick.key, defaultProvider);
+      if (!ref) throw new Error("Invalid headless requester model.");
+      provider = ref.provider;
+      model = ref.model;
+      // The session's saved effort stands, as it does on every other route (resolvedThinkLevel above).
+      if (!thinkOnce && !thinkOverride && !persistedThinking && pick.effort) {
+        resolvedThinkLevel = normalizeThinkLevel(pick.effort);
+      }
+      console.log(
+        `[thalamus-auto] session=${sessionKey} role=worker chose=${pick.key} effort=${resolvedThinkLevel ?? "default"} switch=quota-share source=agent-command ${pick.why}`,
+      );
     }
     let providerForAuthProfileValidation = provider;
     if (hasExplicitRunOverride) {
@@ -943,7 +1099,24 @@ async function agentCommandInternal(
       provider = explicitRef.provider;
       model = explicitRef.model;
     }
-    if (sessionEntry) {
+    // FORK 2026-12-22 (bug-log `held-turn-on-another-model`): recovery's run goes on with the turn the bridge holds for this
+    // chat, so it runs on that turn's model. On Auto each prompt has a model picked for it and the session names none; the run
+    // then started on the default model, another provider's in many installs, and the worker stayed frozen. A model the user
+    // picked while the turn ran is for the next prompt. This one run does not judge the login the session has stored either.
+    if (keepsRunModel && resumeRef) {
+      provider = resumeRef.provider;
+      model = resumeRef.model;
+      console.log(
+        `[restart-recovery] session=${sessionKey ?? "?"} goes on with its cut turn on ${provider}/${model}`,
+      );
+    }
+    const held = opts.continueFromTranscript ? bridgeReattachFor(sessionKey) : undefined;
+    const heldModel = held?.state === "pending" ? held.runsOn : undefined;
+    if (heldModel) {
+      provider = heldModel.provider;
+      model = heldModel.model;
+    }
+    if (sessionEntry && !heldModel) {
       const authProfileId = sessionEntry.authProfileOverride;
       if (authProfileId) {
         const entry = sessionEntry;
@@ -1010,8 +1183,12 @@ async function agentCommandInternal(
         }
         // An explicit request (spawn --thinking, /think) is never written back downgraded: a
         // transient registry miss would otherwise stick to every later turn of the session.
+        // Nor is the level for a held turn's model: the chat's own can be for another one.
+        // Nor for a resumed cut turn's model (bug-log `resume-on-another-model`): the chat's pin is not touched.
         if (
           !explicitThink &&
+          !heldModel &&
+          !keepsRunModel &&
           sessionEntry &&
           sessionStore &&
           sessionKey &&
@@ -1100,7 +1277,7 @@ async function agentCommandInternal(
           runId,
           agentDir,
           fallbacksOverride: managedSpawn ? [] : effectiveFallbacksOverride,
-          ...(managedSpawn ? { strictSubscription: true } : {}),
+          ...(managedSpawn || headlessShare ? { strictSubscription: true } : {}),
           approvedPaidModel: approvedSessionPaidModel(sessionEntry),
           // FORK: onFallbackStep dropped from runWithModelFallback signature in
           // chunk-23. Recorder is preserved on the call-site closure for future
@@ -1170,11 +1347,16 @@ async function agentCommandInternal(
           if (stopReason && stopReason !== "end_turn") {
             console.error(`[agent] run ${runId} ended with stopReason=${stopReason}`);
           }
+          const answered =
+            !result.meta.aborted &&
+            result.payloads?.some((payload) => payload.text?.trim() && !payload.isError);
           emitAgentEvent({
             runId,
             stream: "lifecycle",
             data: {
               phase: "end",
+              // FORK 2026-12-23: a gateway that is on its way out stores every end without this as cut.
+              ...(answered ? { answered: true } : {}),
               startedAt,
               endedAt: Date.now(),
               aborted: result.meta.aborted ?? false,

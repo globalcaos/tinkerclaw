@@ -180,7 +180,11 @@ export function buildTurnStartParams(
     sandboxPolicy: codexSandboxPolicyForTurn(options.appServer.sandbox, options.cwd),
     model: params.modelId,
     ...(options.appServer.serviceTier ? { serviceTier: options.appServer.serviceTier } : {}),
-    effort: resolveReasoningEffort(params.thinkLevel, params.modelId),
+    // The generated protocol enum predates `max`; the app-server itself accepts it (see resolveReasoningEffort).
+    effort: resolveReasoningEffort(
+      params.thinkLevel,
+      params.modelId,
+    ) as CodexTurnStartParams["effort"],
   };
 }
 
@@ -302,12 +306,19 @@ function resolveCodexAppServerModelProvider(provider: string): string | undefine
 // first request is accepted. Older Codex models still accept "minimal"
 // directly. (#71946)
 // Exported for unit-test coverage of the model-aware translation path.
+// FORK 2026-12-18: `max` used to fall through to null, so a max request ran at the model's DEFAULT (medium on
+// gpt-6.3-astra). Codex 0.172 lists `max` for every gpt-5.6 and gpt-6 model (~/.codex/models_cache.json); the older
+// family that stops at xhigh gets xhigh, the nearest level it accepts; any other model sends no effort, as before.
 export function resolveReasoningEffort(
   thinkLevel: EmbeddedRunAttemptParams["thinkLevel"],
   modelId: string,
-): "minimal" | "low" | "medium" | "high" | "xhigh" | null {
+): "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null {
   if (thinkLevel === "minimal") {
     return isModernCodexModel(modelId) ? "low" : "minimal";
+  }
+  if (thinkLevel === "max") {
+    if (/^gpt-(?:6|5\.6)(?:[.-]|$)/i.test(modelId.trim())) return "max";
+    return isModernCodexModel(modelId) ? "xhigh" : null;
   }
   if (
     thinkLevel === "low" ||

@@ -30,7 +30,16 @@ async function boot(t, enabled, hive, enroll = true, doorOptIn = enabled === "1"
   await fs.mkdir(path.join(root, "scripts", "lib"), { recursive: true });
   await fs.mkdir(path.join(root, "tinker-ui", "dist"), { recursive: true });
   await fs.writeFile(path.join(root, "tinker-ui", "dist", "index.html"), "<html></html>");
-  for (const file of ["tinker-prod-ui.mjs", "lib/checkout-drift.mjs", "lib/longjob-trail.mjs"]) {
+  await fs.mkdir(path.join(root, "extensions/tinkerclaw-tinker"), { recursive: true });
+  for (const file of [
+    "tinker-prod-ui.mjs",
+    "lib/checkout-drift.mjs",
+    "lib/longjob-trail.mjs",
+    "../extensions/tinkerclaw-tinker/page-csp-api.mjs",
+    "lib/ui-state-merge.mjs",
+    "lib/diagram-file.mjs",
+    "lib/worker-effort-store.mjs",
+  ]) {
     await fs.copyFile(
       fileURLToPath(new URL(file, import.meta.url)),
       path.join(root, "scripts", file),

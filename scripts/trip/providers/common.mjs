@@ -1,4 +1,4 @@
-// FORK 2026-10-19 (the architect: phone app) — shared bits for the flight-status providers.
+// FORK 2026-10-19 (the owner: phone app) — shared bits for the flight-status providers.
 
 export const BROWSER_UA =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";

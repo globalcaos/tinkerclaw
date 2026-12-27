@@ -10,8 +10,8 @@
 # create/edit) AND contains a signature line: "<noreply@anthropic.com>", a line starting with
 # "Co-Authored-By:" that names Claude, or "Generated with [Claude Code]".
 # ALSO BLOCKS (2026-11-25): a git commit/tag/merge/config that sets the AUTHOR to an agent name
-# (-c user.name=Jarvis, --author="Claude ...", GIT_AUTHOR_NAME=Goku, user.email=...@orbisvision.local):
-# five commits in one private repo went in as "Jarvis <jarvis@orbisvision.local>" because the trailer
+# (-c user.name=Jarvis, --author="Claude ...", GIT_AUTHOR_NAME=<agent>, user.email=...@company.local):
+# five commits in one private repo went in as "Jarvis <jarvis@company.local>" because the trailer
 # check never looked at the author field.
 # WHAT IT ALLOWS: everything else, including grep/log searches for the pattern (they do not write
 # history and do not use the bracketed address).

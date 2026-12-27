@@ -180,7 +180,7 @@ describe("the smart stop — the default, and the best model for each decision",
           ? { p: 0.85, n: 4, basis: [] }
           : undefined;
 
-  it("an unset dial is the middle stop, default (the architect, 2026-10-02: it was smart for one day)", () => {
+  it("an unset dial is the middle stop, default (2026-10-02: it was smart for one day)", () => {
     expect(THALAMUS_DEFAULT_BIAS_IDX).toBe(3);
     expect(clampBiasIdx(undefined)).toBe(THALAMUS_DEFAULT_BIAS_IDX);
     expect(thalamusRoute({ rungs: SMART_BOARD })!.biasIdx).toBe(THALAMUS_DEFAULT_BIAS_IDX);

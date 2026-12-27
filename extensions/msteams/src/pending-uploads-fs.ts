@@ -178,7 +178,7 @@ export async function getPendingUploadFs(
   }
   const ttlMs = options?.ttlMs ?? PENDING_UPLOAD_TTL_MS;
   const filePath = resolveFilePath(options);
-  const store = await readStore(filePath, ttlMs);
+  const store = await readStore(filePath, ttlMs).catch(() => empty);
   const record = store.uploads[id];
   if (!record) {
     return undefined;

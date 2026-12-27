@@ -123,22 +123,22 @@ Both came out of an ORCA pass that read the retrieval and token paths side by si
 "there are N copies" observation — a bare count is cheap and the ledger would drown in them. Each is
 here because the copies **behave differently**, which is the only version of this bug that can bite.
 
-**`mmrRerank` — 3 sites, and the two exported ones already diverged.** `src/memory/mmr.ts` (215
+**`mmrRerank` — 3 sites, and the two module copies already diverged.** `src/memory/mmr.ts` (215
 lines) and `extensions/memory-core/src/memory/mmr.ts` (250 lines) export the **same nine symbols**
 and are 50 diff-lines apart. This is the twin shape from the ENGRAM collapse, caught earlier: the
-copies started identical and one of them got maintained. There is also a third, private
-`mmrRerank` at `src/memory/engram/retrieval-integration.ts:76` — not exported, so no import graph
-reveals it, and a maintainer collapsing "the two copies" would leave it behind still running. That
+copies started identical and one of them got maintained. There is also a third
+`mmrRerank` at `src/memory/engram/retrieval-integration.ts:108` — exported for its test only, so no
+production import reveals it, and a maintainer collapsing "the two copies" would leave it behind still running. That
 third one is the reason the cap is 3 and not 2: **the ledger counts definitions, not modules**,
-because a private re-derivation is exactly as capable of disagreeing as a published one.
+because a re-derivation that nobody imports is exactly as capable of disagreeing as a published one.
 
 **`estimateTokensFromChars` — 2 sites that return different numbers.** This is the sharper of the
 two, and the reason it gets its own row despite already being inside the `estimateTokens` count:
 
-| Site                                  | Body                                               | `chars=5` |
-| ------------------------------------- | -------------------------------------------------- | --------: |
-| `src/utils/cjk-chars.ts:79`           | `Math.ceil(max(0, chars) / CHARS_PER_TOKEN)`       |     **2** |
-| `extensions/ollama/src/stream.ts:546` | `Math.max(1, Math.round(chars / CHARS_PER_TOKEN))` |     **1** |
+| Site                                  | Body                                                        | `chars=5` |
+| ------------------------------------- | ----------------------------------------------------------- | --------: |
+| `src/utils/cjk-chars.ts:80`           | `Math.ceil(Math.max(0, chars) / CHARS_PER_TOKEN_ESTIMATE)`  |     **2** |
+| `extensions/ollama/src/stream.ts:551` | `Math.max(1, Math.round(chars / CHARS_PER_TOKEN_ESTIMATE))` |     **1** |
 
 Same name, same constant, same intent — one rounds up, the other rounds to nearest and floors the
 result at one. They agree on 0 and on 2; they part company at 5 and stay parted. A duplicate that is
@@ -217,11 +217,12 @@ Recorded so nobody re-splits them, each with the incident that paid for it.
 
 ## The two shapes this failure takes
 
-**1. Twin implementations, instrument welded to the corpse.** `assembleRetrievalPack` exists twice
-with different signatures — `src/memory/engram/` (sync) and `extensions/tinkerclaw-total-recall/src/`
-(async). The `engram:retrieval-pack-inject` instrument is attached to the **dead** one, so the
-liveness registry reports the opposite of the truth. Same shape in the amygdala twin: the panel read
-the write half while the read half had never fired.
+**1. Twin implementations, instrument welded to the corpse.** Until the 2026-08-03 collapse,
+`assembleRetrievalPack` existed twice with different signatures — `src/memory/engram/` (sync) and
+`extensions/tinkerclaw-total-recall/src/` (async, gone with that collapse). The
+`engram:retrieval-pack-inject` instrument was attached to the **dead** one, so the liveness registry
+reported the opposite of the truth. Same shape in the amygdala twin: the panel read the write half
+while the read half had never fired.
 
 **2. A second route that skips the canonical derivation.** On 2026-08-03 a new cron wake lane called
 `runCronWakeOnce` directly instead of through the injected dep — bypassing `resolveCronWakeTarget`,
@@ -290,12 +291,12 @@ Third-party plugins consume this surface."_
 | ---------------------------------------------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `publishToNpm` or `publishToClawHub`           | **SUBPATH, always**           | the tarball ships only its own directory and `openclaw` is an _optional_ peer — a relative `src/` reach cannot resolve at install, whatever the lint says                                                                   |
 | bundled-only, unified build graph              | allowlist is fine             | nothing is published and core is emitted once                                                                                                                                                                               |
-| bundled-only, `stageRuntimeDependencies: true` | **check before allowlisting** | `tsdown.config.ts:288-341` gives that extension its own rolldown graph, so a relative `src/` import **inlines a second copy of core** into the plugin bundle. Only safe if the module is `globalThis`-hardened or stateless |
+| bundled-only, `stageRuntimeDependencies: true` | **check before allowlisting** | `tsdown.config.ts:329-350` gives that extension its own rolldown graph, so a relative `src/` import **inlines a second copy of core** into the plugin bundle. Only safe if the module is `globalThis`-hardened or stateless |
 
 That third row is the failure mode that applies even to a plugin nobody ever publishes, and it is
 the one worth remembering: `dist/extensions/tinkerclaw-learned-intuition/index.js` is 194 KB with
 `emitAgentEvent` inlined and **no edge** back to core's copy. It does not bite today only because
-`src/infra/agent-events.ts:127` resolves its state through
+`src/infra/agent-events.ts:133` resolves its state through
 `resolveGlobalSingleton(Symbol.for("openclaw.agentEvents.state"))`. The repo already names the class
 at `scripts/check-gateway-watch-regression.mjs:776`: _"split runtime personalities where plugins and
 core observe different global state."_

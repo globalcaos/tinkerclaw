@@ -20,6 +20,7 @@ import {
 } from "../../tasks/detached-task-runtime.js";
 import { clearCronJobActive, markCronJobActive } from "../active-jobs.js";
 import { resolveCronDeliveryPlan } from "../delivery-plan.js";
+import { isGatewayGoingDown } from "../going-down.js";
 import { createCronExecutionId } from "../run-id.js";
 import { sweepCronRunSessions } from "../session-reaper.js";
 import type {
@@ -46,7 +47,11 @@ import {
 import { locked } from "./locked.js";
 import type { CronEvent, CronServiceState } from "./state.js";
 import { ensureLoaded, persist } from "./store.js";
-import { DEFAULT_JOB_TIMEOUT_MS, resolveCronJobTimeoutMs } from "./timeout-policy.js";
+import {
+  AGENT_TURN_START_WAIT_MS,
+  DEFAULT_JOB_TIMEOUT_MS,
+  resolveCronJobTimeoutMs,
+} from "./timeout-policy.js";
 
 export { DEFAULT_JOB_TIMEOUT_MS } from "./timeout-policy.js";
 
@@ -180,18 +185,22 @@ export async function executeJobCoreWithTimeout(
   job: CronJob,
 ): Promise<Awaited<ReturnType<typeof executeJobCore>>> {
   const jobTimeoutMs = resolveCronJobTimeoutMs(job);
-  if (typeof jobTimeoutMs !== "number") {
+  const deferTimeoutUntilExecutionStart =
+    job.sessionTarget !== "main" && job.payload.kind === "agentTurn";
+  if (typeof jobTimeoutMs !== "number" && !deferTimeoutUntilExecutionStart) {
     return await executeJobCore(state, job);
   }
 
   const runAbortController = new AbortController();
   let timeoutId: NodeJS.Timeout | undefined;
+  let startWaitId: NodeJS.Timeout | undefined;
   let rejectTimeout: ((reason?: unknown) => void) | undefined;
   const timeoutPromise = new Promise<never>((_, reject) => {
     rejectTimeout = reject;
   });
   const startTimeout = () => {
-    if (timeoutId) {
+    clearTimeout(startWaitId);
+    if (timeoutId || typeof jobTimeoutMs !== "number") {
       return;
     }
     timeoutId = setTimeout(() => {
@@ -199,9 +208,15 @@ export async function executeJobCoreWithTimeout(
       rejectTimeout?.(new Error(timeoutErrorMessage()));
     }, jobTimeoutMs);
   };
-  const deferTimeoutUntilExecutionStart =
-    job.sessionTarget !== "main" && job.payload.kind === "agentTurn";
-  if (!deferTimeoutUntilExecutionStart) {
+  if (deferTimeoutUntilExecutionStart) {
+    // FORK 2026-12-23: the start signal comes only when the job's chat and a run slot are free, and
+    // the tick waits for the job, so an endless wait here held every other cron job.
+    startWaitId = setTimeout(() => {
+      // Drops the queued run. A reason that reads as a timeout would count it as a failed model.
+      runAbortController.abort("cron: stopped waiting to start");
+      rejectTimeout?.(new Error(startWaitErrorMessage()));
+    }, AGENT_TURN_START_WAIT_MS);
+  } else {
     startTimeout();
   }
   try {
@@ -212,6 +227,7 @@ export async function executeJobCoreWithTimeout(
       timeoutPromise,
     ]);
   } finally {
+    clearTimeout(startWaitId);
     if (timeoutId) {
       clearTimeout(timeoutId);
     }
@@ -227,6 +243,11 @@ function resolveRunConcurrency(state: CronServiceState): number {
 }
 function timeoutErrorMessage(): string {
   return "cron: job execution timed out";
+}
+
+/** The job never ran. "timeout" matches TRANSIENT_PATTERNS, so a one-shot job is retried, not disabled. */
+function startWaitErrorMessage(): string {
+  return `cron: job start timeout (still waiting for its chat or a free run slot after ${AGENT_TURN_START_WAIT_MS / 60_000} minutes)`;
 }
 
 function isAbortError(err: unknown): boolean {
@@ -733,6 +754,9 @@ export function applyJobResult(
 function applyOutcomeToStoredJob(state: CronServiceState, result: TimedCronRunOutcome): void {
   clearCronJobActive(result.jobId);
   tryFinishCronTaskRun(state, result);
+  if (result.cutByRestart) {
+    return; // the next gateway knows it by `runningAtMs`, files it as interrupted and runs it once more
+  }
   const store = state.store;
   if (!store) {
     return;
@@ -760,6 +784,15 @@ function applyOutcomeToStoredJob(state: CronServiceState, result: TimedCronRunOu
   if (shouldDelete) {
     store.jobs = jobs.filter((entry) => entry.id !== job.id);
     emit(state, { jobId: job.id, action: "removed", job });
+  }
+}
+
+/** Jobs that waited behind another one when the gateway began to go down, and were not begun: due as before, and not cut. */
+function leaveDue(state: CronServiceState, jobIds: readonly string[]): void {
+  for (const job of state.store?.jobs ?? []) {
+    if (jobIds.includes(job.id)) {
+      job.state.runningAtMs = undefined;
+    }
   }
 }
 
@@ -847,6 +880,12 @@ export async function onTimer(state: CronServiceState) {
     armRunningRecheckTimer(state);
     return;
   }
+  // FORK 2026-12-23: a job that fell due while the gateway went down was refused and filed as failed. It stays due instead, and the
+  // next gateway catches up on it.
+  if (isGatewayGoingDown()) {
+    armRunningRecheckTimer(state);
+    return;
+  }
   state.running = true;
   // Keep a watchdog timer armed while a tick is executing. If execution hangs
   // (for example in a provider call), the scheduler still wakes to re-check.
@@ -928,7 +967,7 @@ export async function onTimer(state: CronServiceState) {
     const workers = Array.from({ length: concurrency }, async () => {
       for (;;) {
         const index = cursor++;
-        if (index >= dueJobs.length) {
+        if (index >= dueJobs.length || isGatewayGoingDown()) {
           return;
         }
         const due = dueJobs[index];
@@ -943,13 +982,15 @@ export async function onTimer(state: CronServiceState) {
     const completedResults: TimedCronRunOutcome[] = results.filter(
       (entry): entry is TimedCronRunOutcome => entry !== undefined,
     );
+    const notBegun = dueJobs.filter((_, index) => !results[index]).map((due) => due.id);
 
-    if (completedResults.length > 0) {
+    if (dueJobs.length > 0) {
       await locked(state, async () => {
         await ensureLoaded(state, { forceReload: true, skipRecompute: true });
         for (const result of completedResults) {
           applyOutcomeToStoredJob(state, result);
         }
+        leaveDue(state, notBegun);
 
         // Use maintenance-only recompute to avoid advancing past-due
         // nextRunAtMs values that became due between findDueJobs and this
@@ -1183,6 +1224,9 @@ async function executeStartupCatchupPlan(
 ): Promise<TimedCronRunOutcome[]> {
   const outcomes: TimedCronRunOutcome[] = [];
   for (const candidate of plan.candidates) {
+    if (isGatewayGoingDown()) {
+      break;
+    }
     outcomes.push(await runStartupCatchupCandidate(state, candidate));
   }
   return outcomes;
@@ -1211,6 +1255,7 @@ async function runStartupCatchupCandidate(
       taskRunId,
       status: result.status,
       error: result.error,
+      cutByRestart: result.cutByRestart,
       summary: result.summary,
       delivered: result.delivered,
       sessionId: result.sessionId,
@@ -1250,6 +1295,10 @@ async function applyStartupCatchupOutcomes(
     for (const result of outcomes) {
       applyOutcomeToStoredJob(state, result);
     }
+    leaveDue(
+      state,
+      plan.candidates.slice(outcomes.length).map((candidate) => candidate.jobId),
+    );
 
     if (plan.deferredJobIds.length > 0) {
       const baseNow = state.deps.nowMs();
@@ -1513,6 +1562,7 @@ async function executeDetachedCronJob(
   return {
     status: res.status,
     error: res.error,
+    cutByRestart: res.cutByRestart,
     summary: res.summary,
     delivered: res.delivered,
     deliveryAttempted: res.deliveryAttempted,

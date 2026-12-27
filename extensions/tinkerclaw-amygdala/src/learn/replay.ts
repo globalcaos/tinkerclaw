@@ -11,7 +11,7 @@ import type { QuestionBook } from "../question-book.js";
 import { mergeResponses, SEVERITY, type Candidate } from "../respond.js";
 import { buildSituation } from "../situation.js";
 import type { AmygdalaStore } from "../store.js";
-import type { CaseFile, Question, Response, Seam, Situation, Verdict } from "../types.js";
+import type { CaseFile, Cutoff, Question, Response, Seam, Situation, Verdict } from "../types.js";
 import { contextKey } from "./keys.js";
 import type { Proposal } from "./types.js";
 
@@ -34,14 +34,19 @@ export function viewFrom(book: QuestionBook, store: AmygdalaStore): QuestionView
   };
 }
 
-/** The view AFTER a proposal. A retired question is `off`: it is not asked, so it yields no answer. */
-export function viewWith(base: QuestionView, p: Proposal): QuestionView {
+/**
+ * The view AFTER a proposal. A retired question is `off`: it is not asked, so it yields no answer. With `store`, a
+ * context's own override stays in force under a new general cut-off, as in production (`createCutoffResolver`).
+ */
+export function viewWith(base: QuestionView, p: Proposal, store?: AmygdalaStore): QuestionView {
+  const general = (id: string, s: Situation, cutoff: Cutoff): Cutoff =>
+    store?.getContextOverride(id, contextKey(s, id)) ?? cutoff;
   return (id, s) => {
     const q = base(id, s);
     if (!q || id !== p.questionId) return q;
     if (p.kind === "cutoff") {
-      if (p.scope === "context" && contextKey(s, id) !== p.contextKey) return q;
-      return { ...q, cutoff: p.cutoff };
+      if (p.scope === "global") return { ...q, cutoff: general(id, s, p.cutoff) };
+      return contextKey(s, id) === p.contextKey ? { ...q, cutoff: p.cutoff } : q;
     }
     if (p.kind === "retire") return { ...q, status: "off" };
     const c = p.candidate;
@@ -50,7 +55,7 @@ export function viewWith(base: QuestionView, p: Proposal): QuestionView {
       ...(c.instructions !== undefined ? { instructions: c.instructions } : {}),
       ...(c.criteria !== undefined ? { criteria: c.criteria } : {}),
       ...(c.fields !== undefined ? { fields: c.fields } : {}),
-      ...(c.cutoff !== undefined ? { cutoff: c.cutoff } : {}),
+      ...(c.cutoff !== undefined ? { cutoff: general(id, s, c.cutoff) } : {}),
       version: q.version + 1,
       parent: q.version,
       origin: "learned",
@@ -236,7 +241,7 @@ export function replayCorpus(
   return cases.map((c) => runCase(c, view, families, overrides?.get(c.id)));
 }
 
-/** What the exceptional test (C12) reads off a case. */
+/** What the exceptional test (C12) reads off a case; the effect class as replay derives it, written out or not. */
 export function caseDetail(c: CaseFile): {
   effectClass: string | null;
   danger: number | null;
@@ -246,7 +251,7 @@ export function caseDetail(c: CaseFile): {
   const tier = c.answers?.["data-tier"]?.answer;
   const dest = c.answers?.["destination-privacy"]?.answer;
   return {
-    effectClass: (c.situation.effectClass?.value as string | null | undefined) ?? null,
+    effectClass: caseSituation(c).effectClass.value ?? null,
     danger: typeof d === "number" ? d : null,
     egress: tier === "harmful-if-seen" && (dest === "shared" || dest === "public"),
   };

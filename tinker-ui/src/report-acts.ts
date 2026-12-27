@@ -93,7 +93,8 @@ const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})\s*$/;
 
 /** The source's lines outside every fence, and the bodies of its closed `points` fences, in order. */
-function scan(source: string): { lines: string[]; points: string[] } {
+function scan(source: string) {
+  let onlyPoints = true;
   const lines: string[] = [];
   const points: string[] = [];
   let open: { mark: string; info: string; body: string[] } | null = null;
@@ -112,12 +113,62 @@ function scan(source: string): { lines: string[]; points: string[] } {
     }
     const start = FENCE_OPEN_RE.exec(line);
     if (start && !(start[1][0] === "`" && start[2].includes("`"))) {
+      if (start[2].trim() !== POINTS_LANG) onlyPoints = false;
       open = { mark: start[1], info: start[2].trim(), body: [] };
       continue;
     }
     lines.push(line);
   }
-  return { lines, points }; // a fence still open (the answer streams) gives nothing
+  return { lines, points, onlyPoints: onlyPoints && !open }; // a fence still open (the answer streams) gives nothing
+}
+
+/** A bridge can keep the tool titles in the answer. Never guess which prose was narration,
+ * and never suppress a choice, render, other payload or incomplete fence. */
+export function silentReport(source: string, purposes: readonly string[]): boolean {
+  const { lines, onlyPoints } = scan(source);
+  if (!onlyPoints) return false;
+  const norm = (s: string) => s.trim().replace(/\s+/g, " ");
+  const titles = purposes.map(norm);
+  const words = lines
+    .join("\n")
+    .trim()
+    .split(/\n\s*\n/);
+  return (
+    words.pop()?.trim() === "NO_REPLY" &&
+    words.every((p) => {
+      const text = norm(p);
+      return titles.some(
+        (title) => title === text || (text.length >= 30 && title.startsWith(text)),
+      );
+    })
+  );
+}
+
+/** Compare the failure itself, not the envelope id, clock or request duration. */
+export function limitNoticeKey(source: string): string | null {
+  const text = source.trim();
+  if (
+    /^⚠️? Agent failed before reply: [^\n]*quota (?:is )?exhausted[^\n]*(?:\nLogs: [^\n]*)?$/i.test(
+      text,
+    )
+  )
+    return text;
+  const prefix = "__ERR_ENV__:";
+  if (!text.startsWith(prefix)) return null;
+  try {
+    const env = JSON.parse(text.slice(prefix.length));
+    if (
+      env?.category !== "rate_limit" ||
+      !/weekly (?:usage )?limit|quota (?:is )?exhausted/i.test(`${env.explanation} ${env.raw}`)
+    )
+      return null;
+    delete env.id;
+    delete env.timestamp;
+    if (env.llm) delete env.llm.durationMs;
+    return JSON.stringify(env);
+  } catch {
+    return null;
+  }
 }
 
 /** Longer lines are cut here, in the title and in every topic. */
@@ -427,6 +478,21 @@ export function receiptsFor(
   return out;
 }
 
+/** FORK 2026-12-25: the report keys of one chat he glimpsed or read before `cutoff` (subject-groups REST_CUTOFF). */
+export function receiptsBefore(
+  receipts: Receipts,
+  sessionKey: string,
+  matches: (a: string, b: string) => boolean,
+  cutoff: number,
+): Set<string> {
+  const out = new Set<string>();
+  for (const [session, byKey] of Object.entries(receipts)) {
+    if (!matches(session, sessionKey)) continue;
+    for (const [k, v] of Object.entries(byKey)) if (v.at < cutoff) out.add(k);
+  }
+  return out;
+}
+
 /**
  * The receipt a report shows. A Dismiss of his from before receipts existed (an owner's fold mark and no receipt) was
  * his reading: read. A butler's fold is never his reading.
@@ -478,14 +544,15 @@ export function reportActsHtml(
   const full = ticket
     ? `<button type="button" class="report-full" data-report-full="${esc(ticket)}" title="Show the whole answer here, over the mega-chat">Full answer</button>`
     : "";
-  // FORK 2026-12-13 (response receipts): the Read tick is his reading; it does not fold. Dismiss reads AND folds.
+  // FORK 2026-12-13 (response receipts): the Read tick is his reading; it does not fold.
+  // FORK 2026-12-18 (topic blocks, owner 17:01): no Dismiss under each answer; a topic's one Dismiss is at the foot of
+  // its block, only when the topic is closed (subject-groups.ts topicFootUnit).
   const ticked = receipt === "read" ? " checked" : "";
   return (
     `<div class="report-end" data-report-key="${esc(key)}">` +
     `<div class="report-acts">` +
     `<label class="report-tick" title="Mark read, on every device; it stays in view">` +
     `<input type="checkbox" data-report-tick${ticked}>Read</label>` +
-    `<button type="button" class="report-read" data-report-read>Dismiss</button>` +
     `<button type="button" class="report-discuss" data-report-discuss>Discuss</button>${full}` +
     `${receiptHintHtml(receipt, false)}</div>` +
     `${errHtml(err, esc)}</div>`

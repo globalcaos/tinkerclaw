@@ -1,9 +1,11 @@
+import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import Database from "better-sqlite3";
 import { afterAll, describe, expect, it } from "vitest";
-import { ThalamusStore, type FreshPointRow } from "../src/store.js";
+import { ThalamusStore, type FreshPointRow, type PlanUnitRow } from "../src/store.js";
 
 const tmp = mkdtempSync(join(tmpdir(), "thalamus-store-fresh-"));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
@@ -24,24 +26,70 @@ const fp = (over: Partial<FreshPointRow> = {}): FreshPointRow => ({
   ...over,
 });
 
+/** A version-1 file: its tables as they were shipped in D1, written out literally. */
+function writeV1(file: string): void {
+  const raw = new Database(file);
+  raw.exec(`
+  CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+  INSERT INTO meta VALUES('schema_version','1');
+  CREATE TABLE decisions(
+    id TEXT PRIMARY KEY, ts INT, session TEXT, run_id TEXT, call_index INT, lane TEXT, mode TEXT,
+    task_read TEXT, step_read TEXT, situation_ref TEXT, dial_idx INT, private INT, degraded INT,
+    incumbent TEXT, chosen TEXT, chosen_effort TEXT, chosen_feed TEXT, pick TEXT, pick_effort TEXT,
+    switch_kind TEXT, switch_reason TEXT, n_star REAL, applied INT, would_change INT,
+    price REAL, incumbent_price REAL, money_basis TEXT, reserved_reason TEXT,
+    options_json TEXT, vetoes_json TEXT, ladder_json TEXT, compute_ms REAL);
+  INSERT INTO decisions(id,ts,run_id,call_index,lane,mode) VALUES('old',1,'r',0,'embedded','shadow');
+  `);
+  raw.close();
+}
+
+/** Opens each file in three processes at the same moment and returns what went wrong, one line per failed opening. */
+async function openInThreeProcesses(files: string[]): Promise<string[]> {
+  const code = `
+    import { createInterface } from "node:readline";
+    import { ThalamusStore } from ${JSON.stringify(new URL("../src/store.ts", import.meta.url).href)};
+    console.log("ready");
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { file, at } = JSON.parse(line);
+      while (Date.now() < at);
+      try {
+        new ThalamusStore(file).close();
+        console.log("opened");
+      } catch (err) {
+        console.log(err.message);
+      }
+    }`;
+  const processes = [0, 1, 2].map(() => {
+    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", code], {
+      stdio: ["pipe", "pipe", "inherit"],
+    });
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    return { child, line: async () => String((await lines.next()).value) };
+  });
+  const answers = () => Promise.all(processes.map((p) => p.line()));
+  const failed: string[] = [];
+  try {
+    expect(await answers()).toEqual(["ready", "ready", "ready"]);
+    for (const file of files) {
+      const order = `${JSON.stringify({ file, at: Date.now() + 30 })}\n`;
+      for (const p of processes) {
+        p.child.stdin.write(order);
+      }
+      failed.push(...(await answers()).filter((line) => line !== "opened"));
+    }
+  } finally {
+    for (const p of processes) {
+      p.child.kill();
+    }
+  }
+  return failed;
+}
+
 describe("schema 2", () => {
   it("upgrades a version-1 file in place and keeps what it held", () => {
     const file = join(tmp, "v1.sqlite");
-    // The version-1 tables as they were shipped in D1, written out literally.
-    const raw = new Database(file);
-    raw.exec(`
-      CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
-      INSERT INTO meta VALUES('schema_version','1');
-      CREATE TABLE decisions(
-        id TEXT PRIMARY KEY, ts INT, session TEXT, run_id TEXT, call_index INT, lane TEXT, mode TEXT,
-        task_read TEXT, step_read TEXT, situation_ref TEXT, dial_idx INT, private INT, degraded INT,
-        incumbent TEXT, chosen TEXT, chosen_effort TEXT, chosen_feed TEXT, pick TEXT, pick_effort TEXT,
-        switch_kind TEXT, switch_reason TEXT, n_star REAL, applied INT, would_change INT,
-        price REAL, incumbent_price REAL, money_basis TEXT, reserved_reason TEXT,
-        options_json TEXT, vetoes_json TEXT, ladder_json TEXT, compute_ms REAL);
-      INSERT INTO decisions(id,ts,run_id,call_index,lane,mode) VALUES('old',1,'r',0,'embedded','shadow');
-    `);
-    raw.close();
+    writeV1(file);
     const s = new ThalamusStore(file);
     expect(s.schemaVersion()).toBe(2);
     s.insertFreshPoint(fp());
@@ -53,6 +101,32 @@ describe("schema 2", () => {
     expect(again.getDecision("old")).toBeDefined();
     again.close();
   });
+
+  it("opens in every process when three open a new file, or upgrade an old one, at the same moment", async () => {
+    const fresh = [1, 2, 3, 4].map((n) => join(tmp, `race-new-${n}.sqlite`));
+    const old = [1, 2, 3, 4].map((n) => join(tmp, `race-v1-${n}.sqlite`));
+    for (const file of old) {
+      writeV1(file);
+    }
+    expect(await openInThreeProcesses([...fresh, ...old])).toEqual([]);
+  }, 60_000);
+});
+
+describe("an up-to-date file", () => {
+  it("opens while another process writes, because there is nothing to add", () => {
+    const file = join(tmp, "busy.sqlite");
+    new ThalamusStore(file).close();
+    const other = new Database(file); // a backup or a repair script in the middle of a long write
+    other.exec("BEGIN IMMEDIATE");
+    try {
+      const s = new ThalamusStore(file);
+      expect(s.schemaVersion()).toBe(2);
+      s.close();
+    } finally {
+      other.exec("ROLLBACK");
+      other.close();
+    }
+  }, 20_000);
 });
 
 describe("fresh points", () => {
@@ -117,6 +191,44 @@ describe("raw results", () => {
     s.noteRecall(row.name, 5000);
     s.putRaw({ ...row, ts: 9000 });
     expect(s.getRaw(row.name)).toMatchObject({ recalls: 1, ts: 9000 });
+  });
+  it("putting the same name again from another chat says everything about the newer one", () => {
+    const s = new ThalamusStore(":memory:");
+    s.putRaw(row);
+    const newer = {
+      ...row,
+      ts: 9000,
+      session: "t",
+      path: "/tmp/t/res-aaaaaaaa-1",
+      bytes: 901,
+      tokens: 226,
+      tool: "read",
+    };
+    s.putRaw(newer);
+    expect(s.getRaw(row.name)).toEqual({ ...newer, recalls: 0 });
+  });
+});
+
+describe("plans", () => {
+  it("a plan recorded in two modes is listed with the mode of its newest record", () => {
+    const s = new ThalamusStore(":memory:");
+    const unit: PlanUnitRow = {
+      planId: "p1",
+      unitId: "a",
+      copy: 0,
+      ts: 1000,
+      mode: "shadow",
+      deps: [],
+      writes: [],
+      onCritical: true,
+      hedged: true,
+      status: "placed",
+      detail: {},
+    };
+    s.insertPlanUnit(unit);
+    s.insertPlanUnit({ ...unit, copy: 1, status: "lost" });
+    s.insertPlanUnit({ ...unit, ts: 2000, mode: "enforce", hedged: false });
+    expect(s.listPlans(5)).toMatchObject([{ planId: "p1", ts: 2000, mode: "enforce" }]);
   });
 });
 

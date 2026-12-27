@@ -17,7 +17,7 @@ metadata:
 
 # conversation-loop
 
-_Renamed from `converse` on 2026-09-23 (the architect). The per-turn primitive keeps its file name, `scripts/converse.mjs`._
+_Renamed from `converse` on 2026-09-23. The per-turn primitive keeps its file name, `scripts/converse.mjs`._
 
 One reusable script, `scripts/converse.mjs`, that speaks a single turn INTO a gateway
 session and reads the target agent's reply back. Build multi-turn AI↔AI loops by
@@ -30,13 +30,13 @@ Two RPC methods (the same path the Overseer uses to nudge Jarvis):
 - **`sessions.send { key, message, idempotencyKey }`** — inject a message into a session
   as input. The agent bound to that session processes it and answers. The script prefixes
   every turn with the **`⟦AGENT:<label>⟧`** sentinel so the Tinker UI paints it as a blue
-  agent bubble (see *Rendering* below). The ack carries the started **`runId`**.
+  agent bubble (see _Rendering_ below). The ack carries the started **`runId`**.
 - **`sessions.patch { key, model }`** — set the model the target tab runs on, without
   touching its history. This is how you put the other side on a specific model before the
   dialogue starts. There is no `sessions.setModel`, and saying `/model <id>` as a message
   is not a substitute (verified 2026-09-22 on the SharePoint tab).
 - **`chat` events** — every delta/final/error/aborted event carries `{runId, sessionKey,
-  state, message?}`. The reply to THIS turn is the terminal event whose `runId` matches
+state, message?}`. The reply to THIS turn is the terminal event whose `runId` matches
   the acked one. (`chat.history { sessionKey, limit }` still exists for `--read-only`.)
 
 The script connects over the gateway WS (`connect.challenge` → `connect` with the
@@ -64,22 +64,25 @@ node .../converse.mjs --session "<key>" --say-file ./turn.md --idempotency-key <
 ```
 
 Output (`--json`):
+
 - success: `{"reply": "<text>", "runId", "idempotencyKey", "waitedMs", "stopReason"?, "emptyFinal"?: true}`
 - run error: `{"error", "runId", "errorKind"?, "reason"?, "retryAfter"?, "partial"?}`
 - timeout: `{"error": "timeout waiting for reply", "runId", "idempotencyKey", "unverifiedNewest": "<text|null>"}` —
   `unverifiedNewest` is a history read, NOT the correlated reply; treat it as a hint and
   reconcile with `--idempotency-key`.
-- no `runId` in the ack (older gateway): `{"reply", "correlation": "history-fallback"}`.
+- no `runId` in the ack (older gateway): one history read, right away. If a newer assistant message is
+  there: `{"reply", "correlation": "history-fallback", "idempotencyKey"}`; if not (the
+  turn may have only just started): `{"error": "no-runId-in-ack", "waitedMs", "idempotencyKey", "unverifiedNewest": null}`.
 
 ## Rendering — blue bubble, titled with the driving tab's name
 
 The UI only recognises three sentinels, all matched in `renderUserBubbleWithPromptToggle`
 in `~/src/tinkerclaw/tinker-ui/src/app.ts`:
 
-| prefix | badge | bubble |
-|---|---|---|
-| `⟦OVERSEER⟧` | 🔭 Overseer | blue `.msg.user.msg-agent` |
-| `⟦AGENT⟧` | 🤖 Agent | blue `.msg.user.msg-agent` |
+| prefix            | badge                                                                 | bubble                     |
+| ----------------- | --------------------------------------------------------------------- | -------------------------- |
+| `⟦OVERSEER⟧`      | 🔭 Overseer                                                           | blue `.msg.user.msg-agent` |
+| `⟦AGENT⟧`         | 🤖 Agent                                                              | blue `.msg.user.msg-agent` |
 | `⟦AGENT:<label>⟧` | `<label>` (🤖 prepended unless the label already opens with an emoji) | blue `.msg.user.msg-agent` |
 
 The blue is `#0a84ff` — `.msg.user.msg-agent` in `~/src/tinkerclaw/tinker-ui/src/styles/base.css`,
@@ -121,10 +124,18 @@ node $S/converse.mjs --session "$SLAVE" --say-file /tmp/turn7.md --no-wait --jso
 # 4. END THE TURN. The wake-up arrives as a new prompt in the master's tab.
 ```
 
-- **Payload.** By default the wake prompt carries the slave's ENTIRE final message, so the
-  master reads the reply as its own next input. `--brief` sends only `turn finished,
-  continue` — use it when the master must NOT read the slave's answer and is meant to
-  judge the artifact instead. `--message` overrides the short line.
+- **Payload.** By default the wake prompt carries the slave's final message, so the master reads the
+  reply as its own next input. It is cut at `--max-chars` (4000) and then ends in `… (truncated)`:
+  raise the limit for long replies. `--brief` sends only `turn finished, continue` — use it when the
+  master must NOT read the slave's answer and is meant to judge the artifact instead. `--message`
+  overrides the short line.
+- **A turn that was cut is said, also with `--brief`.** When the slave's turn ended on an error, the wake
+  says `turn cut, not finished` and what cut it. When it ended on the Claude usage limit, the wake comes
+  after the reset and says to send the turn again.
+- **A turn that ended silent is said, not quoted (2026-12-24).** When the slave ran tools and
+  then ended on `NO_REPLY` alone, the wake says `the turn ended silent after N tools`, with and
+  without `--brief`. The last text its chat shows was written before its last tool: it is not
+  the result.
 - **What the human sees.** The wake-up lands in the master's tab as a blue agent bubble
   badged with the SLAVE's tab name (`⟦AGENT:🖼️ SharePoint⟧`), so it is obvious which
   agent woke whom and that the prompt was not typed by the human.
@@ -132,14 +143,18 @@ node $S/converse.mjs --session "$SLAVE" --say-file /tmp/turn7.md --no-wait --jso
   `final` chat event for every assistant message segment (text before a tool call, more tools,
   then the next text). The first version woke on the first one and fired 12 s into a 10-minute
   Grok run (2026-09-23 06:24). The watcher now wakes only when `sessions.list` reports the
-  slave as no longer `running`, having seen it running since arming. Terminal events only
-  record the latest reply text and trigger an early check, and a 10 s poll covers any missed
-  event.
+  slave as no longer `running` and its transcript does not stop in the middle of a tool loop, having
+  seen a sign of the turn since arming: `running` in that list, an event of its run, or a newer line
+  in its transcript. Terminal events only record the latest reply text and trigger an early check,
+  and a 120 s poll (`WOF_POLL_MS`) covers any missed event, so a lost event costs up to two minutes.
 - **Failure is loud.** On `--timeout` (default 3600 s) the watcher wakes the master anyway
-  with a timeout note. A watcher that dies silently is worse than one that never armed.
-- **One-shot by design.** It exits after one wake. Each round must re-arm, so an abandoned
-  loop stops by itself instead of running unattended forever. Still agree a round budget
-  and a stop condition with the human, and restate the stop condition in every turn.
+  with a timeout note. It also tells the master when no turn of the slave ran and none is queued for it
+  (after `--no-turn-grace`, 600 s). A watcher that dies silently is worse than one that never armed.
+- **One-shot by design.** It exits after one wake. Two things can add a message: if the master's answer to
+  the wake is a usage limit, the wake is sent again after the reset (6 times at most), and a prompt that
+  waits longer than `--queued-limit` (1800 s) for its turn is reported once, before the wake. Each round
+  must re-arm, so an abandoned loop stops by itself instead of running unattended forever. Still agree a
+  round budget and a stop condition with the human, and restate the stop condition in every turn.
 - **Kill switch:** `systemctl --user stop converse-wake.service`. Check it with
   `systemctl --user status converse-wake.service`.
 
@@ -149,7 +164,7 @@ The pptx reconstruction run: a Claude tab drove a Grok tab through six fixes to 
 deck. What actually made it work, beyond the transport:
 
 1. **Pin the far side's model first** — `openclaw gateway call sessions.patch --params
-   '{"key":"agent:main:tinker:<id>","model":"xai/grok-4.6"}'`.
+'{"key":"agent:main:tinker:<id>","model":"xai/grok-4.6"}'`.
 2. **Write each turn to a file, send with `--say-file`.** `/tmp/<topic>/turnN.md` keeps the
    turn reviewable, re-sendable under the same `--idempotency-key`, and free of shell quoting.
 3. **`--wait` does NOT cover a real agent run** (fallback when no watcher is armed). These turns ran 5–15 minutes; converse
@@ -172,6 +187,7 @@ deck. What actually made it work, beyond the transport:
    When the turn produces a FILE, watch its mtime in the same loop (`stat -c %Y`) — a
    rewritten artifact is the real signal; `status` can still read `running` while the agent
    writes its summary.
+
 4. **One defect per turn, with the verdict on the last one first.** Every turn opened with
    an explicit accept ("FIX #2 is accepted — title mismatches went 30 → 0, do not touch
    titles again") backed by a re-measured count, then exactly ONE new defect with its
@@ -306,6 +322,7 @@ are buffered), acceptance only on the terminal `final` | `error` | `aborted` eve
 `runId` matches, `inject-user-*` echoes ignored, identical/empty finals allowed.
 
 Known remaining gaps (make them regression tests before relying on them):
+
 - The deployed gateway must return `runId` in the `sessions.send` ack; otherwise the
   script degrades to `correlation: "history-fallback"` (timestamp-based, unverified).
 - A `sessionKey` mismatch between the request key and the event's canonical key is

@@ -92,4 +92,37 @@ describe("resolveEmbeddedRunFailureSignal", () => {
       })?.code,
     ).toBe("SYSTEM_RUN_DENIED");
   });
+
+  it.each([
+    "exec denied: allowlist miss",
+    "exec denied: host=gateway security=deny",
+    "exec denied: Cron runs cannot wait for interactive exec approval.",
+    "UNAVAILABLE: SYSTEM_RUN_DISABLED: security=deny",
+  ])("classifies refusals that carry no known denial code: %s", (error) => {
+    expect(
+      resolveEmbeddedRunFailureSignal({
+        trigger: "cron",
+        lastToolError: { toolName: "exec", error },
+      }),
+    ).toEqual({
+      kind: "execution_denied",
+      source: "tool",
+      toolName: "exec",
+      code: "SYSTEM_RUN_DENIED",
+      message: error,
+      fatalForCron: true,
+    });
+  });
+
+  it("does not mark a failure that only mentions a gateway refusal", () => {
+    expect(
+      resolveEmbeddedRunFailureSignal({
+        trigger: "cron",
+        lastToolError: {
+          toolName: "exec",
+          error: "grep: exec denied: no such file or directory",
+        },
+      }),
+    ).toBeUndefined();
+  });
 });

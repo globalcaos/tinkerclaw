@@ -23,7 +23,20 @@ export function getDb(cfg: ControlPanelResolvedConfig): Database.Database {
     fs.mkdirSync(cfg.dataDir, { recursive: true });
   }
 
-  db = new Database(cfg.dbPath);
+  // Kept only when it is complete: a store whose start failed (a lock, a damaged file) is built by the next call.
+  const opened = new Database(cfg.dbPath);
+  try {
+    bootstrap(opened);
+  } catch (err) {
+    opened.close();
+    throw err;
+  }
+  initializedAt = Date.now();
+  db = opened;
+  return db;
+}
+
+function bootstrap(db: Database.Database): void {
   db.pragma("journal_mode = WAL");
   db.pragma("foreign_keys = ON");
 
@@ -56,9 +69,6 @@ export function getDb(cfg: ControlPanelResolvedConfig): Database.Database {
   // if the tables are empty. Idempotent — only inserts on truly empty tables,
   // so user edits survive subsequent boots.
   seedTaxonomyDefaults(db);
-
-  initializedAt = Date.now();
-  return db;
 }
 
 // Matches the enumerated axis CHECK that pre-v3.1.1 schemas put on
@@ -84,6 +94,14 @@ export function migrateRemoveAxisCheck(db: Database.Database): void {
   const createNew = row.sql
     .replace(AXIS_CHECK_RE, "")
     .replace(TASK_CREATE_RE, "CREATE TABLE task_new (");
+  rebuildTask(db, createNew);
+}
+
+/**
+ * Replace the task table by `createNew` (the stored CREATE statement with one
+ * CHECK changed, for a table named task_new) and carry every row over.
+ */
+function rebuildTask(db: Database.Database, createNew: string): void {
   if (!createNew.startsWith("CREATE TABLE task_new (")) {
     return; // unexpected shape — leave alone rather than guess
   }
@@ -104,6 +122,7 @@ export function migrateRemoveAxisCheck(db: Database.Database): void {
       CREATE INDEX IF NOT EXISTS task_briefing_pass ON task(briefing_pass_id);
       CREATE INDEX IF NOT EXISTS task_dismissed ON task(status, dismissal_kind) WHERE status = 'dismissed';
       CREATE INDEX IF NOT EXISTS task_recurring ON task(recurrence_parent_id) WHERE recurrence_parent_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS task_back_burner ON task(priority_axis, priority_rank) WHERE status = 'back_burner';
     `);
     db.exec("COMMIT");
   } catch (err) {
@@ -114,66 +133,28 @@ export function migrateRemoveAxisCheck(db: Database.Database): void {
   }
 }
 
+const OLD_STATUS_LIST = "status IN ('open','in_progress','resolved','dropped','dismissed')";
+
 // v3.3 — widen status CHECK constraint to include 'back_burner'. Old DBs
 // have CHECK (status IN ('open','in_progress','resolved','dropped','dismissed')) —
 // new schema adds 'back_burner'. SQLite can't ALTER a CHECK in place; same
-// rebuild-rename pattern as migrateRemoveAxisCheck above. Idempotent: detect
-// the old constraint via sqlite_master and skip if absent.
+// rebuild as migrateRemoveAxisCheck above. Idempotent: detect the old
+// constraint via sqlite_master and skip if absent.
 function migrateWidenStatusCheck(db: Database.Database): void {
   const row = db
     .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='task'")
     .get() as { sql: string } | undefined;
   if (!row?.sql) return;
   if (row.sql.includes("'back_burner'")) return; // already widened
-  if (!row.sql.includes("status IN ('open','in_progress','resolved','dropped','dismissed')")) {
+  if (!row.sql.includes(OLD_STATUS_LIST)) {
     return; // schema doesn't match the expected old shape — leave alone
   }
-  db.exec("BEGIN");
-  try {
-    db.exec(`
-      CREATE TABLE task_new (
-        id TEXT PRIMARY KEY,
-        text TEXT NOT NULL,
-        context_md TEXT,
-        status TEXT NOT NULL CHECK (status IN ('open','in_progress','resolved','dropped','dismissed','back_burner')),
-        source TEXT NOT NULL,
-        source_ref TEXT,
-        briefing_pass_id TEXT REFERENCES briefing_pass(id),
-        priority_axis TEXT,
-        priority_rank INTEGER NOT NULL DEFAULT 50,
-        carry_days INTEGER NOT NULL DEFAULT 0,
-        age_seconds INTEGER NOT NULL DEFAULT 0,
-        due_date TEXT,
-        dismissal_kind TEXT CHECK (dismissal_kind IN ('not_a_task','not_relevant','wrong_priority','duplicate','out_of_scope','other')),
-        dismissal_note TEXT,
-        est_minutes INTEGER,
-        hands TEXT CHECK (hands IN ('user','assistant','either')),
-        inferred_signal_json TEXT,
-        metadata_json TEXT,
-        recurrence_rule_text TEXT,
-        recurrence_parent_id TEXT REFERENCES task(id),
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        resolved_at INTEGER
-      );
-    `);
-    db.exec("INSERT INTO task_new SELECT * FROM task");
-    db.exec("DROP TABLE task");
-    db.exec("ALTER TABLE task_new RENAME TO task");
-    db.exec(`
-      CREATE INDEX IF NOT EXISTS task_open_priority ON task(status, priority_axis, priority_rank) WHERE status IN ('open','in_progress');
-      CREATE INDEX IF NOT EXISTS task_resolved_recent ON task(resolved_at DESC) WHERE status = 'resolved';
-      CREATE INDEX IF NOT EXISTS task_due_date ON task(due_date) WHERE due_date IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS task_briefing_pass ON task(briefing_pass_id);
-      CREATE INDEX IF NOT EXISTS task_dismissed ON task(status, dismissal_kind) WHERE status = 'dismissed';
-      CREATE INDEX IF NOT EXISTS task_recurring ON task(recurrence_parent_id) WHERE recurrence_parent_id IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS task_back_burner ON task(priority_axis, priority_rank) WHERE status = 'back_burner';
-    `);
-    db.exec("COMMIT");
-  } catch (err) {
-    db.exec("ROLLBACK");
-    throw err;
-  }
+  rebuildTask(
+    db,
+    row.sql
+      .replace(OLD_STATUS_LIST, OLD_STATUS_LIST.replace("'dismissed'", "'dismissed','back_burner'"))
+      .replace(TASK_CREATE_RE, "CREATE TABLE task_new ("),
+  );
 }
 
 // v3.5 — add task_axis.parent_id (NULL-default TEXT FK → task_axis.id ON
@@ -219,6 +200,9 @@ export function stripTodoistMetadata(db: Database.Database): void {
       parsed = JSON.parse(row.metadata_json) as Record<string, unknown>;
     } catch {
       continue; // malformed JSON — leave alone
+    }
+    if (parsed === null) {
+      continue; // "null" is valid JSON, and addTask stores it for `metadata: null`
     }
     let changed = false;
     for (const key of Object.keys(parsed)) {

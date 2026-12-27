@@ -69,21 +69,21 @@ describe("tasks wiring", () => {
     const html = tasksBadgeHtml({ count: 3, dot: "red", total: 9 });
     expect(html).toContain(">9<");
     expect(html).toContain("tasks-btn-count--new");
-    expect(html).toContain('aria-label="9 tasks, 3 new"');
+    expect(html).toContain('aria-label="9 topics waiting for you, 3 new"');
     expect(html).toContain("tasks-btn-dot--red");
     const one = tasksBadgeHtml({ count: 0, dot: "gold", total: 1 });
-    expect(one).toContain('aria-label="1 task"');
+    expect(one).toContain('aria-label="1 topic waiting for you"');
     expect(one).toContain("tasks-btn-dot--gold");
   });
 
   it("puts the reference in front, on its own line, and keeps what he typed", () => {
     const empty = taskDiscussDraft("", "Paint the fence", null);
-    expect(empty.text).toBe('Regarding the task "Paint the fence": ');
+    expect(empty.text).toBe('Regarding the topic "Paint the fence": ');
     expect(empty.caret).toBe(empty.text.length);
-    expect(empty.marker).toBe('Regarding the task "Paint the fence":');
+    expect(empty.marker).toBe('Regarding the topic "Paint the fence":');
     const kept = taskDiscussDraft("  use the blue one\n", "Paint the fence", "Buy paint");
     expect(kept.text).toBe(
-      'Regarding "Buy paint" in the task "Paint the fence":\nuse the blue one',
+      'Regarding the task "Buy paint" of "Paint the fence":\nuse the blue one',
     );
     expect(kept.caret).toBe(kept.text.length);
   });
@@ -237,11 +237,20 @@ describe("app.ts and phone-mode.ts wire the Tasks panel (source check)", () => {
 
   it("opens a path through the socket read, never on the gateway's machine", () => {
     const open = slice(app, "function openTaskLink(");
-    expect(open).toContain('"config.readExternalFile"');
+    // Since 2026-12-23 the read goes through readFileForPage, which shows the file in the page's language
+    // (doc-in-spanish.ts); the socket read itself sits there.
+    expect(open).toContain("readFileForPage(path, tab)");
     expect(open).toContain("viewerBlob(");
     expect(open).not.toContain("openExternalFile");
+    const helper = slice(app, "function readFileForPage(");
+    expect(helper).toContain("readDocInPageLang(");
+    expect(helper).not.toContain("openExternalFile");
+    const docs = read("doc-in-spanish.ts");
+    expect(docs).toContain('"config.readExternalFile"');
+    expect(docs).not.toContain("openExternalFile");
     // the tab is opened inside the click, before the read
-    expect(open.indexOf('window.open("", "_blank")')).toBeLessThan(open.indexOf("req<"));
+    expect(open.indexOf("claimTab()")).toBeGreaterThan(0);
+    expect(open.indexOf("claimTab()")).toBeLessThan(open.indexOf("readFileForPage("));
   });
 
   it("tells the card it was discussed only after the gateway took the prompt", () => {
@@ -259,6 +268,25 @@ describe("app.ts and phone-mode.ts wire the Tasks panel (source check)", () => {
     expect(r).toContain("res.status === 404");
     expect(app).toContain('onUiEvent("tasks"');
     expect(app).toContain('onPendingAct(opt, opt.closest<HTMLElement>(".tasks-need"))');
+  });
+
+  // FORK 2026-12-18 (topics weave s10): a failed read emptied the board and every topic chip read "Topic".
+  it("any failed read keeps the last good board and logs its kind and caller", () => {
+    const r = slice(app, "async function readTasks(");
+    for (const kind of [
+      'failed = "shape"',
+      'failed = "404"',
+      "failed = `http-${res.status}`",
+      'failed = "network"',
+    ]) {
+      expect(r).toContain(kind);
+    }
+    expect(r).toMatch(/if \(failed\) \{\s*feed = kept;\s*tasksReadFailed\(failed, source,/);
+    expect(app).not.toMatch(/readTasks\(\)/);
+    expect(slice(app, "function tasksReadFailed(")).toContain("[tasks] read failed kind=");
+    expect(slice(app, "function noteChatSubjects(")).toContain(
+      "noteMissingLooks(areaId, states.messages.keys())",
+    );
   });
 });
 

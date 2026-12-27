@@ -23,10 +23,12 @@ import {
   type ActiveRefusal,
   type Estimate,
   type EstimateKey,
+  type RefusalRecord,
   type RungTimeStats,
 } from "openclaw/plugin-sdk/fork-thalamus";
 import type { CardLoop, CardLoopReport } from "./card-loop.js";
 import type { ThalamusConfig } from "./config.js";
+import { createStageTimer, type LearningTiming } from "./learning-timing.js";
 import type { ThalamusStore } from "./store.js";
 
 export type Mover = {
@@ -48,6 +50,8 @@ export type LearningReport = {
   rungTimes: Array<{ rung: string; n: number; p50Sec: number; p95Sec: number }>;
   refusals: { records: number; vetoes: ActiveRefusal[] };
   cards: CardLoopReport | null;
+  /** Stage wall and main-thread CPU times, and counts (s23). Numbers only. */
+  timing?: LearningTiming;
 };
 
 export type LearningResult = { ok: true; report: LearningReport } | { ok: false; error: string };
@@ -60,8 +64,10 @@ export type LearningDeps = {
   /** The public map's number for a kind of work, step and rung: the prior the record moves from. */
   priorFor?: (k: EstimateKey) => number;
   /** Called after a real run wrote, so the router can start using what was learned without a restart. */
-  onApplied?: (table: Estimate[], times: RungTimeStats[]) => void;
+  onApplied?: (table: Estimate[], times: RungTimeStats[], refusals: RefusalRecord[]) => void;
   onError?: (err: unknown) => void;
+  /** Called once per finished run with its stage timings, for one log line next to the stall watchdog's. */
+  onTiming?: (t: LearningTiming) => void;
 };
 
 /** What the public map says, or an open mind where it says nothing. */
@@ -74,14 +80,25 @@ const EPS = 1e-9;
 export function createLearning(d: LearningDeps) {
   const priorFor = d.priorFor ?? publicPrior;
 
-  async function run(o: { dry: boolean }): Promise<LearningResult> {
+  /** One run at a time: two that overlap read the same card versions, and the second to write one finds it taken. */
+  let last: Promise<unknown> = Promise.resolve();
+  function run(o: { dry: boolean }): Promise<LearningResult> {
+    const next = last.then(() => runOnce(o));
+    last = next.catch(() => undefined);
+    return next;
+  }
+
+  async function runOnce(o: { dry: boolean }): Promise<LearningResult> {
     const store = d.store();
     if (!store) return { ok: false, error: "not-running" };
     const cfg = d.cfg();
     if (!o.dry && !cfg.learning.enabled) return { ok: false, error: "learning-disabled" };
     const now = d.now();
+    const st = createStageTimer({ dry: o.dry });
 
     const facts = store.outcomeFacts();
+    st.lap("facts.read");
+    st.count("facts", facts.length);
     const table = estimates(aggregate(facts), priorFor);
     const previous = new Map(
       store.getEstimates().map((e) => [`${e.domain}\u0000${e.stepKind}\u0000${e.rung}`, e]),
@@ -110,16 +127,21 @@ export function createLearning(d: LearningDeps) {
         a.rung.localeCompare(b.rung),
     );
 
+    st.lap("estimates");
     const times = rungTimeStats(facts);
     const records = refusalRecordsFrom(facts, now);
     const vetoes = activeRefusalVetoes(records, now);
+    st.lap("rungs-refusals");
 
     let cards: CardLoopReport | null = null;
     try {
-      cards = (await d.cardLoop?.()?.run({ dry: o.dry })) ?? null;
+      cards = (await d.cardLoop?.()?.run({ dry: o.dry, timer: st })) ?? null;
     } catch (err) {
+      st.count("cardLoopFailed");
       d.onError?.(err);
     }
+    // A card loop that throws keeps the time it spent in this stage instead of losing it.
+    st.lap("cards.end");
 
     const report: LearningReport = {
       dry: o.dry,
@@ -144,7 +166,15 @@ export function createLearning(d: LearningDeps) {
       store.putEstimates(table, now);
       store.putRungTimes(times, now);
       store.recordLearningRun({ ts: now, mode: cfg.mode, dry: false, report });
-      d.onApplied?.(table, times);
+      st.lap("persist.write");
+      d.onApplied?.(table, times, records);
+    }
+    st.lap("persist.apply");
+    report.timing = st.summary();
+    try {
+      d.onTiming?.(report.timing);
+    } catch (err) {
+      d.onError?.(err);
     }
     return { ok: true, report };
   }

@@ -1,10 +1,18 @@
 import { billingRoute } from "../../src/shared/account-billing.js";
 import { providerExhausted, toResetMs, type QuotaWindow } from "../../src/shared/quota-window.js";
+import { modelCoolingKey } from "../../src/shared/thalamus-supply.js";
 
 export interface ModelUsageInfo {
   topPct: number;
   bottomPct: number;
   tooltip: string;
+  /**
+   * FORK 2026-12-22: nobody could read the week, which is the lower bar (`week`), the upper bar
+   * (`top`) or either (`both`), so those percentages are placeholders, not readings: drawn as gray
+   * dashes, never as an empty 0 % bar.
+   * NOT `disconnected`: the model may well serve, so no picker crosses it out for this.
+   */
+  unknown?: "week" | "top" | "both";
   disconnected?: boolean;
   /**
    * This row's quota is spent RIGHT NOW: one of its windows is at 100% and has
@@ -33,7 +41,7 @@ export interface ModelUsageInfo {
    */
   resetIso?: string | null;
   /**
-   * FORK 2026-11-14 (the architect): the OTHER Claude subscription, kept in reserve for a switch or a
+   * FORK 2026-11-14: the OTHER Claude subscription, kept in reserve for a switch or a
    * 5-hour limit. Drawn as a line of its own under the account in use; the fields above stay that one,
    * so `exhausted` (the picker's cross) still answers "can this row serve now".
    * Absent when the gateway knows of no second account.
@@ -46,8 +54,8 @@ export interface ModelUsageInfo {
     resetIso?: string | null;
     /** The same for every reserve on the hover, in its order (three subscriptions, 2026-12-02). */
     resetIsos: (string | null)[];
-    /** One line per reserve, in the hover's order (the architect, 2026-12-02: a line per subscription). */
-    lines: { topPct: number; bottomPct: number }[];
+    /** One line per reserve, in the hover's order (2026-12-02: a line per subscription). */
+    lines: Pick<ModelUsageInfo, "topPct" | "bottomPct" | "unknown">[];
   };
 }
 
@@ -81,7 +89,8 @@ const sessionKeyOf = (session: JsonRecord): string | null =>
  */
 export interface UsageWindowLine {
   label: string;
-  pct: number;
+  /** null: nobody could read this window, shown as `7d: no data`. */
+  pct: number | null;
   /** Raw counts or amounts, appended after the percentage, e.g. `rpm: 0% (0/15)`. */
   suffix?: string | null;
 }
@@ -135,6 +144,29 @@ export function formatResetClock(iso: unknown, nowMs = Date.now()): string | nul
 }
 
 /**
+ * `as of 23:34` behind a figure read over an hour ago, null for a younger one.
+ * FORK 2026-12-22: the last numbers of a source that had stopped read as if they were of now.
+ */
+function ageNote(fetchedAt: unknown, nowMs: number): string | null {
+  const at = toResetMs(asString(fetchedAt));
+  if (at === undefined || nowMs - at < 3_600_000) {
+    return null;
+  }
+  const read = new Date(at);
+  const time = read.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  if (nowMs - at < 20 * 3_600_000) {
+    return `as of ${time}`;
+  }
+  // Past a week a weekday no longer names one day.
+  const recent = nowMs - at < 6 * 86_400_000;
+  const day = read.toLocaleDateString(
+    undefined,
+    recent ? { weekday: "short" } : { day: "numeric", month: "short" },
+  );
+  return `as of ${day} ${time}`;
+}
+
+/**
  * The one place a usage hover is formatted, for every provider.
  *
  * FORK 2026-07-31: one shared wording for the hover message across providers.
@@ -157,9 +189,10 @@ export function formatUsageTooltip(
   nowMs = Date.now(),
   extra?: readonly (string | null | undefined)[],
 ): string {
-  const out = lines.map(
-    (line) =>
-      `${line.label}: ${Math.round(clampPct(line.pct))}%${line.suffix ? ` (${line.suffix})` : ""}`,
+  const out = lines.map((line) =>
+    line.pct == null
+      ? `${line.label}: no data`
+      : `${line.label}: ${Math.round(clampPct(line.pct))}%${line.suffix ? ` (${line.suffix})` : ""}`,
   );
   const reset = formatResetCountdown(resetIso, nowMs);
   if (reset) {
@@ -235,7 +268,7 @@ export function refreshTooltipResets(
  *
  * But a FULL window changes the question from "when do I plan around this" to
  * "when can I send the next message", and the answer is the shortest exhausted
- * window's reset (FORK 2026-08-28, the architect, with codex/sol pinned at `5h: 100%`:
+ * window's reset (FORK 2026-08-28, the owner, with codex/sol pinned at `5h: 100%`:
  * the row quoted the weekly reset a week out while capacity was in fact ~1h40m
  * away — the one number he needed was the one window whose reset we hid).
  */
@@ -351,6 +384,13 @@ const exhaustionOf = (
   return binding ? { exhausted: true, resetAtMs: binding.resetAtMs } : {};
 };
 
+/**
+ * FORK 2026-12-22: past its reset a window's share is not the next window's, and the payload may repeat
+ * it for as long as nobody uses the account: a full 5-hour window went on reading `5h: 100%`.
+ */
+const hasEnded = (iso: unknown, nowMs: number): boolean =>
+  (toResetMs(asString(iso)) ?? Infinity) <= nowMs;
+
 // 2026-11-18: refresh-chatgpt-usage.mjs stamps `api_key_status: "error"` (and the gateway passes
 // the reason as `error` from this date) when it cannot read the account, and keeps the last good
 // windows. Those windows roll over into "capacity left", so a dead sign-in read as a live row and
@@ -402,6 +442,8 @@ function getChatGptUsage(chatgptValue: unknown, nowMs: number): ModelUsageInfo |
   // Weekly first, which is exactly how it arrives today.
   // Unrecognised window names sort LAST so a vendor addition can never displace a
   // real window from the two the block shows.
+  // FORK 2026-12-22: an ended 5-hour window is left out (none is open now); an ended week has not been
+  // read yet, which is `pct: null`.
   const windowRank = (label: string): number =>
     ({ "5h": 1, "1d": 2, "7d": 3, "30d": 4 })[label] ?? 99;
   const windows = Object.entries(models)
@@ -409,9 +451,14 @@ function getChatGptUsage(chatgptValue: unknown, nowMs: number): ModelUsageInfo |
       const window = asRecord(value);
       const utilization = asNumber(window?.utilization_pct);
       const label = canonicalWindowLabel(name);
-      return window && utilization != null
-        ? [{ name, window, utilization, label, rank: windowRank(label) }]
-        : [];
+      if (!window || utilization == null) {
+        return [];
+      }
+      const iso = firstString(window, ["resets_at", "reset_at", "resetAt"]);
+      if (!hasEnded(iso, nowMs)) {
+        return [{ label, pct: utilization, iso, rank: windowRank(label) }];
+      }
+      return label === "5h" ? [] : [{ label, pct: null, iso: null, rank: windowRank(label) }];
     })
     .sort((a, b) => a.rank - b.rank)
     .slice(0, 2);
@@ -419,40 +466,36 @@ function getChatGptUsage(chatgptValue: unknown, nowMs: number): ModelUsageInfo |
     return null;
   }
 
-  const lines = windows.map(({ label, utilization }) => ({ label, pct: utilization }));
   // `windows` is already sorted shortest-first, which is the order pickResetIso
   // needs: it prefers an EXHAUSTED short window over the long one a user plans by.
-  const resetIso = pickResetIso(
-    windows.map(({ window, utilization }) => ({
-      pct: utilization,
-      iso: firstString(window, ["resets_at", "reset_at", "resetAt"]),
-    })),
-  );
+  const resetIso = pickResetIso(windows.map(({ pct, iso }) => ({ pct: pct ?? 0, iso })));
   // FORK 2026-12-08: the owner asked to see the new OpenAI seat and its allowance; the plan the meter READ
   // (wham/usage plan_type, sent as plus_limits.plan) heads the hover. It replaces the 2026-07-31 "no plan line"
   // rule. Known names are spelled out; an unknown one is shown as the meter wrote it.
+  const suffix = ageNote(chatgpt.fetchedAt, nowMs);
+  const lines = windows.map(({ label, pct }) => ({ label, pct, suffix }));
   const planRaw = asString(asRecord(chatgpt.plus_limits)?.plan);
   const planName = planRaw ? (CHATGPT_PLAN_NAMES[planRaw.toLowerCase()] ?? planRaw) : undefined;
   const tooltip = `${planName ? `ChatGPT ${planName}\n` : ""}${formatUsageTooltip(lines, resetIso, nowMs)}`;
 
-  // FORK 2026-12-13 (the architect, 14:24): the top bar is the 5-hour window and the orange bar the week.
+  // FORK 2026-12-13 (14:24): the top bar is the 5-hour window and the orange bar the week.
   // With no 5-hour window open the meter sends Weekly alone, and it used to land in the top slot,
   // so the week grew in the 5-hour bar while the orange bar sat at 0%. Place each window by what it
   // is: no 5-hour window means an empty top bar.
   const shortWindow = windows[0].label === "5h" ? windows[0] : undefined;
   const longWindow = shortWindow ? windows[1] : windows[windows.length - 1];
   return {
-    topPct: shortWindow ? clampPct(shortWindow.utilization) : 0,
-    bottomPct: longWindow ? clampPct(longWindow.utilization) : 0,
+    topPct: clampPct(shortWindow?.pct ?? 0),
+    bottomPct: clampPct(longWindow?.pct ?? 0),
+    ...(longWindow?.pct === null
+      ? { unknown: shortWindow ? ("week" as const) : ("both" as const) }
+      : {}),
     tooltip,
     resetIso,
     // `windows` is sorted shortest-first above, which is exactly the order the
     // binding window has to be picked in.
     ...exhaustionOf(
-      windows.map(({ window, utilization }) => ({
-        usedPercent: utilization,
-        resetAtMs: toResetMs(firstString(window, ["resets_at", "reset_at", "resetAt"])),
-      })),
+      windows.map(({ pct, iso }) => ({ usedPercent: pct ?? 0, resetAtMs: toResetMs(iso) })),
       nowMs,
     ),
   };
@@ -463,9 +506,10 @@ function getChatGptUsage(chatgptValue: unknown, nowMs: number): ModelUsageInfo |
  * week below. The week is the model's own weekly cap when it has one and that cap is the fuller
  * (Fable, 2026-11-13), Sonnet's weekly pool on a Sonnet row, else the account's week.
  *
- * FORK 2026-11-14 (the architect): moved out of `getModelUsage` so the same rule draws BOTH
- * subscriptions, the one in use and the one in reserve. `notes` are the reserve's provenance from
- * the gateway (`read 23:34`, `limit hit 20:45`), printed after the percentage they belong to.
+ * FORK 2026-11-14: moved out of `getModelUsage` so the same rule draws BOTH
+ * subscriptions, the one in use and the one in reserve. `notes` are the provenance from the gateway
+ * (`read 23:34`, `limit hit 20:45`), printed after the percentage they belong to. A figure without
+ * one was read at `fetchedAt`, which is printed once it is old (FORK 2026-12-22).
  */
 function claudeAccountUsage(
   limits: JsonRecord,
@@ -473,41 +517,54 @@ function claudeAccountUsage(
   nowMs: number,
   extra: readonly (string | null | undefined)[],
   notes?: JsonRecord | null,
+  fetchedAt?: unknown,
 ): ModelUsageInfo {
-  const fiveHour = asRecord(limits.five_hour);
-  const sevenDay = asRecord(limits.seven_day);
-  const sevenDaySonnet = asRecord(limits.seven_day_sonnet);
+  const open = (value: unknown): JsonRecord | null => {
+    const window = asRecord(value);
+    return hasEnded(window?.resets_at, nowMs) ? null : window;
+  };
+  const fiveHour = open(limits.five_hour);
+  const sevenDay = open(limits.seven_day);
+  const sevenDaySonnet = open(limits.seven_day_sonnet);
   const fiveHourPct = asNumber(fiveHour?.utilization);
   const sonnetPct = asNumber(sevenDaySonnet?.utilization);
-  const sevenDayPct = asNumber(sevenDay?.utilization) ?? 0;
+  // FORK 2026-12-22: null when nobody could read the week. It used to become 0 %, which reads as an
+  // account with all its room.
+  const sevenDayPct = asNumber(sevenDay?.utilization);
   // 2026-11-13: a model with its own weekly cap (Fable) answers to that cap when it is the fuller one.
   const scopedAll = asRecord(limits.scoped);
   const scopedKey = scopedAll
     ? Object.keys(scopedAll).find((k) => name.toLowerCase().includes(k))
     : undefined;
-  const scoped = scopedKey ? asRecord(scopedAll?.[scopedKey]) : null;
+  const scoped = scopedKey ? open(scopedAll?.[scopedKey]) : null;
   const scopedPct = asNumber(scoped?.utilization);
-  const useScoped = scopedPct != null && scopedPct >= sevenDayPct;
+  const useScoped = scopedPct != null && scopedPct >= (sevenDayPct ?? 0);
   const useSonnet = !useScoped && name.includes("sonnet") && sonnetPct != null;
   const longWindow = useScoped ? scoped : useSonnet ? sevenDaySonnet : sevenDay;
   const longPct = useScoped ? scopedPct : useSonnet ? sonnetPct : sevenDayPct;
   const longLabel = useScoped ? `7d ${scopedKey}` : useSonnet ? "7d sonnet" : "7d";
-  const longNote = useScoped
-    ? asString(asRecord(notes?.scoped)?.[scopedKey as string])
-    : useSonnet
-      ? null
-      : asString(notes?.seven_day);
+  const noteOf = (window: JsonRecord | null, note: unknown) =>
+    asString(note) ?? ageNote(window?.fetchedAt ?? fetchedAt, nowMs);
+  const longNote = noteOf(
+    longWindow,
+    useScoped
+      ? asRecord(notes?.scoped)?.[scopedKey as string]
+      : useSonnet
+        ? notes?.seven_day_sonnet
+        : notes?.seven_day,
+  );
   // FORK 2026-11-03: Anthropic can answer with no 5h window at all (`five_hour: null`; an
   // account with no session limit open). The hover leaves the 5h row out, never "5h: 0%".
-  // FORK 2026-12-13 (the architect, 14:24): the bars follow the same rule as every row: no 5-hour window
+  // FORK 2026-12-13 (14:24): the bars follow the same rule as every row: no 5-hour window
   // open means an empty top bar, and the week grows in the orange bar.
   if (fiveHourPct == null) {
     const resetIso = asString(longWindow?.resets_at);
     return {
       topPct: 0,
       bottomPct: longPct ?? 0,
+      ...(longPct == null ? { unknown: "both" as const } : {}),
       tooltip: formatUsageTooltip(
-        [{ label: longLabel, pct: longPct ?? 0, suffix: longNote }],
+        [{ label: longLabel, pct: longPct, suffix: longNote }],
         resetIso,
         nowMs,
         extra,
@@ -525,10 +582,11 @@ function claudeAccountUsage(
   return {
     topPct: fiveHourPct,
     bottomPct: longPct ?? 0,
+    ...(longPct == null ? { unknown: "week" as const } : {}),
     tooltip: formatUsageTooltip(
       [
-        { label: "5h", pct: fiveHourPct, suffix: asString(notes?.five_hour) },
-        { label: longLabel, pct: longPct ?? 0, suffix: longNote },
+        { label: "5h", pct: fiveHourPct, suffix: noteOf(fiveHour, notes?.five_hour) },
+        { label: longLabel, pct: longPct, suffix: longNote },
       ],
       resetIso,
       nowMs,
@@ -543,6 +601,39 @@ function claudeAccountUsage(
       nowMs,
     ),
   };
+}
+
+/**
+ * Lays the rate-limit headers of a finished turn over the Claude usage the page holds.
+ *
+ * FORK 2026-12-22: a window whose header did not come stays as it is: an answer with the 5-hour
+ * header alone set a week of 96 % to 0 %. Headers from before the report say nothing new. A window they
+ * change was read when they came, not when the report was.
+ */
+export function foldRateLimitHeaders(
+  claude: JsonRecord,
+  rateLimit: unknown,
+  nowMs = Date.now(),
+): void {
+  const headers = asRecord(rateLimit);
+  const readAt = asNumber(headers?.ts);
+  if (!headers || (readAt ?? Infinity) < (toResetMs(asString(claude.fetchedAt)) ?? 0)) {
+    return;
+  }
+  const limits = asRecord(claude.limits) ?? {};
+  const notes = asRecord(claude.notes);
+  const fetchedAt = readAt == null ? undefined : new Date(readAt).toISOString();
+  const names = { h5: "five_hour", d7: "seven_day", d7Sonnet: "seven_day_sonnet" };
+  for (const [header, name] of Object.entries(names)) {
+    const utilization = asNumber(headers[header]);
+    if (utilization != null) {
+      // The headers bring no reset, and that of an ended window is not the next one's.
+      const iso = asString(asRecord(limits[name])?.resets_at);
+      limits[name] = { utilization, resets_at: hasEnded(iso, nowMs) ? null : iso, fetchedAt };
+      delete notes?.[name];
+    }
+  }
+  claude.limits = limits;
 }
 
 /**
@@ -576,8 +667,19 @@ export function getModelUsage(
   const name = modelId.split("/").slice(1).join("/") || modelId;
 
   const billing = asRecord(asRecord(budgetUsage.billingRoutes)?.[provider]);
-  const billingNote =
-    billing?.kind === "subscription"
+  const extraUntil = asNumber(billing?.extraUsageUntilMs);
+  const extraCooling = budgetUsage.claudeExtraCooling;
+  const hasExtra =
+    provider === "claude-code" &&
+    !keyId &&
+    extraUntil !== null &&
+    extraUntil > nowMs &&
+    Array.isArray(extraCooling) &&
+    !extraCooling.includes("anthropic") &&
+    !extraCooling.includes(modelCoolingKey(modelId));
+  const billingNote = hasExtra
+    ? "Claude extra usage available"
+    : billing?.kind === "subscription"
       ? `Included quota: ${billing.availability}`
       : billing?.kind === "metered"
         ? "Metered route"
@@ -603,25 +705,35 @@ export function getModelUsage(
     const matched = profileKey ? asRecord(profiles?.[profileKey]) : null;
     const claude = matched ?? asRecord(budgetUsage.claude);
     const limits = asRecord(claude?.limits);
-    if (!limits) {
-      return profileKey
-        ? {
-            topPct: 0,
-            bottomPct: 0,
-            tooltip: `${profileKey}: disconnected`,
-            disconnected: true,
-          }
-        : null;
+    if (!limits && profileKey) {
+      return {
+        topPct: 0,
+        bottomPct: 0,
+        tooltip: `${profileKey}: disconnected`,
+        disconnected: true,
+      };
     }
 
     // Only a NAMED profile earns the trailing context line; the shared default
     // would put the same noise on every row without disambiguating anything.
-    const live = claudeAccountUsage(limits, name, nowMs, [matched ? profileKey : null]);
-    // FORK 2026-11-14 (the architect, 00:18 and 00:19): the other subscription, kept in reserve for a
+    // No limits on the shared row (2026-12-22): every source failed, and the row says "no data".
+    const live = claudeAccountUsage(
+      limits ?? {},
+      name,
+      nowMs,
+      [matched ? profileKey : null],
+      asRecord(claude?.notes),
+      claude?.fetchedAt,
+    );
+    if (hasExtra) {
+      delete live.exhausted;
+      delete live.resetAtMs;
+    }
+    // FORK 2026-11-14 (00:18 and 00:19): the other subscription, kept in reserve for a
     // switch or a 5-hour limit, is drawn too, and the hover names both.
     // The gateway sends it only when it knows the account in use; a row bound to some other named
     // profile keeps its own bars. No reserve in the payload (one account, no seat keeper): as before.
-    // FORK 2026-12-02 (the architect): one line per subscription, the account in use first, then every
+    // FORK 2026-12-02: one line per subscription, the account in use first, then every
     // reserve in the gateway's order (soonest week reset first). The hover lists them the same way.
     const reserveRecs = Array.isArray(budgetUsage.claudeReserves)
       ? budgetUsage.claudeReserves
@@ -651,7 +763,11 @@ export function getModelUsage(
         bottomPct: reserve.bottomPct,
         resetIso: reserve.resetIso ?? null,
         resetIsos: reserves.map((r) => r.usage.resetIso ?? null),
-        lines: reserves.map(({ usage: u }) => ({ topPct: u.topPct, bottomPct: u.bottomPct })),
+        lines: reserves.map(({ usage: u }) => ({
+          topPct: u.topPct,
+          bottomPct: u.bottomPct,
+          unknown: u.unknown,
+        })),
         ...(reserve.exhausted ? { exhausted: true } : {}),
       },
     };
@@ -755,7 +871,7 @@ export function getModelUsage(
         ? [{ label: productName, pct: productPct }]
         : [];
     });
-    // FORK 2026-12-13 (the architect, 14:24): no 5-hour window means an empty top bar; the one pool grows
+    // FORK 2026-12-13 (14:24): no 5-hour window means an empty top bar; the one pool grows
     // in the orange bar, like the week on every other row.
     // One window means nothing to pick between — but it still counts down, so the
     // instant rides along and the minute tick keeps it honest like every other row.
@@ -782,8 +898,11 @@ export function getModelUsage(
     if (!copilot) {
       return null;
     }
-    const premium = clampPct(asNumber(copilot.premium_used_pct) ?? 0);
-    const chat = clampPct(asNumber(copilot.chat_used_pct) ?? 0);
+    // FORK 2026-12-22: null when GitHub sent no figure for the pool. It used to become 0 %.
+    const premium = asNumber(copilot.premium_used_pct);
+    const chat = asNumber(copilot.chat_used_pct);
+    const unknown: ModelUsageInfo["unknown"] =
+      premium == null ? (chat == null ? "both" : "top") : "week";
     // Copilot meters two POOLS rather than two time windows, and its quota rolls on
     // the account's billing date, which the payload does not carry — so no reset is
     // invented here. The trailing context line carries the plan instead, which is
@@ -791,8 +910,9 @@ export function getModelUsage(
     const plan = asString(copilot.plan);
     const price = asNumber(copilot.plan_price_usd);
     return {
-      topPct: premium,
-      bottomPct: chat,
+      topPct: clampPct(premium ?? 0),
+      bottomPct: clampPct(chat ?? 0),
+      ...(premium == null || chat == null ? { unknown } : {}),
       tooltip: formatUsageTooltip(
         [
           { label: "premium", pct: premium },
@@ -806,7 +926,7 @@ export function getModelUsage(
       // they are ordered to match the bars. Copilot's quota rolls on a billing date
       // the payload never carries, so a full premium pool is exhausted with no
       // reset to offer, which is the deliberate no-rollover rule, not a gap.
-      ...exhaustionOf([{ usedPercent: premium }, { usedPercent: chat }], nowMs),
+      ...exhaustionOf([{ usedPercent: premium ?? 0 }, { usedPercent: chat ?? 0 }], nowMs),
     };
   }
 

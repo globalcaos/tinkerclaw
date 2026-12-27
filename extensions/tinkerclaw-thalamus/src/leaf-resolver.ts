@@ -9,6 +9,8 @@ import {
   type ModelChoiceSite,
   peerOf,
   rankRoleRoutes,
+  reserveBlocks,
+  roleLead,
   resolvePeerFirst,
   supplyOfKey,
   type ThalamusBoardLike,
@@ -34,7 +36,17 @@ import {
 // fixed model as the fallback, so an empty answer changes nothing.
 //
 // NEVER THE RESERVED MODEL (2026-12-04). A helper that names no model builds what a dearer one designed: see architect.ts.
+import {
+  codeRuleOn,
+  isCodeWork,
+  QUOTA_SHARE_KIND,
+  quotaShareOn,
+  THALAMUS_CODE_KEY,
+  codeKeys,
+} from "../../../src/shared/thalamus-code-rule.js";
 import { isManualOnlyThalamusModel } from "../../../src/shared/thalamus-frontier.js";
+import { formatShare, rankByShare } from "../../../src/shared/thalamus-quota-share.js";
+import { THALAMUS_FIXED_EFFORT } from "../../../src/shared/thalamus-role-routing.js";
 import {
   formatSupplyPace,
   knownPace,
@@ -70,6 +82,23 @@ export function leafActsFor(cfg: ThalamusConfig, site: ModelChoiceSite): boolean
   return site === "orchestrate-auto" ? cfg.enforce.orchestrateAuto : cfg.enforce.ownModelChoices;
 }
 
+/** Weakest first. Core has the same list, but does not publish it to plugins. */
+const EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** The effort the peer runs at: the one priced, else the peer's own next rung down (its lowest when none is lower). */
+function peerEffort(
+  effort: string | undefined,
+  rungs: ThalamusBoardLike["rungs"],
+): string | undefined {
+  if (!effort) return effort;
+  const own = rungs
+    .map((r) => EFFORTS.indexOf(r.effort ?? ""))
+    .filter((level) => level >= 0)
+    .toSorted((a, b) => a - b);
+  const level = own.findLast((l) => l <= EFFORTS.indexOf(effort)) ?? own[0];
+  return level === undefined ? undefined : EFFORTS[level];
+}
+
 /**
  * GPT FIRST for workers (2026-12-08 18:27, the owner asked Thalamus to prefer GPT over Claude). The pick is made among
  * the allowed providers as before; then a pick whose peer sits on the first seat (Opus to Sol, Sonnet to Terra) runs
@@ -85,12 +114,13 @@ export function peerFirstLeaf(
   if (!first) return undefined;
   const peer = peerOf(key);
   if (!peer || supplyOfKey(peer) !== first || supplyOfKey(key) === first) return undefined;
+  // Like the pace rule below: no helper is moved onto a reserved or manual-only model.
+  if (isReservedKey(peer) || isManualOnlyThalamusModel(peer)) return undefined;
   const seat = full.supplies.get(supplyOfKey(peer));
   if (seat?.spent || full.cooling?.has(supplyOfKey(peer))) return undefined;
   const rungs = full.rungs.filter((r) => r.key === peer);
   if (rungs.length === 0) return undefined;
-  const same = rungs.find((r) => r.effort === effort);
-  return { key: peer, effort: same ? same.effort : effort, from: key };
+  return { key: peer, effort: peerEffort(effort, rungs), from: key };
 }
 
 /**
@@ -98,6 +128,7 @@ export function peerFirstLeaf(
  * the model of the same tier on the other subscription (`THALAMUS_PEERS`, the cron band in miniature), when the peer's
  * supply is further behind its even pace before reset. Never a reserved or manual-only peer (Fable, Astra), never a
  * seat that is spent, cooling or without a known pace. The pace line is returned either way, for the feed. Pure.
+ * (Astra reaches a turn as the read-only sparring helper instead: src/shared/thalamus-advisor.ts, 2026-12-18.)
  */
 export function pacePeerLeaf(
   key: string,
@@ -124,8 +155,7 @@ export function pacePeerLeaf(
   ) {
     return { pace };
   }
-  const same = rungs.find((r) => r.effort === effort);
-  return { swap: { key: peer, effort: same ? same.effort : effort, from: key }, pace };
+  return { swap: { key: peer, effort: peerEffort(effort, rungs), from: key }, pace };
 }
 
 export function createLeafResolver(
@@ -150,6 +180,63 @@ export function createLeafResolver(
         const nowMs = d.now();
         const full = d.board(nowMs);
         if (!full) return undefined;
+        const outlooks = full.outlooks ?? new Map();
+        // CODE RUNS ON OPUS OR ASTRA (2026-12-21, owner order): a code unit (by its words or the code files it
+        // declares it writes) goes through the quota share between the two before any pricing, in shadow too. Whether
+        // the pick can really run is the spawn's check: it shares again on the live gates, or refuses with a wait text.
+        if (
+          site !== "round-table" &&
+          codeRuleOn() &&
+          isCodeWork(req.prompt, { writes: req.writes })
+        ) {
+          const id = `leaf:${nowMs}:${++n}`;
+          const rows = full.roleRungs?.("worker") ?? [];
+          let codeHeld = false;
+          const offered = codeKeys().flatMap((key) => {
+            const row = rows.find((r) => r.key === key);
+            // The spawn re-checks the reserve on the live gates; leaving a held Claude out here keeps the log honest.
+            if (req.reserve !== false && reserveBlocks(key, req.role ?? "worker", nowMs)) {
+              codeHeld = true;
+              return [];
+            }
+            return row ? [{ key, extraUsage: row.extraUsage === true }] : [];
+          });
+          // Paid credit after every plan with room: none while the reserve holds a plan (2026-12-25).
+          const live = codeHeld ? offered.filter((c) => !c.extraUsage) : offered;
+          const ranked = rankByShare({
+            candidates: live.length > 0 ? live : [{ key: THALAMUS_CODE_KEY, extraUsage: false }],
+            promptText: req.prompt,
+            leadKey: roleLead("worker"),
+            outlooks,
+          });
+          const key = ranked[0]?.candidate.key ?? THALAMUS_CODE_KEY;
+          const thinking = THALAMUS_FIXED_EFFORT[key] ?? req.thinking;
+          const reason = `code share: ${formatShare(ranked, outlooks, nowMs)}`;
+          d.record({
+            id,
+            runId: id,
+            kind: "leaf",
+            acted: true,
+            reason: "picked",
+            model: key,
+            detail: {
+              site,
+              label: req.label,
+              rule: QUOTA_SHARE_KIND,
+              ...(req.role ? { role: req.role } : {}),
+            },
+          });
+          console.log(
+            `[thalamus-auto] leaf site=${site} label=${req.label ?? "(none)"} chose=${key}` +
+              ` effort=${thinking ?? "(none)"} acted switch=${QUOTA_SHARE_KIND} ${reason}`,
+          );
+          picks += 1;
+          return {
+            model: toGptRuntimeKey(key, d.gptRuntime?.() ?? "embedded"),
+            ...(thinking ? { thinking } : {}),
+            reason,
+          };
+        }
         if (req.role && site !== "round-table") {
           const role = req.role;
           const id = `leaf:${nowMs}:${++n}`;
@@ -157,43 +244,65 @@ export function createLeafResolver(
           // The live board already admits only locally included/verified billing routes.
           // Role placement uses the two subscription seats, never second-opinion rungs.
           const roleRows = full.roleRungs?.(role);
-          const candidates = (roleRows ?? full.rungs).flatMap((r) => {
-            if (!/^(claude-code|openai-codex|codex)\//.test(r.key) || isReservedKey(r.key)) {
+          let roleHeld = false;
+          const offered = (roleRows ?? full.rungs).flatMap((r) => {
+            // The role's own pair is let through: Astra is reserved for the dial, not for the pair the owner gave it
+            // (2026-12-21). Without this a worker got NO model while Claude cooled down (gc-latent-b2 LATER item 1).
+            if (
+              !/^(claude-code|openai-codex|codex)\//.test(r.key) ||
+              (!roleRows && isReservedKey(r.key))
+            ) {
               return [];
             }
             const supply = supplyOfKey(r.key);
             const seat = full.supplies.get(supply);
             const window = full.contextWindowFor(r.key);
             const cooledModel = modelCoolingKey(r.key);
+            const reserved = req.reserve !== false && Boolean(reserveBlocks(r.key, role, nowMs));
+            if (reserved) roleHeld = true;
             if (
               (!roleRows && seat?.spent) ||
+              // Five-hour reserve (2026-12-24): the spawn plan refuses a held Claude, so it is never offered here.
+              reserved ||
               full.cooling?.has(supply) ||
               (cooledModel && full.cooling?.has(cooledModel as typeof supply)) ||
               (window !== undefined && estIn + LEAF_EXPECTED_OUT_TOKENS > window)
             )
               return [];
-            const pace = knownPace(seat);
             return [
               {
                 key: r.key,
                 effort: r.effort,
                 headroom:
                   "headroom" in r && typeof r.headroom === "number" ? r.headroom : undefined,
-                ...(pace !== undefined ? { pace } : {}),
+                ...("extraUsage" in r && r.extraUsage === true ? { extraUsage: true } : {}),
               },
             ];
           });
-          // A spawned worker chooses inside its pair by pace (2026-12-13), like a ticket chat.
-          const ranked = rankRoleRoutes({ role, promptText: req.prompt, candidates, paced: true });
+          // Paid credit after every plan with room: none while the reserve holds a plan (2026-12-25).
+          const candidates = roleHeld ? offered.filter((c) => !c.extraUsage) : offered;
+          // QUOTA SHARE (2026-12-21): strength, room in every window and time to reset, with Astra's head start.
+          const leadKey = roleLead(role);
+          const ranked = rankRoleRoutes({
+            role,
+            promptText: req.prompt,
+            candidates,
+            ...(leadKey ? { preferredKey: leadKey } : {}),
+            ...(quotaShareOn() ? { share: { outlooks } } : {}),
+          });
           const [pick] = ranked;
           const acts = Boolean(pick) && leafActsFor(cfg, site);
-          const paceIds = [...new Set(ranked.map((c) => supplyOfKey(c.key)))];
-          const paceLine = `pace: ${formatSupplyPace(paceIds, full.supplies)}`;
-          const paceUsed = ranked.every((c) => c.pace !== undefined);
-          const reason = pick
-            ? `${paceUsed ? paceLine : `pace unknown (${paceLine.slice(6)}), strength + room`} → ` +
-              `${pick.key}${pick.effort ? `@${pick.effort}` : ""} (spawned ${role} pair)`
-            : undefined;
+          const shareLine = formatShare(
+            rankByShare({
+              candidates: ranked,
+              promptText: req.prompt,
+              ...(leadKey ? { leadKey } : {}),
+              outlooks,
+            }),
+            outlooks,
+            nowMs,
+          );
+          const reason = pick ? `${role} share: ${shareLine}` : undefined;
           d.record({
             id,
             runId: id,
@@ -201,13 +310,13 @@ export function createLeafResolver(
             acted: acts,
             reason: !pick ? "no-option" : acts ? "picked" : "would-pick",
             ...(pick ? { model: pick.key } : {}),
-            detail: { site, role, label: req.label, effort: pick?.effort, pace: paceLine },
+            detail: { site, role, label: req.label, effort: pick?.effort, share: shareLine },
           });
           if (pick) {
             console.log(
               `[thalamus-auto] spawn site=${site} role=${role} label=${req.label ?? "(none)"}` +
                 ` chose=${pick.key} effort=${pick.effort ?? "(none)"} ${acts ? "acted" : "shadow"}` +
-                ` ${paceUsed ? "paced" : "pace-unknown"} ${paceLine}`,
+                ` switch=${QUOTA_SHARE_KIND} ${shareLine}`,
             );
           }
           if (!pick || !acts) return undefined;
@@ -219,16 +328,17 @@ export function createLeafResolver(
           };
         }
         const allowed = new Set(cfg.orchestrate.allowedLeafProviders);
-        const board: ThalamusBoardLike = builderBoard(
-          {
-            ...full,
-            rungs: full.rungs.filter((r) =>
-              allowed.has(r.key.slice(0, Math.max(0, r.key.indexOf("/")))),
-            ),
-          },
-          site,
-          d.stopModel ?? (() => undefined),
-        );
+        // The rungs this leaf may run on: the allowed providers, and no Claude the five-hour reserve holds (a running
+        // child's re-pick, `reserve: false`, is not held). The pick is priced on them; its peer must be among them.
+        const open: ThalamusBoardLike = {
+          ...full,
+          rungs: full.rungs.filter(
+            (r) =>
+              allowed.has(r.key.slice(0, Math.max(0, r.key.indexOf("/")))) &&
+              (req.reserve === false || !reserveBlocks(r.key, req.role ?? "worker", nowMs)),
+          ),
+        };
+        const board = builderBoard(open, site, d.stopModel ?? (() => undefined));
         const id = `leaf:${nowMs}:${++n}`;
         const unit: Unit = {
           id,
@@ -267,18 +377,23 @@ export function createLeafResolver(
           return undefined;
         }
         // PACE by default (2026-12-13): the priced pick or its peer, whichever supply is further behind its pace. An
-        // explicit OPENCLAW_THALAMUS_PEER_FIRST=openai|anthropic still puts that seat first, as on 2026-12-08.
+        // explicit OPENCLAW_THALAMUS_PEER_FIRST=openai|anthropic still puts that seat first, as on 2026-12-08. The peer
+        // too must be of an allowed provider: the list is the owner's word on what may be billed.
         const peerEnv = process.env.OPENCLAW_THALAMUS_PEER_FIRST;
         const fixedFirst =
           peerEnv === "openai" || peerEnv === "anthropic" ? resolvePeerFirst(peerEnv) : undefined;
         const paced = fixedFirst
           ? undefined
-          : pacePeerLeaf(dec.chosen.rung.key, dec.chosen.rung.effort, full);
+          : pacePeerLeaf(dec.chosen.rung.key, dec.chosen.rung.effort, open);
         const swap = fixedFirst
-          ? peerFirstLeaf(dec.chosen.rung.key, dec.chosen.rung.effort, full, fixedFirst)
+          ? peerFirstLeaf(dec.chosen.rung.key, dec.chosen.rung.effort, open, fixedFirst)
           : paced?.swap;
         const key = swap?.key ?? dec.chosen.rung.key;
         const effort = swap ? swap.effort : dec.chosen.rung.effort;
+        // The price of what runs. A peer that was not priced has none: the first pick's price is not its own.
+        const price = swap
+          ? dec.options?.find((o) => o.rung.key === key && o.rung.effort === effort)?.price
+          : dec.chosen.price;
         const paceLine = paced?.pace ? `pace: ${paced.pace}` : undefined;
         const reason = paceLine
           ? `${paceLine} → ${key}${effort ? `@${effort}` : ""}${swap ? ` (peer of ${swap.from})` : ""}`
@@ -298,7 +413,7 @@ export function createLeafResolver(
           model: key,
           detail: {
             effort,
-            price: dec.chosen.price,
+            ...(price !== undefined ? { price } : {}),
             site,
             ...(swap ? { peerOf: swap.from } : {}),
             ...(paceLine ? { pace: paceLine } : {}),

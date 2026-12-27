@@ -414,17 +414,52 @@ describe("external cli oauth resolution", () => {
     ]);
   });
 
-  it("ignores Claude CLI token credentials", () => {
+  it("carries a vault-delivered Claude CLI login with no refresh token", () => {
     mocks.readClaudeCliCredentialsCached.mockReturnValue({
       type: "token",
       provider: "anthropic",
       token: "claude-cli-token",
-      expires: Date.now() + 5 * 24 * 60 * 60_000,
+      expires: Date.now() + 5 * 60 * 60_000,
     });
 
     const profiles = resolveExternalCliAuthProfiles(makeStore());
 
-    expect(profiles).toEqual([]);
+    expect(profiles).toEqual([
+      {
+        profileId: CLAUDE_CLI_PROFILE_ID,
+        credential: expect.objectContaining({
+          type: "oauth",
+          provider: "claude-cli",
+          access: "claude-cli-token",
+          refresh: "",
+        }),
+      },
+    ]);
+  });
+
+  it("replaces a still-valid vault Claude token when the vault renews the login file", () => {
+    mocks.readClaudeCliCredentialsCached.mockReturnValue({
+      type: "token",
+      provider: "anthropic",
+      token: "claude-cli-renewed",
+      expires: Date.now() + 6 * 60 * 60_000,
+    });
+    const old = makeOAuthCredential({
+      provider: "claude-cli",
+      access: "claude-cli-previous",
+      refresh: "",
+      expires: Date.now() + 2 * 60 * 60_000,
+    });
+
+    expect(resolveExternalCliAuthProfiles(makeStore(CLAUDE_CLI_PROFILE_ID, old))).toEqual([
+      {
+        profileId: CLAUDE_CLI_PROFILE_ID,
+        credential: expect.objectContaining({ access: "claude-cli-renewed", refresh: "" }),
+      },
+    ]);
+    // Same token on both sides: nothing to overlay.
+    const same = { ...old, access: "claude-cli-renewed" };
+    expect(resolveExternalCliAuthProfiles(makeStore(CLAUDE_CLI_PROFILE_ID, same))).toEqual([]);
   });
 
   it("resolves fresher minimax external oauth profiles as runtime overlays", () => {

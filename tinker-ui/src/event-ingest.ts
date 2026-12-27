@@ -1,11 +1,11 @@
 // FORK 2026-09-24 — TINKER_UI_DESIGN_BIBLE/logging.md §9 step 7 (the UI half) and the
 // `ui.context.action` row of step 8.
 //
-// WHAT. The page's three catalog rows — `ui.outbox.state` and `ui.prompt.state` (§4.5),
-// `ui.context.action` (§4.7) — reach the gateway's events database only through the `logs.ingest`
-// RPC (§8.2): the UI never opens the file (§7.5). This module is that client. A producer hands it
-// an event made by one of the three builders below; it keeps a small bounded buffer and ships
-// batches from a timer, never on the caller's stack.
+// WHAT. The page's four catalog rows — `ui.outbox.state`, `ui.prompt.state` and `ui.view.shift`
+// (§4.5), `ui.context.action` (§4.7) — reach the gateway's events database only through the
+// `logs.ingest` RPC (§8.2): the UI never opens the file (§7.5). This module is that client. A
+// producer hands it an event made by one of the four builders below; it keeps a small bounded
+// buffer and ships batches from a timer, never on the caller's stack.
 //
 // THE WIRE (§8.2):
 //   request  logs.ingest({ events: [{ name, tsMs, label, runId?, n1?, n2?, n3?, n4?, fields? }] })
@@ -70,7 +70,11 @@ import {
 import { PROMPT_STATES, type PromptStateTransition } from "./prompt-state.js";
 
 /** The catalog rows (src/infra/events/catalog.ts) flagged `uiIngestable: true`, and only those. */
-export type UiEventName = "ui.outbox.state" | "ui.prompt.state" | "ui.context.action";
+export type UiEventName =
+  | "ui.outbox.state"
+  | "ui.prompt.state"
+  | "ui.view.shift"
+  | "ui.context.action";
 
 export type UiEventSlot = "n1" | "n2" | "n3" | "n4";
 
@@ -80,6 +84,32 @@ export interface UiEventSpec {
   readonly slots: readonly UiEventSlot[];
   readonly fields: Readonly<Record<string, readonly string[]>>;
 }
+
+/**
+ * prompt-queue.md §2's states as they travel and are stored: lower case (§10). The gateway's gate
+ * matches exactly, so the capitals prompt-state.ts spells were refused on every row until
+ * 2026-12-24 (§11 O12).
+ */
+const PROMPT_STATE_LABELS: readonly string[] = PROMPT_STATES.map((s) => s.toLowerCase());
+
+/** The steps of the page that trace the view (app.ts `traceView`, and the history merge). */
+export const UI_VIEW_SOURCES = [
+  "boot",
+  "deep_link",
+  "offline_boot",
+  "paint",
+  "file_in_area",
+  "root_on_screen",
+  "head",
+  "tab_switch",
+  "attach",
+  "history",
+] as const;
+
+/** viewed = the head names another chat than the one viewed; list = the list holds another chat;
+ * area = the page moved to another area. */
+export const UI_VIEW_SHIFT_PARTS = ["viewed", "list", "area"] as const;
+export type UiViewShiftPart = (typeof UI_VIEW_SHIFT_PARTS)[number];
 
 const SCHEMA: Record<UiEventName, UiEventSpec> = {
   // §4.5 — label=to_state; n1=attempts, n2=age_ms; fields: from, proof; run_id=the entry id.
@@ -92,9 +122,15 @@ const SCHEMA: Record<UiEventName, UiEventSpec> = {
   // The catalog also declares `reason`. Nothing produces one: the (from, to) pair already names the
   // edge, so it is not in the closed shape, and an event that carried it would be refused here.
   "ui.prompt.state": {
-    labels: PROMPT_STATES,
+    labels: PROMPT_STATE_LABELS,
     slots: ["n1"],
-    fields: { from: PROMPT_STATES },
+    fields: { from: PROMPT_STATE_LABELS },
+  },
+  // §4.5 — label=source (the step that found it); fields: part, by. No chat is named.
+  "ui.view.shift": {
+    labels: UI_VIEW_SOURCES,
+    slots: [],
+    fields: { part: UI_VIEW_SHIFT_PARTS, by: ["owner", "page"] },
   },
   // §4.7 — label=action (evict, compact); fields: result (ok, error, noop).
   "ui.context.action": {
@@ -222,7 +258,7 @@ export function sanitizeUiEvent(event: unknown, tsMs: number): UiWireEvent | nul
   return wire;
 }
 
-// ─── The three builders: the only way a producer makes an event ─────────────────────────────────
+// ─── The four builders: the only way a producer makes an event ──────────────────────────────────
 
 /**
  * `ui.outbox.state` from one transition outbox.ts wrote (`OutboxStore.onTransition`). run_id is the
@@ -246,10 +282,28 @@ export function outboxStateEvent(t: OutboxTransition, now: number): UiEvent {
 export function promptStateEvent(t: PromptStateTransition): UiEvent {
   return {
     name: "ui.prompt.state",
-    label: t.to,
+    label: t.to.toLowerCase(),
     runId: t.key,
     n1: t.msInFrom,
-    fields: { from: t.from },
+    fields: { from: t.from.toLowerCase() },
+  };
+}
+
+/**
+ * `ui.view.shift`: the page mixed two chats, or moved to another area. `source` is app.ts's own name
+ * for the step ("tab-switch", "file-in-area:<area>"); what follows a colon stays home. `touched` = a
+ * tap or a key in the seconds before (the browser's user activation), so `by: "page"` is a move
+ * nobody asked for. Undefined (the browser cannot say) leaves `by` out.
+ */
+export function viewShiftEvent(
+  source: string,
+  part: UiViewShiftPart,
+  touched: boolean | undefined,
+): UiEvent {
+  return {
+    name: "ui.view.shift",
+    label: source.split(":", 1)[0].replaceAll("-", "_"),
+    fields: { part, ...(touched === undefined ? {} : { by: touched ? "owner" : "page" }) },
   };
 }
 

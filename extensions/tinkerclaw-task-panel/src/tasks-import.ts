@@ -10,10 +10,13 @@ import { upsertBriefingPass } from "./store/briefing-pass.js";
 import { getDb } from "./store/db.js";
 import {
   addTask,
-  listTasks,
+  dayIsOf,
+  isRemovedTask,
+  todayISO,
   updateTask,
   type DismissalKind,
   type TaskAxis,
+  type TaskRow,
   type Hands,
 } from "./store/tasks.js";
 
@@ -49,6 +52,22 @@ export type ImportResult = {
   dropped_missing: string[];
 };
 
+const DROPPED_BY_IMPORT = "manifest_omission";
+
+/** The task was dropped, and by this importer: an earlier briefing had left it out. */
+function droppedByImport(db: ReturnType<typeof getDb>, task: TaskRow): boolean {
+  if (task.status !== "dropped") {
+    return false;
+  }
+  const last = db
+    .prepare(
+      `SELECT payload_json FROM task_event WHERE task_id = ? AND kind = 'status_changed'
+       ORDER BY id DESC LIMIT 1`,
+    )
+    .get(task.id) as { payload_json: string | null } | undefined;
+  return JSON.parse(last?.payload_json ?? "{}")?.note === DROPPED_BY_IMPORT;
+}
+
 export function importTaskManifest(
   cfg: ControlPanelResolvedConfig,
   manifest: TaskManifest,
@@ -65,20 +84,12 @@ export function importTaskManifest(
   });
 
   const db = getDb(cfg);
-  const existing = new Map<
-    string,
-    { id: string; status: string; source: string; dismissal_kind: DismissalKind | null }
-  >();
+  const existing = new Map<string, TaskRow>();
   if (manifest.tasks.length > 0) {
     const placeholders = manifest.tasks.map(() => "?").join(",");
     const rows = db
-      .prepare(`SELECT id, status, source, dismissal_kind FROM task WHERE id IN (${placeholders})`)
-      .all(...manifest.tasks.map((t) => t.id)) as Array<{
-      id: string;
-      status: string;
-      source: string;
-      dismissal_kind: DismissalKind | null;
-    }>;
+      .prepare(`SELECT * FROM task WHERE id IN (${placeholders})`)
+      .all(...manifest.tasks.map((t) => t.id)) as TaskRow[];
     for (const r of rows) existing.set(r.id, r);
   }
 
@@ -90,10 +101,33 @@ export function importTaskManifest(
     dropped_missing: [],
   };
 
+  // SPEC.md, `tasks.import`: a day that the person chose stands, also once it has come. A task that is done, deleted,
+  // snoozed or moved to a later day is not the briefing's any more.
+  const today = todayISO();
+  const isLater = (t: TaskRow) => (t.due_date ?? "").slice(0, 10) > today;
+  const hasDayOfPerson = (t: TaskRow) =>
+    (dayIsOf(cfg, t.id) ?? (isLater(t) ? "person" : "briefing")) === "person";
+  const isStillTheBriefings = (t: TaskRow) =>
+    (t.status === "open" || t.status === "in_progress") && !(isLater(t) && hasDayOfPerson(t));
+
+  // The day's progress counts the briefings that were read today. One that nobody has read yet takes no task from them.
+  const readToday = db
+    .prepare(`SELECT id FROM briefing_pass WHERE date = ? AND delivered_to_user_at IS NOT NULL`)
+    .pluck()
+    .all(today) as string[];
+  const passOf = (t: TaskRow) =>
+    readToday.includes(t.briefing_pass_id ?? "") && !readToday.includes(manifest.pass_id)
+      ? t.briefing_pass_id
+      : manifest.pass_id;
+
   for (const entry of manifest.tasks) {
     const prior = existing.get(entry.id);
 
     if (!prior) {
+      if (isRemovedTask(cfg, entry.id)) {
+        result.skipped_dismissed.push({ id: entry.id, dismissal_kind: null });
+        continue;
+      }
       addTask(cfg, {
         id: entry.id,
         text: entry.text,
@@ -102,7 +136,7 @@ export function importTaskManifest(
         source_ref: entry.source_ref ?? null,
         briefing_pass_id: manifest.pass_id,
         priority_axis: entry.priority_axis ?? null,
-        priority_rank: entry.priority_rank ?? 50,
+        priority_rank: entry.priority_rank,
         due_date: entry.due_date ?? null,
         est_minutes: entry.est_minutes ?? null,
         hands: entry.hands ?? null,
@@ -114,12 +148,14 @@ export function importTaskManifest(
       continue;
     }
 
-    if (prior.status === "resolved" && !entry.force_reopen) {
+    if (prior.status === "dismissed") {
+      result.skipped_dismissed.push({ id: entry.id, dismissal_kind: prior.dismissal_kind });
       continue;
     }
 
-    if (prior.status === "dismissed") {
-      result.skipped_dismissed.push({ id: entry.id, dismissal_kind: prior.dismissal_kind });
+    const comesBack =
+      prior.status === "resolved" ? entry.force_reopen === true : droppedByImport(db, prior);
+    if (!comesBack && !isStillTheBriefings(prior)) {
       continue;
     }
 
@@ -129,26 +165,38 @@ export function importTaskManifest(
       context_md: entry.context_md ?? null,
       source: prior.source,
       source_ref: entry.source_ref ?? null,
-      briefing_pass_id: manifest.pass_id,
+      briefing_pass_id: passOf(prior),
       priority_axis: entry.priority_axis ?? null,
-      priority_rank: entry.priority_rank ?? 50,
-      due_date: entry.due_date ?? null,
+      priority_rank: entry.priority_rank,
+      // A done task that a briefing opens again is a new round, with a day of its own.
+      due_date:
+        prior.status !== "resolved" && hasDayOfPerson(prior) ? null : (entry.due_date ?? null),
       est_minutes: entry.est_minutes ?? null,
       hands: entry.hands ?? null,
       inferred_signal: entry.inferred_signal,
       metadata: entry.metadata,
       recurrence_rule_text: entry.recurrence_rule_text ?? null,
     });
+    if (comesBack) {
+      const note = prior.status === "resolved" ? "force_reopen" : "named_again";
+      updateTask(cfg, { id: entry.id, status: "open", note });
+    }
     result.updated.push(entry.id);
   }
 
   if (manifest.prune_missing) {
     const manifestIds = new Set(manifest.tasks.map((t) => t.id));
-    const briefingOpenTasks = listTasks(cfg, {
-      status: ["open", "in_progress"],
-    }).filter((t) => t.source === "briefing" && !manifestIds.has(t.id));
+    // Not listTasks: it is a page for the screen and stops at 500 rows.
+    const briefingOpenTasks = db
+      .prepare(
+        "SELECT * FROM task WHERE source = 'briefing' AND status IN ('open','in_progress') ORDER BY id",
+      )
+      .all() as TaskRow[];
     for (const orphan of briefingOpenTasks) {
-      updateTask(cfg, { id: orphan.id, status: "dropped", note: "manifest_omission" });
+      if (manifestIds.has(orphan.id) || hasDayOfPerson(orphan)) {
+        continue;
+      }
+      updateTask(cfg, { id: orphan.id, status: "dropped", note: DROPPED_BY_IMPORT });
       result.dropped_missing.push(orphan.id);
     }
   }

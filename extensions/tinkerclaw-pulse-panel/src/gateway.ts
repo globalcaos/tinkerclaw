@@ -137,7 +137,8 @@ export function registerPulsePanelMethods(params: {
       const rows = queryObservations(cfg, {
         metric_id: p.id,
         from_ts: typeof p.from_ts === "number" ? p.from_ts : undefined,
-        to_ts: typeof p.to_ts === "number" ? p.to_ts : undefined,
+        // A point later than now comes from a wrong clock; it is not the newest figure, nor the end of the graph.
+        to_ts: typeof p.to_ts === "number" ? p.to_ts : Date.now(),
         limit: typeof p.limit === "number" ? p.limit : undefined,
       });
       respond(true, { observations: rows });
@@ -176,7 +177,8 @@ export function registerPulsePanelMethods(params: {
   register(
     ["pulsepanel.metrics.retire"],
     ok(({ params: p, respond }) => {
-      if (typeof p?.id !== "string") {
+      const at = p?.retiredAt === undefined ? Date.now() : p.retiredAt;
+      if (typeof p?.id !== "string" || (at !== null && typeof at !== "number")) {
         respond(false, undefined, {
           code: "invalid_argument",
           message:
@@ -184,8 +186,6 @@ export function registerPulsePanelMethods(params: {
         });
         return;
       }
-      const at =
-        p.retiredAt === null ? null : typeof p.retiredAt === "number" ? p.retiredAt : Date.now();
       if (!setMetricRetired(cfg, p.id, at)) {
         respond(false, undefined, { code: "not_found", message: `no metric with id ${p.id}` });
         return;

@@ -63,16 +63,35 @@ describe("stuckGroups", () => {
     );
     assert.equal(G.stuckCount(g), 4);
   });
-  it("a claim's proof falls back to the card's sentence and link", () => {
+  // FORK 2026-12-25: a bare `--claimed` on s28 of t-mxyfybtoowok showed the card's sentence (about another step) as
+  // its proof, and the reader is asked to close a step on that proof. A step's proof is its own or none.
+  it("a claim without its own proof says so; the card's line follows, marked as the card's", () => {
     const c = card("t-b", [step("s1", { state: "claimed" })], {
-      line: "Merged as abc123",
-      link: { href: "/tmp/proof.md" },
+      line: "Voice queue live",
+      link: { href: "/tmp/voice.md" },
     });
-    assert.equal(G.stuckGroups({ cards: [c] }).check[0].proof, "Merged as abc123 · /tmp/proof.md");
+    const e = G.stuckGroups({ cards: [c] }).check[0];
+    assert.equal(e.proof, "");
+    assert.equal(
+      G.stuckLine("check", e),
+      "- t-b · s1 · check · no proof given (card's line, not proof: Voice queue live, /tmp/voice.md) · do s1",
+    );
+    assert.doesNotMatch(G.stuckLine("check", e), /· proof: /);
+  });
+  it("a claim with its own proof shows that proof, never the card's line", () => {
+    const c = card("t-c", [step("s1", { state: "claimed", proof: "merged 7dc6fa0aec29" })], {
+      line: "Voice queue live",
+    });
+    const e = G.stuckGroups({ cards: [c] }).check[0];
+    assert.equal(e.proof, "merged 7dc6fa0aec29");
+    assert.equal(
+      G.stuckLine("check", e),
+      "- t-c · s1 · check · proof: merged 7dc6fa0aec29 · do s1",
+    );
   });
   it("lines in the reminder's card · step shape, every group capped with its 'and N more'", () => {
     const lines = G.stuckLines(g);
-    assert.equal(lines[0], "- t-a · s1 · check · proof: none given · do s1");
+    assert.equal(lines[0], "- t-a · s1 · check · no proof given · do s1");
     assert.equal(lines[1], "- t-a · s2 · stopped · quiet 3 h · do s2");
     const many = { check: [], stopped: [], overdue: [], backfill: [] };
     for (let i = 0; i < 15; i++) {
@@ -83,9 +102,9 @@ describe("stuckGroups", () => {
     assert.match(capped[12], /and 3 more backfill steps/);
   });
   it("the sweep text names the area and the tool, and forbids NO_REPLY after starting", () => {
-    const t = G.sweepText({ area: "the book", cli: "/x/openclaw-ticket.mjs" });
-    assert.match(t, /Stuck sweep for the book/);
-    assert.match(t, /node \/x\/openclaw-ticket\.mjs card stuck the book/);
+    const t = G.sweepText({ area: "thebook", cli: "/x/openclaw-ticket.mjs" });
+    assert.match(t, /Stuck sweep for thebook/);
+    assert.match(t, /node \/x\/openclaw-ticket\.mjs card stuck thebook/);
     assert.match(t, /never answer NO_REPLY/);
   });
 });
@@ -276,5 +295,27 @@ describe("cause 6: a child's end that never reached its parent", () => {
     assert.ok(m.startsWith(G.GUARD_MARK));
     assert.match(m, /agent:main:subagent:c1 ended at \d\d:\d\d \(ok\)/);
     assert.match(m, /claim the step with proof/);
+  });
+});
+
+describe("the ticket command in the guard's texts", () => {
+  it("is one the shell can run when the tool's folder has a space", () => {
+    const cli = "/srv/My Tools/openclaw-ticket.mjs";
+    const claimed = {
+      card: "t-a",
+      step: "s1",
+      label: "x",
+      ticket: TK,
+      proof: "p",
+      waitsFor: "",
+      quietMs: 0,
+    };
+    for (const text of [
+      G.sweepText({ area: "garden", cli }),
+      G.claimedBlock({ check: [claimed], fromTicket: TK, cli }),
+      G.nudgeMessage([{ card: "t-a", step: "s1", label: "do s1" }], cli),
+    ]) {
+      assert.match(text, /`node '\/srv\/My Tools\/openclaw-ticket\.mjs' card st/);
+    }
   });
 });

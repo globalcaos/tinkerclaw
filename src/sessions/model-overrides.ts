@@ -1,5 +1,8 @@
 import type { SessionEntry } from "../config/sessions.js";
+import { createSubsystemLogger } from "../logging/subsystem.js";
 import { normalizeOptionalString } from "../shared/string-coerce.js";
+
+const log = createSubsystemLogger("model-switch");
 
 export type ModelOverrideSelection = {
   provider: string;
@@ -13,7 +16,9 @@ export function applyModelOverrideToSessionEntry(params: {
   profileOverride?: string;
   profileOverrideSource?: "auto" | "user";
   selectionSource?: "auto" | "user";
-  markLiveSwitchPending?: boolean;
+  liveSwitchSource?: string;
+  /** "agent" when an agent (not the owner's page) wrote this pin; any other write clears the mark (code rule). */
+  pinnedBy?: "agent";
 }): { updated: boolean } {
   const { entry, selection, profileOverride } = params;
   const profileOverrideSource = params.profileOverrideSource ?? "user";
@@ -60,6 +65,14 @@ export function applyModelOverrideToSessionEntry(params: {
       entry.modelOverrideSource = selectionSource;
       updated = true;
     }
+  }
+
+  // CODE RUNS ON OPUS (2026-12-17): who wrote the pin. Only a pin an agent wrote carries the mark.
+  const pinnedBy = !selection.isDefault && params.pinnedBy === "agent" ? "agent" : undefined;
+  if (entry.modelOverrideBy !== pinnedBy) {
+    if (pinnedBy) entry.modelOverrideBy = pinnedBy;
+    else delete entry.modelOverrideBy;
+    updated = true;
   }
 
   // Model overrides supersede previously recorded runtime model identity.
@@ -123,8 +136,11 @@ export function applyModelOverrideToSessionEntry(params: {
 
   // Clear stale fallback notice when the user explicitly switches models.
   if (updated) {
-    if (selectionUpdated && params.markLiveSwitchPending) {
+    if (selectionUpdated && params.liveSwitchSource) {
       entry.liveModelSwitchPending = true;
+      log.info(
+        `source=${params.liveSwitchSource} sessionId=${entry.sessionId} target=${selection.provider}/${selection.model}`,
+      );
     }
     delete entry.fallbackNoticeSelectedModel;
     delete entry.fallbackNoticeActiveModel;

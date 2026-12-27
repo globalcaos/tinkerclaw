@@ -1,3 +1,4 @@
+import { ownerWords } from "openclaw/plugin-sdk/fork-prompt-envelope";
 import type { RecipeParamSpec } from "./recipe-author.js";
 import { SECRET_MASK, type VarStore } from "./recipe-var-store.js";
 
@@ -7,18 +8,22 @@ import { SECRET_MASK, type VarStore } from "./recipe-var-store.js";
 // param unresolved, BROCA ASKS the operator durably: it emits the ask (the
 // caller's job) and then this resolver POLLS the conversation until the answer
 // arrives or the deadline passes. It mirrors spawnRecipeRewrite's spawn→wait→
-// history seam (recipe-rpcs.ts) — same `chat.history` poll, same newest→oldest
-// assistant/operator scan — but as a deadline-bounded poll LOOP rather than a
-// single wait, because the human reply is asynchronous.
+// history seam (recipe-rpcs.ts) — same `chat.history` poll — but as a
+// deadline-bounded poll LOOP rather than a single wait, because the human reply is
+// asynchronous.
+//
+// WHICH MESSAGES COUNT (FORK 2026-12-22): only what a person wrote after the ask,
+// oldest first and each message once. An answer or a "yes" from before the ask, or a
+// "yes" from before the value it would confirm, decides nothing.
 //
 // SECRETS (PII boundary, the load-bearing invariant): a `secret:true` param is
 // NEVER persisted on the first answer. The operator must send an explicit CONFIRM
 // turn ('yes' / 'save' / 'confirm' / 'ok') AFTER giving the value before it is
-// written to the VarStore. Until confirmed the raw secret is held only in memory,
-// never persisted, and is ALWAYS returned MASKED (SECRET_MASK) in the answer map
-// — so a secret value can never leak through this resolver's return value or any
-// log line. A non-secret value is persisted immediately (secret=false) and
-// returned verbatim.
+// written to the VarStore; a 'no' takes the value back. Until confirmed the raw
+// secret is held only in memory, never persisted, and is ALWAYS returned MASKED
+// (SECRET_MASK) in the answer map — so a secret value can never leak through this
+// resolver's return value or any log line. A non-secret value is persisted
+// immediately (secret=false) and returned verbatim.
 //
 // BEST-EFFORT: the whole resolver is wrapped in try/catch and returns `null` on
 // ANY error (and on a deadline with no parseable reply). It never throws into the
@@ -35,6 +40,10 @@ export type AskGatewayCall = <T = Record<string, unknown>>(args: {
 export interface AskMessage {
   role?: string;
   content?: unknown;
+  /** Epoch ms, or an ISO string. */
+  timestamp?: number | string;
+  /** Whose row it is: `id` names one of the chat itself; `importedFrom` marks a copy from the CLI's own record. */
+  __openclaw?: { id?: string; externalId?: string; importedFrom?: string };
 }
 
 /** The ASK event the resolver consumes: which vars are still missing + how long to wait. */
@@ -63,10 +72,24 @@ export interface MakeAskResolverDeps {
 /** The resolver: returns the answered `{name: value}` map (secrets MASKED), or `null` on timeout/error. */
 export type AskResolver = (ev: AskEvent) => Promise<Record<string, string> | null>;
 
-/** Words that count as an explicit confirm turn for persisting a secret. */
-const CONFIRM_WORDS = new Set(["yes", "y", "save", "confirm", "ok", "okay", "sure"]);
+/** Words that open an explicit confirm turn for persisting a secret, and words that take the secret back. */
+const CONFIRM_WORDS = "yes|y|save|confirm|ok|okay|sure";
+const DENY_WORDS = "no|n|cancel";
+/** "yes", "Yes. Save it.", "ok, go": but not "ok-123", which can be a value. */
+const turnOpenedBy = (words: string) =>
+  new RegExp(`^(?:${words})(?=[\\s,;]|[.!]+(?:\\s|$)|$)`, "i");
+const CONFIRM_TURN = turnOpenedBy(CONFIRM_WORDS);
+const DENY_TURN = turnOpenedBy(DENY_WORDS);
+const YES_OR_NO_ALONE = new RegExp(`^(?:${CONFIRM_WORDS}|${DENY_WORDS})[.!]*$`, "i");
 
 const DEFAULT_POLL_INTERVAL_MS = 3_000;
+
+/** How far apart the gateway, too, takes a row and its imported copy for the same message. */
+const COPY_WINDOW_MS = 5 * 60_000;
+
+/** A busy chat hands its queued messages over as one row: a title, then each message under a line of its own. */
+const QUEUED_TITLE = /^\[Queued? [^\]\n]*\]/;
+const QUEUED_ITEM = /\n\n---\nQueued #\d+[^\n]*\n/;
 
 /** Extract plain text from a chat.history message's `content` (string or content-block array). */
 function messageText(content: unknown): string {
@@ -95,41 +118,88 @@ function isOperatorRole(role: unknown): boolean {
   return role === "user" || role === "operator" || role === "human";
 }
 
-/** Is this reply text an explicit confirm turn (for the secret-save gate)? */
-function isConfirmTurn(text: string): boolean {
-  const t = text
-    .trim()
-    .toLowerCase()
-    .replace(/[.!]+$/, "");
-  if (CONFIRM_WORDS.has(t)) return true;
-  // also accept a leading confirm word ("yes, save it")
-  const first = t.split(/[\s,]+/)[0] ?? "";
-  return CONFIRM_WORDS.has(first);
+/** One row of the chat with something a person wrote. */
+interface OperatorRow {
+  key: string;
+  time: number | undefined;
+  imported: boolean;
+  words: string;
+}
+
+/** The rows with a person's own words, in the order of the chat. Tool results and agents' turns have none. */
+function operatorRows(messages: AskMessage[]): OperatorRow[] {
+  const rows: OperatorRow[] = [];
+  for (const message of messages) {
+    const words = isOperatorRole(message?.role)
+      ? ownerWords(messageText(message.content))
+      : undefined;
+    if (words === undefined) {
+      continue;
+    }
+    const at =
+      typeof message.timestamp === "string" ? Date.parse(message.timestamp) : message.timestamp;
+    const time = Number.isFinite(at) ? at : undefined;
+    const meta = message.__openclaw;
+    const sameBefore = rows.filter((row) => row.time === time && row.words === words).length;
+    rows.push({
+      key: meta?.id ?? meta?.externalId ?? JSON.stringify([time, sameBefore, words]),
+      time,
+      imported: meta?.importedFrom !== undefined,
+      words,
+    });
+  }
+  return rows;
+}
+
+/** Is one of these rows the imported copy of the other? */
+function isCopy(a: OperatorRow, b: OperatorRow): boolean {
+  const plain = (row: OperatorRow) => row.words.replace(/\s+/g, " ");
+  return (
+    a.imported !== b.imported &&
+    plain(a) === plain(b) &&
+    (a.time === undefined || b.time === undefined || Math.abs(a.time - b.time) <= COPY_WINDOW_MS)
+  );
+}
+
+/** The messages in one row's words: several when they were queued, none when they cannot be told apart. */
+function messagesIn(words: string): string[] {
+  const [first = "", ...queued] = words.split(QUEUED_ITEM);
+  return QUEUED_TITLE.test(first) ? queued.flatMap((text) => ownerWords(text) ?? []) : [words];
 }
 
 /**
- * PURE. Parse one operator reply into a `{name: value}` map for the still-missing vars.
- *  - Exactly one missing var → the WHOLE reply (trimmed) is the value.
- *  - Multiple missing vars → one `name: value` line per var (case-sensitive name match).
- * Returns only the vars it could parse; unmatched vars are simply absent (keep polling).
+ * Can a reply without a name in front be this var's value? A "yes" or an "ok" is rather a word about the question, so
+ * it is a value only where the declaration knows it, and never a secret's.
  */
-export function parseAskReply(text: string, missingNames: string[]): Record<string, string> {
-  const out: Record<string, string> = {};
-  const trimmed = text.trim();
-  if (trimmed === "") return out;
-
-  if (missingNames.length === 1) {
-    out[missingNames[0]] = trimmed;
-    return out;
+function canBeValue(reply: string, spec: RecipeParamSpec | undefined): boolean {
+  if (spec?.secret) {
+    return !CONFIRM_TURN.test(reply) && !DENY_TURN.test(reply);
   }
+  if (!YES_OR_NO_ALONE.test(reply)) {
+    return true;
+  }
+  return spec?.type === "boolean"
+    ? /^(?:yes|no)\b/i.test(reply)
+    : spec?.type === "enum" && spec.enum?.includes(reply) === true;
+}
 
-  const wanted = new Set(missingNames);
-  for (const rawLine of trimmed.split(/\r?\n/)) {
-    const m = rawLine.match(/^\s*([A-Za-z0-9_.-]+)\s*[:=]\s*(.+?)\s*$/);
-    if (!m) continue;
-    const [, name, value] = m;
-    if (wanted.has(name) && out[name] === undefined && value.trim() !== "") {
-      out[name] = value.trim();
+/**
+ * PURE. The `name: value` (or `name = value`) lines of one operator reply, for the vars that were asked for. The case
+ * of a name does not matter, because a phone starts a reply with a capital. Any other line is left out.
+ */
+export function parseNamedValues(text: string, names: string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^\s*([^:=]+?)\s*[:=]\s*(.+?)\s*$/);
+    if (!m) {
+      continue;
+    }
+    const [, written, value] = m;
+    const name =
+      names.find((n) => n === written) ??
+      names.find((n) => n.toLowerCase() === written.toLowerCase());
+    if (name !== undefined) {
+      out[name] = value;
     }
   }
   return out;
@@ -137,10 +207,13 @@ export function parseAskReply(text: string, missingNames: string[]): Record<stri
 
 /**
  * Build the durable-ASK resolver. The returned async fn polls `chat.history` every
- * `pollIntervalMs` until the deadline (`now() + ev.timeoutMs`), scans newest→oldest
- * for the operator reply answering the ask, persists each answered var to the
+ * `pollIntervalMs` until the deadline (`now() + ev.timeoutMs`), takes the operator's
+ * new messages oldest first as the answer to the ask, persists each answered var to the
  * VarStore (secrets only after an explicit confirm turn), and returns the answer
  * map with secrets MASKED. Returns `null` on deadline-with-no-reply or any error.
+ *
+ * A reply answers with `name: value` lines, or, when only one var is still open, with
+ * the bare value.
  */
 export function makeAskResolver(deps: MakeAskResolverDeps): AskResolver {
   const pollIntervalMs = deps.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
@@ -150,84 +223,100 @@ export function makeAskResolver(deps: MakeAskResolverDeps): AskResolver {
 
   return async function resolveAsk(ev: AskEvent): Promise<Record<string, string> | null> {
     try {
-      const missingNames = (ev.missingVars ?? []).map((v) => v.name);
-      if (missingNames.length === 0) return null;
+      const names = (ev.missingVars ?? []).map((v) => v.name);
+      if (names.length === 0) {
+        return null;
+      }
 
-      const deadline = now() + ev.timeoutMs;
-      // answered-but-unconfirmed secrets are held here (raw), NEVER persisted/returned raw.
-      const pendingSecrets: Record<string, string> = {};
-      const answered: Record<string, string> = {}; // returned map (secrets masked)
-      const isSecret = (name: string): boolean => deps.declaredParams?.[name]?.secret === true;
+      const askedAt = now();
+      const deadline = askedAt + ev.timeoutMs;
+      const specOf = (name: string) => deps.declaredParams?.[name];
+      const isSecret = (name: string): boolean => specOf(name)?.secret === true;
+      const values: Record<string, string> = {}; // raw; a secret leaves here only for the store
+      const unconfirmed = new Set<string>(); // secrets given but NEVER persisted yet
 
+      const take = (name: string, reply: string): void => {
+        const value = specOf(name)?.type === "boolean" ? reply.replace(/[.!]+$/, "") : reply;
+        if (values[name] === value) {
+          return; // said again: a confirmed secret stays confirmed
+        }
+        values[name] = value;
+        if (isSecret(name)) {
+          unconfirmed.add(name);
+        } else {
+          deps.varStore.set(ev.kitRef, name, value, false);
+        }
+      };
+      const read = (reply: string): void => {
+        const named = Object.entries(parseNamedValues(reply, names));
+        if (named.length > 0) {
+          named.forEach(([name, value]) => take(name, value));
+        } else if (unconfirmed.size > 0 && CONFIRM_TURN.test(reply)) {
+          unconfirmed.forEach((name) => deps.varStore.set(ev.kitRef, name, values[name], true));
+          unconfirmed.clear();
+        } else if (unconfirmed.size > 0 && DENY_TURN.test(reply)) {
+          unconfirmed.forEach((name) => delete values[name]);
+          unconfirmed.clear();
+        } else {
+          // The bare value of the one var it can be for: the last open one, else the secret to confirm, given anew.
+          const open = names.filter((name) => values[name] === undefined);
+          const [name, ...others] = open.length > 0 ? open : [...unconfirmed];
+          if (name !== undefined && others.length === 0 && canBeValue(reply, specOf(name))) {
+            take(name, reply);
+          }
+        }
+      };
+
+      const seen = new Set<string>();
+      const counted: OperatorRow[] = [];
       let first = true;
+      let firstRead = true;
       // Poll until every missing var is resolved or the deadline passes.
       while (now() < deadline) {
-        if (!first) await sleep(pollIntervalMs);
+        if (!first) {
+          await sleep(pollIntervalMs);
+        }
         first = false;
 
-        let messages: AskMessage[] = [];
+        let rows: OperatorRow[];
         try {
           const hist = await deps.callGateway<{ messages?: AskMessage[] }>({
             method: "chat.history",
             params: { sessionKey: ev.sessionKey, limit: 30 },
             timeoutMs: 10_000,
           });
-          messages = Array.isArray(hist?.messages) ? hist.messages : [];
+          rows = operatorRows(Array.isArray(hist?.messages) ? hist.messages : []);
         } catch {
           continue; // a transient history error → keep polling within the deadline
         }
 
-        // Newest→oldest: find the freshest operator reply that parses a value, and
-        // (for secrets) the freshest confirm turn AFTER that value.
-        for (let i = messages.length - 1; i >= 0; i--) {
-          const m = messages[i];
-          if (!isOperatorRole(m?.role)) continue;
-          const text = messageText(m?.content).trim();
-          if (text === "") continue;
-
-          // A confirm turn promotes any pending secret to persisted.
-          if (isConfirmTurn(text)) {
-            for (const name of Object.keys(pendingSecrets)) {
-              deps.varStore.set(ev.kitRef, name, pendingSecrets[name], true);
-              answered[name] = SECRET_MASK; // never return the raw secret
-              delete pendingSecrets[name];
-            }
+        for (const row of rows) {
+          if (seen.has(row.key)) {
             continue;
           }
-
-          const stillMissing = missingNames.filter(
-            (n) => answered[n] === undefined && pendingSecrets[n] === undefined,
-          );
-          if (stillMissing.length === 0) continue;
-
-          const parsed = parseAskReply(text, stillMissing);
-          for (const [name, value] of Object.entries(parsed)) {
-            if (isSecret(name)) {
-              // Hold the secret; do NOT persist and do NOT return it raw until confirmed.
-              pendingSecrets[name] = value;
-              answered[name] = SECRET_MASK; // masked in the returned/logged map
-            } else {
-              deps.varStore.set(ev.kitRef, name, value, false);
-              answered[name] = value;
-            }
+          seen.add(row.key);
+          // A row without a time is old when the first successful read already has it.
+          const old = row.time === undefined ? firstRead : row.time < askedAt;
+          const originals = row.imported ? [...rows, ...counted] : counted;
+          if (!old && !originals.some((other) => isCopy(row, other))) {
+            counted.push(row);
+            messagesIn(row.words).forEach(read);
           }
         }
+        firstRead = false;
 
-        // Done when every missing var is either persisted (non-secret) or masked
-        // (secret answered — persistence happens on confirm, but the ask is satisfied).
-        const allResolved = missingNames.every((n) => answered[n] !== undefined);
-        if (allResolved && Object.keys(pendingSecrets).length === 0) {
-          return answered;
-        }
-        if (allResolved) {
-          // every var answered, but a secret is still awaiting confirm — keep polling
-          // until the confirm turn arrives or the deadline passes.
-          continue;
+        // Done when every missing var has its value and no secret waits for its confirm turn.
+        if (unconfirmed.size === 0 && names.every((name) => values[name] !== undefined)) {
+          break;
         }
       }
 
-      // Deadline reached. If we parsed at least one var (incl. a masked secret),
-      // return what we have; a fully-empty result means "no reply" → null.
+      // If we parsed at least one var (incl. a masked secret), return what we have; a
+      // fully-empty result means "no reply" → null.
+      const answered: Record<string, string> = {};
+      for (const [name, value] of Object.entries(values)) {
+        answered[name] = isSecret(name) ? SECRET_MASK : value; // never return the raw secret
+      }
       return Object.keys(answered).length > 0 ? answered : null;
     } catch {
       return null; // best-effort — never throws into the run

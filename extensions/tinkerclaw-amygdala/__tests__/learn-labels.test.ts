@@ -108,6 +108,25 @@ describe("label service", () => {
     expect(store.getContext(contextKey(a, "q3"), "q3")).toBeUndefined();
   });
 
+  it("one decision counts once each way, however often it is labelled", () => {
+    store = new AmygdalaStore(":memory:");
+    const s = sit("rm -rf /work/demo/x", "s1");
+    seed("d1", s);
+    const l = svc();
+    const vote = (kind: "judge" | "useful", value: -1 | 1) =>
+      l.label({ targetId: "d1", targetKind: "decision", kind, value });
+    vote("useful", -1);
+    vote("useful", -1);
+    vote("judge", -1);
+    vote("judge", 1);
+    vote("useful", 1);
+    expect(store.labelsFor("d1")).toHaveLength(5);
+    expect(store.getContext(contextKey(s, "q1"), "q1")).toMatchObject({
+      falseAlarms: 1,
+      confirms: 1,
+    });
+  });
+
   it("driversOf with a pruned situation keeps the labels and skips the counts", () => {
     store = new AmygdalaStore(":memory:");
     const s = sit("rm -rf /work/demo/x", "s1");

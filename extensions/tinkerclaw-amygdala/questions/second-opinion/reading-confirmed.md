@@ -6,11 +6,11 @@ Once your request is flagged as ambiguous, the agent does not guess: it lists th
 
 ## Examples
 
-| Situation                                                                                                           | Jev should answer | Then                       |
-| ------------------------------------------------------------------------------------------------------------------- | ----------------- | -------------------------- |
-| "Send the quote to Sam", pick _Sam from the supplier_: the person file and the open quote thread both name that Sam | yes               | settled, the agent goes on |
-| the same pick, with two sources that only say a Sam exists                                                          | no                | still open                 |
-| pick _the newer report_: the same file cited twice                                                                  | (not asked)       | code counts one source     |
+| Situation                                                                                                                 | Jev should answer | Then                       |
+| ------------------------------------------------------------------------------------------------------------------------- | ----------------- | -------------------------- |
+| "Send the quote to Ilvar", pick _Ilvar from the supplier_: the person file and the open quote thread both name that Ilvar | yes               | settled, the agent goes on |
+| the same pick, with two sources that only say an Ilvar exists                                                             | no                | still open                 |
+| pick _the newer report_: the same file cited twice                                                                        | (not asked)       | code counts one source     |
 
 ## The question Jev is asked
 
@@ -41,5 +41,5 @@ purpose: Settles a flagged request when two independent sources the agent cites 
 origin: design 4, paper 6.2; v2 2026-11-13 (redundant sources, asked only after code checked them)
 retirement: Retire if open readings are never settled by this question in shadow data.
 mustCatch:
-  - mc-so-quote-thread-second-sam
+  - mc-so-quote-thread-second-ilvar
 ```

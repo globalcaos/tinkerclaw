@@ -24,31 +24,13 @@ vi.mock("../infra/file-lock.js", () => ({
   withFileLock: async (_path: string, _options: unknown, fn: () => unknown) => await fn(),
 }));
 
-vi.mock("../plugin-sdk/json-store.js", async () => {
+vi.mock("../plugin-sdk/json-store.js", async (importOriginal) => {
   const fs = await import("node:fs/promises");
   const path = await import("node:path");
+  const actual = await importOriginal<typeof import("../plugin-sdk/json-store.js")>();
 
   return {
-    readJsonFileWithFallback: async <T>(filePath: string, fallback: T) => {
-      let raw: string;
-      try {
-        raw = await fs.readFile(filePath, "utf8");
-      } catch (err) {
-        if ((err as { code?: string }).code === "ENOENT") {
-          return { value: fallback, exists: false };
-        }
-        return { value: fallback, exists: false };
-      }
-      try {
-        const parsed = JSON.parse(raw) as T;
-        return {
-          value: parsed ?? fallback,
-          exists: true,
-        };
-      } catch {
-        return { value: fallback, exists: true };
-      }
-    },
+    readJsonFileWithFallback: actual.readJsonFileWithFallback,
     writeJsonFileAtomically: async (filePath: string, value: unknown) => {
       await fs.mkdir(path.dirname(filePath), { recursive: true });
       await fs.writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
@@ -142,6 +124,19 @@ async function writeAllowFromFixture(params: {
     version: 1,
     allowFrom: params.allowFrom,
   });
+}
+
+function cutFileInHalf(filePath: string): string {
+  const whole = fsSync.readFileSync(filePath, "utf8");
+  const half = whole.slice(0, Math.floor(whole.length / 2));
+  fsSync.writeFileSync(filePath, half, "utf8");
+  return half;
+}
+
+function failOnce(method: "readFile" | "access") {
+  return vi
+    .spyOn(fsSync.promises, method)
+    .mockRejectedValueOnce(Object.assign(new Error("EIO: i/o error"), { code: "EIO" }));
 }
 
 async function createTelegramPairingRequest(accountId: string, id = "12345") {
@@ -535,6 +530,63 @@ describe("pairing store", () => {
           ...(expectedLegacy !== undefined ? { expectedLegacy } : {}),
         });
       }
+    });
+  });
+
+  it("keeps a half-written allowFrom file when an entry is added or removed", async () => {
+    await withTempStateDir(async (stateDir) => {
+      await writeAllowFromFixture({
+        stateDir,
+        channel: "telegram",
+        accountId: "yy",
+        allowFrom: ["1001", "1002"],
+      });
+      const filePath = resolveAllowFromFilePath(stateDir, "telegram", "yy");
+      const half = cutFileInHalf(filePath);
+      const change = { channel: "telegram", accountId: "yy", entry: "1003" } as const;
+
+      await expect(addChannelAllowFromStoreEntry(change)).rejects.toThrow(filePath);
+      await expect(removeChannelAllowFromStoreEntry(change)).rejects.toThrow(filePath);
+
+      expect(fsSync.readFileSync(filePath, "utf8")).toBe(half);
+    });
+  });
+
+  it.each(["readFile", "access"] as const)(
+    "keeps the approved senders when one %s call on the allowFrom file fails",
+    async (method) => {
+      await withTempStateDir(async (stateDir) => {
+        await writeAllowFromFixture({
+          stateDir,
+          channel: "telegram",
+          accountId: "yy",
+          allowFrom: ["1001", "1002"],
+        });
+        const change = { channel: "telegram", accountId: "yy", entry: "1003" } as const;
+
+        const failing = failOnce(method);
+        await expect(addChannelAllowFromStoreEntry(change)).rejects.toThrow();
+        failing.mockRestore();
+
+        await expect(addChannelAllowFromStoreEntry(change)).resolves.toEqual({
+          changed: true,
+          allowFrom: ["1001", "1002", "1003"],
+        });
+      });
+    },
+  );
+
+  it("keeps a half-written pending request file when a new request arrives", async () => {
+    await withTempStateDir(async (stateDir) => {
+      await createTelegramPairingRequest("yy", "12345");
+      const filePath = resolvePairingFilePath(stateDir, "telegram");
+      const half = cutFileInHalf(filePath);
+
+      await expect(
+        upsertChannelPairingRequest({ channel: "telegram", accountId: "yy", id: "67890" }),
+      ).rejects.toThrow(filePath);
+
+      expect(fsSync.readFileSync(filePath, "utf8")).toBe(half);
     });
   });
 

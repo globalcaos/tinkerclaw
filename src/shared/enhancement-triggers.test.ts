@@ -113,7 +113,7 @@ describe("names are not taught", () => {
       "Robin wants the dates",
       "show the flights to Bryce and Robin",
     ]);
-    // "Robin" opens one request, but is capitalised everywhere else and never seen in lower case
+    // The name opens one request, but is capitalised everywhere else and never seen in lower case
     expect([...names].sort()).toEqual(["bryce", "robin"]);
     expect(nameLikeWords(["Plan the trip", "plan the trip again"]).has("plan")).toBe(false);
     expect(nameLikeWords(["the Motorhome", "a motorhome"]).has("motorhome")).toBe(false);

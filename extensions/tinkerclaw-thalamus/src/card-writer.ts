@@ -17,19 +17,34 @@ export const WRITER_TIMEOUT_MS = 60_000;
 
 const KINDS = ["also-served", "structure", "purpose"] as const;
 
+/** How many closing braces are tried for one opening brace: an edit's text is one short sentence. */
+const MAX_BRACES = 200;
+
+/** The first JSON object in the reply. Braces inside its strings do not end it, and braces that are not JSON may stand before it. */
+function firstObject(reply: string): Record<string, unknown> | undefined {
+  for (let from = reply.indexOf("{"); from >= 0; from = reply.indexOf("{", from + 1)) {
+    let to = reply.indexOf("}", from);
+    for (let n = 0; to >= 0 && n < MAX_BRACES; n++, to = reply.indexOf("}", to + 1)) {
+      try {
+        return JSON.parse(reply.slice(from, to + 1)) as Record<string, unknown>;
+      } catch {
+        /* a brace inside a string, or not JSON at all */
+      }
+    }
+  }
+  return undefined;
+}
+
 /** One edit from the model's reply, or undefined. Accepts the JSON object bare or inside a code fence or a sentence. */
 export function parseEdit(reply: string, cardId: string): CardEdit | undefined {
-  const m = /\{[\s\S]*?\}/.exec(reply);
-  if (!m) return undefined;
-  try {
-    const o = JSON.parse(m[0]) as { kind?: unknown; text?: unknown };
-    if (typeof o.kind !== "string" || !(KINDS as readonly string[]).includes(o.kind))
-      return undefined;
-    if (typeof o.text !== "string" || o.text.trim() === "") return undefined;
-    return { cardId, kind: o.kind as CardEdit["kind"], text: o.text };
-  } catch {
+  const o = firstObject(reply);
+  if (!o || typeof o.kind !== "string" || !(KINDS as readonly string[]).includes(o.kind)) {
     return undefined;
   }
+  if (typeof o.text !== "string" || o.text.trim() === "") {
+    return undefined;
+  }
+  return { cardId, kind: o.kind as CardEdit["kind"], text: o.text };
 }
 
 export function createModelCardWriter(d: {

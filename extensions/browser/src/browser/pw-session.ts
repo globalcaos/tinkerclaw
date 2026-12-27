@@ -13,6 +13,8 @@ import type {
 } from "playwright-core";
 import { formatErrorMessage } from "../infra/errors.js";
 import { SsrFBlockedError, type SsrFPolicy } from "../infra/net/ssrf.js";
+import { createSubsystemLogger } from "../logging/subsystem.js";
+import { formatBrowserRecoverLine } from "./browser-recover.js";
 import { withNoProxyForCdpUrl } from "./cdp-proxy-bypass.js";
 import {
   appendCdpPath,
@@ -131,6 +133,8 @@ const cachedByCdpUrl = new Map<string, ConnectedBrowser>();
 const connectingByCdpUrl = new Map<string, Promise<ConnectedBrowser>>();
 const blockedTargetsByCdpUrl = new Set<string>();
 const blockedPageRefsByCdpUrl = new Map<string, WeakSet<Page>>();
+
+const pwRecoverLog = createSubsystemLogger("browser").child("pw-session");
 
 function normalizeCdpUrl(raw: string) {
   return raw.replace(/\/$/, "");
@@ -279,6 +283,82 @@ function takeCachedPlaywrightBrowserConnection(cdpUrl: string): ConnectedBrowser
 function evictStalePlaywrightBrowserConnection(cdpUrl: string): void {
   const cur = takeCachedPlaywrightBrowserConnection(cdpUrl);
   cur?.browser.close().catch(() => {});
+}
+
+// FORK 2026-12-17 (bible M24): the extension relay serves one CDP socket per shared tab
+// (`/cdp/page/<targetId>`). A Playwright connection to the root socket attaches EVERY shared
+// tab (measured on the Pi: 236 relay messages, 13.4 s for 5 tabs), and that cost was paid
+// inside one action's timeout after every dropped connection. A call that names its tab
+// connects to that tab's socket instead, so it attaches one page. Blocked-target bookkeeping
+// stays keyed by the profile's root cdpUrl; only the connection is per tab.
+const relayTabSocketByKey = new Map<string, string>();
+
+function relayTabKey(rootCdpUrl: string, targetId: string): string {
+  return `${normalizeCdpUrl(rootCdpUrl)}::${targetId}`;
+}
+
+function isRelayTabSocketUrl(url: string): boolean {
+  if (!isWebSocketUrl(url)) {
+    return false;
+  }
+  try {
+    return /\/cdp\/page\/[^/]/.test(new URL(url).pathname);
+  } catch {
+    return false;
+  }
+}
+
+async function resolveTabConnectionUrl(
+  cdpUrl: string,
+  targetId: string | undefined,
+): Promise<string> {
+  const root = normalizeCdpUrl(cdpUrl);
+  const id = normalizeOptionalString(targetId) ?? "";
+  if (!id || isRelayTabSocketUrl(root)) {
+    return root;
+  }
+  const key = relayTabKey(root, id);
+  const known = relayTabSocketByKey.get(key);
+  if (known) {
+    return known;
+  }
+  const httpBase = normalizeCdpHttpBaseForJsonEndpoints(root);
+  const list = await fetchJson<Array<{ id?: string; webSocketDebuggerUrl?: string }>>(
+    appendCdpPath(httpBase, "/json/list"),
+    2000,
+  ).catch(() => null);
+  const raw = normalizeOptionalString(
+    list?.find((t) => normalizeOptionalString(t.id) === id)?.webSocketDebuggerUrl,
+  );
+  if (!raw) {
+    return root;
+  }
+  const ws = normalizeCdpWsUrl(raw, httpBase);
+  // Only the relay's per-tab socket. A real Chrome lists /devtools/page/<id>, which is a
+  // page-level socket Playwright cannot connect over; those profiles keep the root.
+  if (!isRelayTabSocketUrl(ws)) {
+    return root;
+  }
+  relayTabSocketByKey.set(key, ws);
+  return ws;
+}
+
+// Takes the cached per-tab connections of a root cdpUrl: one tab, or all of them.
+function takeRelayTabConnections(rootCdpUrl: string, targetId?: string): ConnectedBrowser[] {
+  const prefix = `${normalizeCdpUrl(rootCdpUrl)}::`;
+  const id = normalizeOptionalString(targetId) ?? "";
+  const taken: ConnectedBrowser[] = [];
+  for (const [key, ws] of Array.from(relayTabSocketByKey.entries())) {
+    if (!key.startsWith(prefix) || (id && key !== `${prefix}${id}`)) {
+      continue;
+    }
+    relayTabSocketByKey.delete(key);
+    const cur = takeCachedPlaywrightBrowserConnection(ws);
+    if (cur) {
+      taken.push(cur);
+    }
+  }
+  return taken;
 }
 
 function hasBlockedTargetsForCdpUrl(cdpUrl: string): boolean {
@@ -541,9 +621,9 @@ async function connectBrowser(cdpUrl: string, ssrfPolicy?: SsrFPolicy): Promise<
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
         const timeout = 5000 + attempt * 2000;
-        const wsUrl = await getChromeWebSocketUrl(normalized, timeout, ssrfPolicy).catch(
-          () => null,
-        );
+        const wsUrl = isRelayTabSocketUrl(normalized)
+          ? normalized
+          : await getChromeWebSocketUrl(normalized, timeout, ssrfPolicy).catch(() => null);
         const endpoint = wsUrl ?? normalized;
         const connectEndpoint = async (target: string) => {
           const headers = getHeadersWithAuth(target);
@@ -731,7 +811,10 @@ async function resolvePageByTargetIdOrThrow(opts: {
   if (isBlockedTarget(opts.cdpUrl, opts.targetId)) {
     throw new BlockedBrowserTargetError();
   }
-  const { browser } = await connectBrowser(opts.cdpUrl, opts.ssrfPolicy);
+  const { browser } = await connectBrowser(
+    await resolveTabConnectionUrl(opts.cdpUrl, opts.targetId),
+    opts.ssrfPolicy,
+  );
   const page = await findPageByTargetId(browser, opts.targetId, opts.cdpUrl, opts.ssrfPolicy);
   if (!page) {
     throw new BrowserTabNotFoundError();
@@ -747,7 +830,10 @@ async function getPageForTargetIdOnce(opts: {
   if (opts.targetId && isBlockedTarget(opts.cdpUrl, opts.targetId)) {
     throw new BlockedBrowserTargetError();
   }
-  const { browser } = await connectBrowser(opts.cdpUrl, opts.ssrfPolicy);
+  const { browser } = await connectBrowser(
+    await resolveTabConnectionUrl(opts.cdpUrl, opts.targetId),
+    opts.ssrfPolicy,
+  );
   const pages = await getAllPages(browser);
   if (!pages.length) {
     throw new Error("No pages available in the connected browser.");
@@ -790,12 +876,18 @@ export async function getPageForTargetId(opts: {
   targetId?: string;
   ssrfPolicy?: SsrFPolicy;
 }): Promise<Page> {
-  const reusedCachedBrowser = hasCachedPlaywrightBrowserConnection(opts.cdpUrl);
+  const tabSocket = opts.targetId
+    ? relayTabSocketByKey.get(relayTabKey(opts.cdpUrl, opts.targetId))
+    : undefined;
+  const reusedCachedBrowser = hasCachedPlaywrightBrowserConnection(tabSocket ?? opts.cdpUrl);
   try {
     return await getPageForTargetIdOnce(opts);
   } catch (err) {
     if (!isRecoverableStalePageSelectionError(err, reusedCachedBrowser)) {
       throw err;
+    }
+    for (const cur of takeRelayTabConnections(opts.cdpUrl, opts.targetId)) {
+      await cur.browser.close().catch(() => {});
     }
     await closePlaywrightBrowserConnection({ cdpUrl: opts.cdpUrl });
     return await getPageForTargetIdOnce(opts);
@@ -1062,6 +1154,9 @@ export async function closePlaywrightBrowserConnection(opts?: { cdpUrl?: string 
   if (normalized) {
     clearBlockedTargetsForCdpUrl(normalized);
     clearBlockedPageRefsForCdpUrl(normalized);
+    for (const tab of takeRelayTabConnections(normalized)) {
+      await tab.browser.close().catch(() => {});
+    }
     const cur = takeCachedPlaywrightBrowserConnection(normalized);
     if (!cur) {
       return;
@@ -1071,6 +1166,7 @@ export async function closePlaywrightBrowserConnection(opts?: { cdpUrl?: string 
   }
 
   const connections = Array.from(cachedByCdpUrl.values());
+  relayTabSocketByKey.clear();
   clearBlockedTargetsForCdpUrl();
   clearBlockedPageRefsForCdpUrl();
   cachedByCdpUrl.clear();
@@ -1189,11 +1285,31 @@ export async function forceDisconnectPlaywrightForTarget(opts: {
   targetId?: string;
   reason?: string;
   ssrfPolicy?: SsrFPolicy;
-}): Promise<void> {
+  // FORK 2026-12-17: who asked, so the [browser-recover] line names the caller.
+  source?: string;
+  profile?: string;
+  kind?: "timeout" | "transport_closed";
+}): Promise<boolean> {
   const normalized = normalizeCdpUrl(opts.cdpUrl);
-  const cur = takeCachedPlaywrightBrowserConnection(normalized);
+  const tabs = takeRelayTabConnections(normalized, opts.targetId);
+  const root = takeCachedPlaywrightBrowserConnection(normalized);
+  const dropped = [...tabs, ...(root ? [root] : [])];
+  const cur = dropped[0] ?? null;
+  // A reset that found no cached connection did nothing: say so, never claim a reset.
+  pwRecoverLog.warn(
+    formatBrowserRecoverLine({
+      kind: opts.kind ?? "timeout",
+      attempt: 1,
+      maxAttempts: 1,
+      action: opts.reason ?? "force-disconnect",
+      source: opts.source ?? "pw-session.force-disconnect",
+      profile: opts.profile,
+      phase: "outer",
+      outcome: cur ? `playwright_reset(${dropped.length})` : "no_connection",
+    }),
+  );
   if (!cur) {
-    return;
+    return false;
   }
 
   // Best-effort: kill any stuck JS to unblock the target's execution context before we
@@ -1208,7 +1324,10 @@ export async function forceDisconnectPlaywrightForTarget(opts: {
   }
 
   // Fire-and-forget: don't await because browser.close() may hang on the stuck CDP pipe.
-  cur.browser.close().catch(() => {});
+  for (const conn of dropped) {
+    conn.browser.close().catch(() => {});
+  }
+  return true;
 }
 
 async function withPlaywrightSafeReadReconnect<T>(

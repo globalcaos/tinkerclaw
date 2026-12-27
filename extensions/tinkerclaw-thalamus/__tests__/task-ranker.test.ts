@@ -1,3 +1,13 @@
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  truncateSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { JevQuestion, JevVerdict } from "openclaw/plugin-sdk/fork-jev";
@@ -7,7 +17,7 @@ import {
   toHistoryItem,
   type EnhancementCard,
 } from "openclaw/plugin-sdk/fork-thalamus";
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { loadQuestions } from "../src/reads/questions.js";
 import {
   DEFAULT_READER_CONFIG,
@@ -15,7 +25,7 @@ import {
   type AskFn,
   type ReaderConfig,
 } from "../src/reads/routing-reader.js";
-import { createTaskRanker, type TaskRankerDeps } from "../src/task-ranker.js";
+import { createTaskRanker, readCardFile, type TaskRankerDeps } from "../src/task-ranker.js";
 
 // Phase E of the Broca retrieval v2 build: the one ranker the short-list seam and Broca's matcher hook share. Jev is mocked.
 
@@ -101,7 +111,7 @@ function jev() {
 }
 
 function make(
-  o: Partial<TaskRankerDeps> & {
+  o: Partial<Omit<TaskRankerDeps, "cards">> & {
     ask?: AskFn;
     cfg?: Partial<ReaderConfig>;
     cards?: EnhancementCard[];
@@ -116,13 +126,13 @@ function make(
   });
   const rank = createTaskRanker({
     reader,
-    cards: () => cards,
     readCard: (p) => FILES[p],
     history: () => [],
     recent: () => [],
     budgetMs: () => 1500,
     now: () => NOW,
     ...o,
+    cards: () => cards,
   });
   return rank;
 }
@@ -145,6 +155,37 @@ describe("the shared task ranker", () => {
     expect(out.result.inspire[0].section).toBeTruthy();
     // the request carries the task text without any envelope
     expect(j.seen[0].text).toBe(TRIP);
+  });
+
+  it("offers the headings a recipe has now, not the ones it had at the first task", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "thalamus-ranker-"));
+    try {
+      const file = join(dir, "recipe.md");
+      const write = (heading: string, at: number) => {
+        writeFileSync(file, `---\ntitle: Plan a family trip\n---\n### 1. ${heading}\nx\n`);
+        utimesSync(file, at, at);
+      };
+      write("Pick dates", 1_700_000_000);
+      const offered: string[] = [];
+      const ask: AskFn = async (_sit, qs) => {
+        offered.push(JSON.stringify(qs));
+        return qs.map((q) => choice(q, "NO"));
+      };
+      const rank = make({
+        ask,
+        cards: CARDS.map((c) => (c.id === "recipe:plan-family-trip" ? { ...c, path: file } : c)),
+        readCard: readCardFile,
+      });
+      await rank({ ...tinker, text: TRIP });
+      write("Choose the weeks", 1_700_000_100);
+      await rank({ ...tinker, text: TRIP });
+      expect(offered).toHaveLength(2);
+      expect(offered[0]).toContain("Pick dates");
+      expect(offered[1]).toContain("Choose the weeks");
+      expect(offered[1]).not.toContain("Pick dates");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("is local and says so when Jev is off", async () => {
@@ -335,5 +376,61 @@ describe("the previous user turn", () => {
     expect(previousUserText([], "x")).toBeUndefined();
     expect(previousUserText(undefined, "x")).toBeUndefined();
     expect(previousUserText([{ role: "assistant", content: "hi" }], "x")).toBeUndefined();
+  });
+});
+
+describe("the file behind a card", () => {
+  // A sparse file of 3 GB: Node refuses to read it whole, and on disk it holds only its first line.
+  it.skipIf(process.platform === "win32")(
+    "is read only up to the limit, however large it is",
+    () => {
+      const dir = mkdtempSync(join(tmpdir(), "thalamus-card-"));
+      try {
+        const file = join(dir, "SKILL.md");
+        writeFileSync(file, "# Sort photos\n");
+        truncateSync(file, 3 * 1024 ** 3);
+        const text = readCardFile(file);
+        expect(text?.startsWith("# Sort photos\n")).toBe(true);
+        expect(text).toHaveLength(60_000);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+  it("never ends in half a letter when the limit falls inside one", () => {
+    const dir = mkdtempSync(join(tmpdir(), "thalamus-card-"));
+    try {
+      const file = join(dir, "SKILL.md");
+      writeFileSync(file, `a${"é".repeat(40_000)}`);
+      expect(readCardFile(file)).toBe(`a${"é".repeat(29_999)}`);
+      expect(readCardFile(dir)).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("readCardFile", () => {
+  const dir = mkdtempSync(join(tmpdir(), "thalamus-card-"));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("hands back the text up to its cap, in whole characters", () => {
+    const file = join(dir, "recipe.md");
+    writeFileSync(file, "### 1. Pick dates\n");
+    expect(readCardFile(file)).toBe("### 1. Pick dates\n");
+    writeFileSync(file, `${"a".repeat(59_999)}é and more`);
+    expect(readCardFile(file) === "a".repeat(59_999)).toBe(true);
+    expect(readCardFile(dir)).toBeUndefined();
+  });
+
+  const IO = "/proc/thread-self/io"; // what this thread has read so far, on Linux
+  it.runIf(existsSync(IO))("reads no more of a large file than it hands back", () => {
+    const file = join(dir, "large.md");
+    writeFileSync(file, "### 1. Pick dates\n");
+    truncateSync(file, 32 * 1024 * 1024); // sparse: it takes no room on disk
+    const bytesRead = () => Number(/^rchar: (\d+)/m.exec(readFileSync(IO, "utf8"))?.[1]);
+    const before = bytesRead();
+    expect(readCardFile(file)).toHaveLength(60_000);
+    expect(bytesRead() - before).toBeLessThan(1024 * 1024);
   });
 });

@@ -15,6 +15,8 @@ export type HeartbeatSessionSeed = {
   lastChannel: string;
   lastProvider: string;
   lastTo: string;
+  status?: "running" | "done";
+  lastResumeAt?: number;
 };
 
 export type HeartbeatReplyFn = NonNullable<HeartbeatDeps["getReplyFromConfig"]>;

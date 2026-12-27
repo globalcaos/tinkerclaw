@@ -100,3 +100,40 @@ describe("provider safeguard notice", () => {
     expect(app).toContain("amyUi.afterRun(userMsg, nextUserMsg, safeguard, placed, replyAsked)");
   });
 });
+
+// 2026-12-04 18:18, tab mx8t6ma5: Grok 4.6 refused with HTTP 403 and the gateway wrapped it. Two weeks of transcripts
+// held this one refusal and two 403s about credits beside it, which are not refusals.
+describe("a provider refusal wrapped as 'Agent failed before reply' (2026-12-20)", () => {
+  const injected = (text: string) => ({
+    role: "assistant",
+    content: [{ type: "text", text, isError: true }],
+    model: "gateway-injected",
+    provider: "openclaw",
+    stopReason: "stop",
+  });
+  it("Grok's 403 refusal is a refusal", () => {
+    const o = providerSafeguardOutcome(
+      injected(
+        "⚠️ Agent failed before reply: 403 \"I'm sorry, I can't help with that request.\".\nLogs: openclaw logs --follow",
+      ),
+    );
+    expect(o?.kind).toBe("refusal");
+    expect(o?.detail).toContain("HTTP 403");
+  });
+  it("a 403 about credits and a 401 about a login are not", () => {
+    expect(
+      providerSafeguardOutcome(
+        injected(
+          '⚠️ Agent failed before reply: 403 "You have run out of credits or need a Grok subscription. Add credits at https://grok.com/?_s=usage or upgrade at https://grok.com/supergrok.".',
+        ),
+      ),
+    ).toBeNull();
+    expect(
+      providerSafeguardOutcome(
+        injected(
+          '⚠️ Agent failed before reply: HTTP 401: "Invalid or expired credentials (auth_kind=bearer)".',
+        ),
+      ),
+    ).toBeNull();
+  });
+});

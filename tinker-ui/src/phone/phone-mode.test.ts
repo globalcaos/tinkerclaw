@@ -1,4 +1,4 @@
-// FORK 2026-10-19 (the architect: phone app) — phone mode: the pure gesture rules, and the controller
+// FORK 2026-10-19 (the owner: phone app) — phone mode: the pure gesture rules, and the controller
 // against a minimal copy of the app.ts skeleton under jsdom.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -121,6 +121,10 @@ const SKELETON = `
 
 type Mq = { matches: boolean; listeners: Array<() => void> };
 
+// The tinker-ui suite runs with isolate: false, so a stub left on window answers every later file in the worker
+// (2026-12-25: look-morph read prefers-reduced-motion as true and its animated test failed). Put it back after each test.
+const realMatchMedia = window.matchMedia;
+
 function installMatchMedia(mq: Mq): void {
   window.matchMedia = vi.fn(() => ({
     get matches() {
@@ -178,6 +182,7 @@ describe("initPhoneMode", () => {
 
   afterEach(() => {
     ctl?.destroy();
+    window.matchMedia = realMatchMedia;
   });
 
   const header = () => document.getElementById("phone-header")!;
@@ -404,7 +409,7 @@ describe("initPhoneMode", () => {
       expect(deps.switchToTab).not.toHaveBeenCalled();
     });
 
-    it("each row's ⋯ opens the desktop tab menu with the dropdown still open (the architect 2026-10-27), and the drawer has no New session (the architect 2026-10-19)", () => {
+    it("each row's ⋯ opens the desktop tab menu with the dropdown still open (2026-10-27), and the drawer has no New session (2026-10-19)", () => {
       ctl.destroy();
       const openTabMenu = vi.fn();
       const resetSession = vi.fn();
@@ -452,6 +457,50 @@ describe("initPhoneMode", () => {
       ctl.render();
       expect(sheet().querySelectorAll(".phone-sheet-area")).toHaveLength(0);
       expect(sheet().querySelectorAll("[data-phone-tab]")).toHaveLength(3);
+    });
+
+    // 2026-12-24 (phone menu, fault 1): the desktop's area bar shows every area, so the phone lists every area too;
+    // (fault 2) a tap on an area whose mega-chat is not open opens it, as the desktop area tab does.
+    it("lists an area with no open chat, and a tap on an area heading opens that area's mega-chat", () => {
+      deps.openArea = vi.fn();
+      deps.reportMenu = vi.fn();
+      deps.areaGroups = () => [
+        { id: "main", name: "Main", icon: "🏠", tabIds: ["tab-main"], rootId: "tab-main" },
+        { id: "family", name: "Family", icon: "👪", tabIds: [], rootId: null },
+        { id: "work", name: "Work", icon: "🏭", tabIds: ["tab-b"], rootId: null },
+      ];
+      ctl.toggleSheet(true);
+      const areas = [
+        ...sheet().querySelectorAll<HTMLElement>(".phone-sheet-list [data-phone-area]"),
+      ];
+      expect(areas.map((el) => el.dataset.phoneArea)).toEqual(["main", "family", "work"]);
+      sheet().querySelector<HTMLElement>('[data-phone-area="family"]')!.click();
+      expect(deps.openArea).toHaveBeenCalledWith("family");
+      expect(deps.switchToTab).not.toHaveBeenCalled();
+      ctl.toggleSheet(true);
+      sheet()
+        .querySelector<HTMLElement>('[data-phone-area="work"] .phone-sheet-area-name')!
+        .click();
+      expect(deps.openArea).toHaveBeenLastCalledWith("work");
+    });
+
+    it("every row tap reports whether the chat on screen changed", () => {
+      deps.reportMenu = vi.fn();
+      ctl.toggleSheet(true);
+      sheet().querySelector<HTMLElement>('[data-phone-tab="tab-b"]')!.click();
+      expect(deps.reportMenu).toHaveBeenLastCalledWith(
+        expect.stringContaining("stage=row switched=true"),
+      );
+      // A switch that changes nothing (the page refused it) is a failure line, never a silence.
+      const err = vi.spyOn(console, "error").mockImplementation(() => {});
+      deps.switchToTab = vi.fn();
+      ctl.toggleSheet(true);
+      sheet().querySelector<HTMLElement>('[data-phone-tab="tab-a"]')!.click();
+      expect(deps.reportMenu).toHaveBeenLastCalledWith(
+        expect.stringContaining("stage=row switched=false"),
+      );
+      expect(err).toHaveBeenCalled();
+      err.mockRestore();
     });
 
     // 2026-12-06 (the owner): the mega-chat's row IS the area's header, so the area's name shows once.
@@ -652,7 +701,7 @@ describe("initPhoneMode", () => {
       expect(deps.newMegaChat).toHaveBeenCalledTimes(2);
     });
 
-    it("the tab list starts with the button row, 📄 included, and has no All chats… (the architect 2026-10-21)", () => {
+    it("the tab list starts with the button row, 📄 included, and has no All chats… (2026-10-21)", () => {
       ctl.toggleSheet(true);
       expect(sheet().querySelector('[data-phone-act="all"]')).toBeNull();
       const rows = sheet().querySelectorAll(".phone-sheet-list > .phone-sheet-row");
@@ -662,12 +711,26 @@ describe("initPhoneMode", () => {
       expect(rows[rows.length - 1]!.classList.contains("phone-sheet-tools")).toBe(false);
     });
 
-    it("📬 opens Zen Mail at /zen/ in the reader layer, and Back closes it (the architect 2026-10-21)", () => {
+    it("in a plain browser the list's ⚙ opens the column's ⚙ card; the app keeps its own ⚙", async () => {
+      const gear = vi.fn();
+      document
+        .querySelector("nav.sidebar")!
+        .insertAdjacentHTML("beforeend", '<button id="nav-settings"></button>');
+      document.getElementById("nav-settings")!.addEventListener("click", gear);
+      ctl.toggleSheet(true);
+      expect(sheet().querySelector('[data-phone-act="settings"]')).toBeNull();
+      sheet().querySelector<HTMLElement>('[data-phone-act="pagesettings"]')!.click();
+      expect(gear).not.toHaveBeenCalled(); // next tick, after this tap stops bubbling
+      await new Promise((r) => setTimeout(r, 0));
+      expect(gear).toHaveBeenCalledTimes(1);
+    });
+
+    it("📬 opens Zen Mail at /zen/ in the reader layer, and Back closes it (2026-10-21)", () => {
       ctl.toggleSheet(true);
       sheet().querySelector<HTMLElement>('[data-phone-act="zen"]')!.click();
       const layer = document.getElementById("pdf-reader-layer")!;
       expect(layer.querySelector("iframe")!.getAttribute("src")).toBe("/zen/");
-      // 2026-10-25 (the architect): no "Zen Mail" text and no ✕ over it; the name only titles the frame.
+      // 2026-10-25: no "Zen Mail" text and no ✕ over it; the name only titles the frame.
       expect(layer.querySelector("iframe")!.getAttribute("title")).toBe("Zen Mail");
       expect(layer.textContent).toBe("");
       expect(layer.querySelector("button")).toBeNull();

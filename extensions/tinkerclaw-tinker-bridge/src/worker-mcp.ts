@@ -20,7 +20,8 @@
  * two routes, only from loopback, and the RPC route refuses a plan call for another chat. The key
  * that signs the tokens is derived from the gateway's own shared secret, so no new secret is
  * written anywhere, and tokens stay valid across a gateway restart: the workers the bridge keeps and
- * adopts again carry on with the token they were started with.
+ * adopts again carry on with the token they were started with. After a restart with another secret or
+ * port they cannot, and the pool replaces them (servedEndpointId).
  *
  * Fail safe: the route answers a probe (initialize, then a tools/list through the real upstream)
  * before any worker is told to use it. If the probe fails, or the mode is "stdio", the worker starts
@@ -33,10 +34,10 @@
  * reached it. Every worker from 2026-11-29 to 2026-12-08 started the stdio helper. The manifest now
  * says `activation.onStartup: true` (pinned by gateway-startup.test.ts).
  */
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createSubsystemLogger } from "openclaw/plugin-sdk/runtime-env";
-import { callGateway, METHOD_SCOPES, EXIT as TC_RPC_EXIT } from "../bin/tc-rpc.mjs";
+import { callGateway, METHOD_SCOPES, redactJson, EXIT as TC_RPC_EXIT } from "../bin/tc-rpc.mjs";
 
 const log = createSubsystemLogger("tinkerclaw-tinker-bridge");
 
@@ -149,6 +150,10 @@ export type WorkerEndpointParams = {
  * that window (the boot's own resumes among them) would all start the stdio helper. index.ts sets a
  * resolver that reads the port and the shared secret the way the gateway does; the first spawn with
  * no endpoint uses it once, and the probe still decides. gateway_start's port wins when it comes.
+ *
+ * FORK 2026-12-22 (bug-log `worker-route-off-until-first-spawn`): so does the first request. A
+ * worker adopted at boot goes on with the token it has and spawns nothing, so in that window its
+ * tools and plan calls got a 503 unless another chat had started a worker (admit()).
  */
 let endpointResolver: (() => Promise<WorkerEndpointParams>) | null = null;
 let resolverRun: Promise<void> | null = null;
@@ -160,8 +165,8 @@ export function setWorkerEndpointResolver(
   resolverRun = null;
 }
 
-/** Arm the endpoint from the resolver, once, unless gateway_start has already configured it. */
-async function armFromResolver(): Promise<void> {
+/** Arm the endpoint from the resolver, once, unless gateway_start has already configured it. Never throws. */
+export async function armFromResolver(): Promise<void> {
   if (configured || !endpointResolver) {
     return;
   }
@@ -227,6 +232,19 @@ export function resetWorkerEndpointForTest(): void {
 
 export function workerEndpoint(): WorkerEndpoint | null {
   return endpoint;
+}
+
+/**
+ * FORK 2026-12-22 (bug id worker-token-after-rotation): a name for the port and the signing key a worker was started with. It says
+ * nothing about the secret, so it can stand in the worker's metadata.
+ */
+function endpointId(ep: WorkerEndpoint): string {
+  return createHash("sha256").update(`${ep.port}\0`).update(ep.key).digest("hex").slice(0, 16);
+}
+
+/** The endpoint this gateway serves; null when it serves none, undefined while that is not known yet. */
+export function servedEndpointId(): string | null | undefined {
+  return endpoint ? endpointId(endpoint) : configured ? null : undefined;
 }
 
 function baseUrl(ep: WorkerEndpoint): string {
@@ -329,10 +347,10 @@ function header(req: IncomingMessage, name: string): string {
 }
 
 /** Loopback, no browser, a worker token: the chat key, or null after answering the refusal. */
-function admit(
+async function admit(
   req: IncomingMessage,
   res: ServerResponse,
-): { ep: WorkerEndpoint; chatKey: string } | null {
+): Promise<{ ep: WorkerEndpoint; chatKey: string } | null> {
   if (!isLoopbackPeer(req.socket?.remoteAddress)) {
     sendJson(res, 403, { error: "loopback only" });
     return null;
@@ -341,6 +359,10 @@ function admit(
   if (header(req, "origin")) {
     sendJson(res, 403, { error: "browser requests are refused" });
     return null;
+  }
+  if (!endpoint) {
+    // Reads the config at most once per gateway process, also when that fails.
+    await armFromResolver();
   }
   const ep = endpoint;
   if (!ep) {
@@ -358,18 +380,21 @@ function admit(
   return { ep, chatKey };
 }
 
+/**
+ * The body, or null when it is over the limit. FORK 2026-12-22 (bug id worker-route-unread-body): read to its end all the same,
+ * or the connection gives no answer to the request after it.
+ */
 async function readBody(req: IncomingMessage): Promise<string | null> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     const buf = typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer);
     size += buf.length;
-    if (size > MAX_BODY_BYTES) {
-      return null;
+    if (size <= MAX_BODY_BYTES) {
+      chunks.push(buf);
     }
-    chunks.push(buf);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return size > MAX_BODY_BYTES ? null : Buffer.concat(chunks).toString("utf8");
 }
 
 // ── the MCP route ───────────────────────────────────────────────────────────────────────────────
@@ -406,9 +431,12 @@ async function handleMcpMessage(
   }
   switch (message.method) {
     case "initialize": {
-      const asked = String(message.params?.protocolVersion ?? "");
+      const asked = message.params?.protocolVersion;
       return rpcResult(message.id, {
-        protocolVersion: MCP_PROTOCOL_VERSIONS.includes(asked) ? asked : MCP_PROTOCOL_VERSIONS[0],
+        protocolVersion:
+          typeof asked === "string" && MCP_PROTOCOL_VERSIONS.includes(asked)
+            ? asked
+            : MCP_PROTOCOL_VERSIONS[0],
         capabilities: { tools: {} },
         serverInfo: { name: JARVIS_MCP_SERVER_NAME, version: "tinker-bridge" },
       });
@@ -429,7 +457,12 @@ async function handleMcpMessage(
         return rpcError(message.id, -32603, err instanceof Error ? err.message : String(err));
       }
     case "tools/call": {
-      const name = String(message.params?.name ?? "");
+      // FORK 2026-12-22: checked, not converted: `String()` throws on an object whose toString is not a function, and
+      // the request then ended with no answer. The MCP SDK's server gives this same error.
+      const name = message.params?.name;
+      if (typeof name !== "string") {
+        return rpcError(message.id, -32602, "Invalid tools/call request: name must be a string");
+      }
       const started = Date.now();
       let result: { content: McpContent; isError?: boolean };
       try {
@@ -445,8 +478,18 @@ async function handleMcpMessage(
           isError: true,
         };
       }
+      // FORK 2026-12-17 — name the error, or the next reproduction is a bare "error in N ms".
+      const errorText = result.isError
+        ? `: ${JSON.stringify(
+            (Array.isArray(result.content) ? result.content : [])
+              .map((c) => (c && typeof c === "object" && "text" in c ? String(c.text) : ""))
+              .join(" ")
+              .replace(/\s+/g, " ")
+              .slice(0, 200),
+          )}`
+        : "";
       log.info(
-        `[jarvis-mcp] tools/call ${name} for ${chatKey}: ${result.isError ? "error" : "ok"} in ${Date.now() - started} ms`,
+        `[jarvis-mcp] tools/call ${name} for ${chatKey}: ${result.isError ? "error" : "ok"} in ${Date.now() - started} ms${errorText}`,
       );
       return rpcResult(message.id, result);
     }
@@ -459,7 +502,7 @@ export async function handleJarvisMcpRequest(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<boolean> {
-  const admitted = admit(req, res);
+  const admitted = await admit(req, res);
   if (!admitted) {
     return true;
   }
@@ -511,7 +554,7 @@ export async function handleWorkerRpcRequest(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<boolean> {
-  const admitted = admit(req, res);
+  const admitted = await admit(req, res);
   if (!admitted) {
     return true;
   }
@@ -523,9 +566,13 @@ export async function handleWorkerRpcRequest(
     return true;
   }
   const body = await readBody(req);
+  if (body === null) {
+    notSent(`the request is too large (over ${MAX_BODY_BYTES} bytes)`);
+    return true;
+  }
   let call: { method?: unknown; params?: unknown; timeoutMs?: unknown };
   try {
-    call = body === null ? {} : (JSON.parse(body) as typeof call);
+    call = (JSON.parse(body) ?? {}) as typeof call;
   } catch {
     notSent("the request is not JSON");
     return true;
@@ -566,10 +613,11 @@ export async function handleWorkerRpcRequest(
     scopes,
     timeoutMs,
   })) as { code: number; out?: string; err?: string };
-  const secret = ep.secret;
-  const redact = (text: string | undefined) =>
-    text === undefined ? undefined : text.split(secret).join("<redacted>");
-  sendJson(res, 200, { code: result.code, out: redact(result.out), err: redact(result.err) });
+  sendJson(res, 200, {
+    code: result.code,
+    out: result.out === undefined ? undefined : redactJson(result.out, ep.secret),
+    err: result.err?.split(ep.secret).join("<redacted>"),
+  });
   return true;
 }
 
@@ -654,7 +702,7 @@ export function probeWorkerEndpoint(now: number = Date.now()): Promise<Probe> {
 }
 
 export type WorkerMcpSpawn =
-  | { ok: true; args: string[]; env: Record<string, string> }
+  | { ok: true; args: string[]; env: Record<string, string>; endpointId: string }
   | { ok: false; reason: string };
 
 /** The JSON for `--mcp-config`. The token is an env reference: argv is readable by every user. */
@@ -708,5 +756,10 @@ export async function workerMcpForSpawn(
   if (ep.authMode === "token") {
     env[WORKER_RPC_URL_ENV] = `${baseUrl(ep)}${WORKER_RPC_PATH}`;
   }
-  return { ok: true, args: ["--mcp-config", buildWorkerMcpConfig(ep.port)], env };
+  return {
+    ok: true,
+    args: ["--mcp-config", buildWorkerMcpConfig(ep.port)],
+    env,
+    endpointId: endpointId(ep),
+  };
 }

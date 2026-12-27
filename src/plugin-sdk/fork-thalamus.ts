@@ -22,6 +22,7 @@ export * from "../shared/thalamus-stuck.js";
 export * from "../shared/thalamus-graph.js";
 export * from "../shared/thalamus-learning.js";
 export * from "../shared/thalamus-card-loop.js";
+export * from "../shared/thalamus-advisor.js";
 // FORK 2026-10-06 (Broca retrieval v2, phase C): Jev ranks recall's candidates into USE and INSPIRE groups.
 export * from "../shared/enhancement-rank.js";
 export type { Candidate, HistoryItem, RecallDoc } from "../shared/enhancement-recall.js";
@@ -97,8 +98,13 @@ export type { UsageListing, UsageMark } from "../fork/usage-attribution.js";
 // FORK 2026-11-13: what is cooling now (a spent supply, or one model's own cap such as Fable's), for the panel and
 // the model picker to strike those models out.
 export { readThalamusCooling } from "../infra/thalamus-cooling.js";
+// FORK 2026-12-24: the Claude five-hour reserve. Through the SDK so an extension shares the gateway's one ledger.
+export { reserveBlocks } from "../infra/thalamus-reserve.js";
 export {
   rankRoleRoutes,
+  roleLead,
+  rolePair,
+  THALAMUS_ROLE_LEAD,
   THALAMUS_ROLE_PAIRS,
   taskEffort,
   type ThalamusRole,

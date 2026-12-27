@@ -9,7 +9,8 @@
  * HOW IT STAYS FAITHFUL. Step boundaries are the runner's own (`parseKitStepsAndParallelism`: a numbered heading to the
  * next numbered heading), so "the step" is exactly what the runner sends a subagent. Before any write it parses the
  * would-be parent and child and proves that expanding `uses:` gives the original steps, title for title and body for body,
- * and that every `{{param}}` the moved step uses is declared in the child with the parent's own spec.
+ * and that every `{{param}}` the moved step uses is declared in the child with the parent's own spec. At run time the runner
+ * gives the child what the parent's earlier steps gave, and puts the child's last report on the parent's row.
  *
  * WHAT IT REFUSES (and then writes nothing). A step the child could not run alone:
  *  - one that reads the parent's plan: an `in:`/`out:`/`when:`/`return:`/`onError:` directive, or a `{{steps.N.out…}}` ref;
@@ -34,6 +35,7 @@
 
 import fs from "node:fs/promises";
 import path from "node:path";
+import { KeyedAsyncQueue } from "openclaw/plugin-sdk/keyed-async-queue";
 import { parse as parseYaml } from "yaml";
 import {
   buildRecipeMd,
@@ -50,6 +52,7 @@ import {
   type CompileStep,
 } from "./recipe-runner.js";
 import { injectLineageFrontmatter, recipeArchiveDir } from "./recipe-snapshot.js";
+import { maskCodeFences } from "./recipe-types.js";
 
 export type ExtractParams = {
   /** Slug of the recipe to lift the step out of. */
@@ -127,12 +130,13 @@ export function splitSteps(text: string): Step[] {
   const fm = FRONTMATTER_RE.exec(text);
   const bodyStart = fm ? fm[0].length : 0;
   const body = text.slice(bodyStart);
-  const starts = [...body.matchAll(/^#{1,6}\s+\d+\.\s+/gm)].map((m) => m.index);
+  const masked = maskCodeFences(body);
+  const starts = [...masked.matchAll(/^#{1,6}\s+\d+\.\s+/gm)].map((m) => m.index);
   const steps: Step[] = [];
   starts.forEach((s, i) => {
     const e = i + 1 < starts.length ? starts[i + 1] : body.length;
     const part = body.slice(s, e);
-    const m = HEADING_RE.exec(part);
+    const m = HEADING_RE.exec(masked.slice(s, e));
     if (!m) return;
     steps.push({
       number: parseInt(m[2], 10),
@@ -218,17 +222,23 @@ function leadingDirectiveNames(body: string): string[] {
   return names;
 }
 
-/** Does the body hold a heading as high as the step's own, outside code fences? That is a sibling section, not the step. */
-function holdsSiblingHeading(body: string, level: number): string | undefined {
+/** The first heading as high as the step's own, outside code fences, with its place in the body: a sibling section starts there. */
+export function siblingHeading(
+  body: string,
+  level: number,
+): { line: string; at: number } | undefined {
   let fenced = false;
+  let at = 0;
   for (const line of body.split("\n")) {
     if (/^\s*```/.test(line)) {
       fenced = !fenced;
-      continue;
+    } else if (!fenced) {
+      const m = /^(#{1,6})\s+\S/.exec(line);
+      if (m && m[1].length <= level) {
+        return { line: line.trim(), at };
+      }
     }
-    if (fenced) continue;
-    const m = /^(#{1,6})\s+\S/.exec(line);
-    if (m && m[1].length <= level) return line.trim();
+    at += line.length + 1;
   }
   return undefined;
 }
@@ -237,7 +247,7 @@ const TOKEN_RE = /\{\{\s*([^}]+?)\s*\}\}/g;
 
 const words = (s: string): string[] => [...new Set(s.toLowerCase().match(/[a-z0-9]{3,}/g) ?? [])];
 
-const normTitle = (s: string): string => s.replace(/\s+/g, " ").trim().toLowerCase();
+export const normTitle = (s: string): string => s.replace(/\s+/g, " ").trim().toLowerCase();
 
 const frontmatterOf = (text: string): Record<string, unknown> => {
   const fm = FRONTMATTER_RE.exec(text);
@@ -265,14 +275,26 @@ export type ExtractOptions = {
   io?: ExtractIo;
 };
 
+const extractions = new KeyedAsyncQueue();
+
 /**
  * Lift one step of `p.from` into a recipe of its own. `roots` are the recipe libraries in the order the runner reads them;
  * the parent is changed where it is found and the child is created beside it, as `<root>/<slug>/recipe.md`.
+ *
+ * One extraction at a time: a second one that read the same parent meanwhile would put back the text from before the first.
  */
-export async function extractSection(
+export function extractSection(
   roots: readonly string[],
   p: ExtractParams,
   o: ExtractOptions = {},
+): Promise<ExtractResult> {
+  return extractions.enqueue("library", () => extractOne(roots, p, o));
+}
+
+async function extractOne(
+  roots: readonly string[],
+  p: ExtractParams,
+  o: ExtractOptions,
 ): Promise<ExtractResult> {
   const io = o.io ?? nodeIo;
   const refuse = (...why: string[]): ExtractResult => ({ ok: false, refused: why });
@@ -339,7 +361,7 @@ export async function extractSection(
       );
     }
   }
-  const sibling = holdsSiblingHeading(step.body, step.level);
+  const sibling = siblingHeading(step.body, step.level)?.line;
   if (sibling) {
     problems.push(
       `step ${step.number} holds the heading "${sibling}" at its own level or higher; the runner folds it into the step, so lifting the step would carry it or drop it. Number it as a step or move it first`,
@@ -597,7 +619,7 @@ async function verifyPair(
     if (!sameJson(childDecls[name], want))
       why.push(`param "${name}" is not declared in the new recipe as in the parent`);
   }
-  if (!sameJson(parseParamsFromText(newParent), parentDecls))
+  if (!sameJson(parseParamsFromText(newParent) ?? {}, parentDecls))
     why.push("the parent's parameters changed");
   const childRefs = checkParamRefs(compileSteps(childText), childDecls);
   if (childRefs.length > 0) why.push(...childRefs.map((e) => `new recipe: ${e}`));

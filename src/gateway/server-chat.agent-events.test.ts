@@ -140,13 +140,14 @@ describe("agent event handler", () => {
     handler: ReturnType<typeof createHarness>["handler"],
     runId: string,
     seq = 2,
+    more: Record<string, unknown> = {},
   ) {
     handler({
       runId,
       seq,
       stream: "lifecycle",
       ts: Date.now(),
-      data: { phase: "end" },
+      data: { phase: "end", ...more },
     });
   }
 
@@ -284,6 +285,28 @@ describe("agent event handler", () => {
       nowSpy?.mockRestore();
     },
   );
+
+  // FORK 2026-12-22 (bug-log `error-card-on-a-channel`): a chat on a channel says a failure in words, and by the words alone the open
+  // page took it for an answer until it was loaded again.
+  it.each([
+    ["is a failure when the end event says so", { kind: "network", recoverable: true }],
+    ["is an answer otherwise", undefined],
+  ])("the final of a run that ended with words like an error's %s", (_what, more) => {
+    const outcome = more && { ...more, headline: "Network error", source: "envelope" };
+    const { broadcast, handler, nowSpy } = emitRun1AssistantText(
+      createHarness({ now: 1_000 }),
+      "⚠️ Network error",
+    );
+    emitLifecycleEnd(handler, "run-1", 2, { outcome });
+
+    const final = chatBroadcastCalls(broadcast).at(-1)?.[1] as {
+      state?: string;
+      message?: { outcome?: unknown };
+    };
+    expect(final.state).toBe("final");
+    expect(final.message?.outcome).toEqual(outcome);
+    nowSpy?.mockRestore();
+  });
 
   it("suppresses NO_REPLY lead fragments and does not leak NO in final chat message", () => {
     const { broadcast, nodeSendToSession, chatRunState, handler, nowSpy } = createHarness({

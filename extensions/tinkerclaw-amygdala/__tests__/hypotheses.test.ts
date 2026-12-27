@@ -19,6 +19,11 @@ describe("stated as fact — which sentences are candidates", () => {
     expect(c?.anchors).toEqual(["ssh", "key", "laptop"]);
   });
 
+  it("takes a contracted absence like the written-out one", () => {
+    for (const s of ["There's no entry for that account.", "There is no entry for that account."])
+      expect(statedAsFact(s)[0]?.kind).toBe("absence");
+  });
+
   it("takes the writer's own inability, and a cause that names something", () => {
     expect(texts("I can't reach the laptop from here.")).toEqual([
       "I can't reach the laptop from here.",
@@ -109,6 +114,14 @@ describe("stated as fact — what the judge reads and how its answer is read", (
     expect(evidenceDigest(cands, [], report, { ownerMax: 6000 }).length).toBeGreaterThan(4000);
   });
 
+  it("a long line is cut around the word that picked it, not at its start", () => {
+    const long = `${"x".repeat(400)} ssh -i ~/.ssh/id_laptop ${"y".repeat(400)}`;
+    const digest = evidenceDigest(cands, [{ tool: "Bash", input: "cat log", output: long }], "?");
+    expect(digest).toContain("ssh -i ~/.ssh/id_laptop");
+    const line = digest.split("\n").find((l) => l.includes("id_laptop"));
+    expect(line).toHaveLength(240);
+  });
+
   it("the digest stays inside its size, newest calls kept", () => {
     const calls = Array.from({ length: 50 }, (_, i) => ({
       tool: "Bash",
@@ -134,6 +147,8 @@ describe("stated as fact — what the judge reads and how its answer is read", (
       2,
     );
     expect([...m.entries()]).toEqual([[1, "contradicted"]]);
+    expect(parseJudgeVerdicts('[{"n":true,"label":"contradicted"}]', 1).size).toBe(0);
+    expect(parseJudgeVerdicts('[{"n":1,"label":["contradicted"]}]', 1).size).toBe(0);
     expect(parseJudgeVerdicts("no json here", 1).size).toBe(0);
     expect([...ACTING_LABELS].sort()).toEqual(["beyond", "contradicted"]);
   });

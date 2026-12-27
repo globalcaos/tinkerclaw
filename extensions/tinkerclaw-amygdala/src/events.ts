@@ -2,8 +2,7 @@
  * Gateway events for the UI (design doc §7.2). Payloads carry the question NAME, never its instructions (U9).
  * Built here, pure, so the chat window and panel tests can replay them.
  */
-import { goalFingerprint } from "./context.js";
-import { proofGrantCode } from "./grant-code.js";
+import { grantCodeOf } from "./context.js";
 import { hookActionText, toHookAction } from "./hook-action.js";
 import { judgeName } from "./judge-name.js";
 import { plainAsk, plainStep } from "./plain.js";
@@ -206,7 +205,7 @@ export function buildInterventionEvent(
     options: r.kind === "ask" ? r.options : undefined,
     // FORK 2026-10-29: what the owner's Allow button under the reply sends (`allow <grant>`) to release this step.
     // Holds and asks too since 2026-10-31: their wait runs out, the button under the reply does not.
-    grant: waits ? proofGrantCode(goalFingerprint(s)) : undefined,
+    grant: waits ? grantCodeOf(s) : undefined,
     ...told(c),
     ...(c.decision.standIn ? { standIn: judgeName(c.decision.standIn) } : {}),
   };
@@ -218,13 +217,17 @@ function judgedBy(d: Decision): string {
 }
 
 function told(c: EventContext): { told?: string } {
-  const t = hookActionText(
-    toHookAction(c.situation.seam, {
-      decision: c.decision,
-      interventionId: c.interventionId,
-      hard: c.hard,
-      subagent: /:subagent:/.test(c.situation.sessionKey),
-    }),
-  );
-  return t ? { told: t } : {};
+  try {
+    const t = hookActionText(
+      toHookAction(c.situation.seam, {
+        decision: c.decision,
+        interventionId: c.interventionId,
+        hard: c.hard,
+        subagent: /:subagent:/.test(c.situation.sessionKey),
+      }),
+    );
+    return t ? { told: t } : {};
+  } catch {
+    return {}; // stored by an older version, with a text this one no longer has: the card is drawn without it
+  }
 }

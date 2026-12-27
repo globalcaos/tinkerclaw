@@ -1,4 +1,4 @@
-// 2026-12-01 (the architect: the voice belongs to its tab; ⏹ means "do not read me the rest"; a frozen highlight).
+// 2026-12-01 (the owner: the voice belongs to its tab; ⏹ means "do not read me the rest"; a frozen highlight).
 import { afterEach, describe, expect, it } from "vitest";
 import {
   getVoiceRate,
@@ -334,5 +334,72 @@ describe("pause in place and speed (2026-12-01)", () => {
       globalThis.Audio = real;
       setVoiceRate(before);
     }
+  });
+});
+
+describe("automatic mega-chat voice", () => {
+  it("leaves unscoped lines, other chats, and the previous visit unclaimed", async () => {
+    const a = "agent:main:tinker:a";
+    const b = "agent:main:tinker:b";
+    let active = a;
+    let lines: VoiceLine[] = [];
+    const claims: string[] = [];
+    stopPolling = startVoicePolling({
+      base: "/tinker",
+      intervalMs: 10,
+      activeSession: () => active,
+      focused: () => true,
+      strictLine: () => true,
+      fetchImpl: async () => ({ ok: true, json: async () => ({ lines }) }),
+      markHeard: (ids) => {
+        claims.push(...ids);
+        return { already: [] };
+      },
+      play: () => undefined,
+    });
+    await wait(20);
+    const id = `${Date.now()}.wav`;
+    lines = [
+      { id, session: b, text: "reply", heard: false },
+      { id: `${Date.now() + 1}.wav`, session: "", text: "reply", heard: false },
+    ];
+    await wait(30);
+    active = b;
+    nudgeVoice();
+    await wait(30);
+    expect(claims).toEqual([]);
+  });
+
+  it("fails closed on a duplicate or an unconfirmed shared claim", async () => {
+    let claim: unknown = null;
+    let lines: VoiceLine[] = [];
+    const played: string[] = [];
+    stopPolling = startVoicePolling({
+      base: "/tinker",
+      intervalMs: 10,
+      activeSession: () => "agent:main:tinker:a",
+      focused: () => true,
+      strictLine: () => true,
+      fetchImpl: async () => ({ ok: true, json: async () => ({ lines }) }),
+      markHeard: () => claim,
+      play: (url) => played.push(url),
+    });
+    await wait(15);
+    const line = () => ({
+      id: `${Date.now()}.wav`,
+      session: "agent:main:tinker:a",
+      text: "reply",
+      heard: false,
+    });
+    lines = [line()];
+    await wait(30);
+    lines = [line()];
+    claim = { already: [lines[0].id] };
+    await wait(30);
+    expect(played).toEqual([]);
+    lines = [line()];
+    claim = { already: [] };
+    await wait(30);
+    expect(played).toEqual([`/tinker/api/jarvis-voice/${lines[0].id}`]);
   });
 });

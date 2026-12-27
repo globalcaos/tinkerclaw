@@ -62,10 +62,12 @@ import {
   type SessionScope,
   updateSessionStore,
 } from "../config/sessions.js";
+import { getSessionStoreUnread } from "../config/sessions/store-layout.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { getSessionRunLiveness } from "../infra/agent-events.js";
 import { openBoundaryFileSync } from "../infra/boundary-file-read.js";
 import { readCompactionLedger } from "../infra/compaction-ledger.js";
+import type { JsonFileReadError } from "../infra/json-files.js";
 import { projectPluginSessionExtensionsSync } from "../plugins/host-hook-state.js";
 import {
   DEFAULT_AGENT_ID,
@@ -362,10 +364,46 @@ function shouldKeepStoreOnlyChildLink(entry: SessionEntry, now: number): boolean
   );
 }
 
+/**
+ * FORK 2026-12-24 (stall repairs): the store entries that name a parent (spawnedBy or parentSessionKey), by that
+ * parent, in store order. sessions.list builds it once; without it every row walked the whole store to find its
+ * children (551 rows x 551 entries on the live store: 47 % of the listing's CPU in the 2026-12-24 02:21 profile).
+ * An entry that names two different parents is in both lists, one that names the same parent twice in one.
+ */
+type ChildIndex = ReadonlyMap<string, ReadonlyArray<readonly [string, SessionEntry]>>;
+
+function buildChildIndex(store: Record<string, SessionEntry>): ChildIndex {
+  const index = new Map<string, Array<readonly [string, SessionEntry]>>();
+  const add = (parent: string | undefined, key: string, entry: SessionEntry) => {
+    if (parent === undefined) {
+      return;
+    }
+    const list = index.get(parent);
+    if (list) {
+      list.push([key, entry]);
+    } else {
+      index.set(parent, [[key, entry]]);
+    }
+  };
+  for (const [key, entry] of Object.entries(store)) {
+    if (!entry) {
+      continue;
+    }
+    const spawnedBy = normalizeOptionalString(entry.spawnedBy);
+    const parentSessionKey = normalizeOptionalString(entry.parentSessionKey);
+    add(spawnedBy, key, entry);
+    if (parentSessionKey !== spawnedBy) {
+      add(parentSessionKey, key, entry);
+    }
+  }
+  return index;
+}
+
 function resolveChildSessionKeys(
   controllerSessionKey: string,
   store: Record<string, SessionEntry>,
   now = Date.now(),
+  childIndex?: ChildIndex,
 ): string[] | undefined {
   const childSessionKeys = new Set<string>();
   for (const entry of listSubagentRunsForController(controllerSessionKey)) {
@@ -393,7 +431,11 @@ function resolveChildSessionKeys(
     }
     childSessionKeys.add(childSessionKey);
   }
-  for (const [key, entry] of Object.entries(store)) {
+  // The index holds only entries that name this controller; the checks below stay, so both paths keep the same rows.
+  const candidates = childIndex
+    ? (childIndex.get(controllerSessionKey) ?? [])
+    : Object.entries(store);
+  for (const [key, entry] of candidates) {
     if (!entry || key === controllerSessionKey) {
       continue;
     }
@@ -510,6 +552,10 @@ export function resolveDeletedAgentIdFromSessionKey(
   return agentId;
 }
 
+function borrowSessionStore(storePath: string) {
+  return loadSessionStore(storePath, { clone: false });
+}
+
 // FORK 2026-09-21 — loadSessionEntry used loadSessionStore's default
 // clone:true, i.e. a structuredClone of the WHOLE store (~16 MB on the live
 // gateway) on every call. It sits on the hot path of chat.history (~10/min
@@ -521,13 +567,20 @@ export function resolveDeletedAgentIdFromSessionKey(
 function loadSessionEntryShared(sessionKey: string) {
   const cfg = getRuntimeConfig();
   const key = normalizeOptionalString(sessionKey) ?? "";
+  let unreadError: JsonFileReadError | undefined;
+  const readStore = (candidatePath: string) => {
+    const store = borrowSessionStore(candidatePath);
+    unreadError ??= getSessionStoreUnread(store)?.hotError;
+    return store;
+  };
   const target = resolveGatewaySessionStoreTarget({
     cfg,
     key,
+    readStore,
   });
   const storePath = target.storePath;
   // READ-ONLY: this is the cache's own object. Never mutate it here.
-  const rawStore = loadSessionStore(storePath, { clone: false });
+  const rawStore = readStore(storePath);
   const freshestMatch = resolveFreshestSessionStoreMatchFromStoreKeys(rawStore, target.storeKeys);
   const legacyKey = freshestMatch?.key !== target.canonicalKey ? freshestMatch?.key : undefined;
   return {
@@ -537,6 +590,7 @@ function loadSessionEntryShared(sessionKey: string) {
     freshestMatch,
     canonicalKey: target.canonicalKey,
     legacyKey,
+    unreadError,
   };
 }
 
@@ -547,6 +601,11 @@ type LoadedGatewaySessionEntry = {
   entry: SessionEntry | undefined;
   canonicalKey: string;
   legacyKey: string | undefined;
+  /**
+   * FORK 2026-12-24: set when sessions.json is there but could not be read. No `entry` then does
+   * not mean "no such chat": a caller must not start one.
+   */
+  unreadError?: JsonFileReadError;
 };
 
 /**
@@ -558,7 +617,7 @@ type LoadedGatewaySessionEntry = {
  * (command-status.runtime hands both to createModelSelectionState).
  */
 export function loadSessionEntry(sessionKey: string): LoadedGatewaySessionEntry {
-  const { cfg, storePath, rawStore, freshestMatch, canonicalKey, legacyKey } =
+  const { cfg, storePath, rawStore, freshestMatch, canonicalKey, legacyKey, unreadError } =
     loadSessionEntryShared(sessionKey);
   const entry = freshestMatch ? structuredClone(freshestMatch.entry) : undefined;
   const matchedKey = freshestMatch?.key;
@@ -569,6 +628,7 @@ export function loadSessionEntry(sessionKey: string): LoadedGatewaySessionEntry 
     entry,
     canonicalKey,
     legacyKey,
+    unreadError,
   } as Omit<LoadedGatewaySessionEntry, "store"> as LoadedGatewaySessionEntry;
   Object.defineProperty(result, "store", {
     enumerable: true,
@@ -941,6 +1001,7 @@ function resolveGatewaySessionStoreLookup(params: {
   canonicalKey: string;
   agentId: string;
   initialStore?: Record<string, SessionEntry>;
+  readStore: typeof borrowSessionStore;
 }): {
   storePath: string;
   store: Record<string, SessionEntry>;
@@ -958,7 +1019,7 @@ function resolveGatewaySessionStoreLookup(params: {
   // returns paths and key strings. The default clone:true deep-copied the WHOLE
   // store on every chat.history / loadGatewaySessionRow call (~20% of the live
   // gateway main thread). Never mutate `selectedStore` or `store` here.
-  let selectedStore = params.initialStore ?? loadSessionStore(fallback.storePath, { clone: false });
+  let selectedStore = params.initialStore ?? params.readStore(fallback.storePath);
   let selectedMatch = findFreshestStoreMatch(selectedStore, ...scanTargets);
   let selectedUpdatedAt = selectedMatch?.entry.updatedAt ?? Number.NEGATIVE_INFINITY;
 
@@ -967,7 +1028,7 @@ function resolveGatewaySessionStoreLookup(params: {
     if (!candidate) {
       continue;
     }
-    const store = loadSessionStore(candidate.storePath, { clone: false });
+    const store = params.readStore(candidate.storePath);
     const match = findFreshestStoreMatch(store, ...scanTargets);
     if (!match) {
       continue;
@@ -994,6 +1055,7 @@ function resolveExplicitDeletedLegacyMainStoreTarget(params: {
   cfg: OpenClawConfig;
   key: string;
   scanLegacyKeys?: boolean;
+  readStore: typeof borrowSessionStore;
 }): {
   agentId: string;
   storePath: string;
@@ -1034,7 +1096,7 @@ function resolveExplicitDeletedLegacyMainStoreTarget(params: {
       continue;
     }
     // READ-ONLY borrow: only scanned for keys; the result holds paths and strings.
-    const store = loadSessionStore(target.storePath, { clone: false });
+    const store = params.readStore(target.storePath);
     const match = findFreshestStoreMatch(store, ...lookupSeeds);
     if (!match) {
       continue;
@@ -1073,6 +1135,7 @@ export function resolveGatewaySessionStoreTarget(params: {
   key: string;
   scanLegacyKeys?: boolean;
   store?: Record<string, SessionEntry>;
+  readStore?: typeof borrowSessionStore;
 }): {
   agentId: string;
   storePath: string;
@@ -1080,10 +1143,12 @@ export function resolveGatewaySessionStoreTarget(params: {
   storeKeys: string[];
 } {
   const key = normalizeOptionalString(params.key) ?? "";
+  const readStore = params.readStore ?? borrowSessionStore;
   const explicitDeletedMainTarget = resolveExplicitDeletedLegacyMainStoreTarget({
     cfg: params.cfg,
     key,
     scanLegacyKeys: params.scanLegacyKeys,
+    readStore,
   });
   if (explicitDeletedMainTarget) {
     return explicitDeletedMainTarget;
@@ -1100,6 +1165,7 @@ export function resolveGatewaySessionStoreTarget(params: {
     canonicalKey,
     agentId,
     initialStore: params.store,
+    readStore,
   });
 
   if (canonicalKey === "global" || canonicalKey === "unknown") {
@@ -1594,6 +1660,8 @@ export function buildGatewaySessionRow(params: {
   cfg: OpenClawConfig;
   storePath: string;
   store: Record<string, SessionEntry>;
+  /** sessions.list passes the store's child index (buildChildIndex), built once for all its rows. */
+  childIndex?: ChildIndex;
   key: string;
   entry?: SessionEntry;
   modelCatalog?: ModelCatalogEntry[];
@@ -1752,7 +1820,7 @@ export function buildGatewaySessionRow(params: {
     typeof totalTokens === "number" && Number.isFinite(totalTokens) && totalTokens > 0
       ? true
       : transcriptUsage?.totalTokensFresh === true;
-  const childSessions = resolveChildSessionKeys(key, store, now);
+  const childSessions = resolveChildSessionKeys(key, store, now, params.childIndex);
   const latestCompactionCheckpoint = resolveLatestCompactionCheckpoint(entry);
   const estimatedCostUsd =
     resolveEstimatedSessionCostUsd({
@@ -2062,7 +2130,12 @@ function listSessionsFromStoreInScope(params: ListSessionsFromStoreParams): Sess
       storeMutated = true;
     }
   }
-  if (storeMutated) {
+  // FORK 2026-12-25 — the combined gateway store has no file of its own: its
+  // storePath is the placeholder "(multiple)" (combined-store-gateway.ts). Writing
+  // to it resolved relative to the gateway's cwd and left a `{}` file at
+  // ~/(multiple) every morning since 2026-10. The phrase is deterministic per key,
+  // so skipping the write loses nothing; the next list mints the same phrase.
+  if (storeMutated && storePath !== "(multiple)") {
     // FORK 2026-05-24 (sixth pass) — bug task-mpjhzu3j-ma9ts: was direct
     // fs.writeFileSync of the in-memory store. That's a non-atomic
     // last-writer-wins overwrite — if a concurrent sessions.delete had
@@ -2247,11 +2320,13 @@ function listSessionsFromStoreInScope(params: ListSessionsFromStoreParams): Sess
     entries = entries.slice(0, limit);
   }
 
+  const childIndex = buildChildIndex(store);
   const sessions = entries.map(([key, entry]) =>
     buildGatewaySessionRow({
       cfg,
       storePath,
       store,
+      childIndex,
       key,
       entry,
       modelCatalog: params.modelCatalog,

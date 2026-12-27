@@ -11,7 +11,7 @@
  *    blocked-awaiting-input BEFORE the ask, onAskVar fires exactly once, the plan
  *    flips back to in_progress, _spawnStep dispatches, and the run is ok:true.
  *  - interactive + _askResolver returns null => the plan IS blocked during the wait,
- *    the final result is the clear-fail, and NO step is dispatched.
+ *    the final result is the clear-fail, the plan is closed, and NO step is dispatched.
  */
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -183,6 +183,8 @@ describe("runRecipe ask-for-missing durable-pause branch (BROCA P1.1)", () => {
     const spy = makeSpawnSpy();
     let askCount = 0;
     let statusAtAsk: string | null = null;
+    // Checked after the run: the runner swallows whatever this sink throws, a failed expect too.
+    let asked: unknown;
     const res = await runRecipe({
       kitRef: "globalcaos/needsvar",
       sessionKey: "agent:ask:ok",
@@ -195,7 +197,7 @@ describe("runRecipe ask-for-missing durable-pause branch (BROCA P1.1)", () => {
         askCount++;
         // The durable pause must be written BEFORE the ask fires.
         statusAtAsk = store.getStatus();
-        expect(ev.missingVars).toEqual([{ name: "target", prompt: "the funnel target domain" }]);
+        asked = ev;
       },
       _askResolver: async (ev) => {
         // The resolver runs DURING the blocked window.
@@ -206,6 +208,11 @@ describe("runRecipe ask-for-missing durable-pause branch (BROCA P1.1)", () => {
     });
     expect(askCount).toBe(1);
     expect(statusAtAsk).toBe("blocked-awaiting-input");
+    expect(asked).toEqual({
+      sessionKey: "agent:ask:ok",
+      kitRef: "globalcaos/needsvar",
+      missingVars: [{ name: "target", prompt: "the funnel target domain" }],
+    });
     // The status walked blocked -> in_progress.
     expect(store.statusLog).toEqual(["blocked-awaiting-input", "in_progress"]);
     // It fell through to dispatch with the now-resolved value.
@@ -240,13 +247,12 @@ describe("runRecipe ask-for-missing durable-pause branch (BROCA P1.1)", () => {
     expect(askCount).toBe(1);
     // The plan WAS blocked while the resolver was awaited.
     expect(statusDuringWait).toBe("blocked-awaiting-input");
-    // Final outcome is the clear-fail; the plan stays blocked on disk (never flipped).
+    // Final outcome is the clear-fail; the plan made for the question is closed.
     expect(res.ok).toBe(false);
     expect(res.error?.kind).toBe("missing-var");
-    expect(store.getStatus()).toBe("blocked-awaiting-input");
     expect(store.statusLog).toEqual(["blocked-awaiting-input"]);
-    // No step dispatched, plan not closed.
+    expect(store.getClosed()?.status).toBe("aborted");
+    // No step dispatched.
     expect(spy.calls.length).toBe(0);
-    expect(store.getClosed()).toBeNull();
   });
 });

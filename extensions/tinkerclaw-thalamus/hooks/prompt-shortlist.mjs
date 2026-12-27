@@ -2,7 +2,7 @@
 // Claude Code UserPromptSubmit hook: hand the agent THALAMUS's short list of enhancements (advice only).
 //
 // NOT INSTALLED BY THE THALAMUS BRANCH. Nothing points a live Claude Code settings file at this script; it is written,
-// tested and shipped so that the architect can wire it. It talks to the gateway's loopback route with the token in
+// tested and shipped so that the owner can wire it. It talks to the gateway's loopback route with the token in
 // `<dataDir>/endpoint.json`.
 //
 // FAIL OPEN, ALWAYS. Any problem (no endpoint file, gateway down, a late answer, bad JSON) prints nothing and exits 0,
@@ -18,6 +18,9 @@ import { join } from "node:path";
 const TIMEOUT_MS = Number(process.env.THALAMUS_HOOK_TIMEOUT_MS ?? 1500);
 const dataDir =
   process.env.THALAMUS_DATA_DIR ?? join(homedir(), ".openclaw", "data", "thalamus-v4");
+
+/** Print the answer and wait until the pipe took all of it: an exit right after the write cuts a long one short. */
+const print = (text) => new Promise((done) => process.stdout.write(text, () => done()));
 
 async function main() {
   let hook;
@@ -47,7 +50,7 @@ async function main() {
     if (!res.ok) return;
     const out = await res.json();
     if (typeof out?.additionalContext === "string" && out.additionalContext) {
-      process.stdout.write(
+      await print(
         JSON.stringify({
           hookSpecificOutput: {
             hookEventName: "UserPromptSubmit",
@@ -63,6 +66,7 @@ async function main() {
   }
 }
 
+process.stdout.on("error", () => {}); // nobody reads the answer any more: exit 0 all the same
 main().then(
   () => process.exit(0),
   () => process.exit(0),

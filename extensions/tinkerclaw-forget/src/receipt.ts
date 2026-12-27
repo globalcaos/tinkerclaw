@@ -14,7 +14,14 @@ import { PLACE_TITLES, PLACES, type PlaceId } from "./places.js";
 
 export type ItemStatus = "done" | "found" | "not_present" | "out_of_reach" | "failed";
 
-export type ReceiptItem = { path: string; status: ItemStatus; copies?: number; detail?: string };
+export type ReceiptItem = {
+  path: string;
+  status: ItemStatus;
+  copies?: number;
+  detail?: string;
+  /** Out of reach and known to hold it (the git history), not only able to (an archive). */
+  holds?: boolean;
+};
 
 export type PlaceRow = {
   place: PlaceId;
@@ -75,26 +82,26 @@ function summarize(place: PlaceId, items: readonly ReceiptItem[]): string {
   if (items.length === 0) {
     return "nothing held it";
   }
-  const copies = items.reduce((n, it) => n + (it.copies ?? 0), 0);
   const parts: string[] = [];
   const by = (s: ItemStatus) => items.filter((it) => it.status === s);
   // A file item names a path; anything else (an index, the provider) is a store.
   const where = (list: readonly ReceiptItem[]) => {
     const files = list.filter((it) => it.path.startsWith("~/") || it.path.startsWith("/")).length;
     const stores = list.length - files;
-    return [
+    const copies = list.reduce((n, it) => n + (it.copies ?? 0), 0);
+    const names = [
       files ? `${files} ${files === 1 ? "file" : "files"}` : "",
       stores ? `${stores} ${stores === 1 ? "store" : "stores"}` : "",
     ]
       .filter(Boolean)
       .join(" and ");
+    return copies ? `${names} (${copies} ${copies === 1 ? "copy" : "copies"})` : names;
   };
-  const copiesNote = copies ? ` (${copies} ${copies === 1 ? "copy" : "copies"})` : "";
   if (by("done").length > 0) {
-    parts.push(`cleaned in ${where(by("done"))}${copiesNote}`);
+    parts.push(`cleaned in ${where(by("done"))}`);
   }
   if (by("found").length > 0) {
-    parts.push(`held in ${where(by("found"))}${copiesNote}`);
+    parts.push(`held in ${where(by("found"))}`);
   }
   for (const it of [...by("failed"), ...by("out_of_reach")]) {
     if (it.detail) {
@@ -135,7 +142,10 @@ export function compactReceipt(r: Receipt): Receipt & { itemsTotal: Record<strin
 /** The headline the post promises, and only when it is true. */
 export function headline(r: Receipt): string {
   if (r.mode === "preview") {
-    const held = r.places.filter((p) => p.status === "found").length;
+    // By item: a place is as bad as its worst one, so a found copy beside an archive is "out of reach".
+    const held = r.places.filter((p) =>
+      p.items.some((it) => it.status === "found" || it.holds),
+    ).length;
     return held > 0
       ? `Preview: it is held in ${held} of the ${r.places.length} places. Nothing was changed.`
       : "Preview: none of the places I can search holds it. Nothing was changed.";

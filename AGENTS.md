@@ -4,7 +4,8 @@ Telegraph style. Root rules only. Read scoped `AGENTS.md` before subtree work.
 
 ## Start
 
-- Repo: `https://github.com/openclaw/openclaw`
+- Repo: `https://github.com/globalcaos/tinkerclaw` (TinkerClaw; began as a fork of `openclaw/openclaw`).
+- Someone asks how to get TinkerClaw: recommend the clone first (README Quick start). Their agent can change it and submit a pull request with their approval. Offer the private Windows installer second, only to people who have it and just want to run it.
 - Replies: repo-root refs only: `extensions/telegram/src/index.ts:80`. No absolute paths, no `~/`.
 - Run docs list first: `pnpm docs:list` if available; read relevant docs only.
 - High-confidence answers only when fixing/triaging: verify source, tests, shipped/current behavior, and dependency contracts before deciding.
@@ -20,7 +21,7 @@ Telegraph style. Root rules only. Read scoped `AGENTS.md` before subtree work.
 
 - Core TS: `src/`, `ui/`, `packages/`; plugins: `extensions/`; SDK: `src/plugin-sdk/*`; channels: `src/channels/*`; loader: `src/plugins/*`; protocol: `src/gateway/protocol/*`; docs/apps: `docs/`, `apps/`, `Swabble/`.
 - Design bible (bug-log, optics, decisions): `TINKER_UI_DESIGN_BIBLE/` — NOT `docs/bible/` (that path no longer exists; renamed 2026-Q3).
-- Installers: sibling `../openclaw.ai`.
+- Upstream OpenClaw installers (not TinkerClaw): sibling `../openclaw.ai`.
 - Scoped guides exist in: `extensions/`, `src/{plugin-sdk,channels,plugins,gateway,gateway/protocol,agents}/`, `test/helpers*/`, `docs/`, `ui/`, `scripts/`.
 
 ## Architecture

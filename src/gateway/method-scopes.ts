@@ -114,6 +114,8 @@ const METHOD_SCOPE_GROUPS: Record<OperatorScope, readonly string[]> = {
     "fractal.ledger",
     // FORK 2026-12-13: each owner prompt's Fractal state, a file read (infra/fractal/prompt-state.ts).
     "fractal.promptStates",
+    // FORK 2026-12-26: the install's own Fractal doctrine sections, a folder read (infra/fractal/overlay.ts).
+    "fractal.overlays",
     // FORK 2026-10-25: the chat's live background tasks (a list from the bridge's seam), read-only.
     "ccBridge.backgroundTasks",
     // FORK 2026-11-25: the child runs each chat set running, and a session's root chat; registry reads.
@@ -296,6 +298,8 @@ const METHOD_SCOPE_GROUPS: Record<OperatorScope, readonly string[]> = {
     "channels.logout",
     "config.openExternalFile",
     "config.readExternalFile",
+    // FORK 2026-12-23: the Spanish copy of a document (gateway/doc-translate.ts); reads like readExternalFile.
+    "docs.translation",
     "debug.dumpUiSnapshot",
     // FORK 2026-09-14: reveals function names + file paths of the running code; inspection only.
     "diagnostic.cpuProfile",

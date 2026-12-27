@@ -603,6 +603,8 @@ export function buildAgentSystemPrompt(params: {
   includeMemorySection?: boolean;
   memoryCitationsMode?: MemoryCitationsMode;
   promptContribution?: ProviderSystemPromptContribution;
+  /** FORK 2026-12-20: ask for one sentence before every tool call (lean local models; Opus-like). */
+  narrateToolCalls?: boolean;
 }) {
   const acpEnabled = params.acpEnabled === true;
   const sandboxedRuntime = params.sandboxInfo?.enabled === true;
@@ -883,8 +885,16 @@ export function buildAgentSystemPrompt(params: {
       override: providerSectionOverrides.tool_call_style,
       fallback: [
         "## Tool Call Style",
-        "Default: do not narrate routine, low-risk tool calls (just call the tool).",
-        "Narrate only when it helps: multi-step work, complex/challenging problems, sensitive actions (e.g., deletions), or when the user explicitly asks.",
+        // FORK 2026-12-20: a small local model obeyed "do not narrate" to the letter: 155 of 167 Qwen4
+        // tool calls in a mega-chat had no words, so the chat showed bare tool rows and raw thoughts.
+        ...(params.narrateToolCalls
+          ? [
+              "Before every tool call, write one short plain sentence: what you will check or do, and why. It is all the user sees of your work.",
+            ]
+          : [
+              "Default: do not narrate routine, low-risk tool calls (just call the tool).",
+              "Narrate only when it helps: multi-step work, complex/challenging problems, sensitive actions (e.g., deletions), or when the user explicitly asks.",
+            ]),
         "Keep narration brief and value-dense; avoid repeating obvious steps.",
         "Use plain human language for narration unless in a technical context.",
         "When a first-class tool exists for an action, use the tool directly instead of asking the user to run equivalent CLI or slash commands.",

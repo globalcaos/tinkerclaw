@@ -9,7 +9,10 @@ description. Every PR filed here goes into a small local ledger so `status` can 
   change_request.py similar "words"                                  open/closed PRs that may match
   change_request.py template --kind bug|improvement --title "..." --out FILE [--patch DIFF]
                                                                      skeleton, environment filled in
-  change_request.py check FILE                                       required sections + privacy scan
+  change_request.py draft --kind K --title "..." --need "..." [--patch DIFF] [--setting KEY] [--offline]
+                                                                     private, anonymous draft for one wish (default)
+  change_request.py check FILE [--fix]                               required sections + privacy scan (--fix redacts)
+  change_request.py where                                            is this bundled skill the one agents load?
   change_request.py submit FILE --yes [--local WHERE] [--branch BRANCH --repo-dir DIR]
                                                                      file it (only after the human said yes)
   change_request.py record URL [--title T] [--local WHERE]           remember a PR filed through the link
@@ -70,6 +73,28 @@ PRIVATE = [
     ("bearer or JWT token", r"(?:[Bb]earer\s+[A-Za-z0-9._~+/=-]{20,}|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.)"),
     ("secret-looking assignment", r"(?i)\b(?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S{6,}"),
 ]
+
+# What `sanitize` replaces by itself: values with a safe generic stand-in. Tokens and secret assignments are
+# never auto-redacted: a patch that carries one touched a secret file, so it is refused and rewritten by hand.
+REDACT = {
+    "home path with a user name": "~",
+    "email address": "<email>",
+    "phone number": "<phone>",
+    "private IP address": "<private-ip>",
+}
+
+
+def sanitize(text):
+    """(clean text, {label: count} replaced, [(line, label)] still private). Deterministic and idempotent."""
+    counts = {}
+    for label, rx in PRIVATE:
+        if label in REDACT:
+            text, n = re.subn(rx, REDACT[label], text)
+            if n:
+                counts[label] = n
+    left = [(n, label) for n, line in enumerate(text.splitlines(), 1) for label, rx in PRIVATE if re.search(rx, line)]
+    return text, counts, left
+
 
 # The maintainers' fixed verdict words, one per line of their reply. Order matters: the setting form
 # must be tried before plain "merged". Trailing text after a separator (". thanks", ": see #12") is allowed.
@@ -218,6 +243,14 @@ def problems(text):
 
 def cmd_check(a):
     text = read_text(a.file)
+    if a.fix:
+        clean, counts, _ = sanitize(text)
+        if clean != text:
+            with open(a.file, "w", encoding="utf-8") as f:
+                f.write(clean)
+            text = clean
+        for label, n in counts.items():
+            print(f"FIXED: {n} x {label} replaced with {REDACT[label]}")
     p = problems(text)
     for x in p:
         print("FIX:", x)
@@ -226,17 +259,21 @@ def cmd_check(a):
     print("OK: specific enough and no private data found. Show it to your human before submit.")
 
 
-def cmd_similar(a):
+def find_twins(words):
+    """Open and closed upstream PRs matching `words`, or None when GitHub cannot be reached."""
     if gh_ready():
-        r = run(["gh", "pr", "list", "-R", UPSTREAM, "--state", "all", "--search", a.words, "--limit", "10",
+        r = run(["gh", "pr", "list", "-R", UPSTREAM, "--state", "all", "--search", words, "--limit", "10",
                  "--json", "number,title,state,url"])
-        rows = json.loads(r.stdout or "[]")
-    else:
-        rows = public_pr_search(a.words)
-        if rows is None:
-            q = urllib.parse.quote(f"is:pr {a.words}")
-            print(f"GitHub not reachable without a login; search by hand: https://github.com/{UPSTREAM}/pulls?q={q}")
-            return
+        return json.loads(r.stdout or "[]")
+    return public_pr_search(words)
+
+
+def cmd_similar(a):
+    rows = find_twins(a.words)
+    if rows is None:
+        q = urllib.parse.quote(f"is:pr {a.words}")
+        print(f"GitHub not reachable without a login; search by hand: https://github.com/{UPSTREAM}/pulls?q={q}")
+        return
     for x in rows:
         print(f"#{x['number']} [{x['state']}] {x['title']}  {x['url']}")
     if not rows:
@@ -248,6 +285,9 @@ def gh_json(args):
 
 
 # ---------------------------------------------------------------- ledger: the PRs this clone filed
+
+
+LOCAL_ONLY = ("draft", "setting")  # ledger states that never reached GitHub
 
 
 def ledger_path():
@@ -273,7 +313,8 @@ def save_ledger(entries):
     path = ledger_path()
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    with open(tmp, "w", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600)) as f:
+        os.fchmod(f.fileno(), 0o600)
         json.dump({"version": 1, "requests": entries}, f, indent=2)
         f.write("\n")
     os.replace(tmp, path)
@@ -286,9 +327,9 @@ def pr_number(url):
 
 def remember(entry):
     entries = load_ledger()
-    n = entry.get("number")
+    n, key = entry.get("number"), entry.get("draft")
     for old in entries:
-        if n and old.get("number") == n:
+        if (n and old.get("number") == n) or (key and old.get("draft") == key and not old.get("number")):
             old.update({k: v for k, v in entry.items() if v is not None})
             break
     else:
@@ -302,7 +343,8 @@ def cmd_record(a):
         raise SystemExit("record needs the PR link, e.g. https://github.com/<owner>/<repo>/pull/123")
     entries = load_ledger()
     # A request filed through the github.com link sits in the ledger without a number: fill it in.
-    pending = [e for e in entries if not e.get("number") and (not a.title or e.get("title") == a.title)]
+    pending = [e for e in entries if not e.get("number") and e.get("state") not in LOCAL_ONLY
+               and (not a.title or e.get("title") == a.title)]
     if len(pending) == 1 and not any(e.get("number") == n for e in entries):
         pending[0].update({"number": n, "url": a.url})
         if a.local:
@@ -389,7 +431,8 @@ def adopt_from_github(entries):
     if r.returncode != 0:
         return False
     known = {e.get("number") for e in entries if e.get("number")}
-    pending = {e.get("title"): e for e in entries if not e.get("number") and e.get("title")}
+    pending = {e.get("title"): e for e in entries
+               if not e.get("number") and e.get("title") and e.get("state") != "setting"}
     changed = False
     for pr in json.loads(r.stdout or "[]"):
         if pr["number"] in known:
@@ -413,7 +456,14 @@ def cmd_status(a):
     for e in entries:
         row = {"number": e.get("number"), "title": e.get("title"), "url": e.get("url"),
                "state": None, "verdict": e.get("verdict"), "new": False, "do": []}
-        if not e.get("number"):
+        if e.get("state") == "setting":
+            row["state"] = "SETTING"
+            row["verdict"] = {"verdict": "setting", "key": e.get("setting")}
+        elif not e.get("number") and e.get("state") == "draft":
+            row["state"] = "DRAFT"
+            row["do"] = [f"private draft in {e.get('folder')}: fill it, run check, show it to your human;"
+                         " submit only after their yes"]
+        elif not e.get("number"):
             row["state"] = "LINK-GIVEN"
             row["do"] = ["if your human filed it through the link, run: record <PR link>"]
         elif not online:
@@ -456,11 +506,143 @@ def cmd_status(a):
             said = f"merged as setting {v['key']}"
         elif v and v["verdict"] == "not-taken":
             said = f"not taken: {v['why']}"
+        if row["state"] == "SETTING":
+            said = f"covered by the setting {v['key']} (no PR)"
         num = f"#{row['number']}" if row["number"] else "(not filed yet)"
-        print(f"{num} [{row['state']}] {row['title']}  ->  {said or 'waiting for the maintainers'}"
-              f"{'' if row['new'] or not v else '  (already handled)'}")
+        waiting = "nothing public yet" if row["state"] == "DRAFT" else "waiting for the maintainers"
+        print(f"{num} [{row['state']}] {row['title']}  ->  {said or waiting}"
+              f"{'' if row['new'] or not v or row['state'] == 'SETTING' else '  (already handled)'}")
         for step in row["do"]:
             print(f"    DO: {step}")
+
+
+# ---------------------------------------------------------------- draft: the default for every wish
+
+
+def state_dir():
+    return os.environ.get("OPENCLAW_STATE_DIR", "").strip() or os.path.expanduser("~/.openclaw")
+
+
+def drafts_root():
+    return os.environ.get("TINKERCLAW_REQUEST_DRAFTS") or os.path.join(state_dir(), "workspace", "change-requests")
+
+
+def code_write_permitted(repo_dir):
+    """(ok, why). A code branch only in the person's own clone: a git checkout this user owns and nobody else can
+    write. A shared install on a multi-user host (another owner, or group/other-writable) gets a proposal instead."""
+    if not repo_dir or not os.path.exists(os.path.join(repo_dir, ".git")):
+        return False, "no TinkerClaw git clone here"
+    st = os.stat(repo_dir)
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        return False, "the clone belongs to another user"
+    if st.st_mode & 0o022:
+        return False, "other users can write to the clone (shared install)"
+    if not os.access(repo_dir, os.W_OK):
+        return False, "the clone is read-only for this user"
+    return True, "this user's own clone"
+
+
+def cmd_draft(a):
+    _, redactions, secrets = sanitize(a.title)
+    if redactions or secrets:
+        raise SystemExit("use a general title without private details")
+    slug = slugify(a.title)
+    entries = load_ledger()
+    old = next((e for e in entries if e.get("draft") == slug or (e.get("title") == a.title and e.get("state"))), None)
+    if old:
+        where = old.get("url") or old.get("folder") or f"setting {old.get('setting')}"
+        print(f"already handled ({old.get('state') or 'filed'}): {where}. Nothing new written; `status` follows it.")
+        return
+    if a.setting:
+        remember({"number": None, "title": a.title, "draft": slug, "state": "setting", "setting": a.setting,
+                  "need": a.need, "local": a.local, "filed": dt.date.today().isoformat()})
+        print(f"covered by the setting {a.setting}: switch it on for your human. No draft, no PR.")
+        return
+    folder = os.path.join(drafts_root(), f"{dt.date.today().isoformat()}-{slug}")
+    patch_out = None
+    if a.patch:
+        clean, counts, left = sanitize(read_text(a.patch))
+        if left:
+            for n, label in left:
+                print(f"FIX: patch line {n}: {label}; never auto-redacted, rewrite it as a config key or placeholder")
+            raise SystemExit("refused: the patch carries a secret; nothing was drafted")
+        for label, n in counts.items():
+            print(f"FIXED in patch: {n} x {label} replaced with {REDACT[label]}")
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    if a.patch:
+        patch_out = os.path.join(folder, "patch.diff")
+        with open(patch_out, "w", encoding="utf-8") as f:
+            f.write(clean)
+    req = os.path.join(folder, "req.md")
+    if not os.path.exists(req):
+        cmd_template(argparse.Namespace(kind=a.kind, title=a.title, out=req, patch=patch_out, repo_dir=a.repo_dir))
+    ok, why = code_write_permitted(a.repo_dir)
+    if ok and patch_out:
+        mode = "branch"
+        how = [f"git -C <your clone> switch -c request/{slug}", "git apply <folder>/patch.diff",
+               "run the tests that cover it, commit, then submit --branch after your human's yes"]
+    else:
+        mode = "proposal"
+        how = ["nothing to run: the request text plus the attached patch is the whole proposal",
+               "the maintainers build it; submit files the text only after your human's yes"]
+    twins = find_twins(slug.replace("-", " ")) if a.search else None
+    proposal = {"title": a.title, "kind": a.kind, "mode": mode, "why": why, "how": how, "possible_twins": twins,
+                "undo": "delete this folder and the ledger entry; nothing outside them was changed"}
+    with open(os.path.join(folder, "proposal.json"), "w", encoding="utf-8") as f:
+        json.dump(proposal, f, indent=2)
+        f.write("\n")
+    remember({"number": None, "title": a.title, "kind": a.kind, "draft": slug, "state": "draft", "folder": folder,
+              "mode": mode, "need": a.need, "local": a.local, "filed": dt.date.today().isoformat()})
+    print(f"draft ({mode}: {why}) in {folder}")
+    if twins:
+        for x in twins:
+            print(f"  possible twin: #{x['number']} [{x['state']}] {x['title']}  {x['url']}")
+    print("next: fill every TODO: in req.md from the need (generalised), check --fix, show your human; nothing is public")
+
+
+# ---------------------------------------------------------------- where: which copy of this skill agents load
+
+
+SHADOW_DIRS = [("managed", lambda ws: os.path.join(state_dir(), "skills")),
+               ("personal", lambda ws: os.path.expanduser("~/.agents/skills")),
+               ("project", lambda ws: os.path.join(ws, ".agents", "skills")),
+               ("workspace", lambda ws: os.path.join(ws, "skills"))]
+
+
+def visibility_problems(here, config, workspace):
+    """Reasons the bundled copy at `here` would not be the one agents load."""
+    out = []
+    for label, d in SHADOW_DIRS:
+        copy = os.path.join(d(workspace), SKILL)
+        # The loader skips a symlink that leaves its root, so only a real copy can hide the bundled one.
+        if os.path.isfile(os.path.join(copy, "SKILL.md")) and not os.path.islink(copy):
+            out.append(f"a {label} copy at {copy} wins over the bundled one, so updates never reach it;"
+                       " keep personal notes outside skills/ and remove the copy")
+    skills = (config or {}).get("skills") or {}
+    allow = skills.get("allowBundled") or []
+    if allow and SKILL not in allow:
+        out.append(f"skills.allowBundled lists other skills only; add {SKILL} to it")
+    if ((skills.get("entries") or {}).get(SKILL) or {}).get("enabled") is False:
+        out.append(f"skills.entries.{SKILL}.enabled is false")
+    return out
+
+
+def cmd_where(a):
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    config = None
+    try:
+        with open(os.path.join(state_dir(), "openclaw.json"), encoding="utf-8") as f:
+            config = json.load(f)
+    except (OSError, ValueError):
+        print("could not read openclaw.json as plain JSON; check by hand: openclaw config get skills")
+    workspace = ((((config or {}).get("agents") or {}).get("defaults") or {}).get("workspace")
+                 or os.path.join(state_dir(), "workspace"))
+    p = visibility_problems(here, config, os.path.expanduser(workspace))
+    for x in p:
+        print("FIX:", x)
+    if p:
+        sys.exit(1)
+    print(f"OK: agents load this copy ({here})")
 
 
 # ---------------------------------------------------------------- submit
@@ -480,7 +662,7 @@ def cmd_submit(a):
     pr_title = f"[{kind}] {title}"
     body = text.split("\n", 1)[1].strip() + f"\n\n---\n{MARKER} with the `{SKILL}` skill.\n"
     entry = {"number": None, "url": None, "title": title, "kind": kind, "file": name, "local": a.local,
-             "branch": a.branch, "filed": dt.date.today().isoformat()}
+             "branch": a.branch, "filed": dt.date.today().isoformat(), "draft": slugify(title), "state": "linked"}
 
     if not gh_ready():
         if a.branch:
@@ -532,7 +714,7 @@ def cmd_submit(a):
     r = run(["gh", "pr", "create", "-R", UPSTREAM, "--base", base, "--head", head(branch),
              "--title", pr_title, "--body", body])
     url = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
-    entry.update({"url": url or None, "number": pr_number(url)})
+    entry.update({"url": url or None, "number": pr_number(url), "state": "filed"})
     remember(entry)
     print("filed:", r.stdout.strip())
     print("remembered; run `status` on later turns to read the maintainers' answer")
@@ -550,6 +732,19 @@ def main(argv=None):
     t.add_argument("--repo-dir", default=os.path.expanduser("~/src/tinkerclaw"))
     c = sub.add_parser("check")
     c.add_argument("file")
+    c.add_argument("--fix", action="store_true", help="replace home paths, emails, phones, private IPs first")
+    d = sub.add_parser("draft")
+    d.add_argument("--kind", choices=SECTIONS, required=True)
+    d.add_argument("--title", required=True)
+    d.add_argument("--need", required=True, help="the person's own words; kept in the private ledger only")
+    d.add_argument("--patch")
+    d.add_argument("--setting", help="an existing setting already does it: record that, draft nothing")
+    d.add_argument("--local")
+    search = d.add_mutually_exclusive_group()
+    search.add_argument("--offline", action="store_true", help="keep the draft offline (default)")
+    search.add_argument("--search", action="store_true", help="send the general title to GitHub to look for twins")
+    d.add_argument("--repo-dir", default=os.path.expanduser("~/src/tinkerclaw"))
+    sub.add_parser("where")
     s = sub.add_parser("similar")
     s.add_argument("words")
     u = sub.add_parser("submit")
@@ -566,7 +761,8 @@ def main(argv=None):
     st.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     {"template": cmd_template, "check": cmd_check, "similar": cmd_similar, "submit": cmd_submit,
-     "record": cmd_record, "status": cmd_status}[a.cmd](a)
+     "record": cmd_record, "status": cmd_status,
+     "draft": cmd_draft, "where": cmd_where}[a.cmd](a)
 
 
 if __name__ == "__main__":

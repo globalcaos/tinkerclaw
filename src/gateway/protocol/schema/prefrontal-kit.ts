@@ -89,8 +89,8 @@ export const PrefrontalKitRunParamsSchema = Type.Object(
     parameters: Type.Optional(Type.Record(Type.String(), Type.String(), { maxProperties: 50 })),
     dryRun: Type.Optional(Type.Boolean()),
     // FORK 2026-05-30 (Upgrade 5): durable checkpointing. When true, an interrupted
-    // in_progress plan for this sessionKey+kitRef is RESUMED at its checkpoint step
-    // (done rows skipped) instead of force-restarting at step 0. Default policy
+    // plan for this sessionKey+kitRef, in_progress or left waiting for an answer, is
+    // RESUMED where it stopped instead of force-restarting at step 0. Default policy
     // (architect directive): no silent re-attach — a bare run always force-restarts.
     resume: Type.Optional(Type.Boolean()),
     // BROCA P1.1 (2026-06-07, ask-for-missing / Seam 5 Wiring-B): opt INTO the

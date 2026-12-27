@@ -523,7 +523,7 @@ const LEAD = /^\s*(\d+[.)]|[•◦▪‣·*–-])\s+/; // a list item's bullet o
 export const blockLetters = (blocks) => blocks.map((b) => { const p = parse(b); return lettersOf(p.ok ? p.text : rough(b))[0]; });
 
 /** The blocks that hold paragraph q: the ones that are exactly q if any, else the ones q is part of. No guessing:
- *  on the book's ch02 (2026-11-15) a fuzzy match sent character-card paragraphs to unrelated story blocks. */
+ *  on a book's ch02 (2026-11-15) a fuzzy match sent character-card paragraphs to unrelated story blocks. */
 export function candidates(L, q) {
   const [ql] = lettersOf(q.replace(LEAD, ""));
   if (ql.length < 3) return [];

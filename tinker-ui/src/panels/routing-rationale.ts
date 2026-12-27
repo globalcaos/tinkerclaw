@@ -1,6 +1,6 @@
-// FORK 2026-07-25 (the architect): the ORCA card in the Models side panel, under the model slider.
+// FORK 2026-07-25: the ORCA card in the Models side panel, under the model slider.
 // Three VERY short sections — MODEL, EFFORT, FAN-OUT — each answering "why this?" in plain
-// language. Two hard rules from the architect:
+// language. Two hard rules from the owner:
 //   1. If a model or effort is FIXED, just say so. No justification for a decision the user
 //      already made; extra words there are noise, not transparency.
 //   2. Within a turn THALAMUS routes each job separately, so FAN-OUT lists those calls and
@@ -200,7 +200,7 @@ export function explainBurn(s: RoutingSignals): BurnExplanation | null {
   return { burnDemand, weekElapsed, headroom, floor: LADDER[idx] };
 }
 
-/** FORK 2026-07-26 (the architect): the fast↔smart dial. Seven stops like the EFFORT slider, left
+/** FORK 2026-07-26: the fast↔smart dial. Seven stops like the EFFORT slider, left
  *  "fast" and right "smart", answering one question — how many tokens is a better answer
  *  worth on this session? It biases ORCHESTRATION spend (how many models, how much
  *  composition), which is a different axis from the EFFORT slider above it (how hard ONE
@@ -242,7 +242,7 @@ export function biasStop(idx?: number) {
 }
 
 /** The fast↔smart slider, rendered directly under the ORCA title. Deliberately the SAME
- *  markup/classes as the EFFORT slider so the two read as siblings (the architect's request).
+ *  markup/classes as the EFFORT slider so the two read as siblings (the owner's request).
  *
  *  FORK 2026-08-29: the Thalamus slider must either work or not be drawn. The dial only means something while the MODEL
  *  slider is on Auto — pin a model and THALAMUS is out of the loop, so the dial drives
@@ -479,7 +479,7 @@ function thalamusBlock(key: string, body: string): string {
   );
 }
 
-/** Billing pool → the name the architect uses for it. A SupplyId is a pool, not a provider id. */
+/** Billing pool → the name the owner uses for it. A SupplyId is a pool, not a provider id. */
 const SUPPLY_LABEL: Readonly<Record<string, string>> = {
   anthropic: "Claude",
   openai: "ChatGPT",

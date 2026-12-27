@@ -884,7 +884,17 @@ export async function runHeartbeatOnce(opts: {
   // re-schedule this wake automatically.  See #14396 (closed without merge).
   const sessionLaneKey = resolveEmbeddedSessionLane(sessionKey);
   const sessionLaneSize = (opts.deps?.getQueueSize ?? getQueueSize)(sessionLaneKey);
-  if (sessionLaneSize > 0) {
+  // FORK 2026-12-22 (bug-log `heartbeat-ahead-of-recovery`): nor when a restart cut a turn of this chat and boot recovery has not
+  // gone on with it yet, some seconds after the start. A wake that came first (the notice of a typed /restart, a job that had
+  // come due meanwhile) used up the mark recovery goes by, or took the turn the bridge holds and its answer with it: a short one
+  // was then pruned below as a heartbeat with nothing to report.
+  const recoveryGoesFirst =
+    entry?.status === "running" &&
+    (await import("../agents/main-session-restart-recovery.js")).doesCutTurnGoFirst(
+      storePath,
+      sessionKey,
+    );
+  if (sessionLaneSize > 0 || recoveryGoesFirst) {
     emitHeartbeatEvent({
       status: "skipped",
       reason: "requests-in-flight",

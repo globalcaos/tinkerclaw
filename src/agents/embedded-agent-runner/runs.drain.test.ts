@@ -1,9 +1,11 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { registerRestartDrainParticipant, releaseRestartDrain } from "../../infra/restart-drain.js";
 import { createBoundaryPauseGate } from "./boundary-pause.js";
 import {
   __testing,
   clearActiveEmbeddedRun,
   drainEmbeddedRunsToBoundary,
+  endRunsBeforeRestart,
   releaseEmbeddedRunsFromBoundary,
   setActiveEmbeddedRun,
 } from "./runs.js";
@@ -61,6 +63,49 @@ describe("drainEmbeddedRunsToBoundary", () => {
       unfinished: [],
     });
     expect(Date.now() - started).toBeLessThan(200);
+  });
+
+  // FORK 2026-12-22 (bug-log `restart-kills-held-turns`): a restart that had waited in vain ended every run, also one whose turn
+  // was frozen in a process of its own for the next gateway to go on with.
+  describe("the end of a restart's wait", () => {
+    afterEach(releaseRestartDrain);
+
+    /** A run whose turn is in a process of its own, and one in this process. Which of them were ended? */
+    const endedOf = async (processStays: boolean, answers: Promise<void> = Promise.resolve()) => {
+      const frozen = new Set<string>();
+      const unregister = registerRestartDrainParticipant("test-outside", {
+        drain: async () => {
+          await answers;
+          frozen.add("outside");
+          return { held: [], ended: [], unfinished: ["agent:main:main"] }; // in the middle of a call
+        },
+        release: () => frozen.clear(),
+        outlives: (sessionId) => frozen.has(sessionId),
+      });
+      const outside = fakeRun("claude-code");
+      const inside = fakeRun();
+      const aborts = { outside: vi.fn(), inside: vi.fn() };
+      setActiveEmbeddedRun("outside", { ...outside.handle, abort: aborts.outside });
+      setActiveEmbeddedRun("inside", { ...inside.handle, abort: aborts.inside });
+      try {
+        await endRunsBeforeRestart({ processStays });
+      } finally {
+        unregister();
+      }
+      return Object.entries(aborts).flatMap(([id, abort]) => (abort.mock.calls.length ? [id] : []));
+    };
+
+    it("leaves the run of a turn alone that outlives this process, and ends the others", async () => {
+      expect(await endedOf(false)).toEqual(["inside"]);
+    });
+
+    it("ends them all when this process stays", async () => {
+      expect(await endedOf(true)).toEqual(["outside", "inside"]);
+    });
+
+    it("does not wait for a turn that cannot be held", async () => {
+      expect(await endedOf(false, new Promise(() => {}))).toEqual(["outside", "inside"]);
+    });
   });
 
   it("release lets every held run go on", async () => {

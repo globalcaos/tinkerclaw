@@ -103,7 +103,12 @@ export function measureCDI(
 
   for (let i = 0; i < n; i++) {
     for (let j = i + 1; j < n; j++) {
-      const r = pearsonCorrelation(errorProfiles[models[i]], errorProfiles[models[j]]);
+      const a = errorProfiles[models[i]];
+      const b = errorProfiles[models[j]];
+      // Pearson has no value (0 here) for a model that fails always or never. Two such models with
+      // the same errors are still the same: fully correlated, not independent.
+      const same = a.length > 0 && a.length === b.length && a.every((error, k) => error === b[k]);
+      const r = same ? 1 : pearsonCorrelation(a, b);
       const key = `${models[i]}-${models[j]}`;
       pairwiseCorrelations[key] = r;
       sumCorrelation += r;
@@ -277,8 +282,8 @@ function affinityScore(
  * provider for the selected set). Provider is derived from each profile's resolved
  * ref via `resolveRef` (wire `modelForRole` here so 7C agrees with 7B). On a
  * duplicate provider, greedily drop the lowest-affinity duplicate and refill from a
- * remaining profile whose provider is not yet represented; if none exists, return
- * best-effort and call `onWarn` ("diversity not achievable with N catalog").
+ * remaining profile whose provider is not yet represented; if none exists, the set
+ * shrinks and `onWarn` is called once ("diversity not achievable with N catalog").
  *
  * Note: with the default catalog (Anthropic x2, OpenAI x2, Google x1) a strict
  * 5-participant lock is impossible — only 3 distinct providers exist — so under the
@@ -315,6 +320,7 @@ export function selectModelsForDebateWithProviderDiversity(
 
   // Guard against an unbounded loop if refill never resolves the violation.
   let guard = profiles.length + chosen.length + 1;
+  let shrunk = false;
   let dup: string | null;
   while ((dup = hasDuplicate(chosen)) !== null && guard-- > 0) {
     // Drop the lowest-affinity profile among the duplicated provider.
@@ -332,11 +338,24 @@ export function selectModelsForDebateWithProviderDiversity(
     if (refill) {
       chosen.push(refill);
     } else {
-      onWarn?.(
-        `[round-table] provider diversity not achievable with ${profiles.length}-model catalog; ` +
-          `proceeding with ${chosen.length} unique-provider participant(s)`,
-      );
-      break;
+      // FORK 2026-12-24: go on. With three of one provider, stopping here left two of them.
+      shrunk = true;
+    }
+  }
+  if (shrunk) {
+    onWarn?.(
+      `[round-table] provider diversity not achievable with ${profiles.length}-model catalog; ` +
+        `proceeding with ${chosen.length} unique-provider participant(s)`,
+    );
+  }
+
+  // FORK 2026-12-24: the selection above stops at three profiles. The lock shrinks the table to the number
+  // of providers, not below it: `roleModels` can name five.
+  if (!cdiMeasurement) {
+    for (const p of profiles) {
+      if (!chosen.some((c) => providerOfProfile(c) === providerOfProfile(p))) {
+        chosen = [...chosen, p];
+      }
     }
   }
 

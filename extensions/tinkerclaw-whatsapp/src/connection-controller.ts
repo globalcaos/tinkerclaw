@@ -379,7 +379,11 @@ export class WhatsAppConnectionController {
       sock = await createWaSocket(false, this.verbose, {
         authDir: this.authDir,
       });
-      await waitForWaConnection(sock);
+      // A stop that arrives while the socket is still opening ends the wait; the catch closes it.
+      const stopped = this.abortPromise?.then(() => {
+        throw new Error("WhatsApp monitoring was stopped while connecting");
+      });
+      await Promise.race([waitForWaConnection(sock), ...(stopped ? [stopped] : [])]);
 
       this.socketRef.current = sock;
       const placeholderListener = {} as ManagedWhatsAppListener;

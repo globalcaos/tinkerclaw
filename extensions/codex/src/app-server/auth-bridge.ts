@@ -174,7 +174,10 @@ async function resolveOAuthCredentialForCodexAppServer(
 ): Promise<OAuthCredential> {
   const store = ensureAuthProfileStore(params.agentDir, { allowKeychainPrompt: false });
   if (params.forceRefresh) {
-    store.profiles[profileId] = { ...credential, expires: 0 };
+    // FORK 2026-12-23: run out as of now, not since 0. The renewal starts from the main agent's copy when that is the
+    // newer one, and next to a 0 every copy is: the key of a login that had ended went out in the place of this one.
+    const expires = Math.min(credential.expires, Date.now());
+    store.profiles[profileId] = { ...credential, expires };
     saveAuthProfileStore(store, params.agentDir);
   }
   const resolved = await resolveApiKeyForProfile({

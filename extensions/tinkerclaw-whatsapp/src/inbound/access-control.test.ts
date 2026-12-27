@@ -298,6 +298,26 @@ describe("WhatsApp dmPolicy precedence", () => {
       expectSilentlyBlocked(result);
     });
 
+    it("accepts a sender listed only by their LID at the plugin's command gate", async () => {
+      const authorize = async (allowFrom: string[]) =>
+        await resolveWhatsAppCommandAuthorized({
+          cfg: { channels: { whatsapp: { dmPolicy: "allowlist", allowFrom } } } as never,
+          msg: {
+            accountId: "default",
+            chatType: "direct",
+            from: "+15550001111",
+            chatId: LID_CHAT,
+            senderE164: "+15550001111",
+            selfE164: "+15550009999",
+            body: "/status",
+            to: "+15550009999",
+          } as never,
+        });
+
+      expect(await authorize(["100000000000001@lid"])).toBe(true);
+      expect(await authorize(["100000000000002@lid"])).toBe(false);
+    });
+
     it("never matches a LID entry against a phone-number chat", async () => {
       setAccessControlTestConfig({
         channels: { whatsapp: { dmPolicy: "allowlist", allowFrom: ["15550001111@lid"] } },
@@ -314,6 +334,50 @@ describe("WhatsApp dmPolicy precedence", () => {
         remoteJid: "15550003333@s.whatsapp.net",
       });
       expectSilentlyBlocked(result);
+    });
+  });
+
+  describe("group member listed by LID", () => {
+    const MEMBER = "100000000000001:7@lid";
+    const cfgFor = (groupAllowFrom: string[]) => ({
+      channels: { whatsapp: { groupPolicy: "allowlist", groupAllowFrom } },
+    });
+    const checkMember = async (groupAllowFrom: string[]) =>
+      await checkInboundAccessControl({
+        cfg: cfgFor(groupAllowFrom) as never,
+        accountId: "default",
+        from: "120363400000000001@g.us",
+        selfE164: "+15550009999",
+        senderE164: null, // WhatsApp gave no phone number for this member
+        group: true,
+        isFromMe: false,
+        sock: { sendMessage: sendMessageMock },
+        remoteJid: "120363400000000001@g.us",
+        participantJid: MEMBER,
+      });
+    const authorizeMember = async (groupAllowFrom: string[]) =>
+      await resolveWhatsAppCommandAuthorized({
+        cfg: cfgFor(groupAllowFrom) as never,
+        msg: {
+          accountId: "default",
+          chatType: "group",
+          from: "120363400000000001@g.us",
+          chatId: "120363400000000001@g.us",
+          senderJid: MEMBER,
+          selfE164: "+15550009999",
+          body: "/status",
+          to: "+15550009999",
+        } as never,
+      });
+
+    it("lets the listed member in, for messages and at the plugin's command gate", async () => {
+      expect((await checkMember(["100000000000001@lid"])).allowed).toBe(true);
+      expect(await authorizeMember(["100000000000001@lid"])).toBe(true);
+    });
+
+    it("still blocks a member whose LID is not listed", async () => {
+      expect((await checkMember(["100000000000002@lid"])).allowed).toBe(false);
+      expect(await authorizeMember(["100000000000002@lid"])).toBe(false);
     });
   });
 });

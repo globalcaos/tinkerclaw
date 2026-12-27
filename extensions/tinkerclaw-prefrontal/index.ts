@@ -36,7 +36,8 @@ import type {
   PluginHookAfterToolCallEvent,
   PluginHookToolContext,
 } from "./hook-types.js";
-// FORK 2026-07-25 (the architect): `prefrontal.status` reports the REAL fan-out cap to the Models
+import { latestRoutes, type RouteRow } from "./orca-routes.js";
+// FORK 2026-07-25: `prefrontal.status` reports the REAL fan-out cap to the Models
 // panel's routing card — import it rather than re-deriving min(16, cores-2) here.
 import { concurrencyCap } from "./orchestration-runtime.js";
 
@@ -61,33 +62,36 @@ function getSessionStoreLoader(): ((cfg: any) => any) | null {
   }
   return _sessionStoreLoader;
 }
-import { isSlashCommandPrompt } from "openclaw/plugin-sdk/fork-prompt-envelope";
+import {
+  isSlashCommandPrompt,
+  ownerWords,
+  stripPromptEnvelope,
+} from "openclaw/plugin-sdk/fork-prompt-envelope";
 import { makeFitnessLookup } from "openclaw/plugin-sdk/fork-recipe-engine";
-import { taskText } from "openclaw/plugin-sdk/fork-thalamus";
+import { recommendable, taskText } from "openclaw/plugin-sdk/fork-thalamus";
 import { callGateway } from "openclaw/plugin-sdk/testing";
 import {
   loadAntiGoldplatingPrompt,
   shouldInjectAntiGoldplating,
   DEFAULT_ANTI_GOLDPLATING_CONFIG,
 } from "./anti-goldplating.js";
-import { BRIDGED_SKILLS_DIRNAME } from "./cc-skills-bridge.js";
 import { ChatEmitter } from "./chat-emitter.js";
-import { DEFAULT_CORF_CONFIG } from "./corf-trigger.js";
+import { getCorfDebatePrompt, shouldTriggerCorf } from "./corf-trigger.js";
 import { createDenialTracker } from "./denial-tracking.js";
 import { buildEffortGuidance } from "./effort-router.js";
 import { createExplorationGate, DEFAULT_EXPLORATION_GATE_CONFIG } from "./exploration-gate.js";
-import { createFaarTracker, classifyTask } from "./faar-tracker.js";
+import { createFaarTracker, classifyTask, type TaskCategory } from "./faar-tracker.js";
 import { resolveFeatureFlags, isEnabled } from "./feature-flags.js";
-import { getForcingQuestionsPrompt } from "./forcing-questions.js";
+import { getForcingQuestionsPrompt, shouldInjectForcingQuestions } from "./forcing-questions.js";
 import { createPermissionHooks } from "./permission-hooks.js";
 import { saveState, loadState } from "./persistence.js";
 import { createPlanRpcs } from "./plan-rpcs.js";
 import { PlanStore } from "./plan-store.js";
 import { createPrefrontalHttpHandler } from "./prefrontal-http.js";
 import { createPrefrontalMonitor } from "./prefrontal-monitor.js";
-import type { SubagentRunInfo } from "./prefrontal-monitor.js";
+import type { ActiveMainSession, SubagentRunInfo } from "./prefrontal-monitor.js";
 import { readRecoveryState, clearRecoveryState } from "./prefrontal-recovery.js";
-import { DEFAULT_PREFRONTAL_CONFIG } from "./prefrontal-types.js";
+import { resolvePrefrontalConfig, type PrefrontalTreeResponse } from "./prefrontal-types.js";
 import {
   createMarketplace,
   makeRatingLookup,
@@ -106,7 +110,7 @@ import { TopologyStore } from "./topology.js";
 
 const PLUGIN_ID = "tinkerclaw-prefrontal";
 
-// FORK 2026-07-25 (the architect): the ORCA routing policy. Resolved from THIS module's location so
+// FORK 2026-07-25: the ORCA routing policy. Resolved from THIS module's location so
 // the UI never hardcodes a host path; the panel's footer link opens it in the system viewer.
 //
 // FIX 2026-07-27 (the final link did not open the foundation md): the link was dead
@@ -144,10 +148,45 @@ const POLICY_PATH = resolvePolicyPath(dirname(fileURLToPath(import.meta.url)));
 // The gateway loads this plugin multiple times (gateway + per-agent),
 // but hooks and gateway methods must operate on the SAME state.
 let sharedMonitor: ReturnType<typeof createPrefrontalMonitor> | null = null;
+const sharedMonitorConfig = resolvePrefrontalConfig({});
 let sharedFaarTracker: ReturnType<typeof createFaarTracker> | null = null;
+const sharedTopology = new TopologyStore();
 const sharedSubagentRuns = new Map<string, SubagentRunInfo>();
 const sharedLastEventTimestamps = new Map<string, number>();
-let sharedPrefrontalSessionKey: string | null = null;
+/** The run id of the heartbeat a session is in: tool hooks carry the run but not its trigger. */
+const sharedHeartbeatRuns = new Map<string, string>();
+// FORK 2026-12-22: agents that ended and left the tree, by session key, newest last. One that is given new work starts
+// it without a new spawn, and comes back from here.
+const sharedEndedRuns = new Map<string, SubagentRunInfo>();
+const MAX_ENDED_RUNS = 200;
+
+/** A chat's turn that is running, or ended a moment ago: the tree's root while no subagent is tracked. */
+type ActiveTurn = ActiveMainSession & {
+  runId?: string;
+  clearTimer?: ReturnType<typeof setTimeout>;
+};
+// FORK 2026-12-22: one entry per chat, newest last. With a single marker the end of one chat, or of a subagent, hid
+// another chat that was still running.
+const sharedActiveTurns = new Map<string, ActiveTurn>();
+/** A run that crashed never reports its end; without a sign of life for this long its turn is given up. */
+const LOST_TURN_MS = 60 * 60_000;
+/**
+ * Whether the tree's root follows this turn: a subagent, a cron job in its own session, or a run a webhook started (it
+ * runs through the cron executor, trigger "cron", in a `hook:` session) works beside a chat, not in its place. A cron
+ * job that runs in a chat's session is that chat working.
+ */
+const isChatTurn = (sessionKey: string, trigger?: string): boolean =>
+  !sessionKey.includes(":subagent:") && !(trigger === "cron" && /:(cron|hook):/.test(sessionKey));
+
+// FORK 2026-12-22: the polls, or the timeout that will start them: one set per process. A stop reaches one registration
+// only, so the polls of the others ran on, beside those of the next start.
+let sharedTimers: Array<ReturnType<typeof setTimeout>> = [];
+function stopTimers(): void {
+  for (const timer of sharedTimers) {
+    clearTimeout(timer);
+  }
+  sharedTimers = [];
+}
 
 // FORK 2026-10-06 (Broca retrieval v2, phase E): the matcher hook's ranking helpers load on first use. A failure to load the SDK
 // module (or the thalamus half of it) leaves the hook as it was: the old gate and no advice.
@@ -243,7 +282,7 @@ async function embedThroughPrefrontalRpc(
   const lane = semanticLaneClient();
   const budgetMs = lane.budgetMs;
   const prevRecovered = lane.pendingRecovered;
-  // The gateway counts them when the request arrives, so each rescue is reported once.
+  // The gateway counts them when the request arrives.
   lane.pendingRecovered = 0;
   let reply: PrefrontalEmbedReply;
   try {
@@ -254,6 +293,9 @@ async function embedThroughPrefrontalRpc(
     });
     reply = answer && typeof answer === "object" ? answer : {};
   } catch (err) {
+    // The request may never have arrived, so the next one reports its rescues again. Twice does no
+    // harm; a trial that heard of none switches the lane off.
+    lane.pendingRecovered += prevRecovered;
     // An unanswered call carries no new budget, so the next call opens with the first one
     // again, which also gives it the longest timeout.
     lane.budgetMs = SEMANTIC_LANE_OPENING_BUDGET_MS;
@@ -288,6 +330,7 @@ async function embedThroughPrefrontalRpc(
     throw new Error(`semantic lane degraded: ${degraded}`);
   }
   if (typeof failure === "string") {
+    lane.pendingRecovered += prevRecovered; // it may have failed before the count
     noteSemanticLaneState(log, "error", failure);
     throw new Error(`semantic lane error: ${failure}`);
   }
@@ -317,13 +360,14 @@ export default function register(api: OpenClawPluginApi) {
   const pluginConfig = (config.plugins as any)?.entries?.[PLUGIN_ID]?.config ?? {};
 
   // ─── Config: merge plugin config with defaults ───
-  const prefrontalConfig = {
-    ...DEFAULT_PREFRONTAL_CONFIG,
-    ...pluginConfig.prefrontal,
-  };
+  const prefrontalConfig = resolvePrefrontalConfig(pluginConfig);
 
   // ─── WS5: Feature Flags ───
-  const featureFlags = resolveFeatureFlags(pluginConfig.featureFlags ?? {});
+  const featureFlags = resolveFeatureFlags({
+    ...pluginConfig.featureFlags,
+    // The debate trigger has a switch of its own too; it wins, as before.
+    ...(pluginConfig.corf?.enabled === undefined ? {} : { corfTrigger: pluginConfig.corf.enabled }),
+  });
 
   // ─── P0: Exploration Gate ───
   const explorationGateConfig = {
@@ -340,21 +384,17 @@ export default function register(api: OpenClawPluginApi) {
   };
   antiGoldplatingConfig.enabled = isEnabled(featureFlags, "antiGoldplating");
 
-  // ─── WS4: CORF Trigger ───
-  const _corfConfig = {
-    ...DEFAULT_CORF_CONFIG,
-    enabled: isEnabled(featureFlags, "corfTrigger"),
-    ...pluginConfig.corf,
-  };
-
   // ─── WS6: FAAR Tracker ───
   if (!sharedFaarTracker) {
     sharedFaarTracker = createFaarTracker();
   }
   const faarTracker = sharedFaarTracker;
+  /** What each chat's running turn asks for, until its outcome is recorded. */
+  const turnCategories = new Map<string, TaskCategory>();
 
   // ─── P3: Forcing Questions ───
-  const forcingQuestionsEnabled = pluginConfig.forcingQuestions?.enabled !== false;
+  const forcingQuestionsEnabled =
+    isEnabled(featureFlags, "forcingQuestions") && pluginConfig.forcingQuestions?.enabled !== false;
 
   // ─── P3: Permission Hooks + Denial Tracking ───
   // Permission hooks execute operator-supplied scripts on every tool call.
@@ -369,16 +409,17 @@ export default function register(api: OpenClawPluginApi) {
   });
   const denialTracker = createDenialTracker({ limit: pluginConfig.hooks?.denialLimit ?? 3 });
 
-  // Initialize shared monitor singleton on first registration
+  // Initialize shared monitor singleton on first registration; a later one (config changed) brings its settings along
+  Object.assign(sharedMonitorConfig, prefrontalConfig);
   if (!sharedMonitor) {
-    sharedMonitor = createPrefrontalMonitor(prefrontalConfig);
+    sharedMonitor = createPrefrontalMonitor(sharedMonitorConfig);
   }
 
   const pollIntervalMs = pluginConfig.pollIntervalMs ?? 5000;
   const stalenessThresholdMs = pluginConfig.stalenessThresholdMs ?? 60000;
   const chatMinMs = pluginConfig.chatMinIntervalMs ?? 30000;
   const chatMaxMs = pluginConfig.chatMaxIntervalMs ?? 180000;
-  const monitorIntervalMs = prefrontalConfig.monitorIntervalMs ?? 5000;
+  const monitorIntervalMs = prefrontalConfig.monitorIntervalMs;
 
   const homeDir = process.env.HOME || "/tmp";
   const persistPath = pluginConfig.persistPath
@@ -388,14 +429,14 @@ export default function register(api: OpenClawPluginApi) {
   const log = api.logger ?? { info: console.log, warn: console.warn, error: console.error };
 
   // ─── Topology Store (existing live graph) ───
-  const topology = new TopologyStore();
+  const topology = sharedTopology;
 
   // ─── Monitor (new call tree builder) ───
   const monitor = sharedMonitor!;
 
   // ─── HTTP Handler ───
-  const httpHandler = createPrefrontalHttpHandler((sessionFilter) =>
-    monitor.getTreeState(sessionFilter),
+  const httpHandler = createPrefrontalHttpHandler((sessionKey) =>
+    sessionKey ? treeOfSession(sessionKey) : monitor.getTreeState(),
   );
 
   // Register HTTP route for /api/prefrontal/tree
@@ -419,11 +460,8 @@ export default function register(api: OpenClawPluginApi) {
   // ─── Subagent run tracking (shared singletons) ───
   const subagentRuns = sharedSubagentRuns;
   const lastEventTimestamps = sharedLastEventTimestamps;
-  // Use module-level session key so all register() calls share it
-  const getPrefrontalSessionKey = () => sharedPrefrontalSessionKey;
-  const setPrefrontalSessionKey = (v: string | null) => {
-    sharedPrefrontalSessionKey = v;
-  };
+  const endedRuns = sharedEndedRuns;
+  const activeTurns = sharedActiveTurns;
 
   // ─── Chat Emitter ───
   const chatEmitter = new ChatEmitter({
@@ -479,11 +517,6 @@ export default function register(api: OpenClawPluginApi) {
       };
       subagentRuns.set(event.runId, run);
       lastEventTimestamps.set(event.runId, Date.now());
-
-      // If the spawning session is main, mark it as prefrontal session
-      if (!getPrefrontalSessionKey() && ctx.requesterSessionKey?.includes("main")) {
-        setPrefrontalSessionKey(ctx.requesterSessionKey);
-      }
       // FORK 2026-04-20: push tree to UI immediately so the new subagent row
       // shows up in the Prefrontal panel without waiting for the 120s
       // monitor tick. Subagent lifespans (170-260s) frequently overlap with
@@ -500,6 +533,7 @@ export default function register(api: OpenClawPluginApi) {
         chatEmitter.onEnded(removed, event.outcome);
         log.info?.(`[prefrontal] Agent ended: ${removed.label} (${event.outcome || "ok"})`);
       }
+      denialTracker.forgetSession(event.targetSessionKey);
 
       // Update subagentRun record for monitor
       for (const [runId, run] of subagentRuns) {
@@ -517,6 +551,13 @@ export default function register(api: OpenClawPluginApi) {
     },
   );
 
+  api.on("session_end", (event) => {
+    // A compacted chat goes on under the same key.
+    if (event.sessionKey && event.reason !== "compaction") {
+      denialTracker.forgetSession(event.sessionKey);
+    }
+  });
+
   // ─── Main Session Tracking ───
   api.on("llm_input", (event: PluginHookLlmInputEvent, ctx: PluginHookAgentContext) => {
     // P0: Reset exploration gate for each new LLM turn, for this chat only
@@ -525,11 +566,22 @@ export default function register(api: OpenClawPluginApi) {
       `[prefrontal] HOOK llm_input sessionKey=${ctx.sessionKey} trigger=${ctx.trigger} provider=${event.provider} model=${event.model}`,
     );
     if (TopologyStore.isHeartbeat(ctx.sessionKey, ctx.trigger)) {
+      if (ctx.runId) {
+        sharedHeartbeatRuns.set(ctx.sessionKey || "agent:main:main", ctx.runId);
+      }
       return;
     }
     const sessionKey = ctx.sessionKey || "agent:main:main";
+    sharedHeartbeatRuns.delete(sessionKey);
+    if (
+      typeof event.prompt === "string" &&
+      event.prompt &&
+      isEnabled(featureFlags, "faarTracking")
+    ) {
+      turnCategories.set(sessionKey, classifyTask(stripPromptEnvelope(event.prompt)));
+    }
 
-    // FORK 2026-08-04 (the architect): REOPEN a run that `agent_end` closed (see that hook).
+    // FORK 2026-08-04: REOPEN a run that `agent_end` closed (see that hook).
     // A steered or restarted child starts a new turn on the SAME session key without a
     // fresh `subagent_spawned`, and the registry suppresses `subagent_ended` for exactly
     // that case, so without this the child would sit at "completed" while it is
@@ -538,10 +590,19 @@ export default function register(api: OpenClawPluginApi) {
     //
     // The cost is a brief cosmetic completed->running flicker in the panel. That is
     // deliberate and strictly better than the 7-8 minute lie it replaces: a flicker is a
-    // visibly self-correcting error, a stale "running" is not. An already-pruned run
-    // simply does not match here — reopening never resurrects one.
+    // visibly self-correcting error, a stale "running" is not. A run that was pruned in
+    // the meantime is put back first.
+    const ended = endedRuns.get(sessionKey);
+    if (ended) {
+      endedRuns.delete(sessionKey);
+      if (!Array.from(subagentRuns.values()).some((r) => r.childSessionKey === sessionKey)) {
+        subagentRuns.set(ended.runId, ended);
+      }
+    }
+    let isChild = sessionKey.includes(":subagent:");
     for (const [runId, run] of subagentRuns) {
       if (run.childSessionKey === sessionKey) {
+        isChild = true;
         if (run.endedAt) {
           run.endedAt = undefined;
           run.outcome = undefined;
@@ -558,13 +619,18 @@ export default function register(api: OpenClawPluginApi) {
       runId: event.runId ?? "",
       trigger: ctx.trigger,
     });
-    // Tell the monitor about the active main session so it always shows a root node
-    monitor.setActiveMain({
-      sessionKey,
-      provider: event.provider,
-      model: event.model,
-      phase: "thinking",
-    });
+    // Remember the chat's turn so the tree always shows a root node
+    if (!isChild && isChatTurn(sessionKey, ctx.trigger)) {
+      clearTimeout(activeTurns.get(sessionKey)?.clearTimer);
+      activeTurns.delete(sessionKey);
+      activeTurns.set(sessionKey, {
+        sessionKey,
+        runId: ctx.runId,
+        provider: event.provider,
+        model: event.model,
+        phase: "thinking",
+      });
+    }
     // Immediately broadcast tree so UI shows the node without waiting for interval
     rebuildAndBroadcastTree();
     log.info?.(
@@ -604,15 +670,10 @@ export default function register(api: OpenClawPluginApi) {
     const sessionKey = ctx.sessionKey || "agent:main:main";
     topology.updateUsage(sessionKey, event.usage);
     topology.updatePhase(sessionKey, "responding");
-    // Update monitor phase to "responding" — keep existing provider/model from llm_input
-    const current = monitor.getTreeState();
-    if (current.root) {
-      monitor.setActiveMain({
-        sessionKey,
-        provider: current.root.provider,
-        model: current.root.model,
-        phase: "responding",
-      });
+    // The embedded runner reports the output after agent_end: a completed turn stays completed.
+    const turn = activeTurns.get(sessionKey);
+    if (turn && turn.phase !== "completed") {
+      turn.phase = "responding";
     }
 
     // Update last event timestamp for any matching subagent
@@ -623,6 +684,14 @@ export default function register(api: OpenClawPluginApi) {
       }
     }
   });
+
+  const isHeartbeatToolCall = (sessionKey: string, ctx: PluginHookToolContext): boolean => {
+    const beat = sharedHeartbeatRuns.get(sessionKey);
+    return (
+      TopologyStore.isHeartbeat(sessionKey, ctx.trigger) ||
+      (beat !== undefined && (ctx.runId === undefined || ctx.runId === beat))
+    );
+  };
 
   api.on(
     "before_tool_call",
@@ -637,13 +706,16 @@ export default function register(api: OpenClawPluginApi) {
           trigger: ctx.trigger,
           isSubagent: ctx.sessionKey?.includes(":subagent:"),
           sessionKey: ctx.sessionKey,
+          params: event.params,
         });
         if (gateResult.blocked) {
           return { block: true, blockReason: gateResult.message };
         }
-        // Record the tool call for gate tracking
-        explorationGate.recordToolCall(event.toolName, ctx.sessionKey);
       }
+
+      // FORK 2026-12-22: before the hooks are asked. The calls of one message are looked at together, so an edit beside a
+      // read does not wait for their answer. A read that they refuse is taken back.
+      explorationGate.recordToolCall(event.toolName, ctx.sessionKey, event.params);
 
       // P3: Permission hooks — user-defined shell scripts gate tool calls
       if (isEnabled(featureFlags, "permissionHooks") && hooksEnabled && hookDefs.length > 0) {
@@ -652,17 +724,21 @@ export default function register(api: OpenClawPluginApi) {
           sessionKey: ctx.sessionKey,
         });
         if (hookResult.decision === "deny") {
-          denialTracker.recordDenial(event.toolName);
-          if (denialTracker.shouldEscalate(event.toolName)) {
-            return { block: true, blockReason: denialTracker.getEscalationMessage(event.toolName) };
+          explorationGate.forgetToolCall(event.toolName, ctx.sessionKey, event.params);
+          denialTracker.recordDenial(event.toolName, ctx.sessionKey);
+          if (denialTracker.shouldEscalate(event.toolName, ctx.sessionKey)) {
+            return {
+              block: true,
+              blockReason: denialTracker.getEscalationMessage(event.toolName, ctx.sessionKey),
+            };
           }
           return { block: true, blockReason: hookResult.feedback ?? "Denied by permission hook" };
         }
-        denialTracker.recordApproval(event.toolName);
+        denialTracker.recordApproval(event.toolName, ctx.sessionKey);
       }
 
       const sessionKey = ctx.sessionKey || "agent:main:main";
-      if (TopologyStore.isHeartbeat(sessionKey)) {
+      if (isHeartbeatToolCall(sessionKey, ctx)) {
         return;
       }
       topology.addToolCall(sessionKey, event.toolName);
@@ -701,8 +777,8 @@ export default function register(api: OpenClawPluginApi) {
 
   // 2026-12-11: the butler and ticket contracts moved to the mega-chat plugin (extensions/tinkerclaw-megachat).
 
-  // P0: Anti-gold-plating + P3: Forcing questions — inject discipline rules and
-  // structured pre-task thinking prompts into every agent prompt
+  // P0: Anti-gold-plating, in every agent's system prompt. P3: the forcing questions too for a subagent; a chat gets
+  // them per request, in the hook below.
   api.on(
     "before_prompt_build",
     // oxlint-disable-next-line typescript-eslint/no-explicit-any
@@ -717,16 +793,14 @@ export default function register(api: OpenClawPluginApi) {
         parts.push(loadAntiGoldplatingPrompt());
       }
 
-      // P3: Forcing questions for complex tasks
+      // FORK 2026-12-22: a subagent's task stands in its system prompt, not in the prompt this hook sees, so its weight
+      // cannot be judged here. It is delegated work: the questions stay, as constant text that keeps the prompt cache.
       if (
-        isEnabled(featureFlags, "forcingQuestions") &&
         forcingQuestionsEnabled &&
+        ctx?.sessionKey?.includes(":subagent:") &&
         ctx?.trigger !== "heartbeat" &&
         ctx?.trigger !== "cron"
       ) {
-        // We can't access the user message here, so inject forcing questions
-        // unconditionally when enabled — the questions are lightweight guidance
-        // and won't hurt simple tasks
         parts.push(getForcingQuestionsPrompt());
       }
 
@@ -738,12 +812,46 @@ export default function register(api: OpenClawPluginApi) {
     { priority: 40 },
   );
 
+  // FORK 2026-12-22: what a request itself calls for: the debate order (for an operator who switched it on) and, before
+  // complex work, the forcing questions, which every simple question carried before. They depend on the request, so they
+  // ride the turn (prependContext), and only the person's words are judged. The lowest priority puts them behind the other
+  // plugins' text, right in front of the delivery stamp: the readers of a stored turn cut from that text to the stamp.
+  api.on(
+    "before_prompt_build",
+    async (event, ctx) => {
+      const words = isSlashCommandPrompt(event.prompt) ? undefined : ownerWords(event.prompt);
+      if (!words || ctx.sessionKey?.includes(":subagent:")) {
+        return {};
+      }
+      const parts: string[] = [];
+      if (
+        shouldTriggerCorf(words, { enabled: isEnabled(featureFlags, "corfTrigger") }) &&
+        recommendable({
+          text: event.prompt,
+          sessionKey: ctx.sessionKey,
+          trigger: ctx.trigger,
+          provenanceKind: ctx.inputProvenanceKind,
+        }).ok
+      ) {
+        parts.push(`<corf_debate>\n${getCorfDebatePrompt(words)}\n</corf_debate>`);
+      }
+      if (
+        forcingQuestionsEnabled &&
+        shouldInjectForcingQuestions(words, { trigger: ctx.trigger })
+      ) {
+        parts.push(`<forcing_questions>\n${getForcingQuestionsPrompt()}\n</forcing_questions>`);
+      }
+      return parts.length > 0 ? { prependContext: parts.join("\n\n") } : {};
+    },
+    { priority: -10 },
+  );
+
   api.on("after_tool_call", (event: PluginHookAfterToolCallEvent, ctx: PluginHookToolContext) => {
     log.info?.(
       `[prefrontal] HOOK after_tool_call sessionKey=${ctx.sessionKey} tool=${event.toolName}`,
     );
     const sessionKey = ctx.sessionKey || "agent:main:main";
-    if (TopologyStore.isHeartbeat(sessionKey)) {
+    if (isHeartbeatToolCall(sessionKey, ctx)) {
       return;
     }
     topology.finishToolCall(sessionKey);
@@ -754,12 +862,13 @@ export default function register(api: OpenClawPluginApi) {
       `[prefrontal] HOOK agent_end sessionKey=${ctx.sessionKey} trigger=${ctx.trigger} success=${event.success} duration=${event.durationMs}`,
     );
     if (TopologyStore.isHeartbeat(ctx.sessionKey, ctx.trigger)) {
+      sharedHeartbeatRuns.delete(ctx.sessionKey || "agent:main:main");
       return;
     }
     const sessionKey = ctx.sessionKey || "agent:main:main";
     topology.endSession(sessionKey, event.success, event.durationMs);
 
-    // FORK 2026-08-04 (the architect): close the run HERE, not in `subagent_ended`.
+    // FORK 2026-08-04: close the run HERE, not in `subagent_ended`.
     //
     // `subagent_ended` is deliberately deferred behind the completion ANNOUNCE
     // (src/agents/subagent-registry-lifecycle.ts, `shouldDeferEndedHook`), so it means
@@ -787,31 +896,32 @@ export default function register(api: OpenClawPluginApi) {
       }
     }
 
-    // Clear active main after a short delay so the UI poll catches the completed state.
-    // Mark as completed first, then clear after 10s.
-    const endedModel = topology.getNode(sessionKey);
-    if (endedModel) {
-      monitor.setActiveMain({
-        sessionKey,
-        provider: endedModel.provider ?? "unknown",
-        model: endedModel.model ?? "unknown",
-        phase: "completed",
-      });
-      rebuildAndBroadcastTree();
+    // Show the chat's turn as completed for a moment, so the UI poll catches it, then drop it.
+    // FORK 2026-12-22: only the turn of this run; a newer turn of the same chat keeps its place.
+    const turn = activeTurns.get(sessionKey);
+    if (turn && (!turn.runId || !ctx.runId || turn.runId === ctx.runId)) {
+      turn.phase = "completed";
+      clearTimeout(turn.clearTimer);
+      // FORK 2026-05-30: drop it BEFORE the UI's 6s ext-tree
+      // cache (PREFRONTAL_EXT_TREE_TTL_MS) expires. The old 10s delay left a 4s
+      // window where the UI fell back to a still-"active" tree built from a
+      // completed run — the panel showed a frozen "thinking" while every other
+      // indicator was idle (the "Prefrontal rethink" stuck bug).
+      turn.clearTimer = setTimeout(() => {
+        activeTurns.delete(sessionKey);
+        rebuildAndBroadcastTree();
+      }, 4_000);
     }
-    // FORK 2026-05-30: clear the active-main marker BEFORE the UI's 6s ext-tree
-    // cache (PREFRONTAL_EXT_TREE_TTL_MS) expires. The old 10s delay left a 4s
-    // window where the UI fell back to a still-"active" tree built from a
-    // completed run — the panel showed a frozen "thinking" while every other
-    // indicator was idle (the "Prefrontal rethink" stuck bug).
-    setTimeout(() => {
-      monitor.setActiveMain(null);
-      rebuildAndBroadcastTree();
-    }, 4_000);
+    rebuildAndBroadcastTree();
 
     // WS6: Track task outcome for FAAR metrics
     if (isEnabled(featureFlags, "faarTracking")) {
-      const category = classifyTask(topology.getNode(sessionKey)?.label ?? "unknown");
+      // A subagent's label names its task; a chat's is always "Main".
+      const node = topology.getNode(sessionKey);
+      const category = node?.isMain
+        ? (turnCategories.get(sessionKey) ?? "unknown")
+        : classifyTask(node?.label ?? "unknown");
+      turnCategories.delete(sessionKey);
       faarTracker.record({
         timestamp: Date.now(),
         sessionKey,
@@ -827,6 +937,11 @@ export default function register(api: OpenClawPluginApi) {
   });
 
   api.on("gateway_start", (_event: PluginHookGatewayStartEvent, _ctx: PluginHookGatewayContext) => {
+    chatEmitter.resume();
+    // FORK 2026-12-22: a gateway that starts again in the same process does not register the plugin again, and its stop
+    // has ended the polls.
+    startTimers();
+
     // ─── Topology restore ───
     const snap = loadState(persistPath);
     if (snap && snap.nodes.length > 0) {
@@ -842,10 +957,6 @@ export default function register(api: OpenClawPluginApi) {
           `[prefrontal] Prefrontal recovery state found from ${recovery.timestamp}: ` +
             `${recovery.activeSubagents.length} subagents, session=${recovery.prefrontalSessionKey}`,
         );
-        // Restore prefrontal session key from recovery
-        if (recovery.prefrontalSessionKey) {
-          setPrefrontalSessionKey(recovery.prefrontalSessionKey);
-        }
         // Reconstruct subagent runs from recovery
         for (const sub of recovery.activeSubagents) {
           const run: SubagentRunInfo = {
@@ -869,28 +980,21 @@ export default function register(api: OpenClawPluginApi) {
   });
 
   api.on("gateway_stop", (_event: PluginHookGatewayStopEvent, _ctx: PluginHookGatewayContext) => {
+    // Before the save, which can fail.
+    stopTimers();
+    chatEmitter.destroy();
+    for (const turn of activeTurns.values()) {
+      clearTimeout(turn.clearTimer);
+    }
+    activeTurns.clear();
     const snap = topology.snapshot();
     if (snap.nodes.length > 0) {
       saveState(persistPath, snap);
       log.info?.(`[prefrontal] Persisted ${snap.nodes.length} nodes to ${persistPath}`);
     }
-    chatEmitter.destroy();
-    if (pollTimer) {
-      clearInterval(pollTimer);
-    }
-    if (stalenessTimer) {
-      clearInterval(stalenessTimer);
-    }
-    if (monitorTimer) {
-      clearInterval(monitorTimer);
-    }
   });
 
   // ─── Enrichment Poll ───
-  let pollTimer: ReturnType<typeof setInterval> | null = null;
-  let stalenessTimer: ReturnType<typeof setInterval> | null = null;
-  let monitorTimer: ReturnType<typeof setInterval> | null = null;
-
   function enrichTopology() {
     // Only enrich non-main nodes (main node gets data from hooks directly)
     if (topology.allNodes().filter((n) => !n.isMain).length === 0) {
@@ -969,9 +1073,34 @@ export default function register(api: OpenClawPluginApi) {
     }
   }
 
+  /** What one session is doing: the agents it spawned, else its own turn. */
+  function treeOfSession(sessionKey: string): PrefrontalTreeResponse {
+    const runs = Array.from(subagentRuns.values()).filter(
+      (run) => run.requesterSessionKey === sessionKey,
+    );
+    const tree = monitor.treeOf(runs, activeTurns.get(sessionKey) ?? null);
+    enrichTreeWithTopology(tree);
+    monitor.detectStalls(tree, lastEventTimestamps, Date.now());
+    return { ...tree, sessionFilter: sessionKey };
+  }
+
+  /** The newest turn that is still running, else the newest that ended a moment ago. */
+  function currentTurn(): ActiveTurn | null {
+    for (const [sessionKey, turn] of activeTurns) {
+      const node = topology.getNode(sessionKey);
+      if (turn.phase !== "completed" && node && Date.now() - node.updatedAt > LOST_TURN_MS) {
+        activeTurns.delete(sessionKey);
+      }
+    }
+    const turns = Array.from(activeTurns.values());
+    return turns.findLast((t) => t.phase !== "completed") ?? turns.at(-1) ?? null;
+  }
+
+  let lastTreeContent = "";
+
   function rebuildAndBroadcastTree() {
     try {
-      // FORK 2026-08-04 (the architect): evict terminal runs past their retention window BEFORE
+      // FORK 2026-08-04: evict terminal runs past their retention window BEFORE
       // building, so no tree the UI ever receives can contain a run the plugin has
       // already finished with. `subagentRuns` had no delete anywhere in the plugin, so
       // every subagent since boot stayed a tree child (observed 1 -> 21, never
@@ -979,7 +1108,7 @@ export default function register(api: OpenClawPluginApi) {
       // and its monitor progress row together — pruning only the run map would relocate
       // the leak into `nodeProgress` one module over.
       //
-      // This function IS the monitor tick (monitorTimer at the bottom of register()) and
+      // This function IS the monitor tick (sharedTimers at the bottom of register()) and
       // is also called from the spawn/end hooks, so no separate timer is needed. Its
       // clock is read here rather than hoisted from the `now` below: hoisting would mean
       // rewriting an existing line for a sub-millisecond difference nothing observes.
@@ -987,22 +1116,39 @@ export default function register(api: OpenClawPluginApi) {
         runs: subagentRuns,
         now: Date.now(),
         lastEventTimestamps,
-        forgetRun: (runId) => monitor.forgetRun(runId),
+        forgetRun: (runId, run) => {
+          monitor.forgetRun(runId);
+          endedRuns.delete(run.childSessionKey);
+          endedRuns.set(run.childSessionKey, run);
+          if (endedRuns.size > MAX_ENDED_RUNS) {
+            endedRuns.delete(endedRuns.keys().next().value as string);
+          }
+        },
       });
       if (evicted.length > 0) {
         log.info?.(`[prefrontal] Pruned ${evicted.length} terminal run(s): ${evicted.join(", ")}`);
       }
       const runs = Array.from(subagentRuns.values());
-      const tree = monitor.buildTree(runs, getPrefrontalSessionKey());
+      monitor.setActiveMain(currentTurn());
+      const tree = monitor.buildTree(runs);
       enrichTreeWithTopology(tree);
+      const now = Date.now();
+      const stalled = monitor.detectStalls(tree, lastEventTimestamps, now);
+
+      // FORK 2026-12-22: only a changed tree is logged and sent. A short monitorIntervalMs repeated the same one, to the
+      // log and to every client, on each tick. The ages grow by themselves and are no change.
+      const content = JSON.stringify(tree, (key, value) =>
+        key === "lastEventAge" ? undefined : value,
+      );
+      if (content === lastTreeContent) {
+        return;
+      }
+      lastTreeContent = content;
       if (tree.active) {
         log.info?.(
           `[prefrontal] Tree active: root=${tree.root?.model} children=${tree.root?.children?.length ?? 0}`,
         );
       }
-      const now = Date.now();
-      const stalled = monitor.detectStalls(tree, lastEventTimestamps, now);
-
       if (stalled.length > 0) {
         log.warn?.(`[prefrontal] Stalled agents detected: ${stalled.join(", ")}`);
       }
@@ -1029,13 +1175,21 @@ export default function register(api: OpenClawPluginApi) {
 
   // Start timers after a short delay to let gateway finish booting.
   // Skip during build-time CLI metadata scans — timers keep the process alive forever.
-  if (api.registrationMode === "full") {
-    setTimeout(() => {
-      pollTimer = setInterval(enrichTopology, pollIntervalMs);
-      stalenessTimer = setInterval(checkStaleness, stalenessThresholdMs / 6);
-      monitorTimer = setInterval(rebuildAndBroadcastTree, monitorIntervalMs);
+  function startTimers(): void {
+    if (api.registrationMode !== "full") {
+      return;
+    }
+    stopTimers();
+    const startPolls = setTimeout(() => {
+      sharedTimers = [
+        setInterval(enrichTopology, pollIntervalMs),
+        setInterval(checkStaleness, stalenessThresholdMs / 6),
+        setInterval(rebuildAndBroadcastTree, monitorIntervalMs),
+      ];
     }, 2000);
+    sharedTimers = [startPolls];
   }
+  startTimers();
 
   // ─── Gateway Methods ───
   // Every gateway method this plugin registers is pinned to operator.admin explicitly
@@ -1059,7 +1213,7 @@ export default function register(api: OpenClawPluginApi) {
   api.registerGatewayMethod(
     "prefrontal.status",
     async ({ respond }) => {
-      // FORK 2026-07-25 (the architect): report the fan-out cap the orchestration runtime actually
+      // FORK 2026-07-25: report the fan-out cap the orchestration runtime actually
       // enforces (min(16, cores-2), ≥1 — see orchestration-runtime.ts concurrencyCap) so the
       // Models panel's routing card can justify the parallelism count instead of guessing it.
       respond(true, {
@@ -1071,7 +1225,7 @@ export default function register(api: OpenClawPluginApi) {
         cores: os.cpus?.().length ?? 0,
         // Since 2026-10-09 the cap also respects the gateway's subagent limits (see orchestrationMaxInFlight).
         concurrencyCap: Math.min(concurrencyCap(), orchestrationMaxInFlight),
-        // FORK 2026-07-25 (the architect): the ORCA card's footer link OPENS this file in the system
+        // FORK 2026-07-25: the ORCA card's footer link OPENS this file in the system
         // viewer, so the panel points at the real policy rather than restating it. Path only —
         // serving the text would ship a few KB on every budget refresh for nothing.
         // orca-policy-drift.test.ts pins the file's constants against effort-allocator.ts,
@@ -1082,40 +1236,26 @@ export default function register(api: OpenClawPluginApi) {
     ADMIN_METHOD,
   );
 
-  // FORK 2026-07-25 (the architect): the ORCA panel's FAN-OUT section narrates the routing calls
+  // FORK 2026-07-25: the ORCA panel's FAN-OUT section narrates the routing calls
   // made during a turn. The Conductor (jarvis-icu docs/superpowers/orca-conductor.mjs) appends
   // one row per routed unit to ~/.openclaw/orca-routes.jsonl; we return the MOST RECENT RUN's
-  // rows, which is the honest reading of "this turn". Cross-repo, so the 10-line reader is
-  // duplicated here rather than imported — fail-to-empty, a missing feed just hides the list.
+  // rows, which is the honest reading of "this turn". Cross-repo, so the reader (orca-routes.ts)
+  // is duplicated here rather than imported — fail-to-empty, a missing feed just hides the list.
   api.registerGatewayMethod(
     "prefrontal.routes",
     async ({ respond }) => {
-      const file = join(os.homedir(), ".openclaw", "orca-routes.jsonl");
-      let rows: Array<Record<string, unknown>> = [];
+      let routes: RouteRow[] = [];
       try {
-        for (const line of readFileSync(file, "utf-8").split("\n")) {
-          if (!line.trim()) continue;
-          try {
-            rows.push(JSON.parse(line));
-          } catch {
-            /* skip a torn line */
-          }
-        }
+        routes = latestRoutes(join(os.homedir(), ".openclaw", "orca-routes.jsonl"));
       } catch {
-        respond(true, { routes: [] });
-        return;
+        /* no log yet */
       }
-      rows = rows.slice(-64);
-      // Prefer the latest run id; fall back to the trailing slice when the Conductor was
-      // invoked without --run (a manual `plan` call has no run to group by).
-      const lastRun = [...rows].reverse().find((r) => r.run)?.run;
-      const routes = lastRun ? rows.filter((r) => r.run === lastRun) : rows.slice(-8);
       respond(true, { routes });
     },
     ADMIN_METHOD,
   );
 
-  // FORK 2026-07-26 (the architect): the ORCA panel's fast↔smart dial. The UI owns the position; the
+  // FORK 2026-07-26: the ORCA panel's fast↔smart dial. The UI owns the position; the
   // gateway persists it so the Conductor can read it on the NEXT routed run and pick its tier
   // from it. Written as a tiny JSON file rather than held in memory so it survives a gateway
   // restart and is readable by the out-of-process conductor CLI.
@@ -1149,8 +1289,8 @@ export default function register(api: OpenClawPluginApi) {
     ADMIN_METHOD,
   );
 
-  // FORK 2026-09-23 (the architect): Thalamus tier defaults, set from the model picker's right-click menu; FORK 2026-10-02
-  // (the architect, full deploy): they are SUGGESTIONS, one model AND effort per dial stop (smart / default / budget), and the
+  // FORK 2026-09-23: Thalamus tier defaults, set from the model picker's right-click menu; FORK 2026-10-02
+  // (full deploy): they are SUGGESTIONS, one model AND effort per dial stop (smart / default / budget), and the
   // router moves off one only for a reason. The parser, the writer and the old high / medium / low spelling live in
   // core (`applyThalamusDefaultsRequest`, src/infra/thalamus-tier-defaults.ts) so the reply path and this method
   // cannot disagree. No `tier` → read; `{tier, model}` assigns (a new model gets effort low); `{tier, effort}` sets the
@@ -1218,11 +1358,6 @@ export default function register(api: OpenClawPluginApi) {
   // counts). resolveOwnRecipesDir walks up to the first existing recipes (or
   // legacy kits) dir.
   const ownRecipesDir = resolveOwnRecipesDir(dirname(fileURLToPath(import.meta.url)));
-  // FORK 2026-06-01 (U11): where bridged CC SKILL.md imports land. Scanned by the
-  // turn-start matcher (extraKitDirs) and the recipe.match/search RPCs so imported
-  // recipes are matchable alongside curated kits. Single source of truth for the
-  // dir name lives in cc-skills-bridge.ts.
-  const bridgedSkillsDir = join(recipeInstallSandbox, BRIDGED_SKILLS_DIRNAME);
   // FORK 2026-06 (U1): engram base dir for the on-disk recipe-fitness store
   // (recipe-archive/). makeFitnessLookup(engramBaseDir) reads each candidate's
   // empirical successRate so the turn-start match prefers proven recipes. Same path
@@ -1241,7 +1376,12 @@ export default function register(api: OpenClawPluginApi) {
       }
     },
   });
-  const planRpcs = createPlanRpcs({ store: planStore, ownRecipesDir, recipeInstallSandbox });
+  const planRpcs = createPlanRpcs({
+    store: planStore,
+    ownRecipesDir,
+    recipeInstallSandbox,
+    config: api.config,
+  });
   for (const [name, handler] of Object.entries(planRpcs)) {
     api.registerGatewayMethod(
       name,
@@ -1287,7 +1427,8 @@ export default function register(api: OpenClawPluginApi) {
         if (!advice || !advice.isInteractiveSession(sessionKey)) {
           return undefined;
         }
-        if (advice.startRankingEarly({ runId, sessionKey, prompt, trigger })) {
+        const provenanceKind: string | undefined = ctx?.inputProvenanceKind;
+        if (advice.startRankingEarly({ runId, sessionKey, prompt, trigger, provenanceKind })) {
           earlyRankPrompts.set(runId, prompt);
           while (earlyRankPrompts.size > 128) {
             earlyRankPrompts.delete(earlyRankPrompts.keys().next().value as string);
@@ -1372,8 +1513,11 @@ export default function register(api: OpenClawPluginApi) {
 
         // 1) Dynamic effort adaptation — scale reasoning/orchestration to the task.
         // Main chat only, as before: a Tinker tab now reaches this hook for the recipe match and the advice, not for this.
+        // FORK 2026-12-22: asked with the flag off too, only not told to the agent: null means a trivial turn to the recipe notes below.
         const effortGuidance = isMainSession ? buildEffortGuidance(prompt) : null;
-        if (effortGuidance) parts.push(effortGuidance);
+        if (effortGuidance && isEnabled(featureFlags, "effortRouting")) {
+          parts.push(effortGuidance);
+        }
 
         // FORK 2026-10-06 (Broca retrieval v2, phase E): a prompt the gateway or an agent put in the chat is owed no
         // recipe match, no plan and no advice. The ranking the short-list seam reads is fetched here, once per run.
@@ -1428,9 +1572,9 @@ export default function register(api: OpenClawPluginApi) {
           sessionKey,
           runId: ctx?.runId ?? "",
           ownRecipesDir,
-          // FORK 2026-06-01 (U11): include bridged CC-skill imports in the turn-
-          // start match catalog so imported recipes seed plans like curated ones.
-          extraKitDirs: recipeIndexExtraDirs(bridgedSkillsDir),
+          // FORK 2026-06-01 (U11): include installed recipes in the turn-start
+          // match catalog so they seed plans like curated ones.
+          extraKitDirs: recipeIndexExtraDirs(recipeInstallSandbox),
           planStore,
           log,
           embed: embedFn,
@@ -1468,7 +1612,7 @@ export default function register(api: OpenClawPluginApi) {
           );
         }
         // FORK 2026-10-05: the Overseer is MANUAL ONLY. Auto-arming on multi-step prompts
-        // (added 2026-06-07) was removed at the architect's request: 250 deliveries Aug–Oct produced
+        // (added 2026-06-07) was removed at the owner's request: 250 deliveries Aug–Oct produced
         // no useful directive (error envelopes, empty runs, "it's done" injected as a nudge),
         // and each check cost a full-transcript subagent plus a main-chat wake-up. Fractal
         // rule 15 does the completeness check inside the turn. Explicit use stays:
@@ -1485,7 +1629,8 @@ export default function register(api: OpenClawPluginApi) {
           // `recipePath` come straight off the matched index entry (which resolves the absolute
           // .md path anyway for lazy step parsing), so the chat can render a one-line notice with
           // a working `.fs-link` to the recipe's own source of truth.
-          const top = outcome.matches?.[0];
+          // FORK 2026-12-22: the matches are all that scored; the ranking may have let only a lower one seed the plan.
+          const top = outcome.matches.find((m) => kits.includes(m.slug));
           const matchPayload: Record<string, unknown> = {
             recipeId: kits.join("+") || outcome.intent,
             confidence: outcome.confidence,
@@ -1557,7 +1702,7 @@ export default function register(api: OpenClawPluginApi) {
           // reuse it instead of re-classifying (review finding 2026-05-29).
           if (effortGuidance !== null) {
             parts.push(
-              `<recipe_gap>No existing recipe matched (catalog=${outcome.catalogSize}). If this is repeatable work, COMPOSE one from your skill stdlib FIRST: call \`prefrontal.recipe.compose\` with {sessionKey, query:"<this task>"} — it searches the skill library and assembles \`invoke skill:\` steps into a matchable recipe. If no skills fit, author from scratch: \`prefrontal.recipe.author\` with {slug,title,summary,tags,category,steps:[{title,tools,doneWhen,body}],parallelismGroups}. Either becomes matchable next turn. To build a recipe FROM other recipes, add a \`uses: <slug>\` line to a step (runtime sub-kit) or a frontmatter \`composes: [slug,...]\` list (merged steps). PRIVACY / PUBLIC-vs-PRIVATE SPLIT: make every recipe a GENERIC SKELETON — abstract each product/business/private specific (names, URLs, paths, IBANs, internal strategy) into a typed {{param}} declared in frontmatter; the real values go ONLY in the private gitignored recipe-vars.json (global scope; mark secrets with secret:true), NEVER in the .md. The skeleton is shareable and BELONGS in the public tinkerclaw fork; the private values stay out of it. CAVEAT: the recipe.author RPC schema rejects a params field, so for a parameterized recipe write the canonical recipe.md file directly (replicate buildRecipeMd, incl. the params: block) — see bible subagents-and-recipes.md "Authoring recipes".</recipe_gap>`,
+              `<recipe_gap>No existing recipe matched (catalog=${outcome.catalogSize}). If this is repeatable work, COMPOSE one from your skill stdlib FIRST: call \`prefrontal.recipe.compose\` with {sessionKey, query:"<this task>"} — it searches the skill library and assembles \`invoke skill:\` steps into a matchable recipe. If no skills fit, author from scratch: \`prefrontal.recipe.author\` with {slug,title,summary,tags,category,steps:[{title,tools,doneWhen,body}],parallelismGroups} (title, tools and doneWhen on one line each). Either becomes matchable next turn. To build a recipe FROM other recipes, add a \`uses: <slug>\` line to a step (runtime sub-kit) or a frontmatter \`composes: [slug,...]\` list (merged steps). PRIVACY / PUBLIC-vs-PRIVATE SPLIT: make every recipe a GENERIC SKELETON — abstract each product/business/private specific (names, URLs, paths, IBANs, internal strategy) into a typed {{param}} declared in frontmatter; the real values go ONLY in the private gitignored recipe-vars.json (global scope; mark secrets with secret:true), NEVER in the .md. The skeleton is shareable and BELONGS in the public tinkerclaw fork; the private values stay out of it. CAVEAT: the recipe.author RPC schema rejects a params field, so for a parameterized recipe write the canonical recipe.md file directly (replicate buildRecipeMd, incl. the params: block) — see bible subagents-and-recipes.md "Authoring recipes".</recipe_gap>`,
             );
           }
         }
@@ -1633,6 +1778,7 @@ export default function register(api: OpenClawPluginApi) {
   const marketplace = createMarketplace({ fetchImpl: marketplaceFetch, log });
 
   const kitRpcs = createRecipeRpcs({
+    config: api.config,
     store: kitStore,
     baseUrl: journeyBaseUrl,
     apiKey: journeyApiKey,
@@ -1695,11 +1841,13 @@ export default function register(api: OpenClawPluginApi) {
   // soon as the gateway is up, not after the first matched turn. Same dirs the turn
   // hook scans (ownRecipesDir + recipeIndexExtraDirs). Fire-and-forget: a scan failure
   // logs one line and never delays or fails registration.
-  void loadRecipeIndex(ownRecipesDir, recipeIndexExtraDirs(bridgedSkillsDir), log).catch((err) => {
-    log.warn?.(
-      `[prefrontal] recipe-index warm-up failed: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  });
+  void loadRecipeIndex(ownRecipesDir, recipeIndexExtraDirs(recipeInstallSandbox), log).catch(
+    (err) => {
+      log.warn?.(
+        `[prefrontal] recipe-index warm-up failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    },
+  );
 
   // ── Restart resume: single source of truth (FORK 2026-05-30) ──
   // The plan-based `restart-continue` auto-fire was REMOVED. It resumed any

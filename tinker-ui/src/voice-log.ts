@@ -8,7 +8,7 @@
 export type VoiceVia = "speech" | "piper" | "pi" | "phone" | "page" | "queue" | "none";
 
 export type VoiceLogLine = {
-  kind: "error" | "heap";
+  kind: "error" | "heap" | "route";
   via: VoiceVia | string;
   msg: string;
   textLen: number | null;
@@ -111,4 +111,78 @@ export function voiceHeap(via: VoiceLogLine["via"], textLen: number | null, extr
 export function resetVoiceLogLimit(): void {
   windowStart = 0;
   sent = 0;
+}
+
+/**
+ * Why an automatic line left the air (FORK 2026-12-25: a phone line stopped after 3.9 s of 10.6 s and the log could
+ * not say why). ended = played to its end; chat = another chat opened; hidden = the page lost focus or went to the
+ * background; presence = 30 s without a touch at this device; stopped = ⏹; held = paused by the reader; muted = the
+ * voice switch went off; cap = played past its cap and was cut; error = the player failed.
+ */
+export type VoiceClearReason =
+  | "ended"
+  | "chat"
+  | "hidden"
+  | "presence"
+  | "stopped"
+  | "held"
+  | "muted"
+  | "cap"
+  | "error";
+
+/** The `clear` details: why, seconds on the air, the line's length in characters. */
+export type VoiceClearInfo = {
+  why: VoiceClearReason;
+  playedS: number | null;
+  chars: number | null;
+};
+
+/** The route line as posted (exported for the test). */
+export function voiceRouteText(
+  stage: "start" | "clear",
+  client: "phone" | "web",
+  id: string,
+  session: string,
+  info?: VoiceClearInfo,
+): string | null {
+  if (!/^\d+\.wav$/.test(id) || !/^[a-z0-9:_-]+$/i.test(session)) return null;
+  const base = `${stage} ${client} ${id} ${session}`;
+  if (stage !== "clear" || !info) return base;
+  const played = info.playedS === null ? "?" : info.playedS.toFixed(1);
+  return `${base} why=${info.why} played=${played}s chars=${info.chars ?? "?"}`;
+}
+
+/** Automatic playback attribution, using only the queue and session IDs. */
+export function voiceRoute(
+  stage: "start" | "clear",
+  client: "phone" | "web",
+  id: string,
+  session: string,
+  info?: VoiceClearInfo,
+): void {
+  const text = voiceRouteText(stage, client, id, session, info);
+  if (text) post(voiceLogLine("route", "queue", [], null, text));
+}
+
+/** Media events describe what the browser did before audio reaches the system output. */
+export function voiceMedia(
+  via: "piper" | "pi",
+  id: string,
+  event: string,
+  audio: HTMLAudioElement,
+): void {
+  if (!/^\d+\.wav$/.test(id)) return;
+  const device = /Android|iPhone|iPad/i.test(globalThis.navigator?.userAgent ?? "")
+    ? "mobile"
+    : "desktop";
+  post(
+    voiceLogLine("route", via, [
+      "automatic media",
+      event,
+      device,
+      id,
+      `volume=${audio.volume} muted=${audio.muted} time=${audio.currentTime} duration=${audio.duration}`,
+      `ready=${audio.readyState} error=${audio.error?.code ?? 0}`,
+    ]),
+  );
 }

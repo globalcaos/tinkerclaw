@@ -23,19 +23,21 @@
  * Carrying wins while s < s*(P) = P * H / (r * R - P * (w + r * R / 2)); a non-positive denominator
  * means carrying wins at any size.
  *
- * Sources: the Claude Code transcripts of sessions whose working folder is inside the state dir (the
- * chat workers run in the agent workspace), one usage record per API call; and the gateway's session
- * files for chats on other providers, one usage record per assistant message. The gateway's copy of a
- * claude-code turn sums many calls, so it is skipped: those calls are already in the transcripts.
+ * Sources: the Claude Code transcripts of the chat workers, one usage record per API call (they run in
+ * the agent workspace, a folder inside the state dir, or wherever the bridge was told to run them: then
+ * its session map names a session in that folder); and the gateway's session files for chats on other
+ * providers, one usage record per assistant message. The gateway's copy of a claude-code turn sums many
+ * calls, so it is skipped: those calls are already in the transcripts.
  *
  * Usage: node memory-breakeven.mjs [--days 7] [--max-files 1500] [--dir <folder>]... [--prices <file>]
  *                                  [--out <file>] [--json]
  */
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import readline from "node:readline";
 import { fileURLToPath } from "node:url";
+import { recordMs, transcriptLines } from "../transcripts.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -48,6 +50,10 @@ export function resolvePaths(env = process.env, home = os.homedir()) {
     stateDir,
     workspace,
     claudeHome,
+    // The same path as the bridge's src/session-map.ts: under the home folder, whatever the state dir is.
+    sessionMap:
+      env.OPENCLAW_TINKER_BRIDGE_SESSION_MAP?.trim() ||
+      path.join(home, ".openclaw", "tinker-bridge", "session-map.json"),
     prices: fs.existsSync(ownerPrices) ? ownerPrices : path.join(HERE, "price-ratios.json"),
     out: path.join(workspace, "memory", "co-access", "breakeven.json"),
   };
@@ -58,9 +64,29 @@ export function claudeProjectSlug(dir) {
   return path.resolve(dir).replace(/[^A-Za-z0-9]/g, "-");
 }
 
-/** Claude Code transcript folders for sessions that ran inside the state dir, plus gateway session folders. */
-export function defaultSourceDirs({ stateDir, claudeHome }) {
+/** The files of the Claude sessions the bridge's chat workers run, by its session map; empty without one. */
+function workerTranscripts(sessionMap) {
+  try {
+    const map = JSON.parse(fs.readFileSync(sessionMap, "utf8"));
+    return new Set(Object.values(map).map((entry) => `${entry?.sessionId}.jsonl`));
+  } catch {
+    return new Set();
+  }
+}
+
+/** Claude Code transcript folders of the chat workers, plus gateway session folders. */
+export function defaultSourceDirs({ stateDir, claudeHome, sessionMap }) {
   const prefix = `${claudeProjectSlug(stateDir)}-`;
+  // FORK 2026-12-22 (bug id `cost-report-other-workspace`): the bridge can be told to run its workers in any folder, and
+  // the state dir can be a symlink. A folder that holds a worker's session is theirs, whatever its name.
+  const ofWorkers = workerTranscripts(sessionMap);
+  const holdsWorker = (dir) => {
+    try {
+      return fs.readdirSync(dir).some((name) => ofWorkers.has(name));
+    } catch {
+      return false;
+    }
+  };
   const list = (dir) => {
     try {
       return fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory());
@@ -71,7 +97,7 @@ export function defaultSourceDirs({ stateDir, claudeHome }) {
   const projects = path.join(claudeHome, "projects");
   return [
     ...list(projects)
-      .filter((e) => e.name.startsWith(prefix))
+      .filter((e) => e.name.startsWith(prefix) || holdsWorker(path.join(projects, e.name)))
       .map((e) => ({ dir: path.join(projects, e.name), kind: "claude-code" })),
     ...list(path.join(stateDir, "agents")).map((e) => ({
       dir: path.join(stateDir, "agents", e.name, "sessions"),
@@ -152,11 +178,7 @@ export async function scan(sources, days, maxFiles, nowMs = Date.now()) {
   const models = new Map();
   for (const { file, kind } of picked) {
     let n = 0;
-    const lines = readline.createInterface({
-      input: fs.createReadStream(file, { encoding: "utf8" }),
-      crlfDelay: Infinity,
-    });
-    for await (const line of lines) {
+    for await (const line of transcriptLines(file)) {
       if (!line.includes('"usage"')) {
         continue;
       }
@@ -167,7 +189,13 @@ export async function scan(sources, days, maxFiles, nowMs = Date.now()) {
         continue;
       }
       const usage = callUsage(record, kind);
-      if (!usage) {
+      // A provider that counts no tokens measures nothing, and zeros alone end as NaN (see readPrices).
+      if (!usage || usage[0] + usage[1] + usage[2] === 0) {
+        continue;
+      }
+      // FORK 2026-12-22 (bug id `cost-window-by-file-date`): the file date only says that the chat is still in use. Its
+      // calls from weeks ago stand in the same file, so each call answers for its own date (one without a date counts).
+      if (recordMs(record) < cutoff) {
         continue;
       }
       // Claude Code writes one line per content block of a call, all with the same message id.
@@ -283,12 +311,28 @@ function parseArgs(argv) {
 // Under this many calls the medians are noise; nothing is written and the routine keeps its sizes.
 const MIN_CALLS = 50;
 
+const RATIOS = ["r_cache_read", "w_cache_write_5m", "w_cache_write_1h", "g_output"];
+
+/**
+ * The price ratios in a file. FORK 2026-12-22 (bug id `missing-price-means-no-limit`): with one of them missing every
+ * limit is NaN, which JSON writes as `null`, and the routine reads `null` as "any size". So all four have to be there,
+ * also the one this sample does not use: tomorrow's may.
+ */
+function readPrices(file) {
+  const prices = JSON.parse(fs.readFileSync(file, "utf8"));
+  const bad = RATIOS.filter((key) => !(Number.isFinite(prices?.[key]) && prices[key] >= 0));
+  if (bad.length > 0) {
+    throw new Error(`${file}: ${bad.join(", ")} must be a number, 0 or more; nothing written`);
+  }
+  return prices;
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const paths = resolvePaths();
   const pricesFile = args.prices ?? paths.prices;
   const outFile = args.out ?? paths.out;
-  const prices = JSON.parse(fs.readFileSync(pricesFile, "utf8"));
+  const prices = readPrices(pricesFile);
   // A --dir is read as Claude Code transcripts unless it is a gateway sessions folder.
   const sources =
     args.dirs.length > 0
@@ -320,9 +364,15 @@ async function main() {
     ],
   };
   fs.mkdirSync(path.dirname(outFile), { recursive: true });
-  const tmp = `${outFile}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(result, null, 2)}\n`);
-  fs.renameSync(tmp, outFile);
+  // FORK 2026-12-22 (bug id `cost-report-shared-temp`): a name of its own. A run by hand that met the nightly one used to
+  // write into the same temporary file, and one of the two then published the other's half or failed.
+  const tmp = `${outFile}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(result, null, 2)}\n`);
+    fs.renameSync(tmp, outFile);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
   if (args.json) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     return;

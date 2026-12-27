@@ -1,14 +1,14 @@
 # Characters and mascots
 
 **What this is for.** Drawing a brand character as code (SVG) that is cute, stays on palette and
-survives the same proofs as a logo. **How it was made.** From the OrbisVision mascot round on
+survives the same proofs as a logo. **How it was made.** From a product mascot round on
 2026-10-02: a baby robot with a camera for a head, four head constructions, five accent palettes,
 lockups with the wordmark. Generator: a private Python generator (one body, four heads, palettes as dicts).
 **What changes it.** The owner rejecting a character, or a proof that missed something he saw.
 
 ## Cute is a set of proportions
 
-- Head at least 1.2× the body's height (the OrbisVision robot is about 1.3×). Short, thick limbs.
+- Head at least 1.2× the body's height (the reference robot is about 1.3×). Short, thick limbs.
 - Eyes in the lower half of the head, pupils at least half the iris, two catchlights: a big one
   top-left (about 20% of the eye radius) and a small one bottom-right (about 8%).
 - Round shapes everywhere; small cheeks or a tiny smile in the accent colour.
@@ -25,7 +25,7 @@ lockups with the wordmark. Generator: a private Python generator (one body, four
 
 - Colours are roles in one dict (ink, blue, shade, glass, accent, white), so a palette swaps
   without redrawing. Show palettes as rows of the same characters, not as swatches alone.
-- Give the accent enough area to judge. The first OrbisVision sheet put the accent only on LEDs
+- Give the accent enough area to judge. The first mascot sheet put the accent only on LEDs
   and cheeks, and all five palettes looked the same; accent shoes fixed it.
 
 ## Proofs
@@ -51,7 +51,7 @@ lockups with the wordmark. Generator: a private Python generator (one body, four
 
 Failures overcome:
 
-- 2026-10-09, ORBIS cabinet-front robot: six referee options at 1536x1024 with three cropped
+- 2026-10-09, cabinet-front robot: six referee options at 1536x1024 with three cropped
   bodies. The request was a full-body image in portrait orientation, not landscape.
   The next round asked for a "BIG, oversized" whistle and got a normal one; the size anchor grew it
   1.2 to 3.2 times on four of five poses.

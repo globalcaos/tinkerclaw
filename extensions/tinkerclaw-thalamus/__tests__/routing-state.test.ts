@@ -18,6 +18,14 @@ describe("buildRoutingState", () => {
     expect(buildRoutingState(s, [q(["request"])], HOME)).toEqual({ request: "sort the photos" });
   });
 
+  it("sends no short bearer token in the request", () => {
+    const token = "zyxw9876".repeat(2);
+    const s = { request: { value: `curl -H "Authorization: Bearer ${token}" answers 401, why?` } };
+    const state = buildRoutingState(s, [q(["request"])], HOME);
+    expect(state.request).not.toContain(token);
+    expect(state.request).toContain("answers 401, why?");
+  });
+
   it("adds the tool name and the arguments when a question declares them", () => {
     const s = {
       id: "s",

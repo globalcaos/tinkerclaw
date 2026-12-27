@@ -12,6 +12,8 @@ import {
   formatComposerFileSize,
   stripComposerFileMarks,
 } from "./composer-files.ts";
+import { partsOff } from "./look-parts.ts";
+import { readLookSetting } from "./look-settings.ts";
 
 describe("composerFileKind", () => {
   it("trusts an image MIME over a misleading name", () => {
@@ -86,7 +88,10 @@ describe("composerFilePromptText", () => {
 });
 
 describe("composer markup", () => {
-  it("has no paperclip button; files still attach by drop or paste", () => {
+  it("has no paperclip by default; files still attach by drop or paste", () => {
+    // 2026-12-22: the paperclip came back as the look's part `paperclip` (look-part-paperclip.ts), off unless chosen.
+    expect(partsOff().paperclip).toBe(false);
+    expect(readLookSetting(undefined)!.defaults.parts.paperclip).toBe(false);
     const srcRoot = [
       process.cwd(),
       join(process.cwd(), "tinker-ui", "src"),

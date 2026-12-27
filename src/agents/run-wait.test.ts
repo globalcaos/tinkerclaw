@@ -312,6 +312,18 @@ describe("waitForAgentRunsToDrain", () => {
     ]);
   });
 
+  it("does not ask without a pause about a run that has ended and stays pending", async () => {
+    callGatewayMock.mockResolvedValue({ status: "ok" });
+
+    const result = await waitForAgentRunsToDrain({
+      timeoutMs: 100,
+      getPendingRunIds: () => ["run-1"],
+    });
+
+    expect(result).toMatchObject({ timedOut: true, pendingRunIds: ["run-1"] });
+    expect(callGatewayMock.mock.calls.length).toBeLessThan(10);
+  });
+
   it("deduplicates and trims pending run ids", async () => {
     callGatewayMock.mockResolvedValue({ status: "ok" });
     let activeRunIds = [" run-1 ", "run-1", "", "run-2"];

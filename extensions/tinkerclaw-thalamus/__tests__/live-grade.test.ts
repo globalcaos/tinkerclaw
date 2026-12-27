@@ -13,7 +13,7 @@ import { runTutorLadder } from "../src/tutor.js";
 
 const trustAll = {
   text: new Set(["openai-codex@agent:main:tinker:mxaz7y75"]),
-  tools: new Set(["openai-codex"]),
+  tools: new Set(["openai-codex@agent:main:tinker:mxaz7y75"]),
 };
 const end = (over: Partial<Parameters<typeof gradeEnd>[0]> = {}) => ({
   runId: "r1",
@@ -47,6 +47,14 @@ describe("gradeEnd", () => {
         trustAll,
       )?.reason,
     ).toBe("claim-without-tool-call");
+  });
+  it("a sentence about later is not a claim", () => {
+    const grade = (finalText: string) => gradeEnd(end({ finalText, toolCalls: 0 }), trustAll);
+    expect(grade("Wait until the release is deployed before you open the app.")).toBeNull();
+    expect(grade("Once it is live, tell the team. Ask me if you need the steps.")).toBeNull();
+    expect(grade("Ask me when you need the steps. The page is live.")?.reason).toBe(
+      "claim-without-tool-call",
+    );
   });
   it("the same claim after tool calls passes", () => {
     expect(
@@ -83,10 +91,23 @@ describe("ownerRepeat", () => {
       ),
     ).toBeNull();
   });
+  it("the same words about another number are another order", () => {
+    const order = (n: number) => `update every row of price table ${n} and its totals`;
+    expect(ownerRepeat(order(7), read, { words: order(4), ts: 0 }, 1000)).toBeNull();
+    expect(ownerRepeat(order(4), read, { words: order(4), ts: 0 }, 1000)).toBe(
+      "owner-sent-same-order",
+    );
+  });
   it("a correction class from the reader counts", () => {
     expect(ownerRepeat("keep going", { ...read, classes: ["keep_going"] }, undefined, 0)).toBe(
       "owner-correction:keep_going",
     );
+  });
+  it("a weak cue the reader could not place does not: it may as well be praise", () => {
+    const cue = { ...read, ambiguous: true };
+    expect(
+      ownerRepeat("It works now, keep going with the next page", cue, undefined, 0),
+    ).toBeNull();
   });
   it("a new, different order does not", () => {
     expect(
@@ -139,6 +160,52 @@ describe("createLiveGrader", () => {
       "I don't see it, the title still says the old name",
       undefined,
     );
+    expect(marks).toEqual([["r0", "corrected"]]);
+  });
+  it("marks a run the owner corrects before it is graded, once its last call is on file", () => {
+    const marks: Array<[string, string]> = [];
+    const due: Array<() => void> = [];
+    const g = createLiveGrader({
+      modelsOf: () => ["openai-codex/gpt-6.2-sol"],
+      mark: (runId, o) => (marks.push([runId, o]), 1),
+      log: () => {},
+      now: () => 0,
+      later: (fn) => void due.push(fn),
+    });
+    g.onAssistantText("r0", "Done, it is there.");
+    g.onEnd("r0", "agent:main:tinker:a", "end");
+    g.onOwnerPrompt("agent:main:tinker:a", "the title still says the old name", undefined);
+    expect(marks).toEqual([]);
+    for (const fn of due) fn();
+    expect(marks).toEqual([["r0", "corrected"]]);
+  });
+  it("a tool call in one chat does not make another chat's claim count (app-server runs send none)", () => {
+    const { g, marks } = make();
+    g.onAssistantText("r0", "Checked.");
+    g.onToolStart("r0");
+    g.onEnd("r0", "agent:main:tinker:a", "end");
+    g.onAssistantText("r1", "The page is live.");
+    g.onEnd("r1", "agent:main:tinker:b", "end");
+    expect(marks).toEqual([]);
+    g.onAssistantText("r2", "The page is live.");
+    g.onEnd("r2", "agent:main:tinker:a", "end");
+    expect(marks).toEqual([["r2", "retry"]]);
+  });
+  it("a weak cue marks the run it followed only when Jev reads it as a correction", async () => {
+    const cue = { classes: [], corrective: false, named: [], ambiguous: true };
+    const { g, marks } = make();
+    const answered = (runId: string) => {
+      g.onAssistantText(runId, "Here it is.");
+      g.onEnd(runId, "agent:main:tinker:a", "end");
+    };
+    answered("r0");
+    g.onOwnerPrompt("agent:main:tinker:a", "continue with the next page", cue);
+    g.onOwnerPrompt("agent:main:tinker:a", "and the one after", cue, Promise.resolve(undefined));
+    const asked = Promise.resolve("simpler" as const);
+    g.onOwnerPrompt("agent:main:tinker:a", "how many times do I have to say it", cue, asked);
+    answered("r1"); // the answer arrives while a newer run has ended
+    expect(marks).toEqual([]);
+    await asked;
     expect(marks).toEqual([["r0", "corrected"]]);
   });
   it("never grades a heartbeat or cron session", () => {

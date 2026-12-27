@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  abandonChromeMcpSessions,
   clickChromeMcpElement,
   buildChromeMcpArgs,
   ensureChromeMcpAvailable,
@@ -427,10 +428,121 @@ describe("chrome MCP page parsing", () => {
     };
     setChromeMcpSessionFactoryForTest(factory);
 
-    // First call: transport error — should destroy session
-    await expect(listChromeMcpTabs("chrome-live")).rejects.toThrow(/connection reset/);
+    // FORK 2026-12-17: list_pages only reads, so the same call drops the dead session,
+    // reconnects and succeeds. The agent never sees the transport error.
+    const tabs = await listChromeMcpTabs("chrome-live");
+    expect(factoryCalls).toBe(2);
+    expect(tabs).toHaveLength(2);
+  });
 
-    // Second call: should create a new session (factory called twice)
+  it("does not repeat a click whose transport died, but the next call reconnects", async () => {
+    let factoryCalls = 0;
+    const clicks: number[] = [];
+    const factory: ChromeMcpSessionFactory = async () => {
+      factoryCalls += 1;
+      const n = factoryCalls;
+      const session = createFakeSession();
+      const base = session.client.callTool;
+      session.client.callTool = vi.fn(async (call: ToolCall) => {
+        if (call.name === "click") {
+          clicks.push(n);
+          if (n === 1) throw new Error("MCP error -32000: Connection closed");
+          return { content: [{ type: "text", text: "clicked" }] };
+        }
+        return await (base as (c: ToolCall) => Promise<unknown>)(call);
+      }) as typeof session.client.callTool;
+      return session;
+    };
+    setChromeMcpSessionFactoryForTest(factory);
+
+    await expect(
+      clickChromeMcpElement({ profileName: "chrome-live", targetId: "1", uid: "btn-1" }),
+    ).rejects.toThrow(/not repeated automatically.*may already have acted/);
+    expect(clicks).toEqual([1]);
+
+    const tabs = await listChromeMcpTabs("chrome-live");
+    expect(factoryCalls).toBe(2);
+    expect(tabs).toHaveLength(2);
+  });
+
+  it("retries a failed attach for any action, because nothing reached the page", async () => {
+    let factoryCalls = 0;
+    const factory: ChromeMcpSessionFactory = async () => {
+      factoryCalls += 1;
+      const session = createFakeSession();
+      if (factoryCalls === 1) {
+        session.ready = Promise.reject(new Error("connect ECONNREFUSED 127.0.0.1:18792"));
+        session.ready.catch(() => {});
+      }
+      return session;
+    };
+    setChromeMcpSessionFactoryForTest(factory);
+
+    await expect(
+      evaluateChromeMcpScript({ profileName: "chrome-live", targetId: "1", fn: "() => 123" }),
+    ).resolves.toBe(123);
+    expect(factoryCalls).toBe(2);
+  });
+
+  it("repeats an evaluate marked read-only after its transport died", async () => {
+    let factoryCalls = 0;
+    const factory: ChromeMcpSessionFactory = async () => {
+      factoryCalls += 1;
+      const session = createFakeSession();
+      if (factoryCalls === 1) {
+        session.client.callTool = vi.fn(async () => {
+          throw new Error("socket hang up");
+        }) as typeof session.client.callTool;
+      }
+      return session;
+    };
+    setChromeMcpSessionFactoryForTest(factory);
+
+    await expect(
+      evaluateChromeMcpScript({
+        profileName: "chrome-live",
+        targetId: "1",
+        fn: "() => window.location.href",
+        repeatSafe: true,
+        source: "test",
+      }),
+    ).resolves.toBe(123);
+    expect(factoryCalls).toBe(2);
+  });
+
+  it("an abandoned stuck session is closed, not retried, and the next call gets a fresh one", async () => {
+    let factoryCalls = 0;
+    const closes: Array<ReturnType<typeof vi.fn>> = [];
+    const factory: ChromeMcpSessionFactory = async () => {
+      factoryCalls += 1;
+      const session = createFakeSession();
+      let rejectHung: ((e: Error) => void) | undefined;
+      const close = vi.fn(async () => {
+        rejectHung?.(new Error("MCP error -32000: Connection closed"));
+      });
+      closes.push(close);
+      session.client.close = close as typeof session.client.close;
+      if (factoryCalls === 1) {
+        session.client.callTool = vi.fn(
+          () =>
+            new Promise((_, reject) => {
+              rejectHung = reject;
+            }),
+        ) as typeof session.client.callTool;
+      }
+      return session;
+    };
+    setChromeMcpSessionFactoryForTest(factory);
+
+    const hung = listChromeMcpTabs("chrome-live");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(await abandonChromeMcpSessions("chrome-live", "/snapshot after 20000ms", "test")).toBe(
+      1,
+    );
+    await expect(hung).rejects.toThrow(/Connection closed/);
+    expect(closes[0]).toHaveBeenCalled();
+    expect(factoryCalls).toBe(1);
+
     const tabs = await listChromeMcpTabs("chrome-live");
     expect(factoryCalls).toBe(2);
     expect(tabs).toHaveLength(2);
@@ -531,8 +643,7 @@ describe("chrome MCP page parsing", () => {
     };
     setChromeMcpSessionFactoryForTest(factory);
 
-    await expect(listChromeMcpTabs("chrome-live")).rejects.toThrow(/attach failed/);
-
+    // FORK 2026-12-17: the failed attach is retried inside the same call.
     const tabs = await listChromeMcpTabs("chrome-live");
     expect(factoryCalls).toBe(2);
     expect(tabs).toHaveLength(2);

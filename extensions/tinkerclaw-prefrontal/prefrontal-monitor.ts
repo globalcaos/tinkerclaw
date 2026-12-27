@@ -34,17 +34,20 @@ export interface ActiveMainSession {
 }
 
 export interface PrefrontalMonitor {
-  buildTree(runs: SubagentRunInfo[], prefrontalSessionKey: string | null): PrefrontalTreeResponse;
+  /** One root for the gateway, over the workers of every chat. */
+  buildTree(runs: SubagentRunInfo[]): PrefrontalTreeResponse;
+  /** The tree of these runs, or of this turn when there are none. It is not kept, unlike that of buildTree. */
+  treeOf(runs: SubagentRunInfo[], turn: ActiveMainSession | null): PrefrontalTreeResponse;
   detectStalls(
     tree: PrefrontalTreeResponse,
     lastEventTimestamps: Map<string, number>,
     now: number,
   ): string[];
   updateNodeProgress(runId: string, progress: number, summary: string): void;
-  getTreeState(sessionFilter?: string): PrefrontalTreeResponse;
+  getTreeState(): PrefrontalTreeResponse;
   /** Set the active main session so we always show a root node when LLM is active. */
   setActiveMain(info: ActiveMainSession | null): void;
-  /** FORK 2026-08-04 (the architect): drop the per-node state for a run the caller has evicted
+  /** FORK 2026-08-04: drop the per-node state for a run the caller has evicted
    * (see subagent-run-prune.ts). `nodeProgress` is keyed by runId and was never deleted,
    * so pruning only index.ts's run map would relocate the unbounded growth here rather
    * than end it. Purely additive — every consumer builds through createPrefrontalMonitor,
@@ -88,39 +91,45 @@ export function createPrefrontalMonitor(config: PrefrontalConfig): PrefrontalMon
     };
   }
 
-  function buildTree(
-    runs: SubagentRunInfo[],
-    prefrontalSessionKey: string | null,
-  ): PrefrontalTreeResponse {
+  function buildTree(runs: SubagentRunInfo[]): PrefrontalTreeResponse {
+    // FORK 2026-12-22: the subagents of every chat, not of the first one that spawned any, and not those that a subagent
+    // spawned itself. The run of such a parent can leave the map first, so its key has to tell what it is. A run from
+    // the recovery file has no session key of its own.
+    const childKeys = new Set(runs.map((r) => r.childSessionKey).filter(Boolean));
+    const ofChats = runs.filter(
+      ({ requesterSessionKey: key }) => !childKeys.has(key) && !key.includes(":subagent:"),
+    );
+    currentTree = treeOf(ofChats, activeMain);
+    return currentTree;
+  }
+
+  function treeOf(runs: SubagentRunInfo[], turn: ActiveMainSession | null): PrefrontalTreeResponse {
     const now = Date.now();
 
     if (runs.length === 0) {
       // No subagents, but if there's an active main session, show it as a single root node
-      if (activeMain) {
+      if (turn) {
         const root: PrefrontalTreeNode = {
           runId: "main",
-          model: activeMain.model,
-          provider: activeMain.provider,
+          model: turn.model,
+          provider: turn.provider,
           label: "Prefrontal",
           status:
-            activeMain.phase === "completed"
+            turn.phase === "completed"
               ? "completed"
-              : activeMain.phase === "responding"
+              : turn.phase === "responding"
                 ? "running"
                 : "planning",
           progress: 0,
           lastEventAge: 0,
           children: [],
         };
-        currentTree = { active: true, root };
-        return currentTree;
+        return { active: true, root };
       }
-      currentTree = { active: false, root: null };
-      return currentTree;
+      return { active: false, root: null };
     }
 
-    const directChildren = runs.filter((r) => r.requesterSessionKey === prefrontalSessionKey);
-    const childNodes = directChildren.map((r) => runToNode(r, now));
+    const childNodes = runs.map((r) => runToNode(r, now));
 
     childNodes.sort((a, b) => {
       if (a.status === "completed" && b.status !== "completed") {
@@ -143,8 +152,7 @@ export function createPrefrontalMonitor(config: PrefrontalConfig): PrefrontalMon
       children: childNodes,
     };
 
-    currentTree = { active: true, root };
-    return currentTree;
+    return { active: true, root };
   }
 
   function calculateOverallProgress(nodes: PrefrontalTreeNode[]): number {
@@ -198,13 +206,7 @@ export function createPrefrontalMonitor(config: PrefrontalConfig): PrefrontalMon
     }
   }
 
-  function getTreeState(sessionFilter?: string): PrefrontalTreeResponse {
-    if (sessionFilter && currentTree.root) {
-      const filtered = currentTree.root.children.filter((c) => c.runId.includes(sessionFilter));
-      if (filtered.length === 0 && !currentTree.active) {
-        return { active: false, root: null };
-      }
-    }
+  function getTreeState(): PrefrontalTreeResponse {
     return currentTree;
   }
 
@@ -219,5 +221,13 @@ export function createPrefrontalMonitor(config: PrefrontalConfig): PrefrontalMon
     nodeProgress.delete(runId);
   }
 
-  return { buildTree, detectStalls, updateNodeProgress, getTreeState, setActiveMain, forgetRun };
+  return {
+    buildTree,
+    treeOf,
+    detectStalls,
+    updateNodeProgress,
+    getTreeState,
+    setActiveMain,
+    forgetRun,
+  };
 }

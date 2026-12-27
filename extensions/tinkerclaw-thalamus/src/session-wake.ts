@@ -13,18 +13,28 @@
 //
 // WHAT IT COSTS. A cold wake writes the woken session's whole context to the cache once (about 1.25x its tokens), on
 // the owner's own subscription. Hence the stricter bar than a pointer (`minCover`, `minTerms`), a daily cap counted on
-// disk (so a restart does not reset it), and never the same past chat twice for one chat within `REPEAT_MS`.
+// disk (so a restart does not reset it), and never the same past chat twice for one chat within `REPEAT_MS`. Which chat
+// asked which past chat, and the answers still to hand over, are kept on disk too (`memoryPath`: ids and times only).
 //
 // `watch` (the default) decides exactly as `on` would and records the decision in the ledger's pointer row; it starts
 // nothing. `on` starts a wake only when the pointer is actually shown (enforce, `enforce.shortlist`, `anticipate.mode`
 // inject): an answer nobody would see is not worth its tokens.
 
 import { spawn as nodeSpawn } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import { setPriority } from "node:os";
 import { dirname, join } from "node:path";
 import type { PointerHit } from "openclaw/plugin-sdk/fork-thalamus";
 import type { WakeConfig } from "./config.js";
+import { shellArg } from "./shell-arg.js";
 
 export const ASK_SESSION_SCRIPT = join("ask-session", "scripts", "sessions.py");
 /** The same past chat is not woken again for one chat within this long: its answer is already there. */
@@ -85,6 +95,7 @@ export type WakeConsider = {
 };
 
 type Pending = { wakeId: string; target: string; startedAt: number };
+type WakeMemory = { pending: Array<[string, Pending]>; woken: Array<[string, number]> };
 
 type OutStream = { on(event: "data", listener: (chunk: Buffer) => void): unknown } | null;
 
@@ -110,12 +121,16 @@ export type WakeResultFile = {
 
 const pad = (n: number, w = 2): string => String(n).padStart(w, "0");
 
-/** `YYYYMMDD-HHMMSS-<id8>`, local time: the day prefix is what the daily cap counts. */
-export function wakeIdFor(target: string, t: number): string {
+/**
+ * `YYYYMMDD-HHMMSS-<id8>-<chat8>`, local time: the day prefix is what the daily cap counts. The asking chat is in it
+ * because the id names the result file: two chats can wake the same past chat in the same second.
+ */
+export function wakeIdFor(target: string, t: number, sessionKey: string): string {
   const d = new Date(t);
   const day = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`;
   const time = `${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
-  return `${day}-${time}-${target.replace(/[^A-Za-z0-9]/g, "").slice(0, 8)}`;
+  const chat = createHash("sha256").update(sessionKey).digest("hex").slice(0, 8);
+  return `${day}-${time}-${target.replace(/[^A-Za-z0-9]/g, "").slice(0, 8)}-${chat}`;
 }
 
 /** The question the woken chat gets: the owner's prompt, and what kind of answer helps. */
@@ -144,6 +159,8 @@ export function createSessionWaker(d: {
   spawn?: SpawnFn;
   listWakes?: (dir: string) => string[];
   readResult?: (path: string) => WakeResultFile | undefined;
+  /** The file that keeps `pending` and `woken` over a restart. Absent: they last as long as the process. */
+  memoryPath?: string;
   onExit?: (info: { wakeId: string; target: string; code: number | null; out: string }) => void;
 }) {
   const spawn: SpawnFn =
@@ -169,12 +186,39 @@ export function createSessionWaker(d: {
 
   const pending = new Map<string, Pending>();
   const woken = new Map<string, number>();
-  const children = new Set<WakeChild>();
-
+  /** The wakes whose script still runs, by wake id. */
+  const running = new Map<string, WakeChild>();
+  if (d.memoryPath) {
+    try {
+      const kept = JSON.parse(readFileSync(d.memoryPath, "utf8")) as WakeMemory;
+      for (const [key, p] of kept.pending)
+        if (d.now() - p.startedAt <= PENDING_MS) pending.set(key, p);
+      for (const [key, at] of kept.woken) if (d.now() - at < REPEAT_MS) woken.set(key, at);
+    } catch {
+      /* none yet, or not readable: nothing is remembered */
+    }
+  }
+  const remember = (): void => {
+    if (!d.memoryPath) return;
+    for (const [key, at] of woken) if (d.now() - at >= REPEAT_MS) woken.delete(key);
+    try {
+      mkdirSync(dirname(d.memoryPath), { recursive: true });
+      const tmp = `${d.memoryPath}.tmp`;
+      const kept: WakeMemory = { pending: [...pending], woken: [...woken] };
+      writeFileSync(tmp, JSON.stringify(kept), { mode: 0o600 });
+      renameSync(tmp, d.memoryPath);
+    } catch {
+      /* the wake goes on; only a restart would forget it */
+    }
+  };
+  /** From disk, plus the wakes started here whose script has not written its file yet. */
   const startedToday = (t: number): number => {
-    const day = wakeIdFor("x", t).slice(0, 8);
-    return listWakes(d.wakesDir()).filter((n) => n.startsWith(`${day}-`) && n.endsWith(".json"))
-      .length;
+    const day = wakeIdFor("x", t, "x").slice(0, 8);
+    const files = new Set([
+      ...listWakes(d.wakesDir()),
+      ...[...pending.values()].map((p) => `${p.wakeId}.json`),
+    ]);
+    return [...files].filter((n) => n.startsWith(`${day}-`) && n.endsWith(".json")).length;
   };
 
   /** The best chat hit that clears the wake bar, or undefined. */
@@ -191,7 +235,7 @@ export function createSessionWaker(d: {
       return undefined;
     }
     const t = d.now();
-    const wakeId = wakeIdFor(target, t);
+    const wakeId = wakeIdFor(target, t, sessionKey);
     const c = d.config();
     const args = [
       "-I",
@@ -211,7 +255,14 @@ export function createSessionWaker(d: {
     } catch {
       return undefined;
     }
-    children.add(child);
+    running.set(wakeId, child);
+    const asked = `${sessionKey}\n${target}`;
+    /** This wake brings no answer. With `spent` false no past chat was woken either, so the next prompt may try again. */
+    const release = (spent: boolean): void => {
+      if (pending.get(sessionKey)?.wakeId === wakeId) pending.delete(sessionKey);
+      if (!spent && woken.get(asked) === t) woken.delete(asked);
+      remember();
+    };
     if (child.pid) {
       try {
         setPriority(child.pid, 10);
@@ -235,15 +286,20 @@ export function createSessionWaker(d: {
     guard.unref?.();
     child.on("error", () => {
       clearTimeout(guard);
-      children.delete(child);
+      running.delete(wakeId);
+      release(false);
     });
     child.on("close", (code: number | null) => {
       clearTimeout(guard);
-      children.delete(child);
+      running.delete(wakeId);
+      // No file: the script never got going. `refused`: it asked nobody. Anything else but `done` may have cost a wake.
+      const state = readResult(join(d.wakesDir(), `${wakeId}.json`))?.state;
+      if (state !== "done") release(state !== undefined && state !== "refused");
       d.onExit?.({ wakeId, target, code, out });
     });
     pending.set(sessionKey, { wakeId, target, startedAt: t });
-    woken.set(`${sessionKey}\n${target}`, t);
+    woken.set(asked, t);
+    remember();
     return wakeId;
   };
 
@@ -305,7 +361,7 @@ export function createSessionWaker(d: {
         line:
           `The harness is already asking that past chat (session ${hit.id.slice(0, 8)}) your prompt; its answer ` +
           `comes back as testimony from its date, with the files it names checked against the disk. Read it before ` +
-          `you search: python3 -I ${d.script()} answer ${wakeId}`,
+          `you search: python3 -I ${shellArg(d.script() ?? "")} answer ${wakeId}`,
       };
     },
 
@@ -327,6 +383,7 @@ export function createSessionWaker(d: {
         return undefined;
       }
       pending.delete(sessionKey);
+      remember();
       if (r.state !== "done" || !r.text || r.read_at) {
         return undefined;
       }
@@ -337,19 +394,21 @@ export function createSessionWaker(d: {
       ].join("\n");
     },
 
-    /** Wakes started today (from disk) and wakes still pending in this process. */
+    /** Wakes started today and wakes still pending in this process. */
     stats: () => ({ today: startedToday(d.now()), pending: pending.size }),
 
-    /** Stop every wake still running (the gateway is stopping). */
+    /** Stop every wake still running (the gateway is stopping): its answer will not come, so no chat waits for it. */
     stop(): void {
-      for (const c of children) {
+      for (const [key, p] of pending) if (running.has(p.wakeId)) pending.delete(key);
+      if (running.size > 0) remember();
+      for (const c of running.values()) {
         try {
           c.kill("SIGTERM");
         } catch {
           /* already gone */
         }
       }
-      children.clear();
+      running.clear();
     },
   };
 }

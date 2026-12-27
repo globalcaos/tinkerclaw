@@ -583,216 +583,171 @@ describe("feed window", () => {
   });
 });
 
-describe("rewind and retry with another model (Thalamus full deploy)", () => {
+describe("⏪ rewind and rerun (2026-12-20)", () => {
   const refusal = (): InterventionView =>
     hold({ id: "iv-r", kind: "refusal", title: "This looks like a refusal", cmd: undefined });
-  const pick = {
-    model: "xai/grok-4.7",
-    effort: "high",
-    family: "xai",
-    reason: "best at code on another vendor",
-  };
+  const record = (over: Record<string, unknown> = {}) => ({
+    id: "rr_1",
+    sessionKey: TAB,
+    exchangeKey: "K",
+    status: "diagnosing",
+    step: "The local Spark model is reading the refusal and writing a clearer wording.",
+    model: "claude-code/claude-opus-5-5",
+    original: "the refused request",
+    ts: 10_000,
+    ...over,
+  });
   const setup = async (
     over: (method: string, params?: unknown) => unknown | undefined = () => undefined,
-    pinned?: string,
   ) => {
-    const sendOneTurn = vi.fn(async () => {});
+    const hideExchange = vi.fn();
     const m = make(
       (method, params) => {
         const o = over(method, params);
         if (o !== undefined) return o;
         return method === "amygdala2.rewind"
           ? { ok: true, restoredPrompt: "the refused request" }
-          : method === "amygdala2.status"
-            ? status()
-            : {
-                status: status(),
-                interventions: [refusal()],
-                decisionEvents: [dec("v1", { codeDid: "refusal" })],
-              };
+          : method === "thalamus.refusalRerun"
+            ? { ok: true, id: "rr_1", record: record() }
+            : method === "thalamus.refusalReruns"
+              ? { ok: true, reruns: [] }
+              : method === "amygdala2.status"
+                ? status()
+                : {
+                    status: status(),
+                    interventions: [refusal()],
+                    decisionEvents: [dec("v1", { codeDid: "refusal" })],
+                  };
       },
       {
-        modelLabel: (id) => (id === "xai/grok-4.7" ? "Grok 4.7" : id),
-        modelChip: () => '<svg class="eeg-model-chip"></svg>',
-        pinnedModel: () => pinned,
-        sendOneTurn,
+        pinnedModel: () => "claude-code/claude-opus-5-5",
+        newestExchange: () => ({ key: "K", prompt: "the refused request", at: 9_000 }),
+        hideExchange,
       },
     );
     await m.ui.onConnected();
-    return { ...m, sendOneTurn };
+    return { ...m, hideExchange };
   };
-  const strip = (m: { ui: { afterRun(a: unknown, b: unknown): string } }) =>
-    document.createRange().createContextualFragment(m.ui.afterRun(userRow(9_000), null));
-  const retryAttr = (m: Parameters<typeof strip>[0]) =>
-    strip(m).querySelector('[data-amy-act="rewind-retry"]');
+  const strip = (m: { ui: { afterRun(a: unknown, b: unknown, c?: boolean): string } }) =>
+    frag(m.ui.afterRun(userRow(9_000), null, true));
+  const click = (m: Awaited<ReturnType<typeof setup>>) =>
+    m.ui.handleClick(btn({ "data-amy-act": "refusal-rerun", "data-turn": `${TAB}#1` }));
 
-  it("a provider safeguard offers Rewind and asks Thalamus for the retry model; nothing is sent unclicked", async () => {
-    const m = await setup((method) =>
-      method === "thalamus.retryPick" ? { ok: true, pick } : undefined,
+  it("the strip offers Rewind, ⏪ Rewind and rerun and Keep; the old other-vendor retry is gone", async () => {
+    const m = await setup();
+    const s = strip(m);
+    const acts = [...s.querySelectorAll("button")].map((b) => b.getAttribute("data-amy-act"));
+    expect(acts).toEqual(["rewind", "refusal-rerun", "refusal-keep"]);
+    expect(s.querySelector('[data-amy-act="refusal-rerun"]')?.textContent).toBe(
+      "⏪ Rewind and rerun",
     );
-    const sg = (): DocumentFragment =>
-      document.createRange().createContextualFragment(m.ui.afterRun(userRow(9_000), null, true));
-    expect(sg().querySelector('[data-amy-act="rewind"]')).not.toBeNull();
-    await vi.waitFor(() =>
-      expect(sg().querySelector('[data-amy-act="rewind-retry"]')?.textContent).toContain(
-        "Grok 4.7",
-      ),
-    );
-    expect(m.calls.some(([method]) => method === "thalamus.retryPick")).toBe(true);
-    expect(m.sendOneTurn).not.toHaveBeenCalled();
-    expect(m.spies.setComposerText).not.toHaveBeenCalled();
-  });
-
-  it("a settled shadow refusal on a safeguard block still offers Rewind, which puts the prompt back in the composer", async () => {
-    const m = await available({
-      status: status({ mode: "shadow" }),
-      interventions: [hold({ kind: "refusal", state: "settled", cmd: undefined })],
-      decisionEvents: [dec("v1", { codeDid: "refusal", enforced: false })],
-    });
-    expect(m.ui.afterRun(userRow(9_000), null)).toBe("");
-    const html = m.ui.afterRun(userRow(9_000), null, true);
-    expect(html).toContain('data-amy-act="rewind"');
-  });
-
-  // 2026-10-22 14:55: when Jev detects a refusal, the UI offers a Rewind button beside the detection.
-  // Amygdala runs in shadow, so an ordinary refusal is settled and unenforced, and the 10-15 rule hid it.
-  const shadowRefusal = () => ({
-    interventions: [hold({ kind: "refusal", state: "settled", cmd: undefined })],
-    decisionEvents: [dec("v1", { codeDid: "refusal", enforced: false })],
-  });
-
-  it("any refusal Jev detects in shadow offers Rewind once the gateway's Rewind drops the exchange (rewind ≥ 2)", async () => {
-    const m = await available({
-      status: status({ mode: "shadow", rewind: 2 }),
-      ...shadowRefusal(),
-    });
-    const html = m.ui.afterRun(userRow(9_000), null);
-    expect(html).toContain('data-amy-act="rewind"');
-    expect(html).toContain('data-amy-act="refusal-keep"');
-    // A detection, not a withheld action: no "would have" in front of it.
-    expect(html).toContain("Marked the reply as a refusal");
-    expect(html).not.toContain("Would have");
-  });
-
-  it("an older gateway (no rewind level) draws nothing for an ordinary shadow refusal", async () => {
-    const m = await available({ status: status({ mode: "shadow" }), ...shadowRefusal() });
-    expect(m.ui.afterRun(userRow(9_000), null)).toBe("");
-  });
-
-  it("a turn Jev marked three times, with no decision rows (the live feed's shape, 2026-10-21), shows one strip", async () => {
-    const iv = (id: string, ts: number) =>
-      hold({ id, ts, kind: "refusal", state: "settled", cmd: undefined });
-    const m = await available({
-      status: status({ mode: "shadow", rewind: 2 }),
-      interventions: [iv("r1", 10_000), iv("r2", 10_500), iv("r3", 11_000)],
-    });
-    const html = m.ui.afterRun(userRow(9_000), null);
-    expect(frag(html).querySelectorAll('[data-amy-act="rewind"]')).toHaveLength(1);
-  });
-
-  it("the event's pick draws the second button with the model's name and its picker chip", async () => {
-    const m = await setup((method) =>
-      method === "thalamus.retryPick" ? { ok: true, pick } : undefined,
-    );
-    m.ui.onEvent("thalamus.refusal", { sessionKey: TAB, turnId: `${TAB}#1`, retry: pick });
-    const b = retryAttr(m)!;
-    expect(b.textContent).toContain("Rewind and retry with");
-    expect(b.textContent).toContain("Grok 4.7");
-    expect(b.querySelector("svg.eeg-model-chip")).not.toBeNull();
-    expect(b.getAttribute("title")).toBe(pick.reason);
-    expect(strip(m).querySelector('[data-amy-act="rewind"]')).not.toBeNull();
     expect(m.calls.some((c) => c[0] === "thalamus.retryPick")).toBe(false);
   });
 
-  it("clicking it rewinds, then sends the restored prompt once on the picked model; nothing lands in the composer", async () => {
+  it("a click starts the rerun with the exchange's words BEFORE it rewinds, and leaves the composer alone", async () => {
     const m = await setup();
-    m.ui.onEvent("thalamus.refusal", { sessionKey: TAB, turnId: `${TAB}#1`, retry: pick });
-    await m.ui.handleClick(btn({ "data-amy-act": "rewind-retry", "data-turn": `${TAB}#1` }));
-    expect(m.calls.find((c) => c[0] === "amygdala2.rewind")?.[1]).toEqual({
+    await click(m);
+    const order = m.calls
+      .map((c) => c[0])
+      .filter((x) => x === "thalamus.refusalRerun" || x === "amygdala2.rewind");
+    expect(order).toEqual(["thalamus.refusalRerun", "amygdala2.rewind"]);
+    expect(m.calls.find((c) => c[0] === "thalamus.refusalRerun")?.[1]).toEqual({
       sessionKey: TAB,
-      turnId: `${TAB}#1`,
+      prompt: "the refused request",
+      exchangeKey: "K",
+      exchangeAt: 9_000,
+      model: "claude-code/claude-opus-5-5",
     });
-    expect(m.sendOneTurn).toHaveBeenCalledTimes(1);
-    expect(m.sendOneTurn).toHaveBeenCalledWith("the refused request", "xai/grok-4.7");
     expect(m.spies.setComposerText).not.toHaveBeenCalled();
-    expect(m.ui.afterRun(userRow(9_000), null)).toContain("Rewound");
+    expect(m.hideExchange).toHaveBeenCalled();
   });
 
-  it("a tab on the built-in runner takes the gateway's own rewind, then the same one-turn send", async () => {
+  it("a rerun the gateway refuses (second rerun, Spark down…) rewinds nothing and says why", async () => {
     const m = await setup((method) =>
-      method === "amygdala2.rewind"
-        ? { ok: false, capability: "unsupported" }
-        : method === "sessions.rewind"
-          ? { ok: true, restoredPrompt: "are you stuck?" }
-          : undefined,
+      method === "thalamus.refusalRerun"
+        ? { ok: false, error: "this request was already rerun once; there is no second rerun" }
+        : undefined,
     );
-    m.ui.onEvent("thalamus.refusal", { sessionKey: TAB, turnId: `${TAB}#1`, retry: pick });
-    await m.ui.handleClick(btn({ "data-amy-act": "rewind-retry", "data-turn": `${TAB}#1` }));
-    expect(m.calls.find((c) => c[0] === "sessions.rewind")?.[1]).toEqual({ key: TAB });
-    expect(m.sendOneTurn).toHaveBeenCalledWith("are you stuck?", "xai/grok-4.7");
+    await click(m);
+    expect(m.calls.some((c) => c[0] === "amygdala2.rewind")).toBe(false);
+    expect(m.spies.notify).toHaveBeenCalledWith(expect.stringContaining("already rerun once"));
   });
 
-  it("no pick (retry: null) leaves Rewind alone, with no second button", async () => {
+  it("once the exchange has a rerun, its strip no longer offers ⏪", async () => {
     const m = await setup();
-    m.ui.onEvent("thalamus.refusal", { sessionKey: TAB, turnId: `${TAB}#1`, retry: null });
-    expect(retryAttr(m)).toBeNull();
-    expect(strip(m).querySelector('[data-amy-act="rewind"]')).not.toBeNull();
+    m.ui.onEvent("thalamus.refusalRerun", record());
+    const s = frag(m.ui.afterRun(userRow(9_000), null, true));
+    expect(s.querySelector('[data-amy-act="refusal-rerun"]')).toBeNull();
   });
 
-  it("a failed rewind sends nothing", async () => {
+  it("a qwen-busy rerun is not spent: the strip keeps ⏪ and the card's Try again retries by id, without a second rewind", async () => {
     const m = await setup((method) =>
-      method === "amygdala2.rewind" ? { ok: false, reason: "a reply is running" } : undefined,
+      method === "thalamus.refusalRerun"
+        ? { ok: true, id: "rr_1", record: record({ status: "diagnosing" }) }
+        : undefined,
     );
-    m.ui.onEvent("thalamus.refusal", { sessionKey: TAB, turnId: `${TAB}#1`, retry: pick });
-    await m.ui.handleClick(btn({ "data-amy-act": "rewind-retry", "data-turn": `${TAB}#1` }));
-    expect(m.sendOneTurn).not.toHaveBeenCalled();
-    expect(m.spies.notify).toHaveBeenCalled();
+    m.ui.onEvent(
+      "thalamus.refusalRerun",
+      record({
+        status: "qwen-busy",
+        step: "Qwen busy, try again later. The rerun was not spent.",
+        endedAt: 20_000,
+      }),
+    );
+    const s = frag(m.ui.afterRun(userRow(9_000), null, true));
+    expect(s.querySelector('[data-amy-act="refusal-rerun"]')).not.toBeNull();
+    const card = frag(m.ui.rerunCardsFor("K"));
+    expect(card.textContent).toContain("Qwen busy, try again later");
+    const retry = card.querySelector('[data-amy-act="rerun-retry"]');
+    expect(retry?.textContent).toBe("⏪ Try again");
+    m.ui.handleClick(btn({ "data-amy-act": "rerun-retry", "data-rerun": "rr_1" }));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(m.calls.find((c) => c[0] === "thalamus.refusalRerun")?.[1]).toEqual({
+      sessionKey: TAB,
+      retryId: "rr_1",
+    });
+    expect(m.calls.some((c) => c[0] === "amygdala2.rewind")).toBe(false);
   });
 
-  it("a send that fails puts the prompt back in the composer", async () => {
+  it("the rerun's card shows both wordings and the answer, under its Rewound line or at the tail", async () => {
     const m = await setup();
-    m.sendOneTurn.mockRejectedValueOnce(new Error("socket closed"));
-    m.ui.onEvent("thalamus.refusal", { sessionKey: TAB, turnId: `${TAB}#1`, retry: pick });
-    await m.ui.handleClick(btn({ "data-amy-act": "rewind-retry", "data-turn": `${TAB}#1` }));
-    expect(m.spies.setComposerText).toHaveBeenCalledWith("the refused request");
-  });
-
-  it("with no event yet it asks thalamus.retryPick once, naming the hand-picked model, and then draws the button", async () => {
-    const m = await setup(
-      (method) => (method === "thalamus.retryPick" ? { ok: true, pick } : undefined),
-      "claude-code/claude-opus-5-5",
+    m.ui.onEvent(
+      "thalamus.refusalRerun",
+      record({
+        status: "answered",
+        step: "claude-code/claude-opus-5-5 answered the clearer wording.",
+        clarified: "Alex owns this conveyor. Read-only: list the data blocks.",
+        diagnosis: "No owner was named.",
+        answer: "DB1, DB10, DB11",
+        endedAt: 20_000,
+      }),
     );
-    expect(retryAttr(m)).toBeNull(); // first paint: the question is in flight
-    await vi.waitFor(() => expect(retryAttr(m)).not.toBeNull());
-    expect(m.calls.filter((c) => c[0] === "thalamus.retryPick")).toEqual([
-      ["thalamus.retryPick", { sessionKey: TAB, model: "claude-code/claude-opus-5-5" }],
-    ]);
-    strip(m);
-    expect(m.calls.filter((c) => c[0] === "thalamus.retryPick")).toHaveLength(1);
+    const card = frag(m.ui.rerunCardsFor("K"));
+    expect(card.textContent).toContain("the refused request");
+    expect(card.textContent).toContain("Alex owns this conveyor");
+    expect(card.textContent).toContain("DB10");
+    expect(card.textContent).toContain("No owner was named");
+    // Drawn under its line in this render: the tail does not draw it twice.
+    expect(m.ui.tailHtml()).not.toContain("rr_1");
+    // Another device has no Rewound line: the tail draws it while it is recent.
+    expect(m.ui.tailHtml()).toContain('data-rerun="rr_1"');
   });
 
-  it("an older gateway (unknown method) or a null pick: Rewind alone, asked once", async () => {
-    const m = await setup((method) => {
-      if (method === "thalamus.retryPick") throw { message: "unknown method: thalamus.retryPick" };
-      return undefined;
-    });
-    strip(m);
-    await vi.waitFor(() => expect(m.spies.repaintChat).toHaveBeenCalled());
-    expect(retryAttr(m)).toBeNull();
-    strip(m);
-    expect(m.calls.filter((c) => c[0] === "thalamus.retryPick")).toHaveLength(1);
-  });
-
-  it("another tab's refusal event is ignored", async () => {
-    const m = await setup((method) =>
-      method === "thalamus.retryPick" ? { ok: true, pick: null } : undefined,
+  it("a second decline is shown, red, with no button to rerun again", async () => {
+    const m = await setup();
+    m.ui.onEvent(
+      "thalamus.refusalRerun",
+      record({ status: "declined-again", step: "declined again", clarified: "c", endedAt: 20_000 }),
     );
-    m.ui.onEvent("thalamus.refusal", {
-      sessionKey: "agent:main:tinker:other",
-      turnId: `${TAB}#1`,
-      retry: pick,
-    });
-    expect(retryAttr(m)).toBeNull();
+    const card = frag(m.ui.rerunCardsFor("K"));
+    expect(card.querySelector(".amy-rr-bad")).not.toBeNull();
+    expect(card.querySelector('[data-amy-act="refusal-rerun"]')).toBeNull();
+  });
+
+  it("another tab's rerun is not drawn here", async () => {
+    const m = await setup();
+    m.ui.onEvent("thalamus.refusalRerun", record({ sessionKey: "agent:main:tinker:other" }));
+    expect(m.ui.rerunCardsFor("K")).toBe("");
   });
 });
 

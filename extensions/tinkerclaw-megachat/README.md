@@ -13,6 +13,7 @@ Each area of the Tinker page has a root chat, its mega-chat. The root chat works
 | The Tasks panel's HTTP API (`/api/tasks*`), one module for both servers                                 | `lib/task-cards-api.mjs`                          | page server, gateway              |
 | The per-area Gantt route (`/api/gantt/area/*`), one handler for both servers                            | `lib/gantt-area-route.mjs`                        | page server, gateway              |
 | The gateway's routes for a page the gateway serves                                                      | `gateway-routes.ts`                               | the gateway                       |
+| An area's own standing text (`~/.openclaw/data/megachat-area-notes/<area>.md`), added to both contracts | `area-notes.ts`                                   | the gateway                       |
 | Which tickets of an area work at the same time                                                          | `lib/ticket-coordination.mjs`                     | the ticket tool                   |
 | The per-area Gantt feed: publisher, plans, synthetic tests                                              | `gantt/` (read `gantt/AREA-FEED.md`)              | an owner process                  |
 

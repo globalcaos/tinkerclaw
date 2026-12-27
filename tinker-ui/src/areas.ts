@@ -27,6 +27,20 @@ export type AreaBook = {
    * the home chat by rule; an entry for an area the book does not list is dropped when the book is read.
    */
   roots: Record<string, string>;
+  /**
+   * FORK 2026-12-17 (permanent mega-chats): ids of the areas that stay for good, like Main: never deleted, renamed or
+   * moved, their mega-chat tab always open and never closed. They sit right after Main, in this order. Main is permanent
+   * by rule and never listed. A top-level field on purpose: the page server puts it back when an older page's write
+   * lacks it (keepMissingBookFields).
+   */
+  fixed: string[];
+  /**
+   * FORK 2026-12-17 (/clear in a mega-chat): root's canonical session key → when the owner last `/clear`-ed it (ms,
+   * the gateway's reset instant once known). The floor below which the page never pages the reset archive back in,
+   * on every device and after the root's tab is closed and opened again (the tab's own `cleared` stamp is lost
+   * then). Only current roots are kept. Optional in the stored document; absent = none.
+   */
+  cleared?: Record<string, number>;
 };
 
 /** One desk-file choice holds the whole book. */
@@ -43,7 +57,16 @@ export const DEFAULT_AREA_ICON = "📁";
 
 /** No book yet: Main alone, switched off. A fresh install looks exactly as before. */
 export function emptyAreaBook(): AreaBook {
-  return { v: 1, at: 0, on: false, areas: [{ ...MAIN_AREA }], tabs: {}, chats: {}, roots: {} };
+  return {
+    v: 1,
+    at: 0,
+    on: false,
+    areas: [{ ...MAIN_AREA }],
+    tabs: {},
+    chats: {},
+    roots: {},
+    fixed: [],
+  };
 }
 
 /**
@@ -114,6 +137,34 @@ function cleanRoots(raw: unknown, areaIds: readonly string[]): Record<string, st
   return out;
 }
 
+/** The permanent areas of a stored book: ids the book lists (not Main), each once. */
+function cleanFixed(raw: unknown, areaIds: ReadonlySet<string>): string[] {
+  const list = Array.isArray(raw) ? raw : [];
+  return [
+    ...new Set(
+      list.filter(
+        (id): id is string => typeof id === "string" && id !== MAIN_AREA_ID && areaIds.has(id),
+      ),
+    ),
+  ];
+}
+
+/** The clear stamps of a stored book: only for a current root, only a positive finite time. */
+function cleanCleared(raw: unknown, roots: Record<string, string>): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!isRecord(raw)) {
+    return out;
+  }
+  const rootKeys = new Set(Object.values(roots));
+  for (const [k, v] of Object.entries(raw)) {
+    const key = canonSessionKey(k);
+    if (rootKeys.has(key) && typeof v === "number" && Number.isFinite(v) && v > 0) {
+      out[key] = v;
+    }
+  }
+  return out;
+}
+
 /** The book in `raw` (a JSON string or an object), or null when it is not a book at all. */
 export function tryParseAreaBook(raw: unknown): AreaBook | null {
   let data: unknown = raw;
@@ -141,6 +192,16 @@ export function tryParseAreaBook(raw: unknown): AreaBook | null {
     }
   }
   const at = typeof data.at === "number" && Number.isFinite(data.at) && data.at > 0 ? data.at : 0;
+  const fixed = cleanFixed(data.fixed, ids);
+  // Main first, then the permanent areas, then the rest in their stored order.
+  const place = (a: Area) =>
+    a.id === MAIN_AREA_ID ? -1 : fixed.includes(a.id) ? fixed.indexOf(a.id) : fixed.length;
+  areas.sort((a, b) => place(a) - place(b));
+  const roots = cleanRoots(
+    data.roots,
+    areas.map((a) => a.id),
+  );
+  const cleared = cleanCleared(data.cleared, roots);
   return {
     v: 1,
     at,
@@ -148,10 +209,9 @@ export function tryParseAreaBook(raw: unknown): AreaBook | null {
     areas,
     tabs: cleanMap(data.tabs, ids, (k) => k.trim()),
     chats: cleanMap(data.chats, ids, canonSessionKey),
-    roots: cleanRoots(
-      data.roots,
-      areas.map((a) => a.id),
-    ),
+    roots,
+    ...(Object.keys(cleared).length > 0 ? { cleared } : {}),
+    fixed,
   };
 }
 
@@ -173,7 +233,43 @@ export function serializeAreaBook(book: AreaBook): string {
     tabs: sortedMap(book.tabs),
     chats: sortedMap(book.chats),
     roots: sortedMap(book.roots),
+    // Written only when there is one, so a book that never saw a /clear is the same string as before.
+    ...(book.cleared && Object.keys(book.cleared).length > 0
+      ? {
+          cleared: Object.fromEntries(
+            Object.entries(book.cleared).toSorted(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+          ),
+        }
+      : {}),
+    ...(book.fixed.length > 0 ? { fixed: book.fixed } : {}),
   });
+}
+
+/** When the owner last `/clear`-ed this root (ms); null for a session that is no root or was never cleared. */
+export function rootClearedAt(book: AreaBook, key: string | null | undefined): number | null {
+  if (!key) {
+    return null;
+  }
+  const at = book.cleared?.[canonSessionKey(key)];
+  return typeof at === "number" ? at : null;
+}
+
+/**
+ * Stamp a `/clear` of a root chat, a change stamped like any other. The page stamps its click, then the gateway's
+ * reset instant (which may be earlier: another clock), so the newest call wins. Not a root, or the same stamp:
+ * `book` itself (so `!==` says "store it").
+ */
+export function markRootCleared(
+  book: AreaBook,
+  key: string,
+  clearedAt: number,
+  now: number,
+): AreaBook {
+  const ck = canonSessionKey(key);
+  if (!ck || !Object.values(book.roots).includes(ck) || rootClearedAt(book, ck) === clearedAt) {
+    return book;
+  }
+  return { ...book, at: bumped(book, now), cleared: { ...book.cleared, [ck]: clearedAt } };
 }
 
 /**
@@ -183,6 +279,29 @@ export function serializeAreaBook(book: AreaBook): string {
 export function newerBook(local: AreaBook, file: unknown): AreaBook {
   const other = file === undefined || file === null ? null : tryParseAreaBook(file);
   return other && other.at > local.at ? other : local;
+}
+
+/**
+ * FORK 2026-12-19 (Zen: with the area tabs on, the tab strip filled for seconds with chats she had closed) — the page
+ * reads its book from the stored choice on every call, and the store is shared by every window of the site and
+ * rewritten wholesale by a boot hydrate. A window that hydrated an older desk file (or one with no book: the gateway
+ * plugin's endpoint dropped it until today) put an older or empty book under a running page. parseAreaBook took it, so
+ * `on` read false, the bar drew one tab per open chat, and the next re-sync brought the newer book back.
+ * The same rule as newerBook: the stored book is taken when it is at least as new as the page's; an older, missing or
+ * broken one never replaces a book the page holds, and `stale` tells the caller to write its own back.
+ */
+export function keepNewerStoredBook(
+  held: AreaBook,
+  storedRaw: string,
+): { book: AreaBook; stale: boolean } {
+  const stored = tryParseAreaBook(storedRaw);
+  if (stored && stored.at >= held.at) {
+    return { book: stored, stale: false };
+  }
+  if (held.at > 0) {
+    return { book: held, stale: true };
+  }
+  return { book: stored ?? emptyAreaBook(), stale: false };
 }
 
 /** A local change: always newer than the book it was made from, even on a device whose clock is behind. */
@@ -197,6 +316,16 @@ export function switchAreas(book: AreaBook, on: boolean, now: number): AreaBook 
 
 const hasArea = (book: AreaBook, id: string | undefined): id is string =>
   !!id && book.areas.some((a) => a.id === id);
+
+/** Main and the areas the book keeps for good: none of them is deleted, renamed or moved. */
+export function isFixedArea(book: AreaBook, id: string): boolean {
+  return id === MAIN_AREA_ID || book.fixed.includes(id);
+}
+
+/** The first place in the bar an area can move to: after Main and the permanent areas. */
+export function firstMovableArea(book: AreaBook): number {
+  return 1 + book.fixed.length;
+}
 
 export function areaById(book: AreaBook, id: string): Area {
   return book.areas.find((a) => a.id === id) ?? book.areas[0] ?? { ...MAIN_AREA };
@@ -272,14 +401,14 @@ export function addArea(
   };
 }
 
-/** New name and/or icon. Main keeps both; an empty name keeps the old one. */
+/** New name and/or icon. Main and a permanent area keep both; an empty name keeps the old one. */
 export function renameArea(
   book: AreaBook,
   id: string,
   change: { name?: string; icon?: string },
   now: number,
 ): AreaBook {
-  if (id === MAIN_AREA_ID || !hasArea(book, id)) {
+  if (isFixedArea(book, id) || !hasArea(book, id)) {
     return book;
   }
   const areas = book.areas.map((a) =>
@@ -290,9 +419,9 @@ export function renameArea(
   return { ...book, at: bumped(book, now), areas };
 }
 
-/** Delete an area; its chats, open and closed, move to Main. Main cannot be deleted. */
+/** Delete an area; its chats, open and closed, move to Main. Main and a permanent area cannot be deleted. */
 export function removeArea(book: AreaBook, id: string, now: number): AreaBook {
-  if (id === MAIN_AREA_ID || !hasArea(book, id)) {
+  if (isFixedArea(book, id) || !hasArea(book, id)) {
     return book;
   }
   const toMain = (m: Record<string, string>) =>
@@ -310,11 +439,12 @@ export function removeArea(book: AreaBook, id: string, now: number): AreaBook {
   };
 }
 
-/** One step left (-1) or right (+1). Main never moves and nothing moves before it. */
+/** One step left (-1) or right (+1). Main and the permanent areas never move and nothing moves before them. */
 export function moveArea(book: AreaBook, id: string, dir: -1 | 1, now: number): AreaBook {
   const i = book.areas.findIndex((a) => a.id === id);
   const j = i + dir;
-  if (i < 1 || j < 1 || j >= book.areas.length) {
+  const first = firstMovableArea(book);
+  if (i < first || j < first || j >= book.areas.length) {
     return book;
   }
   const areas = [...book.areas];
@@ -323,9 +453,9 @@ export function moveArea(book: AreaBook, id: string, dir: -1 | 1, now: number): 
 }
 
 /**
- * An area dropped by a drag of its tab: it goes right before `beforeId`, or last when `beforeId` is null. Main never moves
- * and nothing lands before it (a drop before Main lands right after it). An unknown id, an unknown `beforeId` or a drop
- * on its own place returns `book` itself, so `!==` says "store it".
+ * An area dropped by a drag of its tab: it goes right before `beforeId`, or last when `beforeId` is null. Main and the
+ * permanent areas never move and nothing lands before them (such a drop lands right after them). An unknown id, an
+ * unknown `beforeId` or a drop on its own place returns `book` itself, so `!==` says "store it".
  */
 export function placeArea(
   book: AreaBook,
@@ -334,7 +464,8 @@ export function placeArea(
   now: number,
 ): AreaBook {
   const from = book.areas.findIndex((a) => a.id === id);
-  if (from < 1 || beforeId === id) {
+  const first = firstMovableArea(book);
+  if (from < first || beforeId === id) {
     return book;
   }
   const rest = book.areas.filter((a) => a.id !== id);
@@ -346,7 +477,7 @@ export function placeArea(
     }
   }
   const areas = [...rest];
-  areas.splice(Math.max(1, to), 0, book.areas[from]);
+  areas.splice(Math.max(first, to), 0, book.areas[from]);
   if (areas.every((a, i) => a.id === book.areas[i].id)) {
     return book;
   }
@@ -375,14 +506,16 @@ export function tabsInArea<T extends { id: string; sessionKey?: string | null }>
   return tabs.filter((t) => areaOfTab(book, t) === areaId);
 }
 
-/** The areas that hold an open chat, in area order, each with its chats in tab order (the phone's grouped list). */
+/**
+ * Every area of the book, in area order, each with its open chats in tab order (the phone's grouped list). An area with
+ * no open chat is listed too, with no chats: the desktop's area bar shows every area, and the phone's menu must list the
+ * same ones (2026-12-24: three mega-chats were missing from his phone because none of their tabs was open).
+ */
 export function areaGroups<T extends { id: string; sessionKey?: string | null }>(
   book: AreaBook,
   tabs: readonly T[],
 ): Array<Area & { tabIds: string[] }> {
-  return book.areas
-    .map((a) => ({ ...a, tabIds: tabsInArea(book, tabs, a.id).map((t) => t.id) }))
-    .filter((g) => g.tabIds.length > 0);
+  return book.areas.map((a) => ({ ...a, tabIds: tabsInArea(book, tabs, a.id).map((t) => t.id) }));
 }
 
 // ─── root chats (FORK 2026-12-05, lane root, tinker-ui.md §5.8BI) ───

@@ -74,7 +74,7 @@ If the agent never runs it, the finished answer goes on top of that chat's next 
 
 A wake costs about 1.25 times the woken session's context, on your own subscription, so the bar is higher than a
 pointer's: the past chat must cover 65% of the prompt's information over at least 5 shared rare words
-(`anticipate.wake.minCover`, `minTerms`; a pointer needs 45% over 3). On the live catalogue a real match ("help Robin
+(`anticipate.wake.minCover`, `minTerms`; a pointer needs 45% over 3). On the live catalogue a real match ("help a friend
 with her job search") scored 73% over 7 words, and a false one 60% over 3. Other limits: `wake.dailyCap` (5 a day,
 counted from the result files on disk), never the same past chat twice for one chat within 12 hours, one wake per chat
 at a time, and none for a short follow-up that borrowed the previous prompt's words.
@@ -127,7 +127,12 @@ cause decides the repair, and none of these repairs is a lock:
 | vague        | the rule is in view but too soft to act on                      | the concrete line beside it                                |
 
 Only a rule that was in view, clear and unopposed, and still broken moves up a rung, to a drafted check in
-`<dataDir>/lessons/checks/`. "Still broken" means a slip after the always-read files last changed. The draft carries your
+`<dataDir>/lessons/checks/`. "Still broken" means a slip after the always-read files last changed. The first time the
+rule is found clear and unopposed, the skills count too, because a line there can say the opposite. When one of these
+files changed after the slip, its cause may have been repaired just then, and the pass waits for the next slip. It also
+waits when the line that was in the way went with its whole file, because then no file tells when. An always-read file
+that had also changed after an earlier slip, as the memory index does every evening, makes no slip wait while the clear
+lines of the rule in it stand as they were. Only `MEMORY.md`, the index, may lose lines. The draft carries your
 corrections as the cases the check must catch, and once someone builds it as an amygdala question it starts by only
 watching: amygdala in shadow mode records flags, and a rule acts only after the reviewer finds it worth it. Delete a
 draft to decline it; it is not drafted again.

@@ -61,8 +61,8 @@ when you do. This is the reference card `write-paper` and `revise-paper` assume 
 - **Reset to empty:** once incorporated AND the new version is confirmed good, replace the file with a
   **header-only cleared stub** — `Incorporated into <version> on <YYYY-MM-DD> — no pending entries.` —
   with **zero pending `###` entries**. Archive the incorporated text to
-  `improvement_notes.incorporated-<YYYY-MM-DD>.md` if it was substantial. It is a file move + stub
-  rewrite, never a delete.
+  `improvement_notes.incorporated-<YYYY-MM-DD>-v<X.Y>.md` if it was substantial. It is a file move + stub
+  rewrite, never a delete and never over an archive that exists.
 - **Deferrals stay:** anything you deliberately did NOT do remains a pending `###` entry.
 - **Why:** the staleness chain reads a non-blank `improvement_notes.md` as "this paper is stale." Leaving
   incorporated notes in place makes it demand endless re-revisions; writing a changelog INTO it (the 2026-09-06

@@ -1,11 +1,26 @@
 // FORK 2026-12-11 (tasks panel): the board of everything the butler is doing for the owner, one card per subject,
 // drawn over an area's mega-chat. GET /api/tasks gives the feed (v1); this module reads it and draws the board as HTML.
 // Sections in a fixed order (Needs you, Dropped, Going, Parked, Done), then two folds at the foot (Done earlier,
-// Dismissed). A card at rest is its state, title, the butler's one sentence, the link, at most three open steps,
-// Dismiss and Discuss; a tap on its face opens his words, tickets and proofs.
+// Dismissed).
+//
+// FORK 2026-12-18 (subjects weave, tinker-ui/SUBJECTS-WEAVE.md): the board is the DOCKET. A card is a
+// subject and its steps are its tasks. Each entry: the subject's badge (subject-groups.ts, the page's looks passed in)
+// with its task count, a thin band in the subject's colour and texture, the butler's line as its explanation, a
+// stacked bar of its tasks by state, then ALL its tasks (open first, done dim, folded after SUBJECT_TASKS), then Chat,
+// Gantt, Discuss. With a subject in focus its entry is lit and the others dim. The Docket and the Gantt are two faces
+// of one pane: paneFacesHtml is the switch at the top of either.
 //
 // Pure: no DOM, no storage, no gateway. app.ts reads the feed and the clock, keeps the view, and wires the clicks
 // through the data-tasks-* attributes.
+
+import {
+  subjectBadgeHtml,
+  subjectCounts,
+  subjectCountWords,
+  subjectLookOf,
+  subjectTexture,
+  type SubjectLook,
+} from "./subject-groups.js";
 
 type Escape = (s: string) => string;
 
@@ -56,6 +71,22 @@ export type TaskCard = {
   steps: TaskStep[];
   outcome?: TaskOutcome | null;
   reason?: string | null;
+  /**
+   * FORK 2026-12-17 (mega-chat subjects): the card is a subject of the mega-chat. Its icon (one emoji, "" for none) and
+   * its colour (a hex colour). An older server sends neither; the page then draws the fallback (subject-groups.ts).
+   */
+  icon?: string;
+  color?: string;
+  /** FORK 2026-12-22 (docket clearing): what the clearing pass did to it; such a card is only in `feed.cleared`. */
+  cleared?: TaskCleared;
+};
+/** FORK 2026-12-22 (docket clearing): a card closed on a dated proof, or joined into another card. */
+export type TaskCleared = {
+  outcome: "closed" | "joined";
+  at: number;
+  why: string;
+  source: { kind: string; ref: string; at: number };
+  into: string | null;
 };
 export type TasksFeed = {
   v: 1;
@@ -64,6 +95,18 @@ export type TasksFeed = {
   areas: { id: string; name: string }[];
   families: { id: string; name: string; color: string }[];
   cards: TaskCard[];
+  /**
+   * FORK 2026-12-18 (topic blocks) — per area, the backfill map of its mega-chat: the id of the row that opened an
+   * exchange (`oc:<id>`) → the card it belongs to. Absent: nothing backfilled.
+   */
+  topics?: Record<string, Record<string, string>>;
+  /**
+   * FORK 2026-12-22 (docket clearing): the cards the clearing pass closed or joined, newest first. They are never in
+   * `cards`, so no other view counts or draws them; the Docket lists them under "Cleared for you" with Undo.
+   */
+  cleared?: TaskCard[];
+  /** A joined card's id → the card it went into: its old messages gather with the new card. */
+  joined?: Record<string, string>;
 };
 export type TasksView = {
   filter: TaskCard["state"] | null;
@@ -81,12 +124,20 @@ export type TasksView = {
   openEarlier?: boolean;
   /** "Dismissed (N)" unfolded. */
   openDismissed?: boolean;
+  /** FORK 2026-12-22 (docket clearing): the folds of the opening view that are open ("other", "quiet", "cleared"). */
+  openFolds?: string[];
   /** Sections whose "Show N more" was tapped. */
   openMore?: string[];
   /** Cards whose "+N more" open steps were tapped. */
   openSteps?: string[];
   /** Where each card was on the previous paint (`tasksCardSections`); a card now elsewhere slides in. */
   prevSections?: Record<string, string> | null;
+  /** FORK 2026-12-18 (subjects weave): the page's subject looks by card id (app.ts subjectLooksNow), not rebuilt here. */
+  looks?: ReadonlyMap<string, SubjectLook> | null;
+  /** The subject in focus (app.ts subjectFocusNow): its entry is lit, the others dim. */
+  focus?: string | null;
+  /** Unread mega-chat messages per subject (app.ts subjectUnreadNow). */
+  unread?: ReadonlyMap<string, number> | null;
 };
 
 const LINK_KINDS: ReadonlySet<string> = new Set([
@@ -131,8 +182,15 @@ const LIMITS = {
 export const DONE_FRESH_MS = 24 * 3_600_000;
 /** A section draws at most this many cards before "Show N more". */
 export const SECTION_CARDS = 6;
-/** At most this many open steps on a card at rest before "+N more". */
-export const OPEN_STEPS = 3;
+/**
+ * FORK 2026-12-22 (docket clearing; owner 09:19: the cards keep piling up): with no chip on, the Docket opens on
+ * what needs him and what is moving, this many cards at most; everything else is a fold with a count.
+ */
+export const OPENING_CARDS = 7;
+/** An open card with no change for this long folds into "N quiet topics". */
+export const QUIET_MS = 3 * 86_400_000;
+/** A subject's entry lists this many tasks (open first) before "N more tasks". */
+export const SUBJECT_TASKS = 5;
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
   !!v && typeof v === "object" && !Array.isArray(v);
@@ -241,6 +299,43 @@ function parseCard(raw: unknown): TaskCard | null {
     steps,
     outcome: outcomeOf(raw.outcome),
     reason: strOrNull(raw.reason, LIMITS.reason),
+    ...subjectLookFields(raw),
+    ...clearedField(raw.cleared),
+  };
+}
+
+function clearedField(raw: unknown): { cleared?: TaskCleared } {
+  if (!isObj(raw) || (raw.outcome !== "closed" && raw.outcome !== "joined")) {
+    return {};
+  }
+  const at = num(raw.at);
+  const src = isObj(raw.source) ? raw.source : {};
+  if (at === null) {
+    return {};
+  }
+  return {
+    cleared: {
+      outcome: raw.outcome,
+      at,
+      why: clip(str(raw.why), LIMITS.reason),
+      source: {
+        kind: clip(str(src.kind), 40),
+        ref: clip(str(src.ref), 300),
+        at: num(src.at) ?? at,
+      },
+      into:
+        raw.outcome === "joined" && /^t-[0-9a-z]{4,24}$/.test(str(raw.into)) ? str(raw.into) : null,
+    },
+  };
+}
+
+/** A card's icon and colour, when the feed carries good ones (FORK 2026-12-17, mega-chat subjects). */
+function subjectLookFields(raw: Record<string, unknown>): { icon?: string; color?: string } {
+  const icon = str(raw.icon).trim();
+  const color = str(raw.color).trim();
+  return {
+    ...(icon && icon.length <= 16 && !/[<>⟦⟧\s]/.test(icon) ? { icon } : {}),
+    ...(COLOR_RE.test(color) ? { color } : {}),
   };
 }
 
@@ -267,19 +362,55 @@ export function parseTasksFeed(raw: unknown): TasksFeed | null {
   }
   const seen = new Set<string>();
   const cards: TaskCard[] = [];
+  const cleared: TaskCard[] = [];
+  const joined: Record<string, string> = {};
   for (const c of raw.cards) {
     const card = parseCard(c);
     if (card && !seen.has(card.id)) {
       seen.add(card.id);
-      cards.push(card);
+      if (card.cleared) {
+        cleared.push(card);
+        if (card.cleared.into) {
+          joined[card.id] = card.cleared.into;
+        }
+      } else {
+        cards.push(card);
+      }
     }
   }
-  return { v: 1, now: num(raw.now) ?? 0, seenAt: num(raw.seenAt) ?? 0, areas, families, cards };
+  cleared.sort((a, b) => (b.cleared?.at ?? 0) - (a.cleared?.at ?? 0));
+  const topics: Record<string, Record<string, string>> = {};
+  if (isObj(raw.topics)) {
+    for (const [area, map] of Object.entries(raw.topics)) {
+      if (!isObj(map)) {
+        continue;
+      }
+      const m: Record<string, string> = {};
+      for (const [k, v] of Object.entries(map)) {
+        if (/^oc:[\w-]{1,64}$/.test(k) && typeof v === "string" && /^t-[0-9a-z]{4,24}$/.test(v)) {
+          m[k] = v;
+        }
+      }
+      topics[area] = m;
+    }
+  }
+  return {
+    v: 1,
+    now: num(raw.now) ?? 0,
+    seenAt: num(raw.seenAt) ?? 0,
+    areas,
+    families,
+    cards,
+    ...(Object.keys(topics).length ? { topics } : {}),
+    ...(cleared.length ? { cleared } : {}),
+    ...(Object.keys(joined).length ? { joined } : {}),
+  };
 }
 
 /**
- * The small count and dot on the Tasks button: count = new cards; the dot is red when a card is dropped (red wins),
- * gold when one needs him, else null. Dismissed cards are off the board and count for nothing.
+ * The small count and dot on the Tasks button: total = the cards that need him; count = the new ones among them; the
+ * dot is gold while one needs him, else null. Blocked, running and done cards show inside the Docket only. Dismissed
+ * cards are off the board and count for nothing.
  */
 export function tasksBadge(feed: TasksFeed | null): {
   count: number;
@@ -289,15 +420,11 @@ export function tasksBadge(feed: TasksFeed | null): {
   if (!feed) {
     return { count: 0, dot: null, total: 0 };
   }
-  const live = feed.cards.filter((c) => c.dismissedAt === null);
-  const count = live.filter((c) => c.new).length;
-  const dot = live.some((c) => cardSection(c) === "dropped")
-    ? "red"
-    : live.some((c) => cardSection(c) === "needs-you")
-      ? "gold"
-      : null;
-  // FORK 2026-12-13 (compact head): the open tasks, the number the button now is.
-  return { count, dot, total: live.length };
+  // FORK 2026-12-22 (docket round 2): the button counts only what needs him ("Your call"); every other card is
+  // shown inside the Docket only. `count` = how many of those are new; the dot is gold while one waits for him.
+  const mine = feed.cards.filter((c) => c.dismissedAt === null && cardSection(c) === "needs-you");
+  const count = mine.filter((c) => c.new).length;
+  return { count, dot: mine.length ? "gold" : null, total: mine.length };
 }
 
 /**
@@ -527,6 +654,70 @@ export function tasksCardSections(
   return out;
 }
 
+/** A card's last change: its own or any step's. */
+export const lastChange = (c: TaskCard): number =>
+  c.steps.reduce((m, s) => Math.max(m, s.changedAt), c.changedAt);
+
+export type OpeningParts = {
+  /** Needs him, then moving: at most OPENING_CARDS cards, in their sections. */
+  sections: { state: Section; cards: TaskCard[]; more: number }[];
+  /** Open, changed in the last QUIET_MS, neither his call nor moving. */
+  other: TaskCard[];
+  /** Open and untouched for QUIET_MS or more, neither his call nor moving. */
+  quiet: TaskCard[];
+  /** Done (fresh or earlier). */
+  done: TaskCard[];
+};
+
+/**
+ * FORK 2026-12-22 (docket clearing): the opening view, from the board's parts. Needs him ("Your call") and moving
+ * ("Running") stay in view, his calls first, OPENING_CARDS at most; the rest of those two sections waits under its
+ * section's "Show N more". Other open cards fold under "Other open topics", or "N quiet topics" when untouched for
+ * QUIET_MS; done cards under "Done earlier". A section in `openMore` (a link to one of its cards) is drawn whole.
+ * A chip still shows its whole section, as before.
+ */
+export function openingParts(
+  parts: BoardParts,
+  now: number,
+  openMore: readonly string[] = [],
+): OpeningParts {
+  const sections: OpeningParts["sections"] = [];
+  let room = OPENING_CARDS;
+  for (const state of ["needs-you", "going"] as const) {
+    const s = parts.sections.find((x) => x.state === state);
+    if (!s) {
+      continue;
+    }
+    const n = openMore.includes(state)
+      ? s.cards.length
+      : Math.min(s.cards.length, Math.max(room, 0));
+    room -= n;
+    sections.push({ state, cards: s.cards.slice(0, n), more: s.cards.length - n });
+  }
+  const other: TaskCard[] = [];
+  const quiet: TaskCard[] = [];
+  const done: TaskCard[] = [...parts.earlier];
+  for (const s of parts.sections) {
+    if (s.state === "needs-you" || s.state === "going") {
+      continue;
+    }
+    // A section a link opened (`openMore`, tasks-actions.ts viewForStep) is drawn whole, after the two above.
+    if (openMore.includes(s.state)) {
+      sections.push({ state: s.state, cards: s.cards, more: 0 });
+      continue;
+    }
+    if (s.state === "done") {
+      done.unshift(...s.cards);
+      continue;
+    }
+    for (const c of s.cards) {
+      (now - lastChange(c) >= QUIET_MS ? quiet : other).push(c);
+    }
+  }
+  quiet.sort((a, b) => lastChange(b) - lastChange(a));
+  return { sections, other, quiet, done };
+}
+
 type NeedHtml = (needId: string) => string;
 
 function stepExtras(card: TaskCard, step: TaskStep, esc: Escape, needHtml?: NeedHtml): string {
@@ -570,61 +761,85 @@ function stepExtras(card: TaskCard, step: TaskStep, esc: Escape, needHtml?: Need
 
 function stepRow(card: TaskCard, step: TaskStep, esc: Escape, needHtml?: NeedHtml): string {
   const o = stepOutcome(step);
+  // FORK 2026-12-18 (subjects weave): a task carries its proof and its worker on its own row.
+  const proof =
+    step.state === "done" && step.proof ? `<span class="ts-proof">✓ ${esc(step.proof)}</span>` : "";
+  const worker = step.ticket
+    ? `<span class="ts-worker" title="Worker">${esc(workerName(step.ticket))}</span>`
+    : "";
   return (
     `<li class="ts ts--${step.state}${step.dropped ? ` ts--drop-${step.dropped.level}` : ""}${o ? ` ts--o-${o}` : ""}"` +
     ` data-tasks-step="${esc(step.id)}" data-card-id="${esc(card.id)}">` +
     `<span class="ts-mark" aria-hidden="true">${STEP_MARK[step.state]}</span>` +
     `<span class="ts-label">${esc(step.label)}</span>` +
+    proof +
+    worker +
     stepExtras(card, step, esc, needHtml) +
     `</li>`
   );
 }
 
-/** More than one ask on the card, or one asked again: he sees the checklist, not just the result. */
+/** More than one ask on the card, or one asked again: the blocker box names the next one. */
 const repeated = (card: TaskCard): boolean =>
   card.steps.length > 1 || card.steps.some((s) => s.asked >= 2);
 
+/**
+ * ALL the subject's tasks: open ones first in their order, then the done ones (dim). More than SUBJECT_TASKS fold
+ * into "N more tasks"; the same button folds them back.
+ */
 function stepsHtml(card: TaskCard, view: TasksView, esc: Escape, needHtml?: NeedHtml): string {
-  const open = card.steps.filter((s) => s.state !== "done");
-  const done = card.steps.filter((s) => s.state === "done");
-  if (!repeated(card)) {
-    // A single result stays minimal: its one row only while it is unfinished.
-    return open.length
-      ? `<ul class="tc-steps">${open.map((s) => stepRow(card, s, esc, needHtml)).join("")}</ul>`
-      : "";
+  const all = [
+    ...card.steps.filter((s) => s.state !== "done"),
+    ...card.steps.filter((s) => s.state === "done"),
+  ];
+  if (!all.length) {
+    return "";
   }
-  const allOpen = (view.openSteps ?? []).includes(card.id);
-  const shown = allOpen ? open : open.slice(0, OPEN_STEPS);
-  let out =
-    `<div class="tc-check" aria-label="${done.length} of ${card.steps.length} done">` +
-    `<span class="tc-check-n">${done.length}/${card.steps.length}</span>` +
-    `<span class="tc-check-bar" aria-hidden="true"><span style="width: ${Math.round((done.length / card.steps.length) * 100)}%"></span></span>` +
-    `</div>`;
-  if (open.length) {
+  const unfolded = (view.openSteps ?? []).includes(card.id);
+  const shown = unfolded ? all : all.slice(0, SUBJECT_TASKS);
+  const rest = all.length - shown.length;
+  let out = `<ul class="tc-steps">${shown.map((s) => stepRow(card, s, esc, needHtml)).join("")}`;
+  if (rest > 0) {
     out +=
-      `<div class="tc-group-title">Remaining</div><ul class="tc-steps">` +
-      shown.map((s) => stepRow(card, s, esc, needHtml)).join("");
-    if (open.length > shown.length) {
-      out +=
-        `<li class="ts-more"><button type="button" class="tc-fold" data-tasks-steps-more="${esc(card.id)}">` +
-        `+${open.length - shown.length} more</button></li>`;
-    }
-    out += `</ul>`;
-  }
-  if (done.length) {
-    const allDone = view.openDone.includes(card.id);
-    const doneShown = allDone ? done : done.slice(0, OPEN_STEPS);
+      `<li class="ts-more"><button type="button" class="tc-fold" data-tasks-steps-more="${esc(card.id)}"` +
+      ` aria-expanded="false">${rest} more task${rest === 1 ? "" : "s"}</button></li>`;
+  } else if (unfolded && all.length > SUBJECT_TASKS) {
     out +=
-      `<div class="tc-group-title">Completed</div><ul class="tc-steps tc-steps--done">` +
-      doneShown.map((s) => stepRow(card, s, esc)).join("");
-    if (done.length > doneShown.length) {
-      out +=
-        `<li class="ts-done"><button type="button" class="tc-fold" data-tasks-done-open="${esc(card.id)}"` +
-        ` aria-expanded="false">✓ ${done.length - doneShown.length} more done</button></li>`;
-    }
-    out += `</ul>`;
+      `<li class="ts-more"><button type="button" class="tc-fold" data-tasks-steps-more="${esc(card.id)}"` +
+      ` aria-expanded="true">Fewer tasks</button></li>`;
   }
-  return out;
+  return `${out}</ul>`;
+}
+
+/** The subject's tasks by state as one thin stacked bar: done, going, parked, needs you. */
+function stackHtml(card: TaskCard): string {
+  const n = subjectCounts(card.steps);
+  const parts = (
+    [
+      ["done", n.done, "done"],
+      ["going", n.going, "going"],
+      ["parked", n.parked, "parked"],
+      ["needs", n.needsYou, "needs you"],
+    ] as const
+  ).filter((p) => p[1] > 0);
+  if (!parts.length) {
+    return "";
+  }
+  return (
+    `<div class="tc-stack" role="img" aria-label="${parts.map((p) => `${p[1]} ${p[2]}`).join(", ")}">` +
+    parts.map((p) => `<span class="tc-stack-${p[0]}" style="flex-grow: ${p[1]}"></span>`).join("") +
+    `</div>`
+  );
+}
+
+/**
+ * FORK 2026-12-18 (subjects weave F7): a worker as the owner reads it: its title, or "worker <id>" when the store has
+ * no title or only the session key ("agent:main:tinker:mxojvler" → "worker mxojvler").
+ */
+export function workerName(t: { key: string; title: string }): string {
+  const title = t.title.trim();
+  if (title && !title.startsWith("agent:")) return title;
+  return `worker ${(title || t.key).split(":").pop() || t.key}`;
 }
 
 /** The ticket key of the newest step that has a ticket (Full answer), or null. */
@@ -650,7 +865,7 @@ function detailsHtml(card: TaskCard, view: TasksView, esc: Escape): string {
         `</div>` +
         (s.ask ? `<blockquote class="td-ask">${esc(s.ask)}</blockquote>` : "") +
         (s.reason ? `<div class="td-reason">${esc(s.reason)}</div>` : "") +
-        (s.ticket ? `<div class="td-ticket">${esc(s.ticket.title || s.ticket.key)}</div>` : "") +
+        (s.ticket ? `<div class="td-ticket">${esc(workerName(s.ticket))}</div>` : "") +
         (s.state === "done" && s.proof ? `<div class="td-proof">✓ ${esc(s.proof)}</div>` : "") +
         `<button type="button" class="tc-btn tc-discuss td-discuss" data-tasks-discuss-step="${esc(`${card.id}:${s.id}`)}"` +
         ` aria-label="Discuss ${esc(s.label)}">Discuss</button>` +
@@ -667,11 +882,6 @@ function detailsHtml(card: TaskCard, view: TasksView, esc: Escape): string {
       : "") +
     `</div>`
   );
-}
-
-function familyStyle(card: TaskCard, families: Map<string, string>): string {
-  const color = card.family ? families.get(card.family) : undefined;
-  return color ? ` style="--family: ${color}"` : "";
 }
 
 function linkHtml(card: TaskCard, esc: Escape): string {
@@ -723,9 +933,20 @@ function blockerHtml(card: TaskCard, outcome: TaskOutcome, esc: Escape): string 
     open.find((s) => s.state === (outcome === "blocked" ? "parked" : "needs-you")) ??
     open.find((s) => s.dropped) ??
     null;
-  const why = card.reason ?? stuck?.reason ?? stuck?.waitsFor ?? null;
+  let why = card.reason ?? stuck?.reason ?? stuck?.waitsFor ?? null;
   // A single-ask card draws that ask as its one step row right below: "Next" would only repeat it.
-  const next = repeated(card) ? (stuck ?? open[0] ?? null) : null;
+  let next = repeated(card) ? (stuck ?? open[0] ?? null) : null;
+  // FORK 2026-12-22 (docket round 2): the card's reason starts with the stuck step's label ("<label>: <reason>"),
+  // which "Next" names again: Why keeps the reason only, and a Next that says what Why says goes.
+  if (why && next) {
+    const label = next.label.trim();
+    if (why.startsWith(`${label}: `)) {
+      why = why.slice(label.length + 2);
+    }
+    if (why.trim() === label) {
+      next = null;
+    }
+  }
   if (!why && !next) {
     return "";
   }
@@ -747,10 +968,14 @@ function verifiedHtml(card: TaskCard): string {
   return `<span class="tc-verified">✓ ${n} of ${card.steps.length} verified</span>`;
 }
 
+/** The subject's look: the page's (colour and texture kept apart across subjects), else the card's own. */
+function lookOf(card: TaskCard, view: TasksView): SubjectLook {
+  return view.looks?.get(card.id) ?? subjectLookOf(card);
+}
+
 function cardHtml(
   card: TaskCard,
   view: TasksView,
-  families: Map<string, string>,
   esc: Escape,
   needHtml?: NeedHtml,
   moved = false,
@@ -760,13 +985,18 @@ function cardHtml(
   const outcome = cardOutcome(card);
   const section = OUTCOME_SECTION[outcome];
   const done = section === "done";
-  const time = cardTime(
-    done && card.doneAt !== null ? card.doneAt : card.changedAt,
-    view.now,
-    done,
-  );
-  const cls = `tc tc--${section} tc--o-${outcome}${card.new ? " tc--new" : ""}${open ? " tc--open" : ""}`;
-  const attrs = `data-tasks-card="${id}"${moved ? " data-tasks-moved" : ""} data-tasks-outcome="${outcome}"${familyStyle(card, families)}`;
+  const at = done && card.doneAt !== null ? card.doneAt : card.changedAt;
+  const time = cardTime(at, view.now, done);
+  const lit = !!view.focus && view.focus === card.id;
+  const dim = !!view.focus && !lit;
+  const cls =
+    `tc tc--${section} tc--o-${outcome}${card.new ? " tc--new" : ""}${open ? " tc--open" : ""}` +
+    `${lit ? " tc--focus" : ""}${dim ? " tc--dim" : ""}`;
+  const look = lookOf(card, view);
+  const color = COLOR_RE.test(look.color) ? look.color : "";
+  const attrs =
+    `data-tasks-card="${id}"${moved ? " data-tasks-moved" : ""} data-tasks-outcome="${outcome}"` +
+    ` data-texture="${look.texture ?? subjectTexture(card.id)}"${color ? ` style="--subject: ${color}"` : ""}`;
   const block = blockerHtml(card, outcome, esc);
   const pill =
     `<span class="tc-out"><span class="tc-mark" aria-hidden="true">${OUTCOME_MARK[outcome]}</span>` +
@@ -775,26 +1005,28 @@ function cardHtml(
   const dismiss =
     `<button type="button" class="tc-btn tc-dismiss" data-tasks-dismiss="${id}"` +
     ` aria-label="Dismiss ${esc(card.title)}">Dismiss</button>`;
-  // A card that only waits on someone else stays one line until tapped; a result to check never does.
-  const waiting = card.steps.find((s) => s.state === "parked" && s.waitsFor) ?? null;
-  if (section === "parked" && !open && !card.link && waiting) {
-    return (
-      `<article class="${cls} tc--line" ${attrs}>` +
-      `<div class="tc-head">${pill}<h3 class="tc-title">${esc(card.title)}</h3>${newMark}` +
-      `<span class="tc-waits">waits for ${esc(waiting.waitsFor ?? "")}</span>` +
-      `<span class="tc-time">${esc(time)}</span></div></article>`
-    );
-  }
+  const badge = subjectBadgeHtml(look, esc, {
+    count: subjectCountWords(subjectCounts(card.steps)),
+    unread: view.unread?.get(card.id) ?? 0,
+    focus: lit,
+  });
   return (
     `<article class="${cls}" ${attrs}>` +
-    `<div class="tc-top">${pill}${newMark}<span class="tc-time">${esc(time)}</span>${dismiss}</div>` +
-    `<h3 class="tc-title">${esc(card.title)}</h3>` +
+    `<span class="tc-band" aria-hidden="true"></span>` +
+    `<div class="tc-top">${pill}${newMark}<span class="tc-time" data-at="${Number(at)}">${esc(time)}</span>${dismiss}</div>` +
+    `<h3 class="tc-title tc-subject">${badge}</h3>` +
     block +
     summaryHtml(card, esc, block !== "") +
+    stackHtml(card) +
     linkHtml(card, esc) +
     stepsHtml(card, view, esc, needHtml) +
     (open ? detailsHtml(card, view, esc) : "") +
-    `<div class="tc-acts">${verifiedHtml(card)}<button type="button" class="tc-btn tc-discuss" data-tasks-discuss="${id}"` +
+    `<div class="tc-acts">${verifiedHtml(card)}` +
+    `<button type="button" class="tc-btn tc-btn--quiet tc-go" data-tasks-chat="${id}"` +
+    ` aria-label="Show ${esc(card.title)} in the chat">Chat</button>` +
+    `<button type="button" class="tc-btn tc-btn--quiet tc-go" data-tasks-gantt="${id}"` +
+    ` aria-label="Show ${esc(card.title)} on the Gantt">Gantt</button>` +
+    `<button type="button" class="tc-btn tc-discuss" data-tasks-discuss="${id}"` +
     ` aria-label="Discuss ${esc(card.title)}">Discuss</button></div>` +
     `</article>`
   );
@@ -814,32 +1046,71 @@ function dismissedRow(card: TaskCard, esc: Escape): string {
   );
 }
 
+/** FORK 2026-12-22 (docket clearing): one line of "Cleared for you": what, why, from which dated source, Undo. */
+function clearedRow(card: TaskCard, now: number, esc: Escape, intoTitle: string | null): string {
+  const cl = card.cleared;
+  if (!cl) {
+    return "";
+  }
+  const when = cardTime(cl.source.at, now, true);
+  const kind =
+    { ticket: "its worker", merge: "develop", board: "the Docket", butler: "your butler" }[
+      cl.source.kind
+    ] ?? cl.source.kind;
+  const what =
+    cl.outcome === "joined"
+      ? `Joined into ${intoTitle ? `“${esc(intoTitle)}”` : "another topic"}`
+      : "Closed";
+  return (
+    `<div class="tc-gone tc-cleared" data-tasks-cleared="${esc(card.id)}">` +
+    `<span class="tc-gone-title">${esc(card.title)}</span>` +
+    `<span class="tc-cleared-why">${what} · ${esc(cl.why)}</span>` +
+    `<span class="tc-cleared-src" title="${esc(cl.source.ref)}">${esc(kind)}, ${esc(when)}: ${esc(clip(cl.source.ref, 120))}</span>` +
+    `<button type="button" class="tc-btn tc-btn--quiet" data-tasks-undo-clear="${esc(card.id)}">Undo</button></div>`
+  );
+}
+
+/** The focus as the board draws it: the id when one of its cards is that subject, else null. */
+function focusOn(feed: TasksFeed, focus: string | null | undefined): string | null {
+  return focus && feed.cards.some((c) => c.id === focus) ? focus : null;
+}
+
+/**
+ * FORK 2026-12-18 (subjects weave §3): the switch at the top of the pane, on both faces. The face on screen is pressed;
+ * a press on the other face asks app.ts to swap them (`data-pane-face`).
+ */
+export function paneFacesHtml(face: "docket" | "gantt"): string {
+  const opt = (f: "docket" | "gantt", label: string) =>
+    `<button type="button" class="pane-face${face === f ? " pane-face--on" : ""}" data-pane-face="${f}"` +
+    ` aria-pressed="${face === f ? "true" : "false"}">${label}</button>`;
+  return (
+    `<div class="pane-faces" role="group" aria-label="Docket or Gantt">` +
+    opt("docket", "Docket") +
+    opt("gantt", "Gantt") +
+    `</div>`
+  );
+}
+
 /**
  * The whole board as HTML. `needHtml(needId)` returns the pending item's option buttons for a needs-you step (the
  * page draws them with the pending panel's code); empty means none. Every text of the feed goes through `esc`.
  */
 export function tasksPanelHtml(
   feed: TasksFeed,
-  view: TasksView,
+  viewIn: TasksView,
   esc: Escape,
   needHtml?: (needId: string) => string,
 ): string {
+  // A subject in focus that this board does not hold dims nothing.
+  const view: TasksView = { ...viewIn, focus: focusOn(feed, viewIn.focus) };
   const parts = boardParts(feed, view);
-  const families = new Map(feed.families.map((f) => [f.id, f.color]));
   const prev = view.prevSections ?? null;
   const draw =
     (where: string) =>
     (c: TaskCard): string =>
       c.id === view.undo
         ? undoHtml(c, esc)
-        : cardHtml(
-            c,
-            view,
-            families,
-            esc,
-            needHtml,
-            !!prev && !!prev[c.id] && prev[c.id] !== where,
-          );
+        : cardHtml(c, view, esc, needHtml, !!prev && !!prev[c.id] && prev[c.id] !== where);
 
   const chips = parts.sections
     .map((s) => {
@@ -862,43 +1133,100 @@ export function tasksPanelHtml(
     .join("");
   const head =
     `<div class="tp-top">` +
+    paneFacesHtml("docket") +
     `<button type="button" class="tc-btn tp-back" data-tasks-back>Back to chat</button>` +
     `<div class="tp-chips">${chips}</div>` +
     `<div class="tp-scope" role="group" aria-label="Which areas">${scope}</div>` +
     `</div>`;
 
+  const empty =
+    !parts.sections.length &&
+    !parts.earlier.length &&
+    !parts.dismissed.length &&
+    !(feed.cleared ?? []).length;
   const calm = !parts.sections.some((s) => s.state === "needs-you" || s.state === "dropped");
-  const calmLine = calm ? `<p class="tp-calm">Nothing waits for you.</p>` : "";
+  const calmLine = empty
+    ? `<p class="tp-calm">Nothing on the Docket.</p>`
+    : calm
+      ? `<p class="tp-calm">Nothing waits for you.</p>`
+      : "";
 
-  const sections = parts.sections
-    .filter((s) => view.filter === null || view.filter === s.state)
-    .map((s) => {
-      const all = (view.openMore ?? []).includes(s.state);
-      const shown = all ? s.cards : s.cards.slice(0, SECTION_CARDS);
-      const more = s.cards.length - shown.length;
-      return (
-        `<section class="tp-sec tp-sec--${s.state}" data-tasks-section="${s.state}">` +
-        `<h2 class="tp-sec-title">${SECTION_TITLE[s.state]}</h2>` +
-        `<div class="tp-grid">${shown.map(draw(s.state)).join("")}</div>` +
-        (more > 0
-          ? `<button type="button" class="tc-btn tc-btn--quiet tp-more" data-tasks-more="${s.state}">Show ${more} more</button>`
-          : "") +
-        `</section>`
-      );
-    })
-    .join("");
+  const sectionHtml = (state: Section, shown: TaskCard[], more: number): string =>
+    `<section class="tp-sec tp-sec--${state}" data-tasks-section="${state}">` +
+    `<h2 class="tp-sec-title">${SECTION_TITLE[state]}</h2>` +
+    `<div class="tp-grid">${shown.map(draw(state)).join("")}</div>` +
+    (more > 0
+      ? `<button type="button" class="tc-btn tc-btn--quiet tp-more" data-tasks-more="${state}">Show ${more} more</button>`
+      : "") +
+    `</section>`;
+  // FORK 2026-12-22 (docket clearing): no chip on = the opening view (needs him and moving, OPENING_CARDS at most);
+  // a chip on = that whole section, as before.
+  const opening = view.filter === null ? openingParts(parts, view.now, view.openMore ?? []) : null;
+  const sections = opening
+    ? opening.sections
+        .filter((s) => s.cards.length || s.more)
+        .map((s) => sectionHtml(s.state, s.cards, s.more))
+        .join("")
+    : parts.sections
+        .filter((s) => view.filter === s.state)
+        .map((s) => {
+          const all = (view.openMore ?? []).includes(s.state);
+          const shown = all ? s.cards : s.cards.slice(0, SECTION_CARDS);
+          return sectionHtml(s.state, shown, s.cards.length - shown.length);
+        })
+        .join("");
+
+  const folds = view.openFolds ?? [];
+  const fold = (key: string, label: string, body: () => string): string => {
+    const open = folds.includes(key);
+    return (
+      `<section class="tp-fold tp-fold--${key}">` +
+      `<button type="button" class="tp-fold-head" data-tasks-fold="${key}" aria-expanded="${open ? "true" : "false"}">` +
+      `${label}</button>` +
+      (open ? body() : "") +
+      `</section>`
+    );
+  };
+  const grid = (cards: TaskCard[], where: string) => () =>
+    `<div class="tp-grid">${cards.map(draw(where)).join("")}</div>`;
 
   let foot = "";
-  if (view.filter === null || view.filter === "done") {
-    if (parts.earlier.length) {
-      const open = view.openEarlier === true;
-      foot +=
-        `<section class="tp-fold tp-fold--earlier">` +
-        `<button type="button" class="tp-fold-head" data-tasks-earlier aria-expanded="${open ? "true" : "false"}">` +
-        `Done earlier (${parts.earlier.length})</button>` +
-        (open ? `<div class="tp-grid">${parts.earlier.map(draw("earlier")).join("")}</div>` : "") +
-        `</section>`;
+  if (opening) {
+    if (opening.other.length) {
+      foot += fold(
+        "other",
+        `Other open topics (${opening.other.length})`,
+        grid(opening.other, "other"),
+      );
     }
+    if (opening.quiet.length) {
+      const n = opening.quiet.length;
+      foot += fold("quiet", `${n} quiet topic${n === 1 ? "" : "s"}`, grid(opening.quiet, "quiet"));
+    }
+  }
+  const doneCards = opening ? opening.done : view.filter === "done" ? parts.earlier : [];
+  if (doneCards.length) {
+    const open = view.openEarlier === true;
+    foot +=
+      `<section class="tp-fold tp-fold--earlier">` +
+      `<button type="button" class="tp-fold-head" data-tasks-earlier aria-expanded="${open ? "true" : "false"}">` +
+      `Done earlier (${doneCards.length})</button>` +
+      (open ? `<div class="tp-grid">${doneCards.map(draw("earlier")).join("")}</div>` : "") +
+      `</section>`;
+  }
+  const cleared = feed.cleared ?? [];
+  if (opening && cleared.length) {
+    const titleOf = (id: string | null) =>
+      (id && (feed.cards.find((c) => c.id === id) ?? cleared.find((c) => c.id === id))?.title) ||
+      null;
+    foot += fold(
+      "cleared",
+      `Cleared for you (${cleared.length})`,
+      () =>
+        `<div class="tp-gone-list">${cleared
+          .map((c) => clearedRow(c, view.now, esc, titleOf(c.cleared?.into ?? null)))
+          .join("")}</div>`,
+    );
   }
   if (view.filter === null && parts.dismissed.length) {
     const open = view.openDismissed === true;

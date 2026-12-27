@@ -44,7 +44,7 @@
  *   3. The gateway still reads cfg.agents.defaults.models[key].relCost, present on
  *      0 of 39 entries, so the 1.5× cost veto stays inert until it reads this.
  */
-// ─── SUBSCRIPTION SEATS — MEASURED, ONE METHOD FOR EVERY VENDOR (the architect 2026-09-23) ───
+// ─── SUBSCRIPTION SEATS — MEASURED, ONE METHOD FOR EVERY VENDOR (2026-09-23) ───
 // The owner reported that the token cost of the OpenAI models was miscalculated.
 // The report was right. Until today EVERY prepaid row was `0.0893 × (sticker ÷ $10)`,
 // where 0.0893 was the ANTHROPIC Max 20x unit — so the ChatGPT seat was priced as if it
@@ -59,7 +59,7 @@
 //      `Weekly`) and the window it covers (resets_at − 7 days).
 //   2. Sum every turn that seat served inside that window — laptop AND Goku, which
 //      shares both credentials — priced at each model's API LIST rate: input, cache
-//      read = 0.1× input, cache write = 1.25× input (2× for 1-hour TTL), output.
+//      read = 0.05× or 0.1× input, cache write = 1.25× input (2× for 1-hour TTL), output.
 //   3. list-$ burned ÷ meter % = the list value of ONE FULL WEEK of that seat.
 // Step 2's weighting is the vendor's OWN drain rate, not our guess: OpenAI's Codex
 // credit card prices Sol at 100 / 10 / 500 credits per Mtok input / cached / output —
@@ -84,7 +84,7 @@
 //
 // WHAT THE NUMBERS SAY, at 100% of the weekly cap — € of list value per € of fee:
 //   Claude Pro 34× · Max 5x 34× · Team Premium 27× · Max 20x 68×   (2026-10-10; was 29/29/23/59)
-//   ChatGPT Plus 32× · Business 25× · Pro 5x 32× · Pro 10x 32× · Pro 25x 32×   (2026-12-11, measured
+//   ChatGPT Plus 31× · Business 25× · Pro 5x 31× · Pro 10x 31× · Pro 25x 31×   (2026-12-26, measured
 //   Pro 500 week; was 19/16/19/19/19 from the 09-23 Plus sample)
 //   (until DevDay 2026-09-29 Pro 200 was 20× → 39×; now no OpenAI tier beats Plus per €)
 // So the ChatGPT circles move RIGHT, not left: the Plus seat returns a third of what the
@@ -98,7 +98,7 @@
 // cap is only said to exist, so scaling the measured Max 20x week by 5/20 or 1/20 is an
 // assumption, stated here once. Team Premium is "5× a Standard seat" and Standard is
 // only "more than Pro" — taking Standard = Pro makes €125 the DEAREST reading of Team.
-// Fees are the $ stickers read as € (the architect's own landmarks: 20 / 100 / 125 / 200), the
+// Fees are the $ stickers read as € (the owner's own landmarks: 20 / 100 / 125 / 200), the
 // same $/€ smear the metered rows already carry; VAT is not in them.
 
 /** Weeks in a month, for turning a weekly quota into a month's worth of fee. */
@@ -130,7 +130,10 @@ export const SEAT_MEASURED: Readonly<Record<SeatVendor, SeatMeasurement>> = {
   // $299.20, Luna 5.6 $0.40) + Pi Codex CLI $134.15 (Sol 6.2 $133.01, Sol 5.6 $1.14); Spark and Goku served none.
   // $3,637.35 / 1.00 = one full Pro week, 1.62x the extrapolation (Pro 500 returns ~40x Plus, not the published 25x,
   // or the 09-23 Plus sample was low). Still a lower bound: chatgpt.com use on the same account is not in the sum.
-  openai: { plan: "Pro 25×", feeEur: 500, quotaMult: 25, weeklyListUsd: (3503.2 + 134.15) / 1.0 },
+  // 2026-12-26 04:51:42 UTC. $746.90 at 21% since Dec 25 22:54:03 UTC, or $3,556.67/week.
+  // At 04:28 the same window gave $727.06 / 20% = $3,635.30. Previous week sampled Dec 11: $3,637.35.
+  // Astra 6.3 costs $8/$0.40/$40 per million fresh input, cached input and output tokens.
+  openai: { plan: "Pro 25×", feeEur: 500, quotaMult: 25, weeklyListUsd: 746.9 / 0.21 },
 };
 
 export interface SeatTier {
@@ -228,7 +231,7 @@ export const REL_COST_TABLE: { modelMatch: RegExp; relCost: number }[] = [
   // numbers come off GitHub's own pages. (Past the allowance you pay list; our Copilot
   // burn is ~3 turns in 30 days, i.e. deep inside it, so 0.5571 is the live factor.)
   //
-  // ⚠ PROSPECTIVE ROWS — the architect 2026-08-15: **we do not hold a Copilot Pro+
+  // ⚠ PROSPECTIVE ROWS — the owner 2026-08-15: **we do not hold a Copilot Pro+
   // subscription.** These models are on the panel to show management what buying one
   // would get us and whether it is worth it. So the number to draw is what a token
   // WOULD cost if we bought the plan (sticker × 0.5571), which is what these are — but
@@ -243,6 +246,32 @@ export const REL_COST_TABLE: { modelMatch: RegExp; relCost: number }[] = [
   // baseline is a far deeper discount: Pro+ returns ~1.79x its fee in list value,
   // Anthropic Max 20x returns ~30x — an **18x gap in value-per-euro**. Same tokens,
   // same list price, very different plan.
+  // DeepInfra bills these direct routes at its own rate, even when a cheaper
+  // seller offers the same model on OpenRouter. Verified 2026-12-24.
+  { modelMatch: /^deepinfra\/moonshotai\/kimi-k3$/i, relCost: 14.25 },
+  { modelMatch: /^deepinfra\/moonshotai\/kimi-k2\.6$/i, relCost: 3.5 },
+  { modelMatch: /^deepinfra\/moonshotai\/kimi-k2\.7-code$/i, relCost: 3.4 },
+  { modelMatch: /^deepinfra\/qwen\/qwen3\.8-27b$/i, relCost: 1.875 },
+  { modelMatch: /^deepinfra\/zai-org\/glm-5\.3$/i, relCost: 2.5 },
+  { modelMatch: /^deepinfra\/zai-org\/glm-5\.3-flash$/i, relCost: 0.5 },
+  { modelMatch: /^deepinfra\/zai-org\/glm-5\.2$/i, relCost: 1.8 },
+  { modelMatch: /^deepinfra\/zai-org\/glm-5\.1$/i, relCost: 3.5 },
+  { modelMatch: /^deepinfra\/deepseek-ai\/deepseek-v4-pro-0813$/i, relCost: 2.6 },
+  { modelMatch: /^deepinfra\/deepseek-ai\/deepseek-v4-flash-0731$/i, relCost: 0.18 },
+  { modelMatch: /^deepinfra\/deepseek-ai\/deepseek-v4\.1-flash$/i, relCost: 0.42 },
+  { modelMatch: /^deepinfra\/deepseek-ai\/deepseek-v4\.1-flash-1017$/i, relCost: 0.294 },
+  { modelMatch: /^deepinfra\/deepseek-ai\/deepseek-v4-flash-vision-exp$/i, relCost: 0.6468 },
+  { modelMatch: /^deepinfra\/minimaxai\/minimax-m3$/i, relCost: 1.1 },
+  { modelMatch: /^deepinfra\/tencent\/hy3$/i, relCost: 0.53 },
+  { modelMatch: /^deepinfra\/xiaomimimo\/mimo-v2\.6-pro$/i, relCost: 0.783 },
+  { modelMatch: /^deepinfra\/nvidia\/nvidia-nemotron-3\.5-super-vl$/i, relCost: 0.5 },
+  { modelMatch: /^deepinfra\/ibm-granite\/granite-4\.2-8b$/i, relCost: 0.25 },
+  { modelMatch: /^deepinfra\/tencent\/hy4$/i, relCost: 2.501 },
+  { modelMatch: /^deepinfra\/thinkingmachines\/inkling-2-small$/i, relCost: 1 },
+  { modelMatch: /^deepinfra\/thinkingmachines\/inkling-2-mini$/i, relCost: 0.3 },
+  // GPT-5.4 comparison at standard API rates. No change to the Codex subscription.
+  { modelMatch: /^(?:openrouter\/)?openai\/gpt-5\.4$/i, relCost: 15 },
+  { modelMatch: /^openrouter\/tencent\/hy4\.1-flash$/i, relCost: 0.1405 },
   // M365 Copilot Think Deeper — a SEAT ($30/user/month, company tenant), not metered. ESTIMATE
   // 2026-09-23: amortised like the ChatGPT seat on the GPT-5.6 Sol list it most likely runs
   // ($20 out short-ctx → 0.0893 × 2). Anchored `^copilot/` so no github-copilot row claims it.
@@ -274,7 +303,7 @@ export const REL_COST_TABLE: { modelMatch: RegExp; relCost: number }[] = [
   { modelMatch: /github-copilot\/.*grok/i, relCost: 3.34 }, // $6
   { modelMatch: /github-copilot\//i, relCost: 6.69 }, // unknown copilot model ($12-class)
 
-  // ── OpenRouter, METERED (the architect 2026-08-04) ──
+  // ── OpenRouter, METERED (2026-08-04) ──
   // These are the only models on the panel billed in REAL CASH per token — there
   // is no subscription to amortize, so relCost is the sticker output $/Mtok
   // verified against the live /v1/models endpoint on 2026-08-04, with NO ÷4.65.
@@ -313,11 +342,13 @@ export const REL_COST_TABLE: { modelMatch: RegExp; relCost: number }[] = [
   //    rows below — regex order decides, and the generic rows misprice these by up
   //    to 6× (a K2.6 dot priced as a K3 dot is a lie the chart cannot walk back).
   // 2026-12-05 arrivals, OpenRouter live list $/Mtok in/out; above the generic /glm/ and /minimax/ rows.
-  { modelMatch: /glm-5\.4/i, relCost: 4.4 }, // $1.40/$4.40 (Z.AI and four others; PrimeIntellect $4.00)
+  { modelMatch: /glm-5\.4/i, relCost: 1 }, // 2026-12-26 Thinking Machines $0.24/$1. Previously: re-checked 2026-12-25 live endpoints. $0.18/$3.00 Thinking Machines fp4 cheapest, 100% uptime (was $4.40, -32%; DeepInfra $3.74 next). Earlier: $1.40/$4.40 (Z.AI and four others; PrimeIntellect $4.00)
   { modelMatch: /minimax-m4/i, relCost: 3.1 }, // $0.80/$3.10 MiniMax, the only seat
   { modelMatch: /qwen4-max/i, relCost: 4.275 }, // $1.425/$4.275 Alibaba, the only seat
   { modelMatch: /qwen4-35b/i, relCost: 0.144 }, // re-checked 2026-12-09 live endpoints. $0.024/$0.144 Darkbloom int4 cheapest, 100% uptime (was PrimeIntellect $0.18, -20%; PrimeIntellect fp8 now second). Earlier: re-checked 2026-12-08 $0.03/$0.18 PrimeIntellect (was $0.36, -50%). Earlier: $0.06/$0.36
   { modelMatch: /ernie-5\.5-flash/i, relCost: 1.13 }, // $0.28/$1.13 Baidu, the only seat (2026-12-07)
+  { modelMatch: /^deepinfra\/inclusionai\/ling-3\.3-flash$/i, relCost: 0.9 }, // DeepInfra $0.30/$0.90
+  { modelMatch: /^openrouter\/moonshotai\/kimi-k3\.2-flash$/i, relCost: 1.2 }, // Moonshot AI, comparison only
   { modelMatch: /ling-3\.2-flash/i, relCost: 0.9 }, // $0.30/$0.90 DeepInfra, the only seat (2026-12-08)
   { modelMatch: /ling-3\.2-air/i, relCost: 1.0 }, // $0.50/$1.00 Featherless, the only seat
   { modelMatch: /qwen3\.8-2\.4t/i, relCost: 6.0 }, // $2.000/$6.000
@@ -325,16 +356,18 @@ export const REL_COST_TABLE: { modelMatch: RegExp; relCost: number }[] = [
   // without this the 27B would have fallen through to EEG_DEFAULT_REL_COST (2.58)
   // and drawn 19% thin — the "dot with no cost row" failure the block above warns of.
   { modelMatch: /qwen3\.8-27b/i, relCost: 1.05 }, // re-checked 2026-11-19 live endpoints. $0.175/$1.05 StreamLake cheapest, 100% uptime (was Chutes $0.039/$1.25, -16%; Chutes $1.25 next). Earlier: re-checked 2026-10-26 live endpoints. $0.039/$1.25 Chutes fp8 cheapest healthy seat (was Tenstorrent $0.02/$0.50, +150%: Tenstorrent now reports status -5 and 0% uptime, so it is not buyable; Near AI $1.35 next). Earlier: re-checked 2026-10-16 live endpoints. $0.02/$0.50 Tenstorrent fp4 cheapest (was Chutes $0.039/$1.25, -60%). Earlier: re-checked 2026-10-14 live endpoints. $0.039/$1.25 Chutes cheapest (was Near AI $0.04/$1.35, -7%; DeepInfra, our route, unchanged at $1.875).
-  { modelMatch: /deepseek-v4-pro-0813/i, relCost: 1.98 }, // re-checked 2026-11-26 live endpoints. $0.66/$1.98 StreamLake and DeepSeek cheapest healthy seats: Baidu gone (was $0.396, +400%). Earlier: re-checked 2026-11-21 live endpoints. $0.132/$0.396 Baidu fp8 cheapest, 100% uptime (was StreamLake and DeepSeek $0.66/$1.98, -80%: Baidu lists the model again). Earlier: re-checked 2026-11-04 live endpoints. $0.66/$1.98 StreamLake and DeepSeek cheapest output seat (was Sail Research $0.45/$0.80, +147%: Sail Research now lists $1.35/$2.40; Ionstream $0.37/$2.93; Wafer $0.115/$4.60; DeepInfra, our route, $1.30/$2.60). Earlier: re-checked 2026-10-26 live endpoints. $0.45/$0.80 Sail Research fp4 cheapest (was Baidu $0.132/$0.396, +102%: Baidu is back at its $3.96 list; StreamLake and DeepSeek $1.98; DeepInfra, our route, $1.30/$2.60). Earlier: re-checked 2026-10-24 live endpoints. $0.132/$0.396 Baidu fp8 cheapest (was Sail Research $0.45/$0.80, -50%: Baidu is back on its promo, may revert; Sail Research unchanged; DeepSeek and StreamLake $1.98). Earlier: re-checked 2026-10-23 live endpoints. $0.45/$0.80 Sail Research fp4 cheapest (was Sail Research $0.896/$0.582, +37%; DeepInfra, our route, $1.30/$2.60). Earlier: re-checked 2026-10-19 live endpoints. $0.896/$0.582 Sail Research fp4 cheapest (was Baidu $0.133/$0.40, +45%: Baidu's promo ended and it is back at the $3.96 list; DeepInfra, our route, $1.30/$2.60). Earlier: re-checked 2026-10-18 live endpoints. $0.133/$0.40 Baidu fp8 cheapest (was Baidu $0.249/$0.748, -47%; Baidu promo deepened, may revert). Earlier: re-checked 2026-10-17 live endpoints. $0.249/$0.748 Baidu fp8 cheapest (was StreamLake $0.66/$1.98, -62%); Baidu is an 81% promotional discount off $3.96 list, healthy 100% uptime, so it may revert. Earlier: re-checked 2026-10-03 live endpoints. $0.66/$1.98 StreamLake and DeepSeek cheapest live seats (was $0.396 Baidu, which now charges $3.96; Ionstream lists $1.48 but reports status -2, down, so it is not a buyable price). OR list $0.66/$1.98.
-  { modelMatch: /deepseek.*v4-pro/i, relCost: 1.5 }, // re-checked 2026-10-26 live endpoints. $0.90/$1.50 Relace fp4 cheapest, 100% uptime (was Baidu $0.2079/$0.4157, +261%: Baidu promo ended, now $3.38; StreamLake $1.9105 next). Earlier: re-checked 2026-10-25 live endpoints. $0.2079/$0.4157 Baidu fp8 cheapest, 100% uptime (was StreamLake $0.9483/$1.8966, -78%: Baidu promo, may revert). Earlier: $0.9483/$1.8966 — re-checked 2026-10-10 live endpoints (StreamLake still cheapest, +126% vs $0.8376; GMICloud $1.914 next). Only the plain deepseek-v4-pro id; the -0813 row above is separate.
-  { modelMatch: /minimax-m3\.1/i, relCost: 0.3 }, // re-checked 2026-11-26 live endpoints. $0.075/$0.30 Inferact vLLM nvfp4 cheapest, 100% uptime (was $0.54, -44%). Earlier: re-checked 2026-11-22 live endpoints. $0.135/$0.54 StreamLake fp8 cheapest, 100% uptime (was Makora $0.17/$0.40, +35%: Makora is no longer listed; Wafer $0.135/$0.54 next). Earlier: re-checked 2026-11-21 live endpoints. $0.17/$0.40 Makora cheapest (was Makora $0.15/$0.50, -20%). Earlier: re-checked 2026-11-20 live endpoints. $0.15/$0.50 Makora cheapest (was SambaNova $0.06/$0.24, +108%: SambaNova is no longer listed; StreamLake and Wafer $0.135/$0.54 next). Earlier: re-checked 2026-11-19 live endpoints. $0.06/$0.24 SambaNova cheapest, 100% uptime (was Inferact $0.075/$0.30, -20%: Inferact is no longer listed; Makora $0.50 next). Earlier: re-checked 2026-11-14 live endpoints. $0.075/$0.30 Inferact vLLM nvfp4 cheapest, 100% uptime (was GMICloud $0.1125/$0.45, -33%; StreamLake $0.54 next, Fireworks/Nebius $0.60).
+  { modelMatch: /deepseek-v4-pro-0813/i, relCost: 1.7424 }, // 2026-12-26 Alibaba $0.5808/$1.7424 for the same off-peak window. Peak output $3.4848. Previously: re-checked 2026-11-26 live endpoints. $0.66/$1.98 StreamLake and DeepSeek cheapest healthy seats: Baidu gone (was $0.396, +400%). Earlier: re-checked 2026-11-21 live endpoints. $0.132/$0.396 Baidu fp8 cheapest, 100% uptime (was StreamLake and DeepSeek $0.66/$1.98, -80%: Baidu lists the model again). Earlier: re-checked 2026-11-04 live endpoints. $0.66/$1.98 StreamLake and DeepSeek cheapest output seat (was Sail Research $0.45/$0.80, +147%: Sail Research now lists $1.35/$2.40; Ionstream $0.37/$2.93; Wafer $0.115/$4.60; DeepInfra, our route, $1.30/$2.60). Earlier: re-checked 2026-10-26 live endpoints. $0.45/$0.80 Sail Research fp4 cheapest (was Baidu $0.132/$0.396, +102%: Baidu is back at its $3.96 list; StreamLake and DeepSeek $1.98; DeepInfra, our route, $1.30/$2.60). Earlier: re-checked 2026-10-24 live endpoints. $0.132/$0.396 Baidu fp8 cheapest (was Sail Research $0.45/$0.80, -50%: Baidu is back on its promo, may revert; Sail Research unchanged; DeepSeek and StreamLake $1.98). Earlier: re-checked 2026-10-23 live endpoints. $0.45/$0.80 Sail Research fp4 cheapest (was Sail Research $0.896/$0.582, +37%; DeepInfra, our route, $1.30/$2.60). Earlier: re-checked 2026-10-19 live endpoints. $0.896/$0.582 Sail Research fp4 cheapest (was Baidu $0.133/$0.40, +45%: Baidu's promo ended and it is back at the $3.96 list; DeepInfra, our route, $1.30/$2.60). Earlier: re-checked 2026-10-18 live endpoints. $0.133/$0.40 Baidu fp8 cheapest (was Baidu $0.249/$0.748, -47%; Baidu promo deepened, may revert). Earlier: re-checked 2026-10-17 live endpoints. $0.249/$0.748 Baidu fp8 cheapest (was StreamLake $0.66/$1.98, -62%); Baidu is an 81% promotional discount off $3.96 list, healthy 100% uptime, so it may revert. Earlier: re-checked 2026-10-03 live endpoints. $0.66/$1.98 StreamLake and DeepSeek cheapest live seats (was $0.396 Baidu, which now charges $3.96; Ionstream lists $1.48 but reports status -2, down, so it is not a buyable price). OR list $0.66/$1.98.
+  { modelMatch: /deepseek.*v4-pro/i, relCost: 1.5069 }, // 2026-12-26 Relace $0.89/$1.5069. Previously: re-checked 2026-10-26 live endpoints. $0.90/$1.50 Relace fp4 cheapest, 100% uptime (was Baidu $0.2079/$0.4157, +261%: Baidu promo ended, now $3.38; StreamLake $1.9105 next). Earlier: re-checked 2026-10-25 live endpoints. $0.2079/$0.4157 Baidu fp8 cheapest, 100% uptime (was StreamLake $0.9483/$1.8966, -78%: Baidu promo, may revert). Earlier: $0.9483/$1.8966 — re-checked 2026-10-10 live endpoints (StreamLake still cheapest, +126% vs $0.8376; GMICloud $1.914 next). Only the plain deepseek-v4-pro id; the -0813 row above is separate.
+  { modelMatch: /minimax-m3\.1/i, relCost: 0.39 }, // 2026-12-22 Venice $0.0975/$0.39 flat. Inferact left. MiniMax itself offers $0.30 only from 15:00 to 01:00 UTC.
   { modelMatch: /minimax/i, relCost: 0.88 }, // re-checked 2026-10-27 live endpoints. $0.224/$0.88 DeepInfra, our route, fp8 cheapest (was CoreWeave $0.23/$0.96, -8%; DeepInfra's older listing $0.28/$1.10 unchanged; the new listing reports no uptime figure yet). Earlier: re-checked 2026-10-01 live endpoints. $0.23/$0.96 CoreWeave cheapest (was OR list $1.20, -20%).
   { modelMatch: /muse-wonder/i, relCost: 20.0 }, // $4.000/$20.000 OpenRouter list, 2026-10-13
   { modelMatch: /muse-spark/i, relCost: 4.25 }, // $1.250/$4.250
+  { modelMatch: /subq-savant-1\.5/i, relCost: 0.25 }, // Subquadratic $0.05/$0.25, 2026-12-22
+  { modelMatch: /muse-ember-1\.1/i, relCost: 0.35 }, // Meta $0.07/$0.35, 2026-12-22
   { modelMatch: /muse-ember/i, relCost: 0.5 }, // $0.10/$0.50 OpenRouter list, 2026-11-11 (new; Meta's smallest Muse)
   { modelMatch: /motif-3/i, relCost: 1.2 }, // $0.30/$1.20 OpenRouter list, 2026-11-11 (first seller; AA's motif-0714 is its dated twin)
-  { modelMatch: /amazon\/ergo/i, relCost: 2.385 }, // re-checked 2026-12-08 live endpoints. $0.765/$2.385 Chutes cheapest (was $3.0, -21%). Earlier: $1.00/$3.00 OpenRouter list, 2026-12-02 (new; Amazon first-party, open weights; DeepInfra does not list it)
-  { modelMatch: /reflection\/beam/i, relCost: 1.0 }, // re-checked 2026-10-23 live endpoints. $0.25/$1.00 Nebius cheapest (OR list now $0.25/$1.00, was $1.00/$3.00 on 2026-10-17, -67%). Earlier: $1.000/$3.000 OpenRouter list, 2026-10-17
+  { modelMatch: /amazon\/ergo/i, relCost: 2.1 }, // 2026-12-26 InferenceNet $0.90/$2.10. Previously: re-checked 2026-12-21 live endpoints. $0.85/$2.65 Chutes cheapest, 100% uptime (was $2.385, +11%). Earlier: re-checked 2026-12-08 live endpoints. $0.765/$2.385 Chutes cheapest (was $3.0, -21%). Earlier: $1.00/$3.00 OpenRouter list, 2026-12-02 (new; Amazon first-party, open weights; DeepInfra does not list it)
+  { modelMatch: /reflection\/beam/i, relCost: 0.4 }, // re-checked 2026-12-18 live endpoints. $0.125/$0.40 Reflection (the lab) cheapest, 100% uptime (was $1.00, -60%; Nebius fp4 $1.00 next). Earlier: re-checked 2026-10-23 live endpoints. $0.25/$1.00 Nebius cheapest (OR list now $0.25/$1.00, was $1.00/$3.00 on 2026-10-17, -67%). Earlier: $1.000/$3.000 OpenRouter list, 2026-10-17
   // PROVIDER-SCOPED ON PURPOSE. The native `google/*` rows further down sit on an
   // AMORTIZED scale (3.5 Flash = 0.0804 for a $9 sticker, i.e. ÷112), left over from
   // when Gemini was reachable on a free CLI tier. An unscoped /gemini-3.7.*flash/ here
@@ -353,8 +386,9 @@ export const REL_COST_TABLE: { modelMatch: RegExp; relCost: number }[] = [
   { modelMatch: /granite-4\.2-8b/i, relCost: 0.15 }, // live endpoints 2026-11-26: $0.06/$0.15 CoreWeave cheapest, 100% uptime
   { modelMatch: /muse-glimmer/i, relCost: 1.2 }, // live endpoints 2026-11-26: $0.30/$1.20 DeepInfra, our route
   { modelMatch: /inkling-small/i, relCost: 1.2 }, // $0.450/$1.200
-  { modelMatch: /inkling/i, relCost: 4.05 }, // $0.950/$4.050
-  { modelMatch: /hy4-flash/i, relCost: 0.2 }, // re-checked 2026-12-08 live endpoints. $0.05/$0.2 Pearl Research cheapest (was $0.281, -29%). Earlier: $0.07/$0.281, DeepInfra and OpenRouter alike, 2026-12-04. Above the Hy4 rows, which would match it too
+  { modelMatch: /inkling/i, relCost: 5.0 }, // re-checked 2026-12-18 live endpoints. $1.20/$5.00 Modal nvfp4, the only seat (was $4.05, +23.5%). Earlier: $0.950/$4.050
+  { modelMatch: /^deepinfra\/tencent\/hy4-flash$/i, relCost: 0.281 }, // DeepInfra direct, 2026-12-22
+  { modelMatch: /hy4-flash/i, relCost: 0.1405 }, // Fireworks $0.035/$0.1405 on OpenRouter, 2026-12-24.
   { modelMatch: /hy4-preview/i, relCost: 2.501 }, // $0.834/$2.501 DeepInfra list, re-checked 2026-11-05 (it used to fall through to the Hy3 row below, 4.7x too cheap)
   { modelMatch: /tencent\/hy4/i, relCost: 1.2505 }, // $0.417/$1.2505 Tencent, cheapest seat (re-checked 2026-11-26), listed 2026-11-04. DeepInfra serves the final since 11-21 at $0.834/$2.501
   { modelMatch: /tencent|hy3/i, relCost: 0.528 }, // $0.132/$0.528 — re-checked 2026-09-19 live endpoints (Tencent took cheapest back; DeepInfra $0.435 is gone). OR list still $0.132/$0.528 (weekday 00-16 UTC window).
@@ -363,16 +397,16 @@ export const REL_COST_TABLE: { modelMatch: RegExp; relCost: number }[] = [
   { modelMatch: /nex-n2-mini/i, relCost: 0.1 }, // $0.025/$0.100
   { modelMatch: /nex-n2/i, relCost: 1.0 }, // nex-n2-pro $0.250/$1.000
   { modelMatch: /solar-pro/i, relCost: 0.6 }, // re-checked 2026-12-08 live endpoints. $0.15/$0.6 Upstage cheapest (was $0.12, +400%). Earlier: $0.030/$0.120
-  { modelMatch: /glm-5\.3-flash/i, relCost: 0.0784 }, // re-checked 2026-11-20 live endpoints. $0.0399/$0.0784 Relace cheapest (was Relace $0.0513/$0.0701, +11.8%; Darkbloom $0.18 and Wafer $0.184 next). Earlier: re-checked 2026-10-27 live endpoints. $0.0513/$0.0701 Relace cheapest sane seat (was Relace $0.0413/$0.0758, -8%; OpenInference lists $0.0986 in / $0.0173 out, an output price below its input, held out again; DeepInfra, our route, $0.15/$0.50). Earlier: re-checked 2026-10-26 live endpoints. $0.0413/$0.0758 Relace cheapest sane seat (was OpenInference $0.0665/$0.0698, +9%; OpenInference now lists $0.0765 in / $0.0100 out, an output price below its input, read as a listing glitch and not used). Earlier: re-checked 2026-10-25 live endpoints. $0.0665/$0.0698 OpenInference cheapest (was Relace $0.0304/$0.0852, -18%). Earlier: re-checked 2026-10-24 live endpoints. $0.0304/$0.0852 Relace cheapest (was OpenInference $0.059/$0.16, -47%; Darkbloom $0.18 and Wafer $0.20 next; DeepInfra, our route, unchanged at $0.075/$0.25). Earlier: re-checked 2026-10-20 live endpoints. $0.059/$0.16 OpenInference cheapest (was OpenInference $0.048/$0.20, -20%; DeepInfra, our route, unchanged at $0.075/$0.25). Earlier: re-checked 2026-10-18 live endpoints. $0.048/$0.20 OpenInference cheapest (was StreamLake $0.075/$0.25, -20%). Earlier: re-checked 2026-10-17 live endpoints. $0.075/$0.25 StreamLake and DeepInfra (our route) cheapest (was StreamLake $0.0435/$0.145, +72%). Earlier: re-checked 2026-10-14 live endpoints. $0.0435/$0.145 StreamLake cheapest (was DeepInfra $0.075/$0.25, -42%; InferenceNet $0.15 next; DeepInfra, our route, unchanged).
-  { modelMatch: /glm-5\.3/i, relCost: 1.1 }, // re-checked 2026-12-09 live endpoints. $0.35/$1.10 Fireworks cheapest, 100% uptime (was Wafer fp4 $1.40, -21%; Relace $1.32 next). Earlier: re-checked 2026-10-19 live endpoints. $0.079/$1.40 Wafer fp4 cheapest (was Sail Research $0.50/$1.505, -7%; Inceptron $0.55/$1.40 ties on output). Earlier: re-checked 2026-10-16 live endpoints. $0.50/$1.505 Sail Research cheapest (was Novita $0.70/$2.20, -32%; Inceptron $2.20 next; DeepInfra, our route, unchanged). Earlier: re-checked 2026-10-09 live endpoints. $0.70/$2.20 Novita cheapest (was $0.42/$1.32, +67%; DeepInfra, our route, unchanged at $0.5625/$2.50). OR list $0.07/$7.00 is a cheap-input seat, not the buy
-  { modelMatch: /glm-5\.1/i, relCost: 2.9 }, // re-checked 2026-10-27 live endpoints. $0.90/$2.90 Chutes fp8 cheapest (was StreamLake $0.966/$3.036, -4%; StreamLake unchanged). Earlier: $0.966/$3.036 — re-checked 2026-09-10 live endpoints (StreamLake still cheapest)
+  { modelMatch: /glm-5\.3-flash/i, relCost: 0.125 }, // re-checked 2026-12-18 live endpoints. $0.0375/$0.125 Fireworks cheapest, 100% uptime (was $0.0784, +59%; Wafer $0.184 next). Earlier: re-checked 2026-11-20 live endpoints. $0.0399/$0.0784 Relace cheapest (was Relace $0.0513/$0.0701, +11.8%; Darkbloom $0.18 and Wafer $0.184 next). Earlier: re-checked 2026-10-27 live endpoints. $0.0513/$0.0701 Relace cheapest sane seat (was Relace $0.0413/$0.0758, -8%; OpenInference lists $0.0986 in / $0.0173 out, an output price below its input, held out again; DeepInfra, our route, $0.15/$0.50). Earlier: re-checked 2026-10-26 live endpoints. $0.0413/$0.0758 Relace cheapest sane seat (was OpenInference $0.0665/$0.0698, +9%; OpenInference now lists $0.0765 in / $0.0100 out, an output price below its input, read as a listing glitch and not used). Earlier: re-checked 2026-10-25 live endpoints. $0.0665/$0.0698 OpenInference cheapest (was Relace $0.0304/$0.0852, -18%). Earlier: re-checked 2026-10-24 live endpoints. $0.0304/$0.0852 Relace cheapest (was OpenInference $0.059/$0.16, -47%; Darkbloom $0.18 and Wafer $0.20 next; DeepInfra, our route, unchanged at $0.075/$0.25). Earlier: re-checked 2026-10-20 live endpoints. $0.059/$0.16 OpenInference cheapest (was OpenInference $0.048/$0.20, -20%; DeepInfra, our route, unchanged at $0.075/$0.25). Earlier: re-checked 2026-10-18 live endpoints. $0.048/$0.20 OpenInference cheapest (was StreamLake $0.075/$0.25, -20%). Earlier: re-checked 2026-10-17 live endpoints. $0.075/$0.25 StreamLake and DeepInfra (our route) cheapest (was StreamLake $0.0435/$0.145, +72%). Earlier: re-checked 2026-10-14 live endpoints. $0.0435/$0.145 StreamLake cheapest (was DeepInfra $0.075/$0.25, -42%; InferenceNet $0.15 next; DeepInfra, our route, unchanged).
+  { modelMatch: /glm-5\.3/i, relCost: 0.8 }, // re-checked 2026-12-25 live endpoints. $0.40/$0.80 Tenstorrent fp8 cheapest, 100% uptime (was Fireworks $1.10, -27%; Fireworks spot/flex $1.10 next). Earlier: re-checked 2026-12-09 live endpoints. $0.35/$1.10 Fireworks cheapest, 100% uptime (was Wafer fp4 $1.40, -21%; Relace $1.32 next). Earlier: re-checked 2026-10-19 live endpoints. $0.079/$1.40 Wafer fp4 cheapest (was Sail Research $0.50/$1.505, -7%; Inceptron $0.55/$1.40 ties on output). Earlier: re-checked 2026-10-16 live endpoints. $0.50/$1.505 Sail Research cheapest (was Novita $0.70/$2.20, -32%; Inceptron $2.20 next; DeepInfra, our route, unchanged). Earlier: re-checked 2026-10-09 live endpoints. $0.70/$2.20 Novita cheapest (was $0.42/$1.32, +67%; DeepInfra, our route, unchanged at $0.5625/$2.50). OR list $0.07/$7.00 is a cheap-input seat, not the buy
+  { modelMatch: /glm-5\.1/i, relCost: 3.036 }, // 2026-12-26 StreamLake $0.966/$3.036. Previously: re-checked 2026-10-27 live endpoints. $0.90/$2.90 Chutes fp8 cheapest (was StreamLake $0.966/$3.036, -4%; StreamLake unchanged). Earlier: $0.966/$3.036 — re-checked 2026-09-10 live endpoints (StreamLake still cheapest)
   { modelMatch: /glm-5\.2/i, relCost: 1.44 }, // re-checked 2026-11-26 live endpoints. $0.45/$1.44 DeepInfra, our route, fp4 cheapest healthy seat: Baidu promo gone (was $0.594, +142%). Earlier: re-checked 2026-11-22 live endpoints. $0.189/$0.594 Baidu fp8 cheapest, 100% uptime (was StreamLake $0.2376/$0.9504, -37%; StreamLake $0.88 next; Baidu's price comes and goes, see 2026-10-24 and 10-26 below). Earlier: re-checked 2026-11-21 live endpoints. $0.2376/$0.9504 StreamLake cheapest (was DeepInfra $0.45/$1.44, -34%). Earlier: re-checked 2026-10-26 live endpoints. $0.45/$1.44 DeepInfra, our route, fp4 cheapest, 100% uptime (was Baidu $0.189/$0.594, +142%: Baidu promo ended, now $4.40; StreamLake $1.93 next). Earlier: re-checked 2026-10-24 live endpoints. $0.189/$0.594 Baidu fp8 cheapest, 100% uptime (was DeepInfra, our route, $0.45/$1.44, -59%; StreamLake $0.88 next; DeepInfra unchanged). Earlier: re-checked 2026-10-23 live endpoints. $0.45/$1.44 DeepInfra (our route) cheapest, new fp4 listing (was DeepInfra $0.5625/$1.80, -20%). Earlier: re-checked 2026-10-16 live endpoints. $0.5625/$1.80 DeepInfra (our route) cheapest again (was Decart $0.273/$1.68, +7%). Earlier: re-checked 2026-10-10 live endpoints. $0.273/$1.68 Decart cheapest (was DeepInfra $0.5625/$1.80, -7%; DeepInfra, our route, unchanged). OR list $0.0112/$12 is a cheap-input seat.
   // FORK 2026-08-15: `/glm-5(?![.\d])/i` blocks a following digit or dot, but NOT a
   // letter or hyphen — so it also claimed `glm-5-turbo` and `glm-5v-turbo`, both
   // $4.000, and drew them at 1.92 (2.1× too thin). Both turbos get their own row.
   { modelMatch: /glm-5v?-turbo/i, relCost: 4.0 }, // $1.200/$4.000
   { modelMatch: /glm-5(?![.\d])/i, relCost: 1.92 }, // $0.600/$1.920
-  { modelMatch: /kimi-k2\.6/i, relCost: 2.28 }, // re-checked 2026-12-08 live endpoints. $0.54/$2.28 Chutes cheapest (was $1.8, +27%). Earlier: re-checked 2026-10-27 live endpoints. $0.39/$1.80 Chutes int4 cheapest (was Chutes $0.45/$1.95, -8%; DigitalOcean $2.40 next). Earlier: re-checked 2026-10-26 live endpoints. $0.45/$1.95 Chutes int4 cheapest (was Baidu $0.4493/$1.892, +3%: Baidu back at $4.00). Earlier: re-checked 2026-10-25 live endpoints. $0.4493/$1.892 Baidu cheapest (was Chutes $0.45/$1.95, -3%). Earlier: re-checked 2026-10-14 live endpoints. $0.45/$1.95 Chutes cheapest (was DigitalOcean $0.57/$2.40, -19%). OR list $0.95/$4.00.
+  { modelMatch: /kimi-k2\.6/i, relCost: 2.4 }, // 2026-12-26 DigitalOcean $0.57/$2.40. Previously: re-checked 2026-12-08 live endpoints. $0.54/$2.28 Chutes cheapest (was $1.8, +27%). Earlier: re-checked 2026-10-27 live endpoints. $0.39/$1.80 Chutes int4 cheapest (was Chutes $0.45/$1.95, -8%; DigitalOcean $2.40 next). Earlier: re-checked 2026-10-26 live endpoints. $0.45/$1.95 Chutes int4 cheapest (was Baidu $0.4493/$1.892, +3%: Baidu back at $4.00). Earlier: re-checked 2026-10-25 live endpoints. $0.4493/$1.892 Baidu cheapest (was Chutes $0.45/$1.95, -3%). Earlier: re-checked 2026-10-14 live endpoints. $0.45/$1.95 Chutes cheapest (was DigitalOcean $0.57/$2.40, -19%). OR list $0.95/$4.00.
   { modelMatch: /kimi-k2\.7/i, relCost: 3.0 }, // re-checked 2026-10-01 live endpoints. $0.7125/$3.00 StreamLake cheapest (was $3.50, -14%).
   { modelMatch: /qwen3\.6-max-preview/i, relCost: 6.162 }, // $1.027/$6.162 — added 2026-08-22
   { modelMatch: /qwen3\.6-plus/i, relCost: 1.95 }, // $0.325/$1.950
@@ -381,15 +415,15 @@ export const REL_COST_TABLE: { modelMatch: RegExp; relCost: number }[] = [
   // The 2026-08-27 "correction" to $1.32 was wrong; the $0.66 this pass wrote is real.
   { modelMatch: /deepseek-v4-flash-vision/i, relCost: 0.5174 }, // $0.1725/$0.5174 — re-checked 2026-11-19 live endpoints (DeepInfra cheapest, uptime not reported; was DeepInfra $0.2156/$0.6468, -20%, which is still listed as the next seat). Earlier: 2026-09-12 (DeepInfra cheapest, −2% vs the $0.66 DeepSeek seat of 2026-08-29)
   { modelMatch: /deepseek-v4\.1-flash-1017/i, relCost: 0.2352 }, // re-checked 2026-11-26 live endpoints. $0.0784/$0.2352 DeepInfra, our route, cheapest healthy seat: Sail Research gone (was $0.1, +135%). Earlier: re-checked 2026-11-22 live endpoints. $0.04/$0.10 Sail Research fp4 cheapest, 100% uptime (was Sail Research $0.101/$0.15, -33%; DeepInfra, our route, $0.0784/$0.2352 next). Earlier: re-checked 2026-10-23 live endpoints. $0.101/$0.15 Sail Research cheapest (was Decart $0.09/$0.18, -17%; DeepInfra, our route, $0.0784/$0.2352). Earlier: added 2026-10-20 (AA 45.0965, 10-17 snapshot). $0.09/$0.18 Decart cheapest sane seat; DeepInfra, our route, $0.0784/$0.2352 via OR (API list $0.20/$0.60). Relace lists $0.05/$0.024 (output below input), held out.
-  { modelMatch: /deepseek-v4\.1-flash/i, relCost: 0.336 }, // re-checked 2026-11-26 live endpoints. $0.112/$0.336 DeepInfra, our route, cheapest healthy seat: Baidu gone (was $0.2028, +66%). Earlier: re-checked 2026-11-21 live endpoints. $0.0507/$0.2028 Baidu fp8 cheapest, 100% uptime (was DeepInfra $0.112/$0.336, -39.6%: Baidu is listed again, it left on 2026-11-20). Earlier: re-checked 2026-11-20 live endpoints. $0.112/$0.336 DeepInfra, our route, cheapest (was Baidu $0.0507/$0.2028, +66%: Baidu is no longer listed; Novita $0.48 next). Earlier: re-checked 2026-11-14 live endpoints. $0.0507/$0.2028 Baidu fp8 cheapest, 100% uptime (was Decart $0.09/$0.18, +13%; DeepInfra, our route, $0.112/$0.336).
-  { modelMatch: /deepseek-v4-flash-0731/i, relCost: 0.18 }, // re-checked 2026-12-08 live endpoints. $0.06/$0.18 DeepInfra cheapest (was $0.132, +36%). Earlier: re-checked 2026-11-21 live endpoints. $0.0443/$0.132 Baidu cheapest (was Sail Research $0.15, -12%). Earlier: re-checked 2026-10-26 live endpoints. $0.15/$0.15 Sail Research fp4 cheapest (was Baidu $0.0444/$0.1333, +12%: Baidu seat gone from the list; DeepInfra, our route, $0.18). Earlier: re-checked 2026-10-24 live endpoints. $0.0444/$0.1333 Baidu fp8 cheapest (was Sail Research $0.15, -11%; Sail Research, Relace $0.1694 and DeepInfra, our route, $0.18 follow). Earlier: re-checked 2026-10-23 live endpoints. $0.15/$0.15 Sail Research fp4 cheapest (was DeepInfra, our route, $0.06/$0.18, -17%; DeepInfra unchanged; Relace $0.0475/$0.1568 next). Earlier: $0.06/$0.18 — re-checked 2026-10-10 live endpoints (DeepInfra, our route, now cheapest; StreamLake rose to $0.264, so +36% vs $0.132). No time-window overrides.
+  { modelMatch: /deepseek-v4\.1-flash/i, relCost: 0.2 }, // re-checked 2026-12-20 live endpoints. $0.15/$0.20 Relace cheapest healthy seat, 100% uptime, flat price (OpenRouter dropped the time windows; same $0.20 seen since 2026-12-15). Was DeepInfra $0.112/$0.336, -40%; DeepInfra, our route, still sells at $0.336. Earlier: re-checked 2026-11-26 live endpoints. $0.112/$0.336 DeepInfra, our route, cheapest healthy seat: Baidu gone (was $0.2028, +66%). Earlier: re-checked 2026-11-21 live endpoints. $0.0507/$0.2028 Baidu fp8 cheapest, 100% uptime (was DeepInfra $0.112/$0.336, -39.6%: Baidu is listed again, it left on 2026-11-20). Earlier: re-checked 2026-11-20 live endpoints. $0.112/$0.336 DeepInfra, our route, cheapest (was Baidu $0.0507/$0.2028, +66%: Baidu is no longer listed; Novita $0.48 next). Earlier: re-checked 2026-11-14 live endpoints. $0.0507/$0.2028 Baidu fp8 cheapest, 100% uptime (was Decart $0.09/$0.18, +13%; DeepInfra, our route, $0.112/$0.336).
+  { modelMatch: /deepseek-v4-flash-0731/i, relCost: 0.14 }, // re-checked 2026-12-18 live endpoints. $0.14/$0.14 Relace fp4 cheapest, 100% uptime (was $0.18, -22%; DeepInfra $0.048/$0.144 next). Earlier: re-checked 2026-12-08 live endpoints. $0.06/$0.18 DeepInfra cheapest (was $0.132, +36%). Earlier: re-checked 2026-11-21 live endpoints. $0.0443/$0.132 Baidu cheapest (was Sail Research $0.15, -12%). Earlier: re-checked 2026-10-26 live endpoints. $0.15/$0.15 Sail Research fp4 cheapest (was Baidu $0.0444/$0.1333, +12%: Baidu seat gone from the list; DeepInfra, our route, $0.18). Earlier: re-checked 2026-10-24 live endpoints. $0.0444/$0.1333 Baidu fp8 cheapest (was Sail Research $0.15, -11%; Sail Research, Relace $0.1694 and DeepInfra, our route, $0.18 follow). Earlier: re-checked 2026-10-23 live endpoints. $0.15/$0.15 Sail Research fp4 cheapest (was DeepInfra, our route, $0.06/$0.18, -17%; DeepInfra unchanged; Relace $0.0475/$0.1568 next). Earlier: $0.06/$0.18 — re-checked 2026-10-10 live endpoints (DeepInfra, our route, now cheapest; StreamLake rose to $0.264, so +36% vs $0.132). No time-window overrides.
   { modelMatch: /deepseek-v4-flash(?!-)/i, relCost: 0.14 }, // re-checked 2026-12-08 live endpoints. $0.07/$0.14 Cohere cheapest (was $0.1652, -15%). Earlier: re-checked 2026-10-26 live endpoints. $0.0826/$0.1652 StreamLake fp8 cheapest, 100% uptime (was Baidu $0.0237/$0.0473, +249%: Baidu promo ended, now $0.14/$0.28; DeepInfra, our route, $0.09/$0.18). Earlier: re-checked 2026-10-25 live endpoints. $0.0237/$0.0473 Baidu fp8 cheapest, 100% uptime (was Baidu $0.0489/$0.0977, -52%: promo, may revert). Earlier: $0.0489/$0.0977 — re-checked 2026-09-25 live endpoints (Baidu still cheapest, +32% out vs $0.0742).
   // FORK 2026-08-23: openrouter/openai/gpt-5.3-codex is metered at $1.75/$14.00.
   // Without this row the generic /gpt-5/i catch-all (0.0893) would underprice it by
   // 157× against the actual metered rate. Must be scoped to the openrouter/ prefix so
   // the github-copilot/gpt-5.3-codex row above keeps its Copilot-adjusted price.
   { modelMatch: /openrouter\/openai\/gpt-5\.3-codex/i, relCost: 14.0 }, // $1.75/$14.00
-  { modelMatch: /kimi-k3\.1/i, relCost: 7.0 }, // re-checked 2026-12-09 live endpoints. $1.40/$7.00 Nex AGI and Pareto Inference mxfp4 cheapest, 100% uptime (was Decart $6.10, +15%; Wafer $8.10 next). Earlier: re-checked 2026-11-14 live endpoints. $1.22/$6.10 Decart mxfp4 cheapest, 100% uptime, ctx 409,600 (was Phala $2.00/$8.20, -26%; Relace $8.41 next with the full 1M context).
+  { modelMatch: /kimi-k3\.1/i, relCost: 4.01 }, // 2026-12-26 Ornn $0.66/$4.01. Previously: Ornn $0.95/$4.96, 100% uptime on OpenRouter, 2026-12-24.
   { modelMatch: /kimi/i, relCost: 7.5 }, // re-checked 2026-12-09 live endpoints. kimi-k3 cheapest live seat is Fireworks $1.50/$7.50, 100% uptime (was Chutes mxfp4 $9.50, -21%; Wafer $9.60 next). Earlier: re-checked 2026-11-05 live endpoints. kimi-k3 cheapest live seat is Chutes mxfp4 $1.85/$9.50 (was Decart $1.65/$8.25, +15%: Decart now lists $1.95/$9.75; Wafer $9.60 next). Earlier: re-checked 2026-10-27 live endpoints. kimi-k3 cheapest live seat is Decart mxfp4 $1.65/$8.25 (was Sail Research $1.20/$5.50, +50%: Sail Research now lists $0.25/$11; Relace $8.94 next). Earlier: re-checked 2026-10-23 live endpoints. kimi-k3 cheapest live seat is Sail Research fp4 $1.20/$5.50 (was Decart mxfp4 $1.65/$8.25, -33%; Decart now second at $8.25). Earlier: re-checked 2026-10-19 live endpoints. kimi-k3 cheapest live seat is Decart mxfp4 $1.65/$8.25 (was Sail Research $0.504/$8.10, +2%: Sail Research now lists $1.20/$9.00). Earlier: re-checked 2026-10-17 live endpoints. kimi-k3 cheapest live seat is Sail Research fp4 $0.504/$8.10 (was Chutes $1.85/$9.50, -15%). Earlier: re-checked 2026-10-14 live endpoints. kimi-k3 cheapest live seat is Chutes $1.85/$9.50 (Decart rose to $10.50 and reports status -2; was $9.90, -4%).
   { modelMatch: /qwen3\.8-max/i, relCost: 6.0 }, // $2/$6, cache read $0.25
   { modelMatch: /qwen3\.7-max/i, relCost: 4.425 }, // $1.475/$4.425, cache read $0.295
@@ -410,6 +444,8 @@ export const REL_COST_TABLE: { modelMatch: RegExp; relCost: number }[] = [
   // rate and understate it by 224x — the same regex-order failure class as the
   // glm-5-turbo and nex-n2-mini leaks above.
   { modelMatch: /claude-opus-5-fast/i, relCost: 50.0 }, // $10.000/$50.000 OR, ctx 1M
+  // Opus 5.6 list price on OpenRouter, regardless of dotted or hyphenated version.
+  { modelMatch: /^openrouter\/.*opus-5[.-]6(?!\d)/i, relCost: 20 },
   // A METERED Fable route must never fall through to the native `/fable/i` seat row.
   // Keyed on the provider prefix, not the dotted `fable-5.1` display name (that
   // punctuation accident hid a mis-probe once — see the 2026-08 history in git).
@@ -418,10 +454,12 @@ export const REL_COST_TABLE: { modelMatch: RegExp; relCost: number }[] = [
   { modelMatch: /openrouter\/.*fable/i, relCost: 50.0 }, // $10.000/$50.000 OR, ctx 1M
   { modelMatch: /nemotron-3\.5-lightning/i, relCost: 0.096 }, // re-checked 2026-12-08 live endpoints. $0.02/$0.096 Darkbloom cheapest (was $0.2, -52%). Earlier: $0.080/$0.200 OR, ctx 262k
   { modelMatch: /ling-3\.0-flash/i, relCost: 0.063 }, // $0.021/$0.063 OR, ctx 262k
-  { modelMatch: /ling-3\.1-flash/i, relCost: 0.9 }, // re-checked 2026-12-08 live endpoints. $0.3/$0.9 Ant Digital cheapest (was $0.225, +300%). Earlier: re-checked 2026-11-26 live endpoints. $0.075/$0.225 Ant Digital, the only seat (was $0.18, +25%). Earlier: re-checked 2026-11-21 live endpoints. $0.06/$0.18 Novita (was $0.045/$0.135, +33%). Earlier: re-checked 2026-11-07 live endpoints. $0.045/$0.135 Novita cheapest (was DeepInfra $0.075/$0.225, -40%: Novita now undercuts it, may revert), ctx 262k. Earlier: $0.075/$0.225 OR (Novita, only seller), read live 2026-10-14; OR listed it at $0 until the day before
+  { modelMatch: /ling-3\.1-flash/i, relCost: 0.225 }, // re-checked 2026-12-18 live endpoints. $0.075/$0.225 Ant Digital, the only seat (was $0.9, -75%). Earlier: re-checked 2026-12-08 live endpoints. $0.3/$0.9 Ant Digital cheapest (was $0.225, +300%). Earlier: re-checked 2026-11-26 live endpoints. $0.075/$0.225 Ant Digital, the only seat (was $0.18, +25%). Earlier: re-checked 2026-11-21 live endpoints. $0.06/$0.18 Novita (was $0.045/$0.135, +33%). Earlier: re-checked 2026-11-07 live endpoints. $0.045/$0.135 Novita cheapest (was DeepInfra $0.075/$0.225, -40%: Novita now undercuts it, may revert), ctx 262k. Earlier: $0.075/$0.225 OR (Novita, only seller), read live 2026-10-14; OR listed it at $0 until the day before
   { modelMatch: /longcat-2\.0/i, relCost: 1.2 }, // $0.300/$1.200 OR, ctx 1.05M
   { modelMatch: /step-5(?!-preview)/i, relCost: 2.7 }, // 2026-12-14 live OpenRouter Step 5: $1.00/$2.70
   { modelMatch: /step-5-preview/i, relCost: 2.7 }, // 2026-11-21 live endpoints. $1.00/$2.70 StepFun fp8 and Featherless fp4 (had no row, so it drew at the 2.58 default)
+  { modelMatch: /mistral-5-flash/i, relCost: 0.24 }, // $0.084/$0.24 Mistral on OpenRouter, the only seller, live endpoints 2026-12-21
+  { modelMatch: /mistral-5-nano/i, relCost: 0.12 }, // $0.042/$0.12 Mistral on OpenRouter, the only seller, live endpoints 2026-12-21
   { modelMatch: /mistral-large-4/i, relCost: 2.1 }, // 2026-11-21 live endpoints. $0.70/$2.10 Mistral, 100% uptime (had no row, so it drew at the 2.58 default)
 
   // ── Native / non-Copilot paths — SUBSCRIPTION, so relCost is amortized ──
@@ -458,8 +496,8 @@ export const REL_COST_TABLE: { modelMatch: RegExp; relCost: number }[] = [
   // Fable 5.2 list is $8/$40 (live OpenRouter 2026-11-10). Must sit ABOVE /fable/i.
   { modelMatch: /fable-5[.-]2/i, relCost: seatRelCost("anthropic", 40) },
   { modelMatch: /fable/i, relCost: seatRelCost("anthropic", 50) },
-  // Opus 5.5 list is $4/$20 (live OpenRouter 2026-09-23), not Opus 5's $5/$25. Must sit ABOVE /opus/i.
-  { modelMatch: /opus-5[.-]5/i, relCost: seatRelCost("anthropic", 20) },
+  // Opus 5.5 and 5.6 list at $4/$20 (OpenRouter 2026-12-21), not Opus 5's $5/$25. Must sit ABOVE /opus/i.
+  { modelMatch: /opus-5[.-][56]/i, relCost: seatRelCost("anthropic", 20) },
   { modelMatch: /opus/i, relCost: seatRelCost("anthropic", 25) },
   { modelMatch: /sonnet/i, relCost: seatRelCost("anthropic", 10) },
   // Haiku 5.5 list is $0.10/$0.50 (anthropic.com pricing 2026-10-08, prompts up to 100k; $0.50/$2.50 above). Must sit ABOVE /haiku/i.
@@ -598,11 +636,12 @@ export const REL_COST_TABLE: { modelMatch: RegExp; relCost: number }[] = [
   // Not callable yet (Fairwind testers only): this row prices its catalog dot on the chart.
   // 2026-11-11: ai.google.dev/gemini-api/docs/pricing now dates it — $2/$10 THROUGH 2026-11-30, $4/$20 FROM
   // 2026-12-01 (Argon and Carbon both). Set both rows to 20.0 on 2026-12-01; nothing re-reads that page, so check it then.
-  { modelMatch: /gemini-4.*argon/i, relCost: 10.0 }, // $2/$10 intro → $4/$20
+  // 2026-12-19: the intro price ended 2026-12-01; OpenRouter sells Carbon at $4/$20 today, so both rows move to 20.0.
+  { modelMatch: /gemini-4.*argon/i, relCost: 20.0 }, // $4/$20 since 2026-12-01
   // FORK 2026-11-11: Gemini 4 Carbon (AA 60.03, rank 2). Google lists the id on its own API and prices it like Argon;
   // OpenRouter sells google/gemini-4-carbon at the same $2/$10. (2026-11-11 the Google key answered 402, out of
   // prepaid credit; 2026-11-13 22:3x it answers again: the Hydrogen probe below returned OK on it.)
-  { modelMatch: /gemini-4.*carbon/i, relCost: 10.0 }, // $2/$10 intro → $4/$20 on 2026-12-01
+  { modelMatch: /gemini-4.*carbon/i, relCost: 20.0 }, // $4/$20 since 2026-12-01
   // 2026-11-13: Gemini 4 Hydrogen (AA 53.92, rank 7), shipped 2026-11-12. Google's own model list carries
   // models/gemini-4-hydrogen; probed on our GEMINI_API_KEY it answered OK and a made-up id 404'd. Google's pricing
   // page (read 2026-11-13) lists $1.50/$7.50 flat across its 1M context; OpenRouter sells it at the same price.
@@ -611,6 +650,9 @@ export const REL_COST_TABLE: { modelMatch: RegExp; relCost: number }[] = [
   // our GEMINI_API_KEY it answered OK and the made-up id gemini-4-neon-9-9 404'd. Google's pricing page (read 2026-11-19)
   // lists $3.00/$15.00, 1M context, no free tier; OpenRouter sells google/gemini-4-neon at the same price.
   { modelMatch: /gemini-4.*neon/i, relCost: 15.0 }, // $3/$15
+  // 2026-12-19: Gemini Helium (AA v5.1 xhigh 54.76). Google's own model list carries models/gemini-helium; probed on our
+  // GEMINI_API_KEY it answered OK and gemini-helium-9-9 404'd. OpenRouter sells google/gemini-helium at $1.50/$7.50 (listed 2026-12-18).
+  { modelMatch: /gemini-helium/i, relCost: 7.5 }, // $1.50/$7.50
   { modelMatch: /gemini.*pro/i, relCost: 12.0 }, // 3.1 Pro $12 out ≤200k (doubles above)
   { modelMatch: /gemini-3\.8.*flash/i, relCost: 3.75 }, // $0.75/$3.75 (promo → 2026-12-31)
   { modelMatch: /gemini-3\.7.*flash/i, relCost: 3.75 }, // $0.75/$3.75 (promo → 2026-12-31)
@@ -629,9 +671,9 @@ export const REL_COST_TABLE: { modelMatch: RegExp; relCost: number }[] = [
   // not measured in the re-base, so it keeps riding the Anthropic seat's value multiple
   // exactly as it did on the old 0.0893 unit — it moves with that unit, nothing more.
   { modelMatch: /grok|xai/i, relCost: seatRelCost("anthropic", 6) }, // $6 out
-  // FORK 2026-06-25 (the architect scope C): local housekeeping tool calls (grep/read/edit/
+  // FORK 2026-06-25 (the owner scope C): local housekeeping tool calls (grep/read/edit/
   // plain bash) — effectively free, drawn as the thinnest possible gray hairline.
-  // FORK 2026-08-04 (the architect, found while rescaling to Luna=1.5px): the anchor was
+  // FORK 2026-08-04 (found while rescaling to Luna=1.5px): the anchor was
   // `^tool:local$`, but eegCostKey PREFIXES the provider — eegToolIdentity returns
   // {provider:"tool", model:"tool:local"}, so the key is "tool/tool:local" and the
   // anchored rule NEVER matched. Every grep/read/edit therefore fell through to

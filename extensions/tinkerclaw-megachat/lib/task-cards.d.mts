@@ -47,6 +47,8 @@ export interface Card {
   unchecked: boolean;
   dropped: { why: string; at: number } | null;
   by: string;
+  /** FORK 2026-12-17 (mega-chat subjects): one emoji the butler picked, or "". */
+  icon: string;
   /** Each time the butler put a dismissed card back, with its reason. */
   reopened: { at: number; why: string }[];
   /** His Discuss sends of the card (step null) or of one step; the last 20. */
@@ -69,6 +71,8 @@ export interface FeedStep extends Step, OutcomeOf {
 export interface FeedCard extends Omit<Card, "steps" | "dropped" | "by">, OutcomeOf {
   state: CardState;
   family: string | null;
+  /** The subject colour: the family colour, else subjectColor(id). */
+  color: string;
   new: boolean;
   steps: FeedStep[];
 }
@@ -109,7 +113,7 @@ export declare function findCard(dir: string, cardId: string): { area: string; c
 export declare function addCard(
   dir: string,
   area: string,
-  input: { title: string; link?: Link | null; by: string; unchecked?: boolean },
+  input: { title: string; link?: Link | null; by: string; unchecked?: boolean; icon?: string },
   now: number,
 ): Result;
 export declare function addStep(
@@ -128,7 +132,8 @@ export declare function addStep(
   now: number,
 ): Result;
 export type StepChange =
-  | { state: "going" | "claimed" | "todo" }
+  | { state: "going" | "todo" }
+  | { state: "claimed"; proof?: string }
   | { state: "done"; proof: string }
   | { state: "parked"; waitsFor: string; until?: number | null }
   | { state: "needs-you"; need: string }
@@ -216,9 +221,22 @@ export declare function quietMs(input: {
   now: number;
 }): number | null;
 export declare function runningJobChats(root: string, now: number): Set<string>;
+export declare function minionHubOf(
+  env?: Record<string, string | undefined>,
+  home?: string,
+): { url: string; tokenFile: string };
+export declare function minionJobChats(opts?: {
+  url?: string;
+  tokenFile?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<Set<string>>;
 export declare const CHILD_FRESH_MS: number;
 /** FORK 2026-12-14: the chats whose sub-agents run (up the spawnedBy chain), from [key, row] pairs. */
-export declare function busyParents(rows: Iterable<[string, unknown]> | null | undefined, now: number): Set<string>;
+export declare function busyParents(
+  rows: Iterable<[string, unknown]> | null | undefined,
+  now: number,
+): Set<string>;
 /** FORK 2026-12-14: the ids of the decisions still open on the panel, or null when unreadable. */
 export declare function openNeedSet(pendingDir: string): Set<string> | null;
 /** FORK 2026-12-14: a needs-you step whose decision left the panel reads as going. */
@@ -248,3 +266,13 @@ export declare function stepOutcome(
   live: LiveOf,
 ): OutcomeOf;
 export declare function cardOutcome(card: Card, now: number, live: LiveOf): OutcomeOf;
+export declare const SUBJECT_PALETTE: readonly string[];
+export declare function isIcon(s: unknown): boolean;
+export declare function subjectColor(id: string): string;
+export declare function setIcon(
+  dir: string,
+  area: string,
+  cardId: string,
+  icon: string,
+  now: number,
+): Result;

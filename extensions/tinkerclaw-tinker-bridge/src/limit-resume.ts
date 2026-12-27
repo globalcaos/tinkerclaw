@@ -10,8 +10,9 @@
  * failed as far as the runner knows. That arm is where this module is called from.
  *
  * What it does, all in code:
- *   - ONE pending wake per chat, persisted in `~/.openclaw/tinker-bridge/limit-resume.json`. A
- *     newer limit error in the same chat replaces the older wake.
+ *   - ONE pending wake per chat, persisted in `<state dir>/tinker-bridge/limit-resume.json`, so a
+ *     second gateway on the same machine has its own. A newer limit error in the same chat
+ *     replaces the older wake.
  *   - Fires at the stated reset + 2 minutes, through `chat.send` (the lane longjob and
  *     wake-on-finish use), as a blue agent bubble that names itself: LIMIT_RESUME_MESSAGE.
  *   - Skips when any prompt reached that chat after the error: the owner's, an agent's wake, a
@@ -19,10 +20,12 @@
  *     routing moved to another provider counts too). Wider than "the owner wrote" on purpose:
  *     master-worker's wake-on-finish re-sends its own wake after a limit reset (develop
  *     1a53f9fd49e), and a second "continue" on top of it would start a second turn. Nothing is
- *     lost by skipping: a later prompt whose turn hit the limit again armed a fresh wake.
+ *     lost by skipping: a later prompt whose turn hit the limit again armed a fresh wake. A chat
+ *     that was cleared after the error is skipped too.
  *   - Survives a gateway restart: the record on disk is the one-shot, the timer is only the clock,
  *     and `gateway_start` re-arms every record. A wake whose moment passed while the gateway was
- *     down fires shortly after boot; one more than LIMIT_RESUME_STALE_MS overdue is dropped.
+ *     down fires shortly after boot; one more than LIMIT_RESUME_STALE_MS overdue is dropped. An
+ *     account-switch check counts from its reset (dueAt), not from its next look.
  *   - At most once: the record is removed before the send, so a crash mid-send loses a wake
  *     rather than doubling it.
  *
@@ -40,6 +43,8 @@ import {
   recordSupplyLimit,
 } from "openclaw/plugin-sdk/fork-rate-limit-reset";
 import { createSubsystemLogger } from "openclaw/plugin-sdk/runtime-env";
+import { loadSessionStore, resolveStorePath } from "openclaw/plugin-sdk/session-store-runtime";
+import { resolveStateDir } from "openclaw/plugin-sdk/state-paths";
 import { askSeatKeeper, listSeats, liveLoginId } from "./claude-seats.js";
 
 const log = createSubsystemLogger("tinkerclaw-tinker-bridge");
@@ -59,11 +64,16 @@ export const LIMIT_RESUME_BOOT_SETTLE_MS = 30_000;
  * days; the turn is recorded in Thalamus's cooling store (the next auto turn skips that model) and the chat is
  * woken after REROUTE_DELAY_MS to carry on. At most one such wake per chat in REROUTE_GAP_MS: a tab pinned to the
  * spent model by hand would otherwise wake itself into the same wall every few seconds.
+ *
+ * FORK 2026-12-22 (bug id `second-model-limit-no-wake`): the gap counts from a wake that was SENT. It counted from the
+ * error, so a prompt typed in the seconds before the wake that hit the same limit got none, and its text in the chat
+ * then stopped the first one: the chat slept on.
  */
 export const REROUTE_DELAY_MS = 8_000;
 export const REROUTE_GAP_MS = 10 * 60_000;
 export const rerouteMessage = (family: string): string =>
   `⟦AGENT:🔀 Rerouted⟧ The ${family[0].toUpperCase()}${family.slice(1)} limit stopped your last turn. Thalamus now skips that model until its reset; continue where you stopped on the best model still open.`;
+/** Chat → when its last reroute wake was sent. */
 const lastReroute = new Map<string, number>();
 
 /**
@@ -76,13 +86,25 @@ const lastReroute = new Map<string, number>();
  *      compare the new account with itself;
  *   2. no account free after SEAT_SWITCH_TRIES checks, the reset more than SEAT_REROUTE_MIN_WAIT_MS away, and the chat
  *      on Auto: the best model of another supply, once per reset;
- *   3. else the plain reset wake, as before. A chat pinned by hand to its model always waits for it.
+ *   3. a chat that stays on Claude (pinned by hand, or already rerouted for this reset) keeps checking up to
+ *      SEAT_SWITCH_LONG_TRIES;
+ *   4. else the plain reset wake, as before.
  * The limit is filed in Thalamus's store with its account, so a prompt typed before the move on Auto is routed round the
  * wall, and it stops counting with the move. The wake then waits until the gateway's own usage reading shows room: the
  * router reads that snapshot, and the old account's 100 % would send the chat away from the account just opened.
+ *
+ * FORK 2026-12-22 (bug-log `account-switch-wake-without-room`): only such a reading sends SEAT_SWITCH_MESSAGE. The
+ * checks count again from the move, because the first reading after it is mostly still the old account's. When they run
+ * out without room, the new account is as good as none, and the chat goes on with 2.
  */
 export const SEAT_SWITCH_CHECK_MS = 20_000;
 export const SEAT_SWITCH_TRIES = 12;
+/**
+ * FORK 2026-12-22: how long a chat that cannot be rerouted keeps looking, 12 minutes. The LLM vault chooses the
+ * account now and reads each one's usage every 10 minutes; a limit hit right after a reading moved the login after the
+ * 4 minutes above, and a chat pinned to its model then slept until the reset, days away for a weekly limit.
+ */
+export const SEAT_SWITCH_LONG_TRIES = 36;
 export const SEAT_REROUTE_MIN_WAIT_MS = 20 * 60_000;
 export const SEAT_SWITCH_MESSAGE =
   "⟦AGENT:🔀 Account switched⟧ One Claude account reached its usage limit and stopped your last turn. This machine now runs on another account with room; continue where you stopped.";
@@ -108,7 +130,8 @@ export type LimitResumeRecord = {
   reroute?: string;
   /**
    * Set while the seat keeper may still move the login: the account the failed turn ran on, and which check this is.
-   * `movedAt`: when a check saw the login moved; only a usage reading newer than that is awaited.
+   * `movedAt`: when a check first saw the login moved, and `tries` began again; only a usage reading newer than that is
+   * awaited.
    */
   seatSwitch?: { from: string; tries: number; movedAt?: number };
 };
@@ -137,8 +160,8 @@ export async function loadGatewayCall() {
 
 /**
  * True when the gateway's own reading of the account in use, taken after `sinceMs`, has both windows open. The call
- * answers from the last snapshot and fetches behind it, so an older reading is still the old account's: ask again.
- * No panel, or no reading at all = nothing to wait for.
+ * waits up to 10 s for a new read and past that answers from the last snapshot, so an older reading is still the old
+ * account's: ask again. No panel, or no reading at all = nothing to wait for.
  */
 async function claudeOpenOnGateway(sinceMs: number): Promise<boolean> {
   try {
@@ -255,20 +278,44 @@ export function promptAfter(transcriptJsonl: string, sinceMs: number): boolean {
   return false;
 }
 
+/**
+ * FORK 2026-12-22 (bug id `limit-wake-after-clear`): true when the transcript began after `sinceMs`. A cleared chat
+ * keeps its key and starts with an empty transcript, and the wake told that new conversation to continue the old one's
+ * work. A compaction that moves the transcript to a new file names the old one in its header: the same conversation.
+ */
+function beganAfter(transcriptJsonl: string, sinceMs: number): boolean {
+  try {
+    const header = JSON.parse(transcriptJsonl.split("\n", 1)[0]) as {
+      type?: unknown;
+      timestamp?: unknown;
+      parentSession?: unknown;
+    } | null;
+    return (
+      header?.type === "session" &&
+      !header.parentSession &&
+      Date.parse(String(header.timestamp)) > sinceMs
+    );
+  } catch {
+    return false;
+  }
+}
+
+function chatOnDisk(sessionKey: string) {
+  const storePath = resolveStorePath(undefined, { agentId: sessionKey.split(":")[1] });
+  return { storePath, entry: loadSessionStore(storePath, { skipCache: true })[sessionKey] };
+}
+
 /** The chat's transcript on disk, read at fire time (the file rotates on reset and compaction). */
 export async function promptedSinceOnDisk(sessionKey: string, sinceMs: number): Promise<boolean> {
-  const { loadSessionStore, resolveStorePath } =
-    await import("openclaw/plugin-sdk/session-store-runtime");
-  const agentId = sessionKey.split(":")[1];
-  const storePath = resolveStorePath(undefined, { agentId });
-  const entry = loadSessionStore(storePath, { skipCache: true })[sessionKey];
+  const { storePath, entry } = chatOnDisk(sessionKey);
   if (!entry) {
     return false;
   }
   const transcript =
     entry.sessionFile || path.join(path.dirname(storePath), `${entry.sessionId}.jsonl`);
   try {
-    return promptAfter(fs.readFileSync(transcript, "utf8"), sinceMs);
+    const text = fs.readFileSync(transcript, "utf8");
+    return beganAfter(text, sinceMs) || promptAfter(text, sinceMs);
   } catch {
     // No transcript to read: nothing shows the chat moved on, and the wake is what was asked for.
     return false;
@@ -281,10 +328,15 @@ export async function promptedSinceOnDisk(sessionKey: string, sinceMs: number): 
 
 const STORE_PATH_ENV = "OPENCLAW_TINKER_BRIDGE_LIMIT_RESUME";
 
+/**
+ * FORK 2026-12-22 (bug id wakes-shared-by-gateways): in the state folder of this gateway. It was the user's home, and a second
+ * gateway of that user (`--profile`) armed the first one's wakes too: whichever came first took the wake and sent it into a
+ * chat of its own.
+ */
 function storePath(): string {
   return (
     process.env[STORE_PATH_ENV] ||
-    path.join(os.homedir(), ".openclaw", "tinker-bridge", "limit-resume.json")
+    path.join(resolveStateDir(), "tinker-bridge", "limit-resume.json")
   );
 }
 
@@ -300,12 +352,35 @@ function isRecord(value: unknown): value is LimitResumeRecord {
   );
 }
 
-export function readLimitResumes(): LimitResumeRecord[] {
+/** None without a file, or with one that is no JSON. FORK 2026-12-22: throws when it cannot be opened now: that is not "none". */
+export function readLimitResumes(file: string = storePath()): LimitResumeRecord[] {
   try {
-    const parsed = JSON.parse(fs.readFileSync(storePath(), "utf8")) as { wakes?: unknown };
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { wakes?: unknown };
     return Array.isArray(parsed?.wakes) ? parsed.wakes.filter(isRecord) : [];
-  } catch {
+  } catch (err) {
+    if (err instanceof SyntaxError || (err as NodeJS.ErrnoException).code === "ENOENT") {
+      return [];
+    }
+    throw err;
+  }
+}
+
+/**
+ * FORK 2026-12-23 (bug id wakes-shared-by-gateways): the wakes of this gateway's chats in the file that all gateways of the user
+ * shared until 2026-12-22. One with a state folder of its own did not look there after the update, and those chats slept on. The
+ * file stays as it is: a wake that was sent does not go twice, because its prompt stands in the chat (promptedSince).
+ */
+function wakesFromSharedFile(now: number): LimitResumeRecord[] {
+  const shared = path.join(os.homedir(), ".openclaw", "tinker-bridge", "limit-resume.json");
+  if (process.env[STORE_PATH_ENV] || shared === storePath()) {
     return [];
+  }
+  try {
+    return readLimitResumes(shared).filter(
+      (w) => now - dueAt(w) <= LIMIT_RESUME_STALE_MS && chatOnDisk(w.sessionKey).entry,
+    );
+  } catch {
+    return []; // it must not cost this gateway its own wakes
   }
 }
 
@@ -354,11 +429,25 @@ export function setLimitResumeDeps(next: Partial<LimitResumeDeps> | null): void 
   };
 }
 
-/** Store and arm one wake for its chat, replacing any other. */
+/**
+ * Store and arm one wake for its chat, replacing any other but that of a later error: the next look of an account
+ * switch is stored after a wait, and the chat may have hit a newer limit meanwhile.
+ */
 function store(record: LimitResumeRecord): void {
-  const others = readLimitResumes().filter((w) => w.sessionKey !== record.sessionKey);
-  writeLimitResumes([...others, record]);
+  const wakes = readLimitResumes();
+  if (wakes.some((w) => w.sessionKey === record.sessionKey && w.errorAt > record.errorAt)) {
+    return;
+  }
+  writeLimitResumes([...wakes.filter((w) => w.sessionKey !== record.sessionKey), record]);
   arm(record.sessionKey, record.fireAt);
+}
+
+/**
+ * FORK 2026-12-22 (bug-log `seat-switch-wake-dropped-overnight`): when a wake is due. The `fireAt` of an account-switch
+ * check is only its next look, seconds away; the wake it stands for comes with the reset at the latest.
+ */
+function dueAt(record: LimitResumeRecord): number {
+  return record.seatSwitch ? record.resetAt + LIMIT_RESUME_DELAY_MS : record.fireAt;
 }
 
 /**
@@ -369,27 +458,31 @@ async function seatSwitchStep(record: LimitResumeRecord): Promise<string | undef
   const { sessionKey } = record;
   const login = deps.liveLogin();
   const now = Date.now();
+  if (now >= dueAt(record)) {
+    // The limit has reset, so there is nothing left to look for: this is the plain wake.
+    return LIMIT_RESUME_MESSAGE;
+  }
+  let { tries, movedAt } = seat;
+  let nextCheckMs = SEAT_SWITCH_CHECK_MS;
   if (login !== undefined && login !== seat.from) {
-    if (seat.movedAt === undefined) {
+    if (movedAt === undefined) {
       log.info(`[limit-resume] ${sessionKey}: the login moved to another account`);
+      movedAt = now;
+      tries = 1;
+      nextCheckMs = REROUTE_DELAY_MS;
     }
-    const movedAt = seat.movedAt ?? now;
-    if ((await deps.claudeOpen(movedAt)) || seat.tries >= SEAT_SWITCH_TRIES) {
+    if (await deps.claudeOpen(movedAt)) {
       return SEAT_SWITCH_MESSAGE;
     }
-    store({
-      ...record,
-      fireAt: now + REROUTE_DELAY_MS,
-      seatSwitch: { ...seat, movedAt, tries: seat.tries + 1 },
-    });
-    return undefined;
   }
-  if (seat.tries < SEAT_SWITCH_TRIES) {
+  const checkAgain = () =>
     store({
       ...record,
-      fireAt: now + SEAT_SWITCH_CHECK_MS,
-      seatSwitch: { ...seat, tries: seat.tries + 1 },
+      fireAt: now + nextCheckMs,
+      seatSwitch: { ...seat, ...(movedAt !== undefined ? { movedAt } : {}), tries: tries + 1 },
     });
+  if (tries < SEAT_SWITCH_TRIES) {
+    checkAgain();
     return undefined;
   }
   if (
@@ -397,12 +490,15 @@ async function seatSwitchStep(record: LimitResumeRecord): Promise<string | undef
     seatRerouted.get(sessionKey) !== record.resetAt &&
     !(await deps.pinned(sessionKey))
   ) {
-    seatRerouted.set(sessionKey, record.resetAt);
     log.info(`[limit-resume] ${sessionKey}: no account with room; on to another supply`);
     return SEAT_REROUTE_MESSAGE;
   }
+  if (tries < SEAT_SWITCH_LONG_TRIES) {
+    checkAgain();
+    return undefined;
+  }
   const { seatSwitch: _done, ...plain } = record;
-  const fireAt = Math.max(record.resetAt, now) + LIMIT_RESUME_DELAY_MS;
+  const fireAt = dueAt(record);
   store({ ...plain, fireAt });
   log.info(
     `[limit-resume] ${sessionKey}: no account with room; waiting for the reset, wake at ${new Date(fireAt).toISOString()}`,
@@ -412,6 +508,8 @@ async function seatSwitchStep(record: LimitResumeRecord): Promise<string | undef
 
 const SEND_ATTEMPTS = 4;
 const SEND_RETRY_MS = 15_000;
+/** When a wake is tried again whose record could not be read, or not be taken out of the file (a full disk). */
+const STORE_RETRY_MS = 60_000;
 
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -423,7 +521,14 @@ function arm(sessionKey: string, atMs: number): void {
   const timer = setTimeout(
     () => {
       timers.delete(sessionKey);
-      void fire(sessionKey);
+      // FORK 2026-12-22 (bug id wake-lost-on-a-full-disk): nobody caught this error, and the chat slept until the next restart.
+      // Trying again sends nothing twice: a record that is still in the file has not been sent (fire).
+      fire(sessionKey).catch((err: unknown) => {
+        log.warn(`[limit-resume] ${sessionKey}: no wake yet, trying again: ${String(err)}`);
+        if (!timers.has(sessionKey)) {
+          arm(sessionKey, Date.now() + STORE_RETRY_MS);
+        }
+      });
     },
     Math.max(0, atMs - Date.now()),
   );
@@ -432,31 +537,56 @@ function arm(sessionKey: string, atMs: number): void {
 }
 
 async function fire(sessionKey: string): Promise<void> {
-  const wakes = readLimitResumes();
-  const record = wakes.find((w) => w.sessionKey === sessionKey);
+  const record = readLimitResumes().find((w) => w.sessionKey === sessionKey);
   if (!record) {
     return;
   }
-  // Removed before the send: at most once. A lost wake costs a "keep going"; a doubled one starts
-  // two turns in the same chat.
-  writeLimitResumes(wakes.filter((w) => w.sessionKey !== sessionKey));
-  if (await deps.promptedSince(sessionKey, record.errorAt)) {
-    log.info(
-      `[limit-resume] ${sessionKey}: a prompt reached the chat after the limit error; no wake`,
+  /**
+   * Out of the file before the send: at most once. A lost wake costs a "keep going"; a doubled one starts two turns in the
+   * same chat. FORK 2026-12-22 (bug id wake-lost-on-a-full-disk): but not before an account-switch look, which takes seconds
+   * and can fail to write down the next one.
+   */
+  const takeOut = () =>
+    writeLimitResumes(
+      readLimitResumes().filter((w) => w.sessionKey !== sessionKey || w.errorAt !== record.errorAt),
     );
-    return;
-  }
+  const movedOn = async (): Promise<boolean> => {
+    if (!(await deps.promptedSince(sessionKey, record.errorAt))) {
+      return false;
+    }
+    log.info(
+      `[limit-resume] ${sessionKey}: a prompt reached the chat, or it was cleared, after the limit error; no wake`,
+    );
+    return true;
+  };
   let message = record.reroute ? rerouteMessage(record.reroute) : LIMIT_RESUME_MESSAGE;
   if (record.seatSwitch) {
-    const step = await seatSwitchStep(record);
-    if (step === undefined) {
+    // A check that throws ends nothing here: a wake is asked about again before it goes.
+    if (await movedOn().catch(() => false)) {
+      takeOut();
       return;
     }
+    const step = await seatSwitchStep(record);
+    if (step === undefined) {
+      return; // the next look, or the plain wake, has replaced it in the file
+    }
     message = step;
+  }
+  takeOut();
+  if (message === SEAT_REROUTE_MESSAGE) {
+    seatRerouted.set(sessionKey, record.resetAt);
   }
   const idempotencyKey = `limit-resume-${sessionKey}-${record.errorAt}`;
   for (let attempt = 1; attempt <= SEND_ATTEMPTS; attempt++) {
     try {
+      // FORK 2026-12-22 (bug-log `limit-wake-after-the-chat-moved-on`): asked again before every attempt. The chat can
+      // go on during the 15 seconds between two of them, or while an account-switch look waits for a usage reading.
+      if (await movedOn()) {
+        return;
+      }
+      if (record.reroute) {
+        lastReroute.set(sessionKey, Date.now());
+      }
       await deps.send({ sessionKey, message, idempotencyKey });
       log.info(
         `[limit-resume] ${sessionKey}: woke, ${/⟦AGENT:(.*?)⟧/u.exec(message)?.[1] ?? "wake"}; the limit resets ${new Date(record.resetAt).toISOString()} (attempt ${attempt})`,
@@ -566,7 +696,6 @@ function scheduleReroute(
     );
     return null;
   }
-  lastReroute.set(sessionKey, now);
   const plan: LimitResumeRecord = {
     sessionKey,
     errorAt: now,
@@ -588,14 +717,18 @@ function scheduleReroute(
  */
 export function rearmLimitResumes(now: number = Date.now()): number {
   try {
-    const wakes = readLimitResumes();
-    const live = wakes.filter((w) => now - w.fireAt <= LIMIT_RESUME_STALE_MS);
+    const own = readLimitResumes();
+    const shared = wakesFromSharedFile(now).filter(
+      (w) => !own.some((o) => o.sessionKey === w.sessionKey),
+    );
+    const wakes = [...own, ...shared];
+    const live = wakes.filter((w) => now - dueAt(w) <= LIMIT_RESUME_STALE_MS);
     for (const dropped of wakes.filter((w) => !live.includes(w))) {
       log.warn(
-        `[limit-resume] ${dropped.sessionKey}: wake for ${new Date(dropped.fireAt).toISOString()} is stale; dropped`,
+        `[limit-resume] ${dropped.sessionKey}: wake for ${new Date(dueAt(dropped)).toISOString()} is stale; dropped`,
       );
     }
-    if (live.length !== wakes.length) {
+    if (shared.length > 0 || live.length !== wakes.length) {
       writeLimitResumes(live);
     }
     for (const w of live) {

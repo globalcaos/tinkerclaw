@@ -56,9 +56,6 @@ export type BringUpDeps = {
   /** The page's owner headers for its own /api calls (megachatApiHeaders). */
   headers: () => Record<string, string>;
   open: {
-    zen: (cardId: string) => void;
-    /** The Zen Mail home, no card: the place for a redacted Zen line. */
-    zenHome: () => void;
     /** The card on the area's Tasks board, over the chat on screen (chat and draft stay). */
     task: (area: string, cardId: string) => void;
     decision: (area: string, id: string) => void;
@@ -80,6 +77,8 @@ export type BringUpDeps = {
   onScreen?: () => boolean;
   /** Touch layout: bigger tap targets (pointer: coarse). */
   touch?: () => boolean;
+  /** Open of a page of its own (Zen Mail) was tapped, with its address; the link opens it (btw-open-log.ts records how). */
+  onOpenPage?: (href: string) => void;
 };
 
 export const BRING_UP_PAUSE_MS = 2_500;
@@ -163,6 +162,12 @@ export function openTarget(
   return { kind: "decision", area: item.area, id: item.sourceId };
 }
 
+/** The address of a target that is a page of its own (Zen Mail); null for a place inside this page. */
+export function targetHref(target: BringUpTarget): string | null {
+  if (target.kind === "zen") return `/zen/?card=${encodeURIComponent(target.id)}`;
+  return target.kind === "zen-home" ? "/zen/" : null;
+}
+
 /** The Discuss draft: his text kept, the line quoted, the caret at the end. */
 export function bringUpDraft(line: string, draft: string): { text: string; caret: number } {
   const kept = draft.replace(/\s+$/, "");
@@ -177,6 +182,10 @@ export type BringUp = {
   onChatSettled: () => void;
   /** The chat or area on screen changed: a line that no longer belongs here goes. */
   sync: () => void;
+  /** He clicked the Jarvis figure (2026-12-22): ask for the line now, no pause wait (a click proves he is here).
+   *  "shown" = a line is under the chat (it was there already, or it came now); "none" = nothing to bring up;
+   *  "elsewhere" = the chat on screen is not a mega-chat. */
+  now: () => Promise<"shown" | "none" | "elsewhere">;
   stop: () => void;
 };
 
@@ -379,7 +388,22 @@ export function createBringUp(deps: BringUpDeps): BringUp {
               : target.kind === "decision"
                 ? "Open the decision this is about"
                 : "Open that area";
-      acts.append(button("Open", "open", hint));
+      // FORK 2026-12-20: a page of its own is a real link, so a long press or a right click can open it in a new tab.
+      // The browser follows the link; in the phone app leave-guard.ts shows it over the chat.
+      const href = targetHref(target);
+      if (href) {
+        const a = document.createElement("a");
+        a.className = "bring-up__btn";
+        a.dataset.bringUp = "open";
+        a.href = href;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = "Open";
+        a.setAttribute("aria-label", hint);
+        acts.append(a);
+      } else {
+        acts.append(button("Open", "open", hint));
+      }
     }
     acts.append(
       button("Discuss", "discuss", "Discuss this in the composer"),
@@ -423,7 +447,7 @@ export function createBringUp(deps: BringUpDeps): BringUp {
     el.addEventListener("click", (e) => {
       const act = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-bring-up]")?.dataset
         .bringUp;
-      if (act) onAct(s, act);
+      if (act && !onAct(s, act)) e.preventDefault(); // a line that no longer belongs here opens nothing
     });
     host.append(el);
     host.hidden = false;
@@ -437,23 +461,27 @@ export function createBringUp(deps: BringUpDeps): BringUp {
     });
   };
 
-  const onAct = (s: Shown, act: string) => {
-    if (s !== shown) return;
+  /** false: the line is stale, so a link in it must not open either. */
+  const onAct = (s: Shown, act: string): boolean => {
+    if (s !== shown) return false;
     // The item must still belong to the chat on screen.
     if (!sameChat(deps.chat(), s.chat)) {
       remove();
-      return;
+      return false;
     }
     const { item } = s;
     if (act === "open") {
       const target = openTarget(item, s.chat.area, deps.canOpenArea);
-      if (!target) return;
+      if (!target) return false;
       void ensureGlimpse(s);
-      if (target.kind === "zen") deps.open.zen(target.id);
-      else if (target.kind === "zen-home") deps.open.zenHome();
-      else if (target.kind === "task") deps.open.task(target.area, target.id);
+      if (target.kind === "task") deps.open.task(target.area, target.id);
       else if (target.kind === "decision") deps.open.decision(target.area, target.id);
-      else deps.open.area?.(target.area);
+      else if (target.kind === "area") deps.open.area?.(target.area);
+      // zen, zen-home: the link itself opens the page
+      else {
+        const href = targetHref(target);
+        if (href) deps.onOpenPage?.(href);
+      }
     } else if (act === "discuss") {
       void ensureGlimpse(s);
       const d = bringUpDraft(item.line, deps.draft());
@@ -515,6 +543,7 @@ export function createBringUp(deps: BringUpDeps): BringUp {
           s.undoing = false;
         });
     }
+    return true;
   };
 
   return {
@@ -531,6 +560,32 @@ export function createBringUp(deps: BringUpDeps): BringUp {
       if (!chat) {
         clearPause();
         seq++; // an ask in flight for the chat that left is now stale
+      }
+    },
+    now: async () => {
+      const chat = stopped ? null : deps.chat();
+      if (!chat) return "elsewhere";
+      if (shown) {
+        shown.el.scrollIntoView?.({ block: "nearest" });
+        return "shown";
+      }
+      if (inFlight) return "none";
+      clearPause();
+      const mine = ++seq;
+      inFlight = true;
+      try {
+        const item = parseOffer(await post({ op: "offer", sessionKey: chat.sessionKey }));
+        if (shown) return "shown";
+        if (!item || mine !== seq || !sameChat(deps.chat(), chat)) return "none";
+        if (!item.redacted && item.area !== chat.area) return "none";
+        show(item, chat);
+        (shown as Shown | null)?.el.scrollIntoView?.({ block: "nearest" });
+        return "shown";
+      } catch (err) {
+        console.error("[bring-up] no offer on the figure's click", err);
+        return "none";
+      } finally {
+        inFlight = false;
       }
     },
     stop: () => {

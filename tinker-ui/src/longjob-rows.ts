@@ -1,4 +1,4 @@
-// FORK 2026-10-25 (the architect: a running long job shows in the chat in the SAME place and SAME style as the
+// FORK 2026-10-25 (the owner: a running long job shows in the chat in the SAME place and SAME style as the
 // thinking indicator, not as a card pasted into a reply). The rows reuse the `.thinking-run` markup
 // (three dots, icon + name, elapsed) with no background of their own: the chat's brown shows through.
 //
@@ -7,7 +7,7 @@
 //   agents     — one row per model of the agents still running, "<label> · k/n done";
 //   process    — ⚙ + label, "2.6 / 4.2 GB · 18 MB/s · ETA 1m30s", and a 3px line for the percentage
 //                when the total is known (no line, no invented percentage, when it is not);
-//   background — (2026-10-25, the architect 02:43) a Claude Code background task of this chat's worker (Bash in
+//   background — (2026-10-25, the owner 02:43) a Claude Code background task of this chat's worker (Bash in
 //                the background, Workflow, Task, Monitor), from the gateway's `ccBridge.backgroundTasks`:
 //                ⚙ + its description and the elapsed time, nothing else (the CLI reports no progress).
 //   child      — (2026-11-25, a chat shows everything it set running) a subagent run this chat set
@@ -16,6 +16,8 @@
 //                It needs no call by the agent. When it ends it stays ~90 s as ✅ done / ❌ failed.
 //                A click opens the child's work (child-trail.ts), running or ended, as a long job's row does.
 // A stalled job (no reading change, or no state write at all) turns its row amber.
+
+import { readableJobLabel } from "./job-label.js";
 
 export type LongjobAgent = {
   label?: string;
@@ -68,6 +70,11 @@ export type LongjobRowDeps = {
    * session is clickable, running or ended, and shows ▸ / ▾. Absent: child rows open nothing.
    */
   childTrailOpen?: (id: string) => boolean;
+  /**
+   * FORK 2026-12-22 (one colour per topic, owner 09:19) — the one topic of the worker whose chat this is: its rows
+   * wear the topic's colour as a thin edge (base.css), the dots keep the model's colour. Absent or null: no edge.
+   */
+  topic?: { id: string; color: string } | null;
 };
 
 /** Whether a job's row opens a trail, and whether that trail is open now (null: the row opens nothing). */
@@ -248,7 +255,9 @@ function rowHtml(spec: RowSpec, now: number, deps: LongjobRowDeps): string {
   const open = state === true;
   const chev = openable ? `\n  <span class="job-run-chev">${open ? "▾" : "▸"}</span>` : "";
   const affordance = openable ? trailTitle(job, open) : "";
-  return `<div class="thinking-run job-run${spec.stall ? " job-run-stalled" : ""}${openable ? " job-run-openable" : ""}${open ? " job-run-open" : ""}" data-job-id="${deps.esc(job.id)}" data-job-kind="${deps.esc(job.kind === "agents" || job.kind === BACKGROUND_JOB_KIND || job.kind === CHILD_JOB_KIND ? job.kind : "process")}"${spec.model ? ` data-job-model="${deps.esc(spec.model)}"` : ""} data-started-at="${started}"${affordance} style="--thinking-dot-color:${spec.color}">
+  const topic = deps.topic ? ` data-topic-edge="${deps.esc(deps.topic.id)}"` : "";
+  const topicVar = deps.topic ? `;--job-topic:${deps.esc(deps.topic.color)}` : "";
+  return `<div class="thinking-run job-run${spec.stall ? " job-run-stalled" : ""}${openable ? " job-run-openable" : ""}${open ? " job-run-open" : ""}" data-job-id="${deps.esc(job.id)}" data-job-kind="${deps.esc(job.kind === "agents" || job.kind === BACKGROUND_JOB_KIND || job.kind === CHILD_JOB_KIND ? job.kind : "process")}"${spec.model ? ` data-job-model="${deps.esc(spec.model)}"` : ""} data-started-at="${started}"${affordance}${topic} style="--thinking-dot-color:${spec.color}${topicVar}">
   <div class="thinking-dots" style="--thinking-phase:${deps.phaseMs}ms"><span></span><span></span><span></span></div>
   <span class="thinking-model">${spec.head}${tail}</span>
   <span class="thinking-elapsed">${longjobDuration((now - started) / 1000)}</span>${chev}
@@ -262,7 +271,7 @@ function trailTitle(job: LongjobJob, open: boolean): string {
 }
 
 function agentRows(job: LongjobJob, now: number, deps: LongjobRowDeps): string[] {
-  const label = job.label || job.id;
+  const label = readableJobLabel(job.label, job.id);
   const stall = longjobStallText(job, now);
   const agents = Array.isArray(job.agents) ? job.agents : [];
   // One row per model, in the order each model first appears in the journal.
@@ -329,7 +338,7 @@ function processRow(job: LongjobJob, now: number, deps: LongjobRowDeps): string 
       job,
       model: "",
       color: LONGJOB_PROCESS_COLOR,
-      head: `⚙ ${deps.esc(job.label || job.id)}`,
+      head: `⚙ ${deps.esc(readableJobLabel(job.label, job.id))}`,
       detail: processProgressText(job),
       stall: longjobStallText(job, now),
       pct: processPct(job),
@@ -346,7 +355,7 @@ function backgroundRow(job: LongjobJob, now: number, deps: LongjobRowDeps): stri
       job,
       model: "",
       color: LONGJOB_PROCESS_COLOR,
-      head: `⚙ ${deps.esc(job.label || job.id)}`,
+      head: `⚙ ${deps.esc(readableJobLabel(job.label, job.id))}`,
       detail: "",
       stall: "",
       pct: null,
@@ -358,7 +367,7 @@ function backgroundRow(job: LongjobJob, now: number, deps: LongjobRowDeps): stri
 
 /** A child run: its model's dots and icon, its label, the model's name; a still ✅ / ❌ row once ended. */
 function childRow(job: LongjobJob, now: number, deps: LongjobRowDeps): string {
-  const label = job.label || job.id;
+  const label = readableJobLabel(job.label, job.id);
   const model = typeof job.model === "string" ? job.model : "";
   const provider = model ? providerOfModel(model) : "";
   const name = model ? deps.modelLabel(model) || model : "";
@@ -437,7 +446,7 @@ export function renderLongjobRows(jobs: LongjobJob[], now: number, deps: Longjob
 export const INDICATOR_MAX_DEPTH = 4;
 
 /**
- * FORK 2026-10-25 (the architect, 00:48) — the indicator is a stack ordered by age: the OLDEST layer at the
+ * FORK 2026-10-25 (00:48) — the indicator is a stack ordered by age: the OLDEST layer at the
  * bottom, each newer one above it and one step deeper, so a prompt asked while a job runs thinks
  * above that job, and a job that turn starts sits between them. Each step is a `.thinking-layer`
  * wrapper (a small left offset and a thin guide line, no background) holding the deeper layers and

@@ -38,7 +38,7 @@ Store list API (JSON, `{"stores":[{"id":..,"label":".."}]}`):
 /account-creation-frontend/services/account-creation-backend/stores
 ```
 
-DataDome-blocked live, but archived on Wayback (snapshot 2026-04-23). Sample of known ids (April 2026): Alcalá de Guadaíra 23, Alcobendas 24, Alcorcón 18, Alicante 3, Salamanca 22, Santander 15, Santiago 13, Sestao 17, Siero 2, Usera 12, Valladolid 10, Zaragoza 27. For any other store, read its id from `customer_context` after selecting it, or from the archived store list.
+DataDome-blocked live, but archived on Wayback (snapshot 2026-04-23). Sample of known ids (April 2026): Alcalá de Guadaíra 23, Alcobendas 24, Alcorcón 18, Alicante 3, Salamanca 22, Santander 15, Santiago 13, Sestao 17, Siero 2, Usera 12, Valladolid 10, Valencia 27. For any other store, read its id from `customer_context` after selecting it, or from the archived store list.
 
 Store page slug: `/almacenes/obramat-<town>.html` (address, phone, opening hours).
 

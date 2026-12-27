@@ -35,12 +35,17 @@ function loadMsg(id) {
     .get(id);
   db.close();
   if (!row) throw new Error("message not found: " + id);
-  const j = JSON.parse(row.raw_json);
-  return { row, message: j.message, dm: j.message.documentMessage };
+  let message = row.raw_json ? JSON.parse(row.raw_json).message : undefined;
+  // A captioned or disappearing document sits inside one or more wrappers.
+  while (message && !message.documentMessage) {
+    message = (message.documentWithCaptionMessage ?? message.ephemeralMessage)?.message;
+  }
+  if (!message) throw new Error("not a document message (only documents can be retried): " + id);
+  return { row, dm: message.documentMessage };
 }
 
 async function main() {
-  const { row, message, dm } = loadMsg(MSG_ID);
+  const { row, dm } = loadMsg(MSG_ID);
   console.log(`[retry] ${MSG_ID} doc="${dm.fileName}" len=${dm.fileLength}`);
 
   const client = createClient({ store: STORE });

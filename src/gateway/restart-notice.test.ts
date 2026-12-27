@@ -25,7 +25,7 @@ afterEach(() => {
 });
 
 describe("restart notice", () => {
-  it("describes the pause window, the reason and how the chat came back", () => {
+  it("describes the pause, the reason and the way recovery chose", () => {
     const text = describeRestartNotice({
       stoppedAt: new Date("2026-09-29T21:58:05").getTime(),
       backAt: new Date("2026-09-29T21:59:40").getTime(),
@@ -33,8 +33,68 @@ describe("restart notice", () => {
       how: "continued",
     });
     expect(text).toBe(
-      "Gateway restarted · paused 21:58:05 → back 21:59:40 · upgrade to 4059bb6 · continued where it stopped",
+      "Gateway restarted · paused 21:58:05 · recovery pending at 21:59:40 · upgrade to 4059bb6 · to go on from the transcript",
     );
+  });
+
+  it("reports a held turn as pending: adoption is not a running worker", () => {
+    const backAt = new Date("2026-12-21T16:43:05").getTime();
+    expect(describeRestartNotice({ backAt, how: "reattached" })).toBe(
+      "Gateway restarted · recovery pending at 16:43:05 · held turn found",
+    );
+    for (const how of ["continued", "reattached", "prompted"] as const) {
+      for (const stoppedAt of [undefined, backAt - 60_000]) {
+        const text = describeRestartNotice({ backAt, how, ...(stoppedAt ? { stoppedAt } : {}) });
+        expect(text).toContain("recovery pending at 16:43:05");
+        expect(text).not.toMatch(/\b(back|running|runs|reattached|continued|resumed|thawed)\b/i);
+      }
+    }
+  });
+
+  it("serves a row saved before 2026-12-21 with the same metadata and the corrected words", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "restart-notice-"));
+    dirs.push(dir);
+    const data = {
+      backAt: new Date("2026-12-21T16:43:05").getTime(),
+      how: "reattached",
+      stoppedAt: new Date("2026-12-21T16:36:20").getTime(),
+      reason: "upgrade",
+    };
+    const saved = {
+      type: "custom",
+      id: "n1",
+      parentId: "a1",
+      timestamp: "2026-12-21T15:43:05.000Z",
+      customType: RESTART_NOTICE_CUSTOM_TYPE,
+      data,
+    };
+    const user = { role: "user", content: "go", timestamp: 1 };
+    const tree = [
+      { type: "session", version: 3, id: "s", timestamp: "2026-12-21T15:00:00.000Z", cwd: dir },
+      { type: "message", id: "a1", parentId: null, timestamp: saved.timestamp, message: user },
+      saved,
+    ];
+    for (const [name, lines] of [
+      ["tree", tree],
+      // a flat (pre-tree) transcript has no parentId; JSON.stringify drops the undefined one
+      ["flat", [{ message: user }, { ...saved, parentId: undefined }]],
+    ] as const) {
+      const file = path.join(dir, `${name}.jsonl`);
+      const written = `${lines.map((l) => JSON.stringify(l)).join("\n")}\n`;
+      fs.writeFileSync(file, written);
+      expect(readSessionMessages(name, path.join(dir, "sessions.json"), file).at(-1)).toEqual({
+        role: "system",
+        content: [
+          {
+            type: "text",
+            text: "Gateway restarted · paused 16:36:20 · recovery pending at 16:43:05 · upgrade · held turn found",
+          },
+        ],
+        timestamp: Date.parse(saved.timestamp),
+        __openclaw: { kind: "restart-notice", id: "n1", seq: 2, ...data },
+      });
+      expect(fs.readFileSync(file, "utf8")).toBe(written);
+    }
   });
 
   it("builds a system display row the UI can render and recovery skips", () => {

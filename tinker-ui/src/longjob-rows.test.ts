@@ -161,7 +161,7 @@ describe("long-job rows: the trail they open (2026-11-14)", () => {
   });
 });
 
-describe("long-job rows: background tasks (the architect 2026-10-25 02:43)", () => {
+describe("long-job rows: background tasks (2026-10-25 02:43)", () => {
   // As ccBridge.backgroundTasks lists them: no progress, no updatedAt, never a percentage.
   const bg = (over: Partial<LongjobJob> = {}): LongjobJob => ({
     id: "b1x",
@@ -316,7 +316,7 @@ describe("long-job rows: helpers", () => {
   });
 });
 
-describe("long-job rows: the stack, by age (the architect 2026-10-25 00:48)", () => {
+describe("long-job rows: the stack, by age (2026-10-25 00:48)", () => {
   const row = (id: string) => `<div class="thinking-run" data-id="${id}"></div>`;
   const layer = (id: string, startedAt: number): IndicatorLayer => ({ startedAt, html: row(id) });
 

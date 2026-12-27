@@ -79,8 +79,12 @@ export function isCandidateAllowed(
 
     // 5. Check if primary provider has headroom
     const primaryProvider = primaryModelId.split("/")[0];
-    if (primaryProvider === "anthropic" && snapshot.providers.anthropic) {
-      if (snapshot.providers.anthropic.sevenDayUtilization < HEADROOM_THRESHOLD) {
+    if (primaryProvider === "anthropic") {
+      const claude = snapshot.providers.anthropic;
+      if (!claude) {
+        return { allowed: false, reason: "usage_data_unavailable" }; // Claude answered, but nobody knows its week
+      }
+      if (claude.sevenDayUtilization < HEADROOM_THRESHOLD) {
         return { allowed: false, reason: "primary_has_headroom" };
       }
     }

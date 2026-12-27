@@ -175,3 +175,36 @@ describe("the blocks in front of the owner's words (2026-10-30)", () => {
     expect(isAgentPrompt(`${recap}${head}${stamp}[System] Restart finished.`)).toBe(true);
   });
 });
+
+// FORK 2026-12-19 (big green helper notice): sanitised shape of the 2026-12-18 17:40 subagent completion notice in a
+// mega-chat, as the gateway stores it (contracts in front, front desk behind); every body is a neutral stand-in.
+describe("the plugins' contracts around a prompt (2026-12-19)", () => {
+  const contract =
+    '<butler_contract area="Area">\nYou are this area\'s butler.\n</butler_contract>\n\n';
+  const sheet =
+    '<master_sheet written="2026-12-18 17:26">\n- a standing order\n</master_sheet>\n\n';
+  const humor = "## Humor: the purple line only\n\nThis turn: plain.\n\n";
+  const stamp = "[Fri 2026-12-18 17:40 GMT+1] ";
+  const desk = "\n\n<megachat_front_desk>Hand work over to a ticket.</megachat_front_desk>";
+  it("a helper's completion notice is not his, stored or served", () => {
+    const stored = `${contract}${sheet}${humor}${stamp}<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>\n[Internal task completion event]\nsource: subagent\n<<<END_OPENCLAW_INTERNAL_CONTEXT>>>${desk}`;
+    const served = `${contract}${sheet}${humor}${stamp}<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>${desk}`;
+    for (const p of [stored, served]) {
+      expect(isAgentPrompt(p)).toBe(true);
+      expect(ownerWords(p)).toBeUndefined();
+    }
+  });
+  it("a butler's send into a ticket is the agent's", () => {
+    const p = `<ticket_contract area="Area">\nYou are a ticket.\n</ticket_contract>\n\n${humor}${stamp}⟦AGENT:👻 Area⟧ His words: do it`;
+    expect(isAgentPrompt(p)).toBe(true);
+  });
+  it("his words keep everything but the contracts and the front desk", () => {
+    expect(ownerWords(`${contract}${humor}${stamp}keep going${desk}`)).toBe("keep going");
+  });
+  it("a contract quoted inside his words stays his", () => {
+    const p = `${stamp}Why did you write <butler_contract area="x">this</butler_contract> to me?`;
+    expect(ownerWords(p)).toBe(
+      'Why did you write <butler_contract area="x">this</butler_contract> to me?',
+    );
+  });
+});

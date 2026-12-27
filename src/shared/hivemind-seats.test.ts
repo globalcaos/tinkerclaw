@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   TINKER_SEAT_COOKIE,
   formatAgentBanner,
@@ -47,10 +47,15 @@ describe("sanitizeSeatId", () => {
 });
 
 describe("sessionVisibleToOperator", () => {
-  it("hides untagged sessions from alice/bob and shows them to oscar", () => {
-    expect(sessionVisibleToOperator({}, "alice", false)).toBe(false);
-    expect(sessionVisibleToOperator({}, "bob", false)).toBe(false);
-    expect(sessionVisibleToOperator({}, "oscar", false)).toBe(true);
+  it("hides untagged sessions from alice/bob and shows them to the owner", () => {
+    vi.stubEnv("TINKERCLAW_OWNER_ID", "carol");
+    try {
+      expect(sessionVisibleToOperator({}, "alice", false)).toBe(false);
+      expect(sessionVisibleToOperator({}, "bob", false)).toBe(false);
+      expect(sessionVisibleToOperator({}, "carol", false)).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
   it("shows a tagged session only to its operator unless hive", () => {
     expect(sessionVisibleToOperator({ operatorId: "alice" }, "alice", false)).toBe(true);

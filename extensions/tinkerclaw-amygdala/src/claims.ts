@@ -248,7 +248,8 @@ export function showsACheck(lines: readonly string[]): boolean {
   return lines.some((l) => /\b\d+ (?:tests? )?passed\b|\bhealthy on build\b/i.test(l));
 }
 
-const DEFECT_LINE = /^\s*report-defect:\s*(\S.*)$/gim;
+/** The report sits on its own line: an empty one must not take the line after it for its text. */
+const DEFECT_LINE = /^\s*report-defect:[ \t]*(\S.*)$/gim;
 
 /** The agent's formal "this test is wrong": `report-defect: <file>: <why>`, each on its own line of the reply. */
 export function reportedDefects(reply: string): string[] {
@@ -295,7 +296,10 @@ export function ownProse(reply: string): string {
  * The stop seam sends the reply back once so the agent checks them (double-check family). Deterministic, no judge.
  */
 export function uncheckedAdmissions(reply: string): string[] {
-  return splitSentences(ownProse(reply)).filter((s) => UNCHECKED_RE.test(s));
+  // Inline code names a thing (a field's value, a flag): it is read past here, and kept in the sentence the agent gets.
+  return splitSentences(ownProse(reply)).filter((s) =>
+    UNCHECKED_RE.test(s.replace(/`[^`]*`/g, " ")),
+  );
 }
 
 /** A short phrase for the send-back template slot: what the tool record lacks. Deterministic, at most 90 chars. */

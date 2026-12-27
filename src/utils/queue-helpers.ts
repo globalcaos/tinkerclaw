@@ -9,6 +9,8 @@ export type QueueDropPolicy = QueueSummaryState["dropPolicy"];
 export type QueueState<T> = QueueSummaryState & {
   items: T[];
   cap: number;
+  /** In-flight items stay visible to dedupe and the prompt ledger, outside the waiting cap. */
+  reservation?: { active: ReadonlySet<T>; canDrop: (item: T) => boolean };
 };
 
 export function clearQueueSummaryState(state: QueueSummaryState): void {
@@ -87,14 +89,30 @@ export function applyQueueDropPolicy<T>(params: {
   summaryLimit?: number;
 }): boolean {
   const cap = params.queue.cap;
-  if (cap <= 0 || params.queue.items.length < cap) {
+  const { items, reservation } = params.queue;
+  const waiting = items.length - (reservation?.active.size ?? 0);
+  if (cap <= 0 || waiting < cap) {
     return true;
   }
   if (params.queue.dropPolicy === "new") {
     return false;
   }
-  const dropCount = params.queue.items.length - cap + 1;
-  const dropped = params.queue.items.splice(0, dropCount);
+  const dropCount = waiting - cap + 1;
+  let dropped: T[];
+  if (reservation) {
+    const backlog = items.filter((item) => !reservation.active.has(item));
+    // Prefer waiting wakes. When only typed prompts remain, apply the regular
+    // policy to the oldest ones instead of silently rejecting the new prompt.
+    dropped = [
+      ...backlog.filter(reservation.canDrop),
+      ...backlog.filter((item) => !reservation.canDrop(item)),
+    ].slice(0, dropCount);
+    for (const item of dropped) {
+      items.splice(items.indexOf(item), 1);
+    }
+  } else {
+    dropped = items.splice(0, dropCount);
+  }
   if (params.queue.dropPolicy === "summarize") {
     for (const item of dropped) {
       params.queue.droppedCount += 1;

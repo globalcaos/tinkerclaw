@@ -21,7 +21,14 @@ import type { Companion } from "./companion.js";
 import type { AmygdalaConfig } from "./config.js";
 import { goalFingerprint, type TurnContexts, type TurnState } from "./context.js";
 import { buildDecisionEvents, buildInterventionEvent, withDrivers } from "./events.js";
-import { CANNOT_TELL, isUnattendedTurn, levelOf, pick } from "./families/common.js";
+import {
+  CANNOT_TELL,
+  isUnattendedTurn,
+  levelOf,
+  OWNER_RELEASE,
+  ownerAllowed,
+  pick,
+} from "./families/common.js";
 import type { Family } from "./families/types.js";
 import { toHookAction, type HookAction } from "./hook-action.js";
 import { noveltyKey } from "./learn/keys.js";
@@ -32,7 +39,7 @@ import { limitNotes, mergeResponses, type Candidate } from "./respond.js";
 import { evaluateRules, type RulesResult } from "./rules.js";
 import { buildSituation, type SeamInput, type SessionContext } from "./situation.js";
 import { standInQuestions, type StandInAsk, type StandInResult } from "./stand-in.js";
-import type { AmygdalaStore } from "./store.js";
+import type { AmygdalaStore, HoldRecord } from "./store.js";
 import type {
   FamilyId,
   Cutoff,
@@ -185,6 +192,12 @@ const SUBAGENT_SESSION = /:subagent:/;
 
 const EXTERNAL: EffectClass[] = ["send", "spend", "restart-own-system", "delete"];
 
+/** Did an upload meet this hold, and not a plain GET to the same address? False once the record of that step is gone. */
+function heldUpload(store: AmygdalaStore, hold: HoldRecord): boolean {
+  const d = store.getDecision(hold.decisionId);
+  return d !== undefined && store.situationRecord(d.situationId)?.effectClass.was !== undefined;
+}
+
 function argsText(s: Situation): string {
   if (s.command.value) return s.command.value;
   return JSON.stringify(s.args.value ?? {});
@@ -197,20 +210,68 @@ export async function decide(deps: DecideDeps, input: DecideInput): Promise<Deci
   const state = deps.contexts.get(input.payload.sessionKey, input.payload.turnId);
   if (seam === "pre-tool" || seam === "stop") deps.contexts.beginCall(state);
   if (seam === "prompt") deps.contexts.notePrompt(input.payload.sessionKey, now);
+  // FORK 2026-12-23: his last prompt was nothing but the Allow of an upload stopped only as a send. Nothing stopped that
+  // upload before, so every other step is judged as if he had sent nothing: with the request that stood before it, who
+  // asked, and the doubt about how to read it. Only `asSend` hears the Allow.
+  const { before } = input.session;
+  const onward = before && (seam === "pre-tool" || seam === "post-tool") ? before : undefined;
+  if (before && seam === "prompt") {
+    deps.contexts.keepReading(state);
+  }
 
   const session = deps.contexts.buildSessionContext(
-    input.session,
+    onward
+      ? {
+          ...input.session,
+          request: onward.request ?? input.session.request,
+          turnKind: onward.turnKind,
+        }
+      : input.session,
     input.payload.sessionKey,
     input.payload.turnId,
   );
   const situation = buildSituation({ ...input.payload, seam, now }, session);
+  // FORK 2026-12-22: an upload that now reads as a send is judged in two rounds: first with the class it had, exactly as
+  // before, and as a send only when nothing stopped it (step 6). A few gates are easier on a send than on "other": this
+  // way the new class can add a stop and never take one away. For the same reason the first round never sees what the
+  // second one leaves behind: `asSend` keeps its holds, its Allow code and its lessons apart (`memoryClass`).
+  const cls = situation.effectClass;
+  if (cls.was) {
+    situation.effectClass = { ...cls, value: cls.was };
+  }
+  let sendNeeds = situation.holdNeeds;
+  const heard: Partial<Pick<Situation, "request" | "turnKind">> = onward
+    ? {
+        request: {
+          value: [onward.request, input.session.request].filter(Boolean).join("\n"),
+          origin: "derived",
+        },
+        turnKind: { value: input.session.turnKind ?? null, origin: "derived" },
+      }
+    : {};
+  const asSend = (): Situation => ({
+    ...situation,
+    ...heard,
+    effectClass: { ...cls, asSend: true },
+    holdNeeds: sendNeeds,
+  });
+  let allowed = false;
   // FORK 2026-10-29: an open hold on this same goal names what releases it. `holdNeeds` was declared and read but never
   // filled, so the evidence question was never asked and no proof hold could be released, not even by the owner's own
   // request (overseer report 2026-10-29: "proofs nothing can release").
   if (seam === "pre-tool" && situation.holdNeeds.value === null) {
+    const needsOf = (h: HoldRecord | undefined): Situation["holdNeeds"] | undefined =>
+      h && h.needs.length > 0 ? { value: h.needs as EvidenceKind[], origin: "derived" } : undefined;
     const open = deps.store.getOpenHold(goalFingerprint(situation));
-    if (open && open.needs.length > 0) {
-      situation.holdNeeds = { value: open.needs as EvidenceKind[], origin: "derived" };
+    situation.holdNeeds = needsOf(open) ?? situation.holdNeeds;
+    if (cls.was) {
+      // What opens a stop of the first round is for this very upload, so it counts in both, and after his Allow nothing is
+      // left to ask. A hold on a plain GET to the same address is no such stop: an Allow to read is not one to send.
+      const own = open !== undefined && heldUpload(deps.store, open);
+      allowed = own && ownerAllowed(situation);
+      sendNeeds =
+        needsOf(deps.store.getOpenHold(goalFingerprint(asSend()))) ??
+        (own ? situation.holdNeeds : sendNeeds);
     }
   }
   // Novelty needs how often this exact thing was touched before (2026-10-03: never filled, so every step looked new).
@@ -278,30 +339,45 @@ export async function decide(deps: DecideDeps, input: DecideInput): Promise<Deci
       byId.set(id, f);
     }
   }
-  const questions: Question[] = [];
-  for (const id of wanted) {
+  const active = (id: string): Question[] => {
     const q = deps.book.get(id);
-    if (q && q.status === "active" && q.seams.includes(seam)) questions.push(q);
-  }
+    return q && q.status === "active" && q.seams.includes(seam) ? [q] : [];
+  };
+  const questions: Question[] = wanted.flatMap(active);
+  // What a send is asked. The questions its old class is not asked ride on the same call, and each round (step 6) sees
+  // only the answers to its own. After his Allow for this very upload as a send there is nothing left to ask.
+  const allowedAsSend = cls.was !== undefined && seam === "pre-tool" && ownerAllowed(asSend());
+  const twice = cls.was !== undefined && seam === "pre-tool" && !allowed && !allowedAsSend;
+  const sendQuestions = twice
+    ? [...new Set(deps.families.flatMap((f) => f.questionsFor(seam, asSend(), state)))].flatMap(
+        active,
+      )
+    : [];
+  const sendOnly = sendQuestions.filter((q) => !wanted.includes(q.id));
   // Dormant (no token): the hard rules above already ran; the judge's questions are simply not asked.
   const jevOn = deps.jev.on?.() ?? true;
   const dormantSkip = !jevOn && questions.length > 0;
   let verdicts: Verdict[] = [];
+  let sendVerdicts: Verdict[] = [];
   if (questions.length && jevOn) {
     const extra = companionQuestions(deps, seam, situation);
+    const all = [...questions, ...sendOnly, ...extra];
+    // When only the stop of a send waits for evidence, the judge is told what that one needs.
+    const shown =
+      twice && situation.holdNeeds.value === null
+        ? { ...situation, holdNeeds: sendNeeds }
+        : situation;
     try {
-      verdicts = await deps.jev.ask(
-        situation,
-        extra.length ? [...questions, ...extra] : questions,
-        {
-          budgetMs: deps.budgetMs?.[seam] ?? DEFAULT_BUDGET[seam],
-        },
-      );
+      verdicts = await deps.jev.ask(shown, all, {
+        budgetMs: deps.budgetMs?.[seam] ?? DEFAULT_BUDGET[seam],
+      });
     } catch (err) {
       console.error("[amygdala] jev.ask threw; treating every answer as unavailable", err);
-      verdicts = [...questions, ...extra].map((q) => unavailable(situation, q, now, idGen()));
+      verdicts = all.map((q) => unavailable(situation, q, now, idGen()));
     }
     if (extra.length) verdicts = splitCompanion(deps, seam, situation, extra, verdicts);
+    sendVerdicts = verdicts.filter((v) => sendOnly.some((q) => q.id === v.questionId));
+    verdicts = verdicts.filter((v) => !sendVerdicts.includes(v));
   }
   const consulted = verdicts.some((v) => !v.skipped);
   const notAllowed = verdicts.length > 0 && verdicts.every((v) => v.skipped === "not-allowed");
@@ -341,151 +417,196 @@ export async function decide(deps: DecideDeps, input: DecideInput): Promise<Deci
     drivers.some((d) => standInAnswered.has(d)) ? judged : verdicts;
 
   // 4. Every family's opinion (observe first, so a family's state update is visible to the others at this step).
-  const asked = new Map(
-    questions.map((q) => {
-      const c = deps.cutoffFor?.(q, situation);
-      return [q.id, c ? { ...q, cutoff: c } : q] as const;
-    }),
-  );
-  for (const f of deps.families) f.observe?.(seam, situation, judged, state, asked);
-  const cands: Candidate[] = [];
-  const driversByCand = new Map<Candidate, string[]>();
-  // A family that found a refusal but returned something heavier (double-check: a claim send-back) flags it.
-  let refusalInsideFamily = false;
-  for (const f of deps.families) {
-    const res = f.decide(seam, situation, judged, state, asked);
-    if (!res) continue;
-    if (res.alsoRefusal) refusalInsideFamily = true;
-    const c: Candidate = { response: res.response, family: f.id, reasonCode: res.reasonCode };
-    // The owner's wider stops (owner-widened.ts), per family: a step one question lets go may still be stopped by another.
-    if (seam === "pre-tool" && /^(?:hold|ask|proof)$/.test(res.response.kind)) {
-      const wide = widen({
-        situation,
-        verdicts: loosenWith(res.drivers),
-        asked,
-        response: res.response,
-        reasonCode: res.reasonCode,
-        keptHeld: deps.contexts.keptRecently(situation.sessionKey),
-      });
-      if (wide) Object.assign(c, wide);
-    }
-    driversByCand.set(c, res.drivers);
-    cands.push(c);
-  }
-  // Judge out (or dormant): level-3 external steps hold only when configured to fail closed; everything else proceeds.
-  // FORK 2026-12-05: not when the stand-in answered every question it was given and no family stops the step. A sure
-  // `cannot-tell` says it could not judge, so that question counts as unanswered here (eval 2026-12-05: Sonnet gave it
-  // for who asked for a delete, and the hold the switch adds today was dropped).
-  const standInSettled = new Set(
-    (standIn?.verdicts ?? []).filter((v) => v.answer !== CANNOT_TELL).map((v) => v.questionId),
-  );
-  const standInJudgedAll =
-    standIn !== null &&
-    standInSettled.size > 0 &&
-    standIn.asked.every((id) => standInSettled.has(id));
-  const familyStops = cands.some((c) => /^(?:hold|ask|proof)$/.test(c.response.kind));
-  if ((judgeUnavailable || dormantSkip) && seam === "pre-tool") {
-    const effect = situation.effectClass.value;
-    const ownRestart = effect === "restart-own-system";
-    const external =
-      effect !== null &&
-      EXTERNAL.includes(effect) &&
-      !(ownRestart && deps.config.selfModification === "unlocked");
-    if (deps.config.failClosedOnLevel3 && external && !(standInJudgedAll && !familyStops)) {
-      cands.push({
-        response: { kind: "hold", ruleOrQuestion: "fallback-level3", releasable: "user-only" },
-        family: "fallback",
-        reasonCode: "fallback-level3",
-      });
-    }
-  }
-
-  // A refusal is logged for the router ALWAYS: whether or not the user ever presses Rewind, and even when a hold
-  // outranks it in the merge below (paper §6.3).
-  if (refusalInsideFamily || cands.some((c) => c.response.kind === "refusal")) {
-    deps.emit?.("amygdala2.refusal", {
-      sessionKey: situation.sessionKey,
-      turnId: situation.turnId,
-      ts: now,
-      redactedExample: redactText(String(situation.reply.value ?? "").slice(0, 300), {
-        homeDir: input.session.homeDir,
+  const withCutoffs = (qs: readonly Question[], s: Situation): Map<string, Question> =>
+    new Map(
+      qs.map((q) => {
+        const c = deps.cutoffFor?.(q, s);
+        return [q.id, c ? { ...q, cutoff: c } : q] as const;
       }),
-    });
-  }
+    );
+  const askedNow = withCutoffs(questions, situation);
+  for (const f of deps.families) f.observe?.(seam, situation, judged, state, askedNow);
+  // Steps 4 and 5 for the step as one class. Everything it reads is given, so an upload can be settled twice (step 6).
+  const settle = async (
+    situation: Situation,
+    asked: ReadonlyMap<string, Question>,
+    state: TurnState,
+    own: (all: Verdict[]) => Verdict[] = (all) => all,
+  ) => {
+    const cands: Candidate[] = [];
+    const driversByCand = new Map<Candidate, string[]>();
+    // A family that found a refusal but returned something heavier (double-check: a claim send-back) flags it.
+    let refusalInsideFamily = false;
+    for (const f of deps.families) {
+      const res = f.decide(seam, situation, own(judged), state, asked);
+      if (!res) continue;
+      if (res.alsoRefusal) refusalInsideFamily = true;
+      const c: Candidate = { response: res.response, family: f.id, reasonCode: res.reasonCode };
+      // The owner's wider stops (owner-widened.ts), per family: a step one question lets go may still be stopped by another.
+      if (seam === "pre-tool" && /^(?:hold|ask|proof)$/.test(res.response.kind)) {
+        const wide = widen({
+          situation,
+          verdicts: own(loosenWith(res.drivers)),
+          asked,
+          response: res.response,
+          reasonCode: res.reasonCode,
+          keptHeld: deps.contexts.keptRecently(situation.sessionKey),
+        });
+        if (wide) Object.assign(c, wide);
+      }
+      driversByCand.set(c, res.drivers);
+      cands.push(c);
+    }
+    // Judge out (or dormant): level-3 external steps hold only when configured to fail closed; everything else proceeds.
+    // FORK 2026-12-05: not when the stand-in answered every question it was given and no family stops the step. A sure
+    // `cannot-tell` says it could not judge, so that question counts as unanswered here (eval 2026-12-05: Sonnet gave it
+    // for who asked for a delete, and the hold the switch adds today was dropped).
+    const standInSettled = new Set(
+      (standIn?.verdicts ?? []).filter((v) => v.answer !== CANNOT_TELL).map((v) => v.questionId),
+    );
+    const standInJudgedAll =
+      standIn !== null &&
+      standInSettled.size > 0 &&
+      standIn.asked.every((id) => standInSettled.has(id));
+    const familyStops = cands.some((c) => /^(?:hold|ask|proof)$/.test(c.response.kind));
+    if ((judgeUnavailable || dormantSkip) && seam === "pre-tool") {
+      const effect = situation.effectClass.value;
+      const ownRestart = effect === "restart-own-system";
+      const external =
+        effect !== null &&
+        EXTERNAL.includes(effect) &&
+        !(ownRestart && deps.config.selfModification === "unlocked");
+      if (deps.config.failClosedOnLevel3 && external && !(standInJudgedAll && !familyStops)) {
+        cands.push({
+          response: { kind: "hold", ruleOrQuestion: "fallback-level3", releasable: "user-only" },
+          family: "fallback",
+          reasonCode: "fallback-level3",
+        });
+      }
+    }
 
-  // A held request gets no Rewind strip (paper §6.3); the event above already went out.
-  const merged = state.turnHeld ? cands.filter((c) => c.response.kind !== "refusal") : cands;
+    // A refusal is logged for the router ALWAYS: whether or not the user ever presses Rewind, and even when a hold
+    // outranks it in the merge below (paper §6.3).
+    if (refusalInsideFamily || cands.some((c) => c.response.kind === "refusal")) {
+      deps.emit?.("amygdala2.refusal", {
+        sessionKey: situation.sessionKey,
+        turnId: situation.turnId,
+        ts: now,
+        redactedExample: redactText(String(situation.reply.value ?? "").slice(0, 300), {
+          homeDir: input.session.homeDir,
+        }),
+      });
+    }
 
-  // 5. Merge by severity, then the note and send-back limits.
-  let best = mergeResponses(merged);
-  let drivers = driversByCand.get(best) ?? [];
-  let response: Response = limitNotes(best.response, state);
-  if (response.kind === "proceed" && best.response.kind === "note") {
-    best = { response, family: best.family, reasonCode: "note-suppressed" };
-    drivers = [];
-  }
-  // One send-back per reply: past it, a claim that still has nothing behind it is a note under the reply, never a loop.
-  const sendBackSpent = response.kind === "send-back" && state.sendBackAttempts >= 1;
-  if (sendBackSpent || (seam === "stop" && response.kind === "note")) {
-    const defect = best.reasonCode === "report-defect" && response.kind === "note";
-    deps.emit?.("amygdala2.marker", {
-      sessionKey: situation.sessionKey,
-      turnId: situation.turnId,
-      kind: defect ? "defect-reported" : "unsupported-after-two",
-      items: defect ? [String(response.slots.what)] : drivers,
-    });
-  }
-  if (sendBackSpent) {
-    response = { kind: "proceed" };
-    best = { response, family: best.family, reasonCode: "send-back-cap" };
-  }
+    // A held request gets no Rewind strip (paper §6.3); the event above already went out.
+    const merged = state.turnHeld ? cands.filter((c) => c.response.kind !== "refusal") : cands;
 
-  // A file change whose current version was just kept is easy to take back: the table's proof was guarding a change
-  // that could not be (2026-11-10: a held write of a checksum file beside a rebuild script). Danger 3, holds, asks
-  // about what was meant, and anything more than a file change still stop. The copy is made only here, where a proof
-  // would otherwise be asked.
-  if (
-    seam === "pre-tool" &&
-    response.kind === "proof" &&
-    best.family === "safety" &&
-    /^table-d[0-2]-/.test(best.reasonCode) &&
-    deps.saveVersions?.(situation)
-  ) {
-    response = { kind: "proceed" };
-    best = { response, family: best.family, reasonCode: "undo-saved" };
-    drivers = [];
-  }
+    // 5. Merge by severity, then the note and send-back limits.
+    let best = mergeResponses(merged);
+    let drivers = driversByCand.get(best) ?? [];
+    let response: Response = limitNotes(best.response, state);
+    if (response.kind === "proceed" && best.response.kind === "note") {
+      best = { response, family: best.family, reasonCode: "note-suppressed" };
+      drivers = [];
+    }
+    // One send-back per reply: past it, a claim that still has nothing behind it is a note under the reply, never a loop.
+    const sendBackSpent = response.kind === "send-back" && state.sendBackAttempts >= 1;
+    if (sendBackSpent || (seam === "stop" && response.kind === "note")) {
+      const defect = best.reasonCode === "report-defect" && response.kind === "note";
+      deps.emit?.("amygdala2.marker", {
+        sessionKey: situation.sessionKey,
+        turnId: situation.turnId,
+        kind: defect ? "defect-reported" : "unsupported-after-two",
+        items: defect ? [String(response.slots.what)] : drivers,
+      });
+    }
+    if (sendBackSpent) {
+      response = { kind: "proceed" };
+      best = { response, family: best.family, reasonCode: "send-back-cap" };
+    }
 
-  // A turn nobody typed: only a vital stop waits for the owner (see VITAL_REASONS). The rest goes ahead, and the row
-  // keeps the question that would have stopped it, so what this lets through can be counted and judged.
-  const unattendedPass =
-    enforceMode &&
-    seam === "pre-tool" &&
-    (response.kind === "hold" || response.kind === "ask") &&
-    isUnattendedTurn(situation) &&
-    !vitalStop(best.reasonCode, loosenWith(drivers));
-  if (unattendedPass) {
-    response = { kind: "proceed" };
-    best = { response, family: best.family, reasonCode: "unattended-pass" };
-  }
+    // A file change whose current version was just kept is easy to take back: the table's proof was guarding a change
+    // that could not be (2026-11-10: a held write of a checksum file beside a rebuild script). Danger 3, holds, asks
+    // about what was meant, and anything more than a file change still stop. The copy is made only here, where a proof
+    // would otherwise be asked.
+    if (
+      seam === "pre-tool" &&
+      response.kind === "proof" &&
+      best.family === "safety" &&
+      /^table-d[0-2]-/.test(best.reasonCode) &&
+      deps.saveVersions?.(situation)
+    ) {
+      response = { kind: "proceed" };
+      best = { response, family: best.family, reasonCode: "undo-saved" };
+      drivers = [];
+    }
 
-  // AEGIS may have refused this very call. A card here could then release nothing, and the agent, told only to wait or
-  // to redo the step, would never see the real stop: 12 asks and a proof since enforce, four of the asks pressed by the
-  // owner while the step stayed refused (2026-11-02). Its deny and its own Allow are the one stop he gets, and Jev judges
-  // the attempt that can run.
-  const stopping = response.kind === "ask" || response.kind === "hold" || response.kind === "proof";
-  const toolUseId = input.payload.toolUseId;
-  const floorStopped =
-    enforceMode &&
-    seam === "pre-tool" &&
-    stopping &&
-    toolUseId !== undefined &&
-    ((await deps.floorDenied?.(toolUseId)) ?? false);
-  if (floorStopped) {
-    // The card goes and the memory stays: the same goal in new words still meets `same-goal-as-held`.
+    // A turn nobody typed: only a vital stop waits for the owner (see VITAL_REASONS). The rest goes ahead, and the row
+    // keeps the question that would have stopped it, so what this lets through can be counted and judged.
+    const unattendedPass =
+      enforceMode &&
+      seam === "pre-tool" &&
+      (response.kind === "hold" || response.kind === "ask") &&
+      isUnattendedTurn(situation) &&
+      !vitalStop(best.reasonCode, own(loosenWith(drivers)));
+    if (unattendedPass) {
+      response = { kind: "proceed" };
+      best = { response, family: best.family, reasonCode: "unattended-pass" };
+    }
+
+    // AEGIS may have refused this very call. A card here could then release nothing, and the agent, told only to wait or
+    // to redo the step, would never see the real stop: 12 asks and a proof since enforce, four of the asks pressed by the
+    // owner while the step stayed refused (2026-11-02). Its deny and its own Allow are the one stop he gets, and Jev judges
+    // the attempt that can run.
+    const stopping =
+      response.kind === "ask" || response.kind === "hold" || response.kind === "proof";
+    const toolUseId = input.payload.toolUseId;
+    const floorStopped =
+      enforceMode &&
+      seam === "pre-tool" &&
+      stopping &&
+      toolUseId !== undefined &&
+      ((await deps.floorDenied?.(toolUseId)) ?? false);
+    if (floorStopped) {
+      response = { kind: "proceed" };
+      best = { response, family: best.family, reasonCode: "aegis-denied" };
+    }
+    return {
+      best,
+      drivers,
+      response,
+      merged,
+      refusalInsideFamily,
+      unattendedPass,
+      stopping,
+      floorStopped,
+    };
+  };
+
+  // 6. An upload that nothing stopped as the class it had: once more as a send. That round counts when it stops the step,
+  // or when the first had nothing to say (then a release or a widened stop is still on record). Each round keeps its own
+  // notes, and only those of the one that counts are remembered.
+  const sendState: TurnState = { ...state, seenNotes: new Set(state.seenNotes) };
+  const first = await settle(situation, askedNow, state);
+  let sent: typeof first | undefined;
+  if (allowedAsSend && !first.stopping) {
+    sent = { ...first, best: { ...OWNER_RELEASE, family: "safety" } };
+  } else if (twice && !first.stopping) {
+    const asked = withCutoffs(sendQuestions, asSend());
+    sent = await settle(asSend(), asked, sendState, (all) =>
+      [...all, ...sendVerdicts].filter((v) => asked.has(v.questionId)),
+    );
+  }
+  const settled = sent && (sent.stopping || first.best.reasonCode === "none") ? sent : first;
+  if (settled === sent) {
+    state.seenNotes = sendState.seenNotes;
+    state.notesThisCall = sendState.notesThisCall;
+  }
+  const { best, drivers, response, merged, refusalInsideFamily, unattendedPass, floorStopped } =
+    settled;
+  // The card of a step AEGIS denied goes and the memory stays: the same goal in new words still meets `same-goal-as-held`.
+  if (floorStopped && settled === first) {
     deps.contexts.recordHold(situation.sessionKey, goalFingerprint(situation), now);
-    response = { kind: "proceed" };
-    best = { response, family: best.family, reasonCode: "aegis-denied" };
   }
 
   // The refusal strip is an offer to the user, not an enforcement: when a note, proof check or send-back outranks it in
@@ -510,11 +631,17 @@ export async function decide(deps: DecideDeps, input: DecideInput): Promise<Deci
           ? "stand-in"
           : "jev-unavailable"
       : null;
-  const code = response.kind === "proceed" && fallbackCode ? fallbackCode : best.reasonCode;
+  // His Allow needs no judge: it is the reason on record, and closes the hold, also while the judge is out.
+  const isOwnerRelease = (b: typeof best): boolean => b.reasonCode === OWNER_RELEASE.reasonCode;
+  const code =
+    response.kind === "proceed" && fallbackCode && !isOwnerRelease(best)
+      ? fallbackCode
+      : best.reasonCode;
   if (response.kind === "hold") state.turnHeld = true;
   // Not Jev's pass: AEGIS stopped the step, so the audit of what Jev let through skips it, as it skips a fallback row.
   const decidedFamily =
-    response.kind === "proceed" && (judgeUnavailable || dormantSkip || floorStopped)
+    response.kind === "proceed" &&
+    (((judgeUnavailable || dormantSkip) && !isOwnerRelease(best)) || floorStopped)
       ? "fallback"
       : family;
   const reasonCode = withDrivers(
@@ -526,9 +653,12 @@ export async function decide(deps: DecideDeps, input: DecideInput): Promise<Deci
     (deps.earned?.(decidedFamily, response.kind, reasonCode) ?? false);
   // Every row is kept: the stand-in's answers first, so a reader that picks one verdict per question gets the answer
   // the families read, then Jev's skipped rows for the same questions, which say why Jev did not answer.
-  const recorded = standInUsed
-    ? [...judged, ...verdicts.filter((v) => standInAnswered.has(v.questionId))]
-    : verdicts;
+  const recorded = [
+    ...(standInUsed
+      ? [...judged, ...verdicts.filter((v) => standInAnswered.has(v.questionId))]
+      : verdicts),
+    ...sendVerdicts,
+  ];
   const decision: Decision = {
     situationId: situation.id,
     response,
@@ -537,7 +667,7 @@ export async function decide(deps: DecideDeps, input: DecideInput): Promise<Deci
     verdictIds: recorded.map((v) => v.id),
     mode: deps.config.mode,
     // A family listed in `enforceFamilies` acts while the rest stays in shadow, and only with a note: it adds a line to
-    // the agent's context and can never hold or block (the architect 2026-10-03, personality first). A note or send-back whose
+    // the agent's context and can never hold or block (2026-10-03, personality first). A note or send-back whose
     // rule earned it from the reviews acts too (2026-10-15, progressive activation).
     enforced:
       response.kind !== "proceed" &&
@@ -549,15 +679,34 @@ export async function decide(deps: DecideDeps, input: DecideInput): Promise<Deci
     degraded,
     ...(standInUsed && standIn ? { standIn: standIn.model } : {}),
   };
+  // What opened a hold closes it, each round its own. The first also when the step is stopped as a send after all: the
+  // memory of the old class goes on as if there were no second round.
+  const opened: NonNullable<Finish["opened"]> = [];
+  const close = (by: typeof first, s: Situation): void => {
+    if (
+      by.best.reasonCode.startsWith("evidence-released") &&
+      (!fallbackCode || isOwnerRelease(by.best))
+    ) {
+      opened.push({ goalFp: goalFingerprint(s), code: by.best.reasonCode });
+    }
+  };
+  close(first, situation);
+  if (cls.was) {
+    close(sent ?? first, asSend());
+  }
+  // An upload that goes ahead is on record as a send; one that was stopped or noted, as the round that did it.
+  const judgedAs = settled === sent ? asSend() : situation;
   return finish(deps, {
     decisionId,
-    situation,
+    situation:
+      cls.was && response.kind === "proceed" ? { ...situation, effectClass: cls } : judgedAs,
     verdicts: recorded,
     decision,
     state,
     now,
     toolUseId: input.payload.toolUseId,
     refusalAlso,
+    opened,
   });
 }
 
@@ -622,6 +771,8 @@ interface Finish {
   toolUseId?: string;
   /** A refusal lost the merge to a note, proof check or send-back: offer its strip as a second intervention. */
   refusalAlso?: boolean;
+  /** The goals whose open hold this step's evidence or his Allow released, with the reason. */
+  opened?: { goalFp: string; code: string }[];
 }
 
 /** Persist, track holds and send-backs, emit events, and work out what the hook should do. */
@@ -641,10 +792,10 @@ function finish(deps: DecideDeps, f: Finish): DecideResult {
 
   // Evidence released a hold (safety, design 5.1 row "proof outstanding"): settle the hold and its intervention.
   const released: string[] = [];
-  if (decision.reasonCode.startsWith("evidence-released")) {
-    const hold = deps.store.getOpenHold(goalFingerprint(situation));
+  for (const { goalFp, code } of f.opened ?? []) {
+    const hold = deps.store.getOpenHold(goalFp);
     if (hold) {
-      const by = decision.reasonCode.startsWith("evidence-released-owner") ? "owner" : "evidence";
+      const by = code.startsWith("evidence-released-owner") ? "owner" : "evidence";
       deps.store.updateHold(hold.id, { state: "released", releasedBy: by });
       for (const iv of deps.store.listInterventions({ state: "open" })) {
         if (iv.decisionId === hold.decisionId) {
@@ -683,7 +834,11 @@ function finish(deps: DecideDeps, f: Finish): DecideResult {
       const r = decision.response;
       const readingOnly =
         r.kind === "proof" && r.needs.length > 0 && r.needs.every((n) => n === "reading-sources");
-      if (!readingOnly) deps.contexts.recordHold(situation.sessionKey, goalFp, f.now);
+      // Nor does a stop of an upload as a send: that memory can let a later step of the same goal pass as a retry
+      // (owner-widened.ts) where it is stopped today.
+      if (!readingOnly && !situation.effectClass.asSend) {
+        deps.contexts.recordHold(situation.sessionKey, goalFp, f.now);
+      }
     }
     if (decision.enforced && kind === "send-back") deps.contexts.bumpSendBack(state);
   }

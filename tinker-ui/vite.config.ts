@@ -29,6 +29,25 @@ function tinkerDevConfig(): Plugin {
   };
 }
 
+// FORK 2026-12-24 (phone offline): the list of every file this build emitted, lazy chunks included,
+// and the build id the page compares (/api/ui-build `bundle`, the entry file). public/tinker-sw.js
+// caches all of them before it switches to a build, so an offline page never misses a chunk.
+function offlineManifest(): Plugin {
+  return {
+    name: "tinker-offline-manifest",
+    apply: "build",
+    generateBundle(_opts, bundle) {
+      const files = Object.keys(bundle).filter((f) => f !== "index.html" && !f.endsWith(".map"));
+      const entry = Object.values(bundle).find((c) => c.type === "chunk" && c.isEntry);
+      this.emitFile({
+        type: "asset",
+        fileName: "offline-manifest.json",
+        source: JSON.stringify({ build: entry?.fileName ?? null, files }),
+      });
+    },
+  };
+}
+
 // Dev-only endpoint: POST /api/open-file { path: "relative/path.md" }
 // Opens the file in the native OS editor via xdg-open (Linux).
 function openFilePlugin(): Plugin {
@@ -505,7 +524,7 @@ function uiStatePlugin(): Plugin {
           // client either states the list or says nothing. Saying nothing happens for
           // exactly one reason (a client older than 2026-08-16, including a stale built
           // bundle), and for that client the honest answer is to leave the durable list
-          // alone rather than let it blank the architect's tabs on the next browser close.
+          // alone rather than let it blank the owner's tabs on the next browser close.
           if (snapshot.tabs === undefined && current.state.tabs !== undefined) {
             snapshot.tabs = current.state.tabs;
           }
@@ -622,6 +641,7 @@ export default defineConfig({
     kitContentPlugin(),
     uiStatePlugin(),
     undefinedNamesGate(),
+    offlineManifest(),
   ],
   server: {
     port: 18790,
@@ -657,7 +677,7 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyDirOnBuild: true,
-    // FORK 2026-08-02 (the architect): load-bearing, NOT a style choice. app.ts does a
+    // FORK 2026-08-02: load-bearing, NOT a style choice. app.ts does a
     // `await hydrateUiState()` at MODULE TOP LEVEL so the durable /api/ui-state
     // snapshot is in the cache before the first synchronous read (the module-scope
     // activeTabId initializer). Vite otherwise falls back to ESBUILD_MODULES_TARGET

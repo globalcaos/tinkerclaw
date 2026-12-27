@@ -23,6 +23,7 @@ type Mode = "silent" | "answer" | "close";
 let wss: WebSocketServer;
 let stateDir: string;
 let spawnCalls: number;
+let lastTask: unknown;
 let mode: Mode;
 
 beforeEach(async () => {
@@ -41,6 +42,7 @@ beforeEach(async () => {
       }
       if (f.method === "fork.subagents.spawn") {
         spawnCalls += 1;
+        lastTask = f.params.task;
         if (mode === "answer") {
           sock.send(
             JSON.stringify({
@@ -65,9 +67,13 @@ afterEach(async () => {
   fs.rmSync(stateDir, { recursive: true, force: true });
 });
 
-async function runCli(extra: string[] = []): Promise<{ code: number | null; out: unknown }> {
+async function runCli(
+  extra: string[] = [],
+  stdin?: string,
+): Promise<{ code: number | null; out: unknown }> {
   const port = (wss.address() as { port: number }).port;
-  const child = spawn(process.execPath, [CLI, "--task", "probe", "--json", ...extra], {
+  const task = stdin === undefined ? "probe" : "-";
+  const child = spawn(process.execPath, [CLI, "--task", task, "--json", ...extra], {
     env: {
       ...process.env,
       OPENCLAW_GATEWAY_URL: `http://127.0.0.1:${port}`,
@@ -77,6 +83,7 @@ async function runCli(extra: string[] = []): Promise<{ code: number | null; out:
       OPENCLAW_SPAWN_ACK_TIMEOUT_MS: "1500",
     },
   });
+  child.stdin.end(stdin);
   let out = "";
   child.stdout.on("data", (c) => (out += c));
   const code = await new Promise<number | null>((r) => child.on("close", r));
@@ -115,5 +122,12 @@ describe("openclaw-spawn-subagent ack timeout", () => {
     expect(second.code).toBe(4);
     expect(second.out).toMatchObject({ ok: false, ackTimedOut: true });
     expect(spawnCalls).toBe(1);
+  }, 10_000);
+
+  it("takes a task from stdin that is too long for a command line", async () => {
+    mode = "answer";
+    const task = "sum up this page – ".repeat(10_000);
+    expect((await runCli([], task)).code).toBe(0);
+    expect(lastTask).toBe(task);
   }, 10_000);
 });

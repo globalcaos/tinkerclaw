@@ -8,7 +8,6 @@ import {
 import {
   fetchTokenReport,
   tokenUsageGroup,
-  weeklyRunningTotals,
   type TokenReport,
   type TokenRow,
 } from "./token-users.ts";
@@ -42,17 +41,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("weeklyRunningTotals", () => {
-  it("adds the days up and starts again on the reset weekday", () => {
-    expect(weeklyRunningTotals(DAYS, [1, 2, 4, 8, 16])).toEqual([1, 3, 4, 12, 28]);
-    // a week that restarts on Wednesday instead
-    expect(weeklyRunningTotals(DAYS, [1, 2, 4, 8, 16], 3)).toEqual([1, 3, 7, 15, 16]);
-    expect(weeklyRunningTotals(DAYS, [])).toEqual([0, 0, 0, 0, 0]);
-  });
-});
-
 describe("tokenUsageGroup", () => {
-  it("draws one line per person, in the report's order: the week so far, one point per day", () => {
+  it("draws one line per person, in the report's order: the tokens of each day, log axis", () => {
     const g = tokenUsageGroup(
       report([
         row("Ana", [1, 2, 4, 8, 16]),
@@ -62,26 +52,25 @@ describe("tokenUsageGroup", () => {
     )!;
     expect(g.key).toBe("tokens");
     expect(g.first).toBe(true);
-    // the last day is a Wednesday: 2 days into this week, plus last week
-    expect(g.spanDays).toBe(9);
-    expect(g.accent).toBe("resets Mon 07:00");
+    expect(g.spanDays).toBe(14);
+    expect(g.logY).toBe(true);
+    expect(g.accent).toBe("per day · log scale");
     expect(g.series.map((s) => s.label)).toEqual(["Ana", "Ben", "Cleo (revoked)"]);
     const ana = g.series[0];
-    expect(ana.points.map((p) => p.value)).toEqual([1, 3, 4, 12, 28]);
-    expect(ana.cumulative).toBeUndefined(); // the weekly restart is ours; the chart must not add again
+    // each day's own tokens: no running total, no Monday restart
+    expect(ana.points.map((p) => p.value)).toEqual([1, 2, 4, 8, 16]);
+    expect(ana.cumulative).toBeUndefined();
     // noon UTC of each day, so every value lands on its own calendar day
     expect(new Date(ana.points[2].ts).toISOString()).toBe("2026-11-16T12:00:00.000Z");
     // a person with no calls still has a line, flat at zero
     expect(g.series[1].points.every((p) => p.value === 0)).toBe(true);
   });
 
-  it("takes the reset day and hour from the report", () => {
+  it("ignores the server's old weekly reset", () => {
     const g = tokenUsageGroup(
       report([row("Ana", [1, 2, 4, 8, 16])], { reset: { weekday: 3, hour: 9 } }),
     )!;
-    expect(g.accent).toBe("resets Wed 09:00");
-    expect(g.spanDays).toBe(7); // the last day IS the reset day: last week only
-    expect(g.series[0].points.map((p) => p.value)).toEqual([1, 3, 7, 15, 16]);
+    expect(g.series[0].points.map((p) => p.value)).toEqual([1, 2, 4, 8, 16]);
   });
 
   it("draws the agent's own owner on the same axis as everyone else", () => {
@@ -122,7 +111,7 @@ describe("the tokens chart among the other Pulse graphs", () => {
     expect(order(renderPresenceGraphsHtml([other, tokens]))).toEqual(["stars", "tokens"]);
   });
 
-  it("opens on last week and this one, from last week's reset day", () => {
+  it("opens on the last two weeks", () => {
     const days = Array.from({ length: 60 }, (_, i) =>
       new Date(Date.UTC(2026, 8, 20 + i)).toISOString().slice(0, 10),
     );
@@ -137,14 +126,30 @@ describe("the tokens chart among the other Pulse graphs", () => {
         { days },
       ),
     )!;
-    // 60 days from 20 Sep end on Wed 18 Nov: this week's Monday is the 16th, last week's the 9th.
     expect(days[days.length - 1]).toBe("2026-11-18");
-    // a dot is drawn only for a point inside the window: Mon 9 → Wed 18, both included
-    expect(circles(renderPresenceGraphsHtml([g]), 0)).toBe(10);
+    // a dot is drawn only for a point inside the window: Wed 4 → Wed 18, both included
+    expect(circles(renderPresenceGraphsHtml([g]), 0)).toBe(15);
     expect(circles(renderPresenceGraphsHtml([{ ...g, spanDays: undefined }]), 0)).toBe(60);
   });
 
-  it("labels its axis in billions once a week passes a billion tokens", () => {
+  it("labels its log axis by powers of ten and keeps a zero day on the bottom line", () => {
+    const g = tokenUsageGroup(report([row("Ana", [0, 5e4, 2e6, 9e7, 0])]))!;
+    const html = renderPresenceGraphsHtml([g]);
+    const labs = [
+      ...new DOMParser().parseFromString(html, "text/html").querySelectorAll(".pg-ylab"),
+    ].map((t) => t.textContent);
+    expect(labs).toEqual(["10k", "100k", "1M", "10M", "100M"]);
+    // every dot stays inside the plot, the zero days included
+    const ys = [
+      ...new DOMParser()
+        .parseFromString(html, "text/html")
+        .querySelectorAll('circle[data-sid="0"]'),
+    ].map((c) => Number(c.getAttribute("cy")));
+    expect(ys.every((y) => Number.isFinite(y))).toBe(true);
+    expect(ys[0]).toBe(Math.max(...ys));
+  });
+
+  it("labels its axis in billions once a day passes a billion tokens", () => {
     const big = tokenUsageGroup(report([row("Ana", [0, 0, 0, 1.5e9, 3e9])]))!;
     const html = renderPresenceGraphsHtml([big]);
     expect(html).toMatch(/>\d+(?:\.\d)?B</);

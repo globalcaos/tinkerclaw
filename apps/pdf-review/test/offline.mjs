@@ -62,7 +62,8 @@ const until = async (fn, ms, step = 500) => { for (let t = 0; t < ms; t += step)
 async function comment(page, note) {
   await page.tap("#selectTool");
   const span = await page.evaluateHandle(() => {
-    const all = [...document.querySelectorAll(".textLayer span")];
+    // Tagged PDFs wrap the text in display:contents spans with no box to tap.
+    const all = [...document.querySelectorAll(".textLayer span")].filter((s) => s.getClientRects().length);
     return all.find((s) => /first/.test(s.textContent)) || all.find((s) => s.textContent.trim().length > 3 && s.getBoundingClientRect().top > 80);
   });
   const box = await span.asElement().boundingBox();

@@ -21,6 +21,7 @@ vi.mock("../logging/diagnostic-runtime.js", () => ({
 type CommandQueueModule = typeof import("./command-queue.js");
 
 let clearCommandLane: CommandQueueModule["clearCommandLane"];
+let describeQueuedSession: CommandQueueModule["describeQueuedSession"];
 let CommandLaneClearedError: CommandQueueModule["CommandLaneClearedError"];
 let enqueueCommand: CommandQueueModule["enqueueCommand"];
 let enqueueCommandInLane: CommandQueueModule["enqueueCommandInLane"];
@@ -62,6 +63,7 @@ describe("command queue", () => {
     ({
       clearCommandLane,
       CommandLaneClearedError,
+      describeQueuedSession,
       enqueueCommand,
       enqueueCommandInLane,
       GatewayDrainingError,
@@ -533,6 +535,112 @@ describe("command queue", () => {
     } finally {
       nowSpy.mockRestore();
     }
+  });
+
+  // FORK 2026-12-22: bug-log sessions-lane-reserve-starves-aged-tickets.
+  it("lets an aged ticket take one reserved slot by itself, and keeps the last one for the owner", async () => {
+    vi.useFakeTimers();
+    const lane = "prio-aged-reserve";
+    setCommandLaneConcurrency(lane, 4);
+    setCommandLaneReserve(lane, 2);
+    const gate = createDeferred();
+    const started: string[] = [];
+    const hold = (id: string) => async () => {
+      started.push(id);
+      await gate.promise;
+    };
+    const bg = { priority: LanePriority.Background };
+    const tasks = [
+      enqueueCommandInLane(lane, hold("bg1"), bg),
+      enqueueCommandInLane(lane, hold("bg2"), bg),
+      enqueueCommandInLane(lane, hold("bg3"), bg),
+      enqueueCommandInLane(lane, hold("bg4"), bg),
+    ];
+    expect(started).toEqual(["bg1", "bg2"]);
+    await vi.advanceTimersByTimeAsync(9 * 60_000);
+    expect(started).toEqual(["bg1", "bg2"]);
+    // Ten minutes: Background has aged to the owner class. No enqueue and no finished task: the wake timer pumps.
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(started).toEqual(["bg1", "bg2", "bg3"]);
+    tasks.push(enqueueCommandInLane(lane, hold("owner"), { priority: LanePriority.Owner }));
+    expect(started).toEqual(["bg1", "bg2", "bg3", "owner"]);
+    gate.resolve();
+    await Promise.all(tasks);
+    expect(started).toEqual(["bg1", "bg2", "bg3", "owner", "bg4"]);
+  });
+
+  // FORK 2026-12-22: bug-log aged-ticket-beats-owner-prompt.
+  it("hands a freed slot to the owner's prompt before a ticket that only aged into the owner class", async () => {
+    vi.useFakeTimers();
+    const lane = "prio-owner-tie";
+    setCommandLaneConcurrency(lane, 1);
+    const gate = createDeferred();
+    const order: string[] = [];
+    const first = enqueueCommandInLane(lane, () => gate.promise);
+    const ticket = enqueueCommandInLane(lane, async () => void order.push("ticket"), {
+      priority: LanePriority.Background,
+    });
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    const owner = enqueueCommandInLane(lane, async () => void order.push("owner"), {
+      priority: LanePriority.Owner,
+    });
+    gate.resolve();
+    await Promise.all([first, ticket, owner]);
+    expect(order).toEqual(["owner", "ticket"]);
+  });
+
+  it("names a long wait with its holders, once, then again after five minutes", async () => {
+    vi.useFakeTimers();
+    const lane = "wait-named";
+    setCommandLaneConcurrency(lane, 1);
+    const gate = createDeferred();
+    const holder = enqueueCommandInLane(lane, () => gate.promise, {
+      label: "agent:main:tinker:holder",
+    });
+    const waiter = enqueueCommandInLane(lane, async () => {}, {
+      label: "agent:main:tinker:waiter",
+    });
+    const waitingLines = () =>
+      diagnosticMocks.diag.warn.mock.calls
+        .map((c) => String(c[0]))
+        .filter((m) => m.startsWith("lane waiting:"));
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(waitingLines()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(waitingLines()).toHaveLength(1);
+    expect(waitingLines()[0]).toContain(`lane=${lane} for=agent:main:tinker:waiter`);
+    expect(waitingLines()[0]).toContain("holders=[agent:main:tinker:holder:3m]");
+    await vi.advanceTimersByTimeAsync(4 * 60_000);
+    expect(waitingLines()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(waitingLines()).toHaveLength(2);
+    gate.resolve();
+    await Promise.all([holder, waiter]);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(waitingLines()).toHaveLength(2);
+  });
+
+  it("describes where a session's prompt waits, the global lane first", async () => {
+    vi.useFakeTimers();
+    const key = "agent:main:tinker:abc";
+    expect(describeQueuedSession(key)).toBeUndefined();
+    setCommandLaneConcurrency("desc-global", 1);
+    setCommandLaneConcurrency("session:desc", 1);
+    const g1 = createDeferred();
+    const g2 = createDeferred();
+    const tasks = [
+      enqueueCommandInLane("desc-global", () => g1.promise),
+      enqueueCommandInLane("session:desc", () => g2.promise),
+      enqueueCommandInLane("session:desc", async () => {}, { label: key }),
+    ];
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(describeQueuedSession(key)).toBe("queued:session:desc:1/1:12s");
+    tasks.push(enqueueCommandInLane("desc-global", async () => {}, { label: key }));
+    expect(describeQueuedSession(key)).toBe("queued:desc-global:1/1:0s");
+    g1.resolve();
+    g2.resolve();
+    await Promise.all(tasks);
+    expect(describeQueuedSession(key)).toBeUndefined();
   });
 
   it("keeps first-come order when no task names a priority, under a reserve too", async () => {

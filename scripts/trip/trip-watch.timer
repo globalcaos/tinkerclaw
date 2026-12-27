@@ -1,4 +1,4 @@
-# FORK 2026-10-19 (the architect: phone app) — run trip-watch.service every 10 minutes.
+# FORK 2026-10-19 (phone app) — run trip-watch.service every 10 minutes.
 [Unit]
 Description=Trip corner: flight status watch every 10 minutes
 

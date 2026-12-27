@@ -457,6 +457,8 @@ export async function sweepNow({
   if (!a) {
     return { ok: false, area, why: "no such area with a root chat" };
   }
+  // FORK 2026-12-20: a fresh minion answer before the sweep (createLiveness refresh); a CLI liveness has none.
+  await liveness.refresh?.(now);
   const live = liveness.at(now);
   const feed = boardFeed({
     dir: taskCardsDirFor(deskFile),
@@ -531,6 +533,8 @@ export function startReminderLoop({
       const out = [];
       for (const a of areas) {
         const t = now();
+        // FORK 2026-12-20 (stuck sweep): a fresh minion answer first, so a ticket's running job is seen this pass.
+        await liveness.refresh?.(t);
         const live = liveness.at(t);
         const state = readReminderState(deskFile);
         const on = autoRemindOn(readAutoRemind(deskFile), state, a.id, a.rootKey);

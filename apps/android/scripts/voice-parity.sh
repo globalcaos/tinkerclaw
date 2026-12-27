@@ -2,7 +2,7 @@
 # voice-parity.sh — does the app's closed-app voice (JarvisVoiceFx.kt) match the page's voice
 # (tinker-ui voice-in-browser.ts + voice-intonation.ts)? Prints each mismatch, exit 1 if any.
 #
-# Why (2026-10-22): the architect tuned the phone voice on the page for two hours (intonation 2.2 -> 3.0,
+# Why (2026-10-22): The owner tuned the phone voice on the page for two hours (intonation 2.2 -> 3.0,
 # a singing metallic fork, its octave, split, grid and volume). The app kept its own copy for
 # jarvis.say with the app closed, and only a comment said it lagged.
 # Since 2026-10-23 (plan "phone app self-update", step 4) both read ONE file, the factory content

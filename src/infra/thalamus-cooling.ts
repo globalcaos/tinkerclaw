@@ -21,6 +21,8 @@
 // WHOSE LIMIT (2026-12-04). A Claude limit, the whole supply's or one model's (`model:fable`), is the ACCOUNT's. Each is
 // filed with the account that hit it and counts only while the machine is on that account: after a switch Claude is open
 // at once, whoever made the switch, and after a switch back it is closed again. Unknown on either side = it counts.
+// Each account has its own key (`anthropic@<account>`, `model:fable@<account>`), so a limit of one never replaces
+// another's (2026-12-23). A reader gets plain keys: of the limits that count for one supply, the longest.
 //
 // SAME CONTRACT AS orca-bias-store.ts: a file written through a temp file and a rename, read through an
 // (mtimeMs, size) cache, never throws, a miss is "nothing cooling".
@@ -36,7 +38,7 @@ import { resolveRetryAfterSeconds } from "../agents/rate-limit-reset.js";
 import { modelLimitFamily, supplyOf, type SupplyId } from "../shared/thalamus-supply.js";
 import { liveClaudeLoginId } from "./claude-login.js";
 
-/** How long a supply cools when the error states no reset time (the architect: 30 minutes). */
+/** How long a supply cools when the error states no reset time (the owner: 30 minutes). */
 export const DEFAULT_COOLING_MS = 30 * 60 * 1000;
 
 /** The failover reasons that mean "this supply is spent for now". */
@@ -75,6 +77,11 @@ function accountFor(key: string, named: string | undefined): string | undefined 
   return key === "anthropic" || key.startsWith("model:")
     ? (named ?? liveClaudeLoginId())
     : undefined;
+}
+
+/** The key an entry is filed under: with a known account, that account's own. */
+function fileKey(key: string, account: string | undefined): SupplyId {
+  return (account ? `${key}@${account}` : key) as SupplyId;
 }
 
 /** An earlier entry still speaks for this account: the same one, or either is unknown. */
@@ -171,9 +178,10 @@ export function readThalamusCooling(opts?: {
     return empty;
   }
   const all = readFileCached(file);
-  for (const [supply, e] of Object.entries(all) as [SupplyId, CoolingEntry][]) {
+  for (const [key, e] of Object.entries(all) as [SupplyId, CoolingEntry][]) {
+    const supply = key.split("@")[0] as SupplyId;
     if (
-      e.until > nowMs &&
+      e.until > (empty.until.get(supply) ?? nowMs) &&
       (e.account === undefined || sameAccount(e.account, opts?.liveAccount ?? liveClaudeLoginId()))
     ) {
       empty.set.add(supply);
@@ -210,8 +218,9 @@ export function recordModelLimit(input: {
     const stated = input.untilMs !== undefined && input.untilMs > nowMs;
     const until = stated ? (input.untilMs as number) : nowMs + DEFAULT_COOLING_MS;
     const current = readFileCached(file);
-    const prior = current[key as SupplyId];
     const account = accountFor(key, input.account);
+    const ownKey = fileKey(key, account);
+    const prior = current[ownKey];
     const entry: CoolingEntry =
       prior && prior.until > until && sameAccount(prior.account, account)
         ? prior
@@ -228,7 +237,7 @@ export function recordModelLimit(input: {
     for (const [s, e] of Object.entries(current) as [SupplyId, CoolingEntry][]) {
       if (e.until > nowMs) next[s] = e;
     }
-    next[key as SupplyId] = entry;
+    next[ownKey] = entry;
     mkdirSync(dirname(file), { recursive: true });
     const tmp = `${file}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n");
@@ -285,8 +294,9 @@ export function recordSupplyLimit(
         : resolveRetryAfterSeconds(input.error, nowMs);
     const until = nowMs + (seconds !== undefined ? seconds * 1000 : DEFAULT_COOLING_MS);
     const current = readFileCached(file);
-    const prior = current[supply];
     const account = accountFor(supply, input.account);
+    const ownKey = fileKey(supply, account);
+    const prior = current[ownKey];
     // A later limit never shortens an earlier, longer one of the same account.
     const entry: CoolingEntry =
       prior && prior.until > until && sameAccount(prior.account, account)
@@ -306,7 +316,7 @@ export function recordSupplyLimit(
     for (const [s, e] of Object.entries(current) as [SupplyId, CoolingEntry][]) {
       if (e.until > nowMs) next[s] = e; // expired entries are dropped on every write
     }
-    next[supply] = entry;
+    next[ownKey] = entry;
     mkdirSync(dirname(file), { recursive: true });
     const tmp = `${file}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n");

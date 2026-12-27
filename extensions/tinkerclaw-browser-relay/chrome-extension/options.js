@@ -34,8 +34,10 @@ function isLoopbackHostName(host) {
   return h === "localhost" || h === "::1" || h === "::ffff:127.0.0.1" || /^127\./.test(h);
 }
 
+/** The host as it goes into a URL, where an IPv6 address needs brackets. */
 function readHost() {
-  return (hostEl.value || "").trim() || DEFAULT_HOST;
+  const host = (hostEl.value || "").trim() || DEFAULT_HOST;
+  return host.split(":").length > 2 && !host.startsWith("[") ? `[${host}]` : host;
 }
 
 /**

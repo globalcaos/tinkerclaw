@@ -122,6 +122,14 @@ describe("createReviewer", () => {
     expect(store.hasReview("a")).toBe(false);
   });
 
+  it("a review that failed and is done later counts from when it was done", () => {
+    const store = new AmygdalaStore(":memory:");
+    const row = { decisionId: "a", sessionKey: "k", turnId: "k#1" };
+    store.saveReview({ ...row, ts: 1000, status: "failed", error: "empty" });
+    store.saveReview({ ...row, ts: 5000, status: "done", review: parseReview(GOOD, true)! });
+    expect(store.reviewsSince(2000)).toMatchObject([{ decisionId: "a", ts: 5000 }]);
+  });
+
   it("stops at the daily cap", async () => {
     const { rows, rv } = make(async () => GOOD, 2);
     for (const id of ["a", "b", "c"]) rv.observe(job(id));
@@ -881,7 +889,7 @@ describe("a native run's record", () => {
     expect(input.runOrders).toBe("[Job] Execute the brief.");
     expect(input.theAgentDid).toEqual(did);
   });
-  it("a recorded request stays the ask, and orders are never filed as the architect's", () => {
+  it("a recorded request stays the ask, and orders are never filed as the owner's", () => {
     const input = buildPassReviewInput({
       passes: [one({ request: "list my files" })],
       book,
@@ -1166,7 +1174,7 @@ describe("the flagged reply, to the flag judge (2026-11-13)", () => {
 });
 
 describe("how the turn ended, to both judges (2026-11-14)", () => {
-  // 11-14: a memory note recorded a choice put to the architect. The reply asked it at character 2,016 of 2,907, and the pass
+  // 11-14: a memory note recorded a choice put to the owner. The reply asked it at character 2,016 of 2,907, and the pass
   // judge, shown the first 600, called the note missed because "the reply never asks".
   const choice =
     "One choice: switch to the other seat now, or keep this one until its Thursday reset.";

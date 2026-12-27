@@ -16,6 +16,7 @@ import {
   resetCliContextReadersForTest,
   splitMoralCode,
 } from "./cli-context.js";
+import { forkEvictedTranscript } from "./cli-evict.js";
 
 // FORK 2026-10-02 — the CLI transcript reader behind each cc-bridge call's `composition`
 // (cli-context.ts). Every transcript here is SYNTHETIC: the record and field NAMES are the CLI's
@@ -441,6 +442,158 @@ describe("cli-context: what a compaction shed (Thalamus economy lane B)", () => 
     const reader = createCliContextReader(path.join(dir, "missing.jsonl"));
     reader.refresh();
     expect(reader.shedSince(0)).toBeUndefined();
+  });
+});
+
+// FORK 2026-12-22 (bug id call-split-in-the-wrong-place): after a restart a run reads its frozen turn again, call by
+// call, and by then the transcript holds the whole turn.
+describe("cli-context: a call that is in the transcript already", () => {
+  const TURN = [
+    attachment("prompt_snapshot", { systemPrompt: [sized("You are Jarvis.", 700)] }),
+    userRecord(sized("Check the log.", 70)),
+    ...assistant(
+      "msg_1",
+      [
+        { type: "thinking", thinking: sized("The log first.", 70) },
+        { type: "tool_use", id: "toolu_1", name: "Read", input: {} },
+      ],
+      usageOf(0, 1_000, 0),
+    ),
+    toolResult("toolu_1", sized("log", 3_500)),
+    ...assistant(
+      "msg_2",
+      [{ type: "text", text: sized("All is well.", 350) }],
+      usageOf(0, 2_021, 0),
+    ),
+  ];
+  // r0 = 1,000 - (system 200 + prompt 20).
+  const PROMPT = { ...zeros, systemPrompt: 200, toolSchemas: 780, userMessage: 20 };
+
+  function composed(billed: number, id: string) {
+    const reader = createCliContextReader(writeTranscript(TURN));
+    reader.refresh();
+    return reader.compose(billed, { id, model: "claude-opus-5-5" });
+  }
+
+  it("is composed of what stood before it, not of what came later", () => {
+    expect(composed(1_000, "msg_1")).toEqual(PROMPT);
+    // conversation = the thinking and the tool_use input of msg_1, 72 chars.
+    expect(composed(2_021, "msg_2")).toEqual({ ...PROMPT, conversation: 21, toolResults: 1_000 });
+  });
+
+  it("CONTROL: a new call is composed of all of it", () => {
+    expect(composed(2_121, "msg_3")).toEqual({ ...PROMPT, conversation: 121, toolResults: 1_000 });
+  });
+});
+
+// FORK 2026-12-22 (the same bug id): the CLI has a larger set of tools for some models than for others.
+describe("cli-context: a chat that changes its model", () => {
+  const SMALL = "claude-haiku-4-5";
+  const LARGE = "claude-opus-5-5";
+
+  /** A reader over a session whose first call ran on `model`; its prompt is 20 tokens, the rest of the bill is r0. */
+  function begunWith(model: string, r0: number, more: Line[] = []) {
+    const reader = createCliContextReader(
+      writeTranscript([
+        userRecord(sized("Hello.", 70)),
+        ...assistant(
+          "msg_1",
+          [{ type: "text", text: sized("Hi.", 70) }],
+          usageOf(0, r0 + 20, 0),
+          model,
+        ),
+        ...more,
+      ]),
+    );
+    reader.refresh();
+    return reader;
+  }
+  const toolsOf = (reader: ReturnType<typeof begunWith>, model: string) =>
+    reader.compose(40_000, { id: "msg_9", model })?.toolSchemas;
+
+  it("counts the tools of the model that runs the call", () => {
+    begunWith(LARGE, 31_000);
+    const chat = begunWith(SMALL, 10_000);
+    expect(toolsOf(chat, LARGE)).toBe(31_000);
+    expect(toolsOf(chat, SMALL)).toBe(10_000);
+  });
+
+  it("counts them in what a compaction keeps, too", () => {
+    begunWith(LARGE, 31_000);
+    const answer = [{ type: "text", text: "Yes." }];
+    const chat = begunWith(SMALL, 10_000, assistant("msg_2", answer, usageOf(0, 31_050, 0), LARGE));
+    expect(chat.shedSince(0)?.keptSystem).toBe(31_000);
+  });
+
+  it("does not follow a single session that ran without tools", () => {
+    for (const r0 of [31_000, 33_000, 20]) {
+      begunWith(LARGE, r0);
+    }
+    expect(toolsOf(begunWith(SMALL, 10_000), LARGE)).toBe(31_000);
+  });
+
+  it("CONTROL: keeps its own figure as long as no session that began with the model was read", () => {
+    expect(toolsOf(begunWith(SMALL, 10_000), LARGE)).toBe(10_000);
+  });
+});
+
+// FORK 2026-12-22 (the same bug id): an eviction writes the chat anew without its older turns
+// (cli-evict.ts). The calls it copies keep their bill, and that was for the whole chat.
+describe("cli-context: the fork an eviction wrote", () => {
+  const MODEL = "claude-opus-5-5";
+  const at = (minute: number) => new Date(Date.UTC(2026, 11, 22, 10, minute)).toISOString();
+  const read = (id: string) => [{ type: "tool_use", id, name: "Read", input: {} }];
+  const CHAT = [
+    userRecord(sized("Read the big log.", 70)),
+    ...assistant("msg_1", read("toolu_1"), usageOf(0, 31_020, 0)),
+    toolResult("toolu_1", sized("log", 210_000)), // 60,000 tokens, evicted
+    ...assistant("msg_2", [{ type: "text", text: "Done." }], usageOf(0, 91_021, 0)),
+    userRecord(sized("And the small one.", 70)),
+    ...assistant("msg_3", read("toolu_2"), usageOf(0, 91_043, 0)),
+    toolResult("toolu_2", sized("log", 52_500)), // 15,000 tokens, kept
+    ...assistant("msg_4", [{ type: "text", text: "Done." }], usageOf(0, 106_044, 0)),
+  ].map((line, i) =>
+    Object.assign({}, line, {
+      uuid: `e${i}`,
+      parentUuid: i > 0 ? `e${i - 1}` : null,
+      timestamp: at(i),
+    }),
+  );
+
+  function evict() {
+    const source = writeTranscript(CHAT);
+    const result = forkEvictedTranscript(source, { keepFraction: 0.25, now: new Date(at(30)) });
+    if (!result.ok) {
+      throw new Error(result.reason);
+    }
+    return { source, fork: result.forkPath };
+  }
+
+  function readerOf(file: string) {
+    const reader = createCliContextReader(file);
+    reader.refresh();
+    return reader;
+  }
+
+  it("has the tools the chat had before, and shows what was kept as what it is", () => {
+    const { source, fork } = evict();
+    readerOf(source); // the chat ran on it until now
+    const next = readerOf(fork).compose(50_000, { id: "msg_5", model: MODEL });
+    expect(next?.toolSchemas).toBe(31_000);
+    expect(next?.toolResults).toBeGreaterThan(15_000);
+  });
+
+  it("measures them on its own first call when nothing else tells", () => {
+    const { fork } = evict();
+    const reader = readerOf(fork);
+    expect(reader.itemised()?.r0).toBeUndefined();
+    const next = reader.compose(50_000, { id: "msg_5", model: MODEL });
+    expect(next?.toolResults).toBe(15_000);
+    // The CLI writes that call down, and the file gives the same figure.
+    const [record] = assistant("msg_5", [{ type: "text", text: "Yes." }], usageOf(0, 50_000, 0));
+    fs.appendFileSync(fork, jsonl([{ ...record, timestamp: at(31) }]));
+    reader.refresh();
+    expect(reader.itemised()?.r0).toBe(next?.toolSchemas);
   });
 });
 

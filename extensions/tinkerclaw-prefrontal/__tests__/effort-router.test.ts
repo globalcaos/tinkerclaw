@@ -20,6 +20,20 @@ describe("classifyEffort", () => {
     expect(classifyEffort("write tests for the auth module")).toBe("standard");
   });
 
+  it("a short word inside another word is not that word", () => {
+    for (const task of [
+      "change this button", // hi
+      "add a note field", // no
+      "tokenize the input", // ok
+      "update the information page", // format
+      "remove the yesterday filter", // yes
+    ]) {
+      expect(classifyEffort(task), task).toBe("standard");
+    }
+    expect(classifyEffort("ok, thanks!")).toBe("minimal");
+    expect(classifyEffort("Hi")).toBe("minimal");
+  });
+
   it("long messages with minimal keywords still classify as standard", () => {
     const long = "Please format " + "x".repeat(100);
     expect(classifyEffort(long)).toBe("standard");

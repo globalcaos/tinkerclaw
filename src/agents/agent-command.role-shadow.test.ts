@@ -9,7 +9,12 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 
 const policyBox = vi.hoisted(() => ({ rolePolicy: undefined as unknown }));
 // Enforce cases: which providers bill as available, and which extra keys the allowlist holds.
-const routeBox = vi.hoisted(() => ({ available: new Set<string>(), allowed: [] as string[] }));
+const routeBox = vi.hoisted(() => ({
+  sessionKey: "agent:main",
+  available: new Set<string>(),
+  allowed: [] as string[],
+  persistedThinking: undefined as string | undefined,
+}));
 vi.mock("../infra/usage-snapshot-store.js", async (original) => ({
   ...(await original<typeof import("../infra/usage-snapshot-store.js")>()),
   getBillingRouteView: (provider: string) => ({
@@ -89,7 +94,7 @@ vi.mock("./command/session-store.runtime.js", () => ({
 vi.mock("./command/session.js", () => ({
   resolveSession: () => ({
     sessionId: "session-1",
-    sessionKey: "agent:main",
+    sessionKey: routeBox.sessionKey,
     sessionEntry: state.sessionEntryMock ?? {
       sessionId: "session-1",
       updatedAt: Date.now(),
@@ -98,7 +103,7 @@ vi.mock("./command/session.js", () => ({
     sessionStore: state.sessionStoreMock,
     storePath: state.storePathMock,
     isNewSession: false,
-    persistedThinking: undefined,
+    persistedThinking: routeBox.persistedThinking,
     persistedVerbose: undefined,
   }),
 }));
@@ -338,7 +343,10 @@ vi.mock("./model-selection.js", () => ({
   }),
   modelKey: (p: string, m: string) => `${p}/${m}`,
   normalizeModelRef: (p: string, m: string) => ({ provider: p, model: m }),
-  parseModelRef: (m: string, p: string) => ({ provider: p, model: m }),
+  parseModelRef: (m: string, p: string) =>
+    m.includes("/")
+      ? { provider: m.split("/")[0], model: m.split("/")[1] }
+      : { provider: p, model: m },
   resolveConfiguredModelRef: () => ({ provider: "anthropic", model: "claude" }),
   resolveDefaultModelForAgent: () => ({ provider: "anthropic", model: "claude" }),
   resolveThinkingDefault: () => "low",
@@ -419,7 +427,8 @@ const keyAt = (ms: number) => `agent:main:tinker:${ms.toString(36)}`;
 const NEW_TICKET = keyAt(STAMP + 60_000);
 const OLD_TICKET = keyAt(STAMP - 86_400_000);
 const TASK = "TASK-TEXT-7f3a refactor the parser module and decide the design";
-const EXEC_TASK = "Rename the field fooBar and run the tests with vitest";
+// A mechanical task for Sonnet. Code would instead require Opus or Astra before the shadow runs.
+const EXEC_TASK = "Rename the field fooBar in the JSON file and check the schema";
 let storeFile = "";
 
 function roleShadowEvents() {
@@ -476,8 +485,10 @@ describe("agentCommand – role policy shadow at the subagent pick", () => {
     state.runAgentAttemptMock.mockResolvedValue(makeSuccessResult("anthropic", "claude"));
     state.sessionStoreMock = undefined;
     state.storePathMock = undefined;
+    routeBox.sessionKey = "agent:main";
     routeBox.available = new Set();
     routeBox.allowed = [];
+    routeBox.persistedThinking = undefined;
     const dir = mkdtempSync(join(tmpdir(), "role-shadow-spawn-"));
     const desk = join(dir, "state.json");
     writeFileSync(
@@ -503,6 +514,59 @@ describe("agentCommand – role policy shadow at the subagent pick", () => {
     policyBox.rolePolicy = undefined;
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
+  });
+
+  it("routes an unpinned headless completion through the worker share without saving a pin", async () => {
+    routeBox.sessionKey = "agent:main:orchestrator";
+    vi.stubEnv("OPENCLAW_GPT_RUNTIME", "embedded");
+    routeBox.available.add("openai-codex");
+    routeBox.allowed.push("openai-codex/gpt-6.3-astra");
+    await runSpawn({ thalamusSpawnSite: undefined, spawnDepth: undefined, spawnedBy: undefined });
+    expect(state.runWithModelFallbackMock.mock.calls[0]?.[0]).toMatchObject({
+      provider: "openai-codex",
+      model: "gpt-6.3-astra",
+    });
+    expect(state.runAgentAttemptMock.mock.calls[0]?.[0]).toMatchObject({
+      resolvedThinkLevel: "max",
+    });
+    expect(state.sessionEntryMock).not.toHaveProperty("modelOverride");
+  });
+
+  it("keeps the session's saved effort when the headless share picks the model", async () => {
+    routeBox.sessionKey = "agent:main:orchestrator";
+    routeBox.persistedThinking = "low";
+    vi.stubEnv("OPENCLAW_GPT_RUNTIME", "embedded");
+    routeBox.available.add("openai-codex");
+    routeBox.allowed.push("openai-codex/gpt-6.3-astra");
+    await runSpawn({ thalamusSpawnSite: undefined, spawnDepth: undefined, spawnedBy: undefined });
+    expect(state.runWithModelFallbackMock.mock.calls[0]?.[0]).toMatchObject({
+      provider: "openai-codex",
+      model: "gpt-6.3-astra",
+    });
+    expect(state.runAgentAttemptMock.mock.calls[0]?.[0]).toMatchObject({
+      resolvedThinkLevel: "low",
+    });
+  });
+
+  it("does not fall back to the default when no headless subscription is verified", async () => {
+    routeBox.sessionKey = "agent:main:orchestrator";
+    await expect(runSpawn({ thalamusSpawnSite: undefined, spawnDepth: undefined })).rejects.toThrow(
+      "No eligible subscription model for the headless requester",
+    );
+    expect(state.runWithModelFallbackMock).not.toHaveBeenCalled();
+  });
+
+  it("respects a stored picker choice on the headless requester", async () => {
+    routeBox.sessionKey = "agent:main:orchestrator";
+    await runSpawn({
+      providerOverride: "openai",
+      modelOverride: "gpt-5.4",
+      modelOverrideSource: "user",
+    });
+    expect(state.runWithModelFallbackMock.mock.calls[0]?.[0]).toMatchObject({
+      provider: "openai",
+      model: "gpt-5.4",
+    });
   });
 
   it("shadow: a new spawn records both picks once, and the run keeps the live model", async () => {

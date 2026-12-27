@@ -62,7 +62,7 @@ describe("detectSystemNotice", () => {
   });
 });
 
-// the architect 2026-10-03, about a restart resume that reached his chat behind Thalamus's advice and drew as his bubble:
+// The owner 2026-10-03, about a restart resume that reached his chat behind Thalamus's advice and drew as his bubble:
 // "If it was an agent that introduced it ... it should be properly presented as such, with the identity of the
 // agent, and in blue".
 const ADVICE =

@@ -392,6 +392,23 @@ function resolveChatJids(db: Database.Database, chat: string): string[] {
   return [...jids];
 }
 
+/**
+ * FTS5 operators (OR, NEAR, prefix*) keep working. Text that is not valid FTS5 syntax, such as
+ * "what?" or "well-known", is searched as its literal words instead of failing the search.
+ */
+function resolveFtsQuery(db: Database.Database, query: string): string {
+  try {
+    db.prepare(`SELECT rowid FROM messages_fts WHERE messages_fts MATCH ? LIMIT 1`).get(query);
+    return query;
+  } catch {
+    return query
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((word) => `"${word.replaceAll('"', '""')}"`)
+      .join(" ");
+  }
+}
+
 export function searchMessages(opts: SearchOptions): SearchResult[] {
   const db = getDb();
   const conditions: string[] = [];
@@ -399,7 +416,7 @@ export function searchMessages(opts: SearchOptions): SearchResult[] {
 
   if (opts.query) {
     conditions.push(`m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)`);
-    params.push(opts.query);
+    params.push(resolveFtsQuery(db, opts.query));
   }
 
   if (opts.chat) {

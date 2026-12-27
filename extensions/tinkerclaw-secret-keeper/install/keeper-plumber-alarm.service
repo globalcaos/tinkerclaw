@@ -1,0 +1,9 @@
+# One chat line when last night's secret scan did not finish. Set the chat in a drop-in:
+#   systemctl --user edit keeper-plumber-alarm.service  ->  [Service] Environment=KEEPER_ALARM_CHAT=<session key>
+# and, where openclaw is not on the user manager's PATH, Environment=PATH=...
+[Unit]
+Description=Secret Keeper: tell the chat when last night's secret scan did not finish
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/src/tinkerclaw/extensions/tinkerclaw-secret-keeper/scrubber/plumber_alarm.py

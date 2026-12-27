@@ -44,7 +44,7 @@ const bridgeTool = (phase: "start" | "result", data: Record<string, unknown>) =>
   });
 
 describe("extractTranscriptRecord", () => {
-  it("keeps the architect's words and drops the Fractal doctrine appended after them", () => {
+  it("keeps the owner's words and drops the Fractal doctrine appended after them", () => {
     const rec = extractTranscriptRecord(
       user(
         "[Thu 2026-10-01 08:44 GMT+2] design a OrbisVision logo\n\n---\n\n**After your reply, append a 🌿 FRACTAL reflection section** doctrine words",
@@ -120,7 +120,7 @@ describe("transcript index", () => {
     );
     expect(index.syncFile(p, far())).toBe("done");
 
-    // Accent-insensitive: the architect types "llicencia" without the accent.
+    // Accent-insensitive: The owner types "llicencia" without the accent.
     const userHits = index.search("llicencia townsville");
     expect(userHits).toHaveLength(1);
     expect(userHits[0]).toMatchObject({ path: p, role: "user" });

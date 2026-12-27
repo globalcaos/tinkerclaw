@@ -37,6 +37,12 @@ describe("placeOf", () => {
     expect(placeOf({ path: "/b", place: "backups" }, "x.sqlite", "binary")).toBe("backups");
   });
 
+  it("takes a name with ARCHIVE in capitals for an old version, not a note about an archive", () => {
+    expect(placeOf(note, "MEMORY-ARCHIVE-2026.md", "text")).toBe("old_versions");
+    expect(placeOf(note, "town-archive-visit.md", "text")).toBe("note");
+    expect(placeOf(note, "archived-projects.md", "text")).toBe("note");
+  });
+
   it("files engram events and tool-result artifacts under the chat record, packs under summaries", () => {
     mkdirSync(join(base, "engram"), { recursive: true });
     const root = engram();

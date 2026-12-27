@@ -75,4 +75,20 @@ describe("the fortune button", () => {
     expect(FORTUNE_COOKIES).toContain(fortuneFor("ca"));
     expect(mount("es").dataset.hint).toBe("Galleta de la fortuna");
   });
+
+  it("tells the fortune in the language of the press when the page's language can change (2026-12-22)", () => {
+    document.body.innerHTML =
+      '<nav class="sidebar"><div class="nav-foot"><button id="nav-settings"></button></div></nav>';
+    let lang = "en";
+    mountFortuneButton(document.querySelector(".nav-foot")!, () => lang);
+    const button = document.getElementById("nav-fortune")!;
+    expect(button.dataset.hint).toBe("Fortune cookie");
+    lang = "es";
+    button.click();
+    expect(SPANISH_FORTUNES).toContain(card()!.textContent);
+    button.click();
+    lang = "en";
+    button.click();
+    expect(FORTUNE_COOKIES).toContain(card()!.textContent);
+  });
 });

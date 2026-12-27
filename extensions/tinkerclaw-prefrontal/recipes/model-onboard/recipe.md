@@ -63,7 +63,7 @@ axes, both mark types), the dossier — with no invented number anywhere.
 ## The one rule that matters most
 
 **The aggregator's display name is not a provider id, and the price you find first
-is not the price we pay.** Both of the architect's 2026-09-02 corrections trace to this
+is not the price we pay.** Both of the owner's 2026-09-02 corrections trace to this
 single mistake, so Step 1 is the whole recipe and everything after it is bookkeeping.
 
 ## Steps
@@ -118,7 +118,7 @@ For Google each step is one call in the model-rank-refresh skill: `google_models
 lists the ids Google serves, and `google_models.py --probe <id>` probes the id and its `-9-9`
 control. Both load the key themselves; never read the key inline.
 
-The route sets the BILLING LABEL only, never whether the model is onboarded (the architect,
+The route sets the BILLING LABEL only, never whether the model is onboarded (
 2026-10-13: "no model should be left out"). A model no catalog sells yet still gets its
 score and a dossier row marked "no public price yet"; see `model-catalog-refresh` Step 1.
 
@@ -129,7 +129,7 @@ metered one (OpenRouter), with id, price AND context window taken from the live 
 curl -s https://openrouter.ai/api/v1/models     # authoritative — never a price page
 ```
 
-**Resellers carry open-weight models only; GPT goes only through OpenAI (the architect, 2026-11-18).**
+**Resellers carry open-weight models only; GPT goes only through OpenAI (2026-11-18).**
 Open = the catalog's `hugging_face_id` is set, or `python3 -I open_weights.py <Org/Model>` (the
 model-rank-refresh skill) prints OPEN. A bare Hugging Face 401 is not proof of closed: MiMo-V2.6-Pro
 lives as …-RL and Nemotron 3.5 Super VL as …-120B-A12B-BF16; Qwen3.8 Max has no repo at all. GPT
@@ -224,7 +224,7 @@ fee, and that is an arithmetic you must actually do:
 3. Split by the public sticker ladder to get sonnet-equivalents (haiku 0.5 / sonnet 1 /
    opus 2.5 / fable 5), giving burn in eq-Mtok.
 4. ceiling = burn / utilisation. Consumed = ceiling x the stated average utilisation
-   (the architect uses 75%). unit = weekly fee / consumed. Each model row = unit x its ratio.
+   (the owner uses 75%). unit = weekly fee / consumed. Each model row = unit x its ratio.
 5. **Cross-check against a second window.** One window is a sample; two agreeing
    windows are a measurement.
 
@@ -291,7 +291,7 @@ looked at the chart to confirm one dot.
 after you delete it from `openclaw.json`. That is exactly how a removed OpenRouter twin
 went on rendering at its $50 sticker while the config was already clean.
 
-When the architect asks to drop a redundant route: delete the panel entry, delete the provider-block
+When the owner asks to drop a redundant route: delete the panel entry, delete the provider-block
 entry, delete the `AA_INTELLIGENCE_INDEX` key, then **re-compact the ranks** (they are
 ordinals; a hole is a bug). Keep the EEG cost row as a guard for any future route on that
 vendor. And run the census before deleting anything — normalise ids to their last segment
@@ -367,7 +367,7 @@ screenshot. Source ≠ built ≠ served ≠ rendered.
 - **No invented numbers, anywhere.** Every score comes from AA, every price from the
   vendor's live catalog. Absent is a valid, reportable state; approximated is not.
 - **Never remove an existing model** to resolve a duplicate. Rename or re-rank it, and
-  say what you did, so the architect can reverse it in one line.
+  say what you did, so the owner can reverse it in one line.
 - Adding a model is not spending money — nothing bills until something routes to it. Add
   it, price it, and report the COST prominently rather than asking permission.
 

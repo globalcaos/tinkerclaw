@@ -81,6 +81,13 @@ describe("shadow: who would check this run, recorded, nothing called", () => {
     });
     expect(t.caller).not.toHaveBeenCalled();
   });
+  it("a change stays a change however many steps follow it", () => {
+    const t = setup({ mode: "shadow" });
+    for (let n = 0; n < 20; n++) t.runs.toolResult("run-1", `r${n}`, "read", "body", false);
+    t.svc.observeEnd("run-1");
+    t.flush();
+    expect(rows(t)[0]?.detail).toMatchObject({ why: "changed-something" });
+  });
   it("a run that changed nothing and claimed nothing leaves no record", () => {
     const t = setup({ mode: "shadow", changed: false });
     t.svc.observeEnd("run-1");

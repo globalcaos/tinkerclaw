@@ -16,4 +16,14 @@ describe("finalTextData", () => {
     expect(d.tail).toHaveLength(FINAL_TEXT_TAIL);
     expect(d.tail.endsWith("END")).toBe(true);
   });
+  it("marks a turn that ended silent after its tools, and leaves the text as it was (2026-12-24)", () => {
+    const text = "Reading the log to find the failed step.\n\nNO_REPLY";
+    expect(finalTextData(text, { tools: 5 })).toEqual({
+      phase: "final-text",
+      textLen: text.length,
+      tail: text,
+      silentAfterTools: true,
+      tools: 5,
+    });
+  });
 });

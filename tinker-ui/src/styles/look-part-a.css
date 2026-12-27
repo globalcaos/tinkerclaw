@@ -1,0 +1,122 @@
+/* Lane A of the look's parts (2026-12-22, from Zen's page): the top of the page, INVENTORY rows 1-9. Every rule hangs
+   from a body.look-part-* class (look-parts.ts) or from an element a part adds, so with every part off the page is
+   exactly as it ships. The lamp's colours are custom properties: the look's themes never rewrite those
+   (look-colors.ts), so the dot stays green, amber or red in every look. */
+
+/* ── quietTabs (row 1): no "2 chats", "thinking" or "to review" on the tabs ──
+   The area tab keeps its height; its name sits in the middle, as on her page. */
+body.look-part-quiet-tabs .tab-bar .area-tab .area-l2 {
+  display: none;
+}
+
+/* ── noAreaBar (row 2): no row with Main, the mega-chat and the Gantt under the tabs ──
+   A sheet that opens over the chat (Gantt, Docket) then starts at the top of the chat column. */
+body.look-part-no-area-bar {
+  --chat-head-h: 0px;
+}
+/* A ticket view sets its own head height (.chat-area.tv, mega-view.css), and the head's line of facts (--th-sub-h,
+   ticket-head.css) is inside the hidden head too: the Gantt cover and the pending panel start under the ticket bar
+   (review 2026-12-23, finding 4). (0,2,1) beats .chat-area.tv's (0,2,0). */
+body.look-part-no-area-bar .chat-area {
+  --chat-head-h: 0px;
+  --th-sub-h: 0px;
+}
+body.look-part-no-area-bar #chat-head,
+body.look-part-no-area-bar #desktop-area-gantt,
+body.look-part-no-area-bar .phone-gantt {
+  display: none !important;
+}
+
+/* ── topRight (rows 6-8): ring, lamp, fortune, ⚙ and "Right panel" at the top right (look-part-top-right.ts) ──
+   #status-lights moves as one node (review 2026-12-23, finding 6): in the toolbox it leaves its fixed corner, stays
+   visible under a colour theme (look.css hides the corner there), and shows the ring before the lamp. It is the
+   toolbox's last child (look-part-top-right.ts), so CSS order puts it before the fortune. */
+body.look-part-top-right .toolbox #status-lights {
+  position: static;
+  z-index: auto;
+  order: 1;
+  align-self: center;
+  visibility: visible;
+}
+body.look-part-top-right .toolbox #nav-fortune,
+body.look-part-top-right .toolbox #nav-settings,
+body.look-part-top-right .toolbox #look-top-side {
+  order: 2;
+}
+body.look-part-top-right .toolbox #jev-ring-slot {
+  display: inline-flex;
+  align-self: center;
+  order: -1;
+  opacity: 0.7;
+}
+/* Row 7: a matte 10 px dot, no bezel, no glow, no pulse. */
+body.look-part-top-right .toolbox #gw-lamp {
+  --lamp-lit: #c9a13b;
+  width: 10px;
+  height: 10px;
+  margin: 0 8px;
+  align-self: center;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  animation: none;
+}
+body.look-part-top-right .toolbox #gw-lamp::before {
+  background: var(--lamp-lit);
+  box-shadow: none;
+  opacity: 0.8;
+  animation: none;
+}
+body.look-part-top-right .toolbox #gw-lamp[data-gw-state="connected"] {
+  --lamp-lit: #5c9e68;
+}
+body.look-part-top-right .toolbox #gw-lamp[data-gw-state="down"] {
+  --lamp-lit: #b8564c;
+}
+body.look-part-top-right #look-top-side {
+  display: grid;
+  place-items: center;
+  min-width: 30px;
+  min-height: 28px;
+  padding: 4px;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+body.look-part-top-right #look-top-side:hover {
+  color: var(--accent);
+}
+/* The button stands in for the rim handle on the desktop; the phone keeps its own right drawer and tab. */
+body.look-part-top-right:not(.phone) #rim-side,
+body.phone #look-top-side {
+  display: none !important;
+}
+
+/* ── noTimeline (row 9): no timeline, and no handle for it ──
+   Stylesheet only (review 2026-12-23, finding 1). The bottom row closes the way #app.bottom-collapsed closes it
+   (base.css, areas.css, status-lights.css), but the page's own panel state, its durable flag "topbar:timeline", is never
+   written. Switching the part off, or a cold start that forgets the part, shows the panel as the reader left it. The
+   phone shows no timeline anyway (phone.css). With areas on, areas.css also sets the row in Projects first. */
+body.look-part-no-timeline #rim-timeline {
+  display: none !important;
+}
+body.look-part-no-timeline:not(.phone):not(.areas-on):not(.look-projects) #app {
+  grid-template-rows: 82px 3fr minmax(0, 0fr);
+}
+body.look-part-no-timeline.areas-on:not(.phone) #app {
+  grid-template-rows: 98px 3fr minmax(0, 0fr);
+}
+body.look-part-no-timeline #app .context-timeline,
+body.look-part-no-timeline #app .bottom-right-panel {
+  visibility: hidden;
+  overflow: hidden;
+  pointer-events: none;
+  transition: visibility 0s linear 200ms;
+}
+body.look-part-no-timeline:not(.phone) #app .exec-panel {
+  bottom: 0;
+}
+body.look-part-no-timeline:not(.phone) #app .sidebar {
+  padding-bottom: 34px;
+}

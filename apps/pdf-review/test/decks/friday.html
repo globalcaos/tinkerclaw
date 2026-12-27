@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<title>Bird observatory</title>
+<link rel="stylesheet" href="assets/theme.css">
+<style>
+html,body{height:100%;margin:0;overflow:hidden;background:#102832;color:white}
+#stage{position:absolute;width:1600px;height:900px;transform-origin:top left}
+.s{display:none;position:absolute;inset:0;padding:100px;background:#1a4351;font:48px/1.4 Georgia,serif}
+.s.on{display:block;animation:arrive .18s ease-out}
+.frag{visibility:hidden}.frag.on{visibility:visible}
+@keyframes arrive{from{opacity:.5}to{opacity:1}}
+@media print{html,body,#stage{overflow:visible;height:auto} #stage{position:static;transform:none!important;width:auto}
+.s{display:block;position:static;break-after:page;padding:0;color:black;font-size:18pt}.frag{visibility:visible}}
+</style></head>
+<body><main id="stage">
+<section class="s on"><h1>Bird observatory</h1><p>Look up. Count the wings.</p><p class="frag">The tide is rising.</p></section>
+<section class="s"><h1>Wind chart</h1><p>Follow the <em>north</em> shore.</p></section>
+<section class="s"><h1>The estuary</h1><p>Café by the lagoon. Another café. Cafés close early.</p></section>
+</main>
+<script>
+const pages = [...document.querySelectorAll("section.s")];
+const frag = document.querySelector(".frag");
+let page = 0;
+function fit() {
+  const scale = Math.min(innerWidth / 1600, innerHeight / 900);
+  document.getElementById("stage").style.transform = "scale(" + scale + ")";
+}
+fit();
+addEventListener("resize", fit);
+function show(index) {
+  pages[page].classList.remove("on");
+  page = Math.min(pages.length - 1, Math.max(0, index));
+  pages[page].classList.add("on");
+  frag.classList.toggle("on", page > 0);
+  try { history.replaceState(null, "", "#" + (page + 1)); } catch {}
+}
+addEventListener("keydown", (e) => {
+  if (["ArrowRight", "PageDown"].includes(e.key)) {
+    if (!page && !frag.classList.contains("on")) frag.classList.add("on");
+    else show(page + 1);
+  } else if (["ArrowLeft", "PageUp"].includes(e.key)) {
+    if (!page) frag.classList.remove("on");
+    else show(page - 1);
+  } else if (e.key === "Home") show(0);
+  else if (e.key === "End") show(pages.length - 1);
+  else return;
+  e.preventDefault();
+});
+document.querySelector("#stage").onclick = () => show(page + 1);
+</script>
+</body></html>

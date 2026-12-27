@@ -1,16 +1,19 @@
-// Book tabs (2026-11-19, need: every PDF of the books at hand, opened or not, one tab per kind of file, the book
-// files by name): beside 🕘 Recent the dialog has a tab per kind of book file from GET /api/books (chapters, notes,
-// marked copies, earlier builds, backups), each sorted by name with numbers by value. A throwaway book folder on a
-// server this test starts itself (contract-lib.mjs), never his books.
+// Book tabs (2026-11-19, need: every PDF of the books at hand, opened or not, the book files by name; 2026-12-22, the owner:
+// no book file in Recent, Chapter 0 in Notes, no old versions anywhere, Marked only for marks not applied yet, no
+// Earlier or Backups tab): beside 🕘 Recent the dialog has Chapters, Notes and Marked from GET /api/books, the current
+// PDFs only, by name with numbers by value. A throwaway book folder on a server this test starts itself
+// (contract-lib.mjs), never his books.
 //   MODE=desktop node test/book-tabs.mjs   ·   MODE=phone node test/book-tabs.mjs   (Pi: PW_CHROMIUM=/usr/bin/chromium)
 // SHOTS=<folder>: where tabs-<mode>.png goes (default: the test's own folder).
-// Checks: the kinds and the order (ch2 before ch10, a file before its copies, the newest backup first), dot folders
-// and other files left out, nothing linked by listing; the tabs and their counts; a tap on a file never opened links
-// and opens it; the dialog reopens on the tab used last, that file current, linked and blue while it has new text;
-// with no book list (none set up, no answer) the dialog is the Recent list alone; offline the phone keeps the tabs.
-import { mkdirSync, writeFileSync, copyFileSync, statSync, utimesSync } from "node:fs";
+// Checks: the kinds and the order (ch2 before ch10), ch00 in Notes, old copies (backup and round folders, marked and
+// before-edit copies), dot folders and other files left out, nothing linked by listing; the tabs and their counts;
+// Marked lists a file with a saved mark and one with an Apply running, then nothing once both are applied; a tap on a
+// file never opened links and opens it and keeps it out of Recent; the dialog reopens on the tab used last, that file
+// current, linked and blue while it has new text; a remembered tab that is gone falls back to Recent; with no book list
+// (none set up, no answer) the dialog is the Recent list alone; offline the phone keeps the tabs.
+import { mkdirSync, writeFileSync, copyFileSync, statSync, utimesSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { testServer, makeDoc, launch, context, open, check, until, wait, finish, PHONE, MODE, PARAS, ROOT } from "./contract-lib.mjs";
+import { testServer, makeDoc, launch, context, open, check, until, wait, finish, PHONE, MODE, PARAS, ROOT, PY } from "./contract-lib.mjs";
 
 const srv = testServer("book-tabs", 18874 + (PHONE ? 100 : 0));
 const BOOKS = `${srv.dir}/books`;
@@ -21,10 +24,18 @@ const put = (dir, names) => {
   mkdirSync(`${BOOKS}/${dir}`, { recursive: true });
   for (const n of names) copyFileSync(A.pdf, `${BOOKS}/${dir}/${n}`);
 };
-put("book1/chapters", ["ch10.pdf", "ch1.pdf", "ch1-before-edit.pdf", "ch1-marques-oscar-10.pdf", "ch1-marques-oscar-2.pdf"]);
-put("", ["Plot.pdf", "AI notes.pdf", "Plot-marques-oscar-1.pdf"]);
+put("book1/chapters", ["ch00.pdf", "ch10.pdf", "ch1.pdf", "ch1-before-edit.pdf", "ch1-marques-reviewer-10.pdf", "ch1-marques-anna-2.pdf"]);
+put("", ["Plot.pdf", "AI notes.pdf", "Plot-marques-reviewer-1.pdf", "Plot-before-edit.pdf"]);
 put("book1/backup-2026-11-17-r21/chapters", ["ch1.pdf"]);
 put("book1/backup-2026-11-19-r22/chapters", ["ch1.pdf"]);
+put("book1/bible/rounds/r40-heroes/prev", ["ch10.pdf", "copy-ch1.pdf"]);
+// Marked: ch10 holds a saved mark not applied yet; Plot has an Apply running (its flag, as POST /api/redo writes it).
+execFileSync(PY, ["-c", "import pymupdf as f,sys; d=f.open(sys.argv[1]); d[0].add_text_annot((72,72),'a mark not applied'); d.saveIncr()",
+  `${BOOKS}/book1/chapters/ch10.pdf`]);
+const FLAG = `${ROOT}state/applying/Plot.pdf.flag`;
+mkdirSync(`${ROOT}state/applying`, { recursive: true });
+const pad = (n) => String(n).padStart(2, "0"), d0 = new Date();
+writeFileSync(FLAG, `${d0.getFullYear()}-${pad(d0.getMonth() + 1)}-${pad(d0.getDate())} ${pad(d0.getHours())}:${pad(d0.getMinutes())}:${pad(d0.getSeconds())}\n`);
 put("book1/.approved", ["ch1.pdf"]);
 writeFileSync(`${BOOKS}/book1/chapters/notes.txt`, "not a PDF");
 // ch2 is built from its own .md with one paragraph of new text: blue in the list once it is linked.
@@ -41,13 +52,13 @@ const api = async (p) => (await fetch(srv.base + p)).json();
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 let books = (await api("/api/books")).files;
 const names = (kind) => books.filter((f) => f.kind === kind).map((f) => f.name);
-check(same(names("chapters"), ["ch1.pdf", "ch2.pdf", "ch10.pdf"]), "chapters by name, numbers by value", names("chapters").join(", "));
-check(same(names("notes"), ["AI notes.pdf", "Plot.pdf"]), "the book's other documents by name, any case", names("notes").join(", "));
-check(same(names("marked"), ["ch1-marques-oscar-2.pdf", "ch1-marques-oscar-10.pdf", "Plot-marques-oscar-1.pdf"]),
-  "marked copies by name, numbers by value", names("marked").join(", "));
-check(same(names("earlier"), ["ch1-before-edit.pdf"]), "the build before an edit has its own kind", names("earlier").join(", "));
-const backups = books.filter((f) => f.kind === "backups").map((f) => f.dir);
-check(backups.length === 2 && /r22/.test(backups[0]) && /r21/.test(backups[1]), "a name in two backups: the newest backup first", backups.join(" | "));
+check(same(names("chapters"), ["ch1.pdf", "ch2.pdf", "ch10.pdf"]), "chapters by name, numbers by value, ch00 not among them", names("chapters").join(", "));
+check(same(names("notes"), ["AI notes.pdf", "ch00.pdf", "Plot.pdf"]), "Notes: the book's other documents and Chapter 0, by name", names("notes").join(", "));
+check(books.length === 6 && books.every((f) => f.kind === "chapters" || f.kind === "notes"),
+  "old copies are not listed: backup and round folders, marked and before-edit copies", books.map((f) => `${f.dir}/${f.name}`).join(", "));
+const mk = Object.fromEntries(books.map((f) => [f.name, [f.marks, f.applying]]));
+check(same(mk["ch10.pdf"], [1, 0]) && same(mk["Plot.pdf"], [0, 1]) && same(mk["ch1.pdf"], [0, 0]),
+  "each file says its marks not applied and its Applies running", JSON.stringify(mk));
 check(!books.some((f) => f.dir.includes(".approved") || !f.name.endsWith(".pdf")), "dot folders and other files are left out",
   books.map((f) => `${f.dir}/${f.name}`).join(", "));
 check(books.find((f) => f.name === "ch1.pdf" && f.kind === "chapters")?.dir === "books/book1/chapters",
@@ -79,8 +90,14 @@ const rows = () => page.evaluate(() => [...document.querySelectorAll("#recentDia
 await dialog();
 await until(async () => (await tabs()).includes("chapters"), 10000, 200);
 check(await tabsShown(), "the dialog shows tabs when there is a book folder");
-check((await tabs()) === "recent:1* chapters:3 notes:2 marked:3 earlier:1 backups:2", "Recent, then one tab per kind, with counts", await tabs());
+check((await tabs()) === "recent:1* chapters:3 notes:3 marked:2", "Recent, Chapters, Notes, Marked with counts; no Earlier, no Backups", await tabs());
 check((await title()) === "PDFs", "...under the title PDFs", await title());
+
+// Marked: the file with a mark waiting and the one with an Apply running, each saying which.
+await tap('#recentDialog .recentTab[data-tab="marked"]');
+let m = await rows();
+check(same(m.map((x) => x.name), ["ch10.pdf", "Plot.pdf"]), "Marked lists the files with marks not applied", m.map((x) => x.name).join(", "));
+check(/^1 mark waiting · books\/book1\/chapters$/.test(m[0]?.meta) && /^Apply running · books$/.test(m[1]?.meta), "...each saying why", m.map((x) => x.meta).join(" | "));
 
 // Chapters: by name, each row its folder and when it changed; none opened yet, so none linked.
 await tap('#recentDialog .recentTab[data-tab="chapters"]');
@@ -96,7 +113,7 @@ await page.waitForFunction(() => window.PDFViewerApplication?.pdfViewer?.pagesCo
 await wait(2500); // the viewer has told the Pi it opened the file
 books = (await api("/api/books")).files;
 check(!!books.find((f) => f.name === "ch2.pdf")?.path, "a tap on a file never opened links it and opens it", page.url().slice(-60));
-check((await api("/api/history")).files.some((f) => f.name === "ch2.pdf"), "...and it joins the Recent list");
+check((await api("/api/history")).files.some((f) => f.name === "ch2.pdf" && f.book), "...the Pi records the open, as a book file");
 
 // The dialog comes back on the tab used last, the open file current, linked, blue while it holds new text.
 await dialog();
@@ -108,11 +125,29 @@ check(c2?.current && c2?.linked, "the open chapter is marked current and linked"
 check(c2?.blue, "a chapter with new text to approve shows blue in its tab", JSON.stringify(c2));
 await page.screenshot({ path: `${process.env.SHOTS || srv.dir}/tabs-${MODE}.png` });
 
-// Back to Recent: the opened chapter is there; the next dialog opens on Recent.
+// Back to Recent: the opened chapter is not there (nothing of the book); the next dialog opens on Recent.
 await tap('#recentDialog .recentTab[data-tab="recent"]');
-check((await rows()).some((x) => x.name === "ch2.pdf"), "the Recent tab lists what was opened", (await rows()).map((x) => x.name).join(", "));
+check(!(await rows()).some((x) => x.name === "ch2.pdf") && (await rows()).length > 0, "the Recent tab leaves the book's files out", (await rows()).map((x) => x.name).join(", "));
 await dialog();
 check(/^recent:\d+\*/.test(await tabs()), "...and the dialog then reopens on Recent", await tabs());
+
+// Both marked files applied (the mark gone in a clean rebuild, the Apply finished): Marked shows nothing.
+copyFileSync(A.pdf, `${BOOKS}/book1/chapters/ch10.pdf`);
+rmSync(FLAG, { force: true });
+await page.evaluate(() => localStorage.setItem("pdfreview.recentTab", "marked"));
+await dialog();
+await until(async () => (await tabs()).includes("marked:0*"), 10000, 200);
+check((await tabs()).includes("marked:0*") && (await rows()).length === 0, "once applied, Marked lists nothing", await tabs());
+check(/No marks waiting/.test(await page.textContent("#recentDialog .recentList")), "...and says so");
+const gap = await page.evaluate(() => { const e = document.querySelector("#recentDialog .recentList .recentEmpty"), d = document.querySelector("#recentDialog");
+  if (!e) return null; const a = e.getBoundingClientRect(), b = d.getBoundingClientRect(), r = document.createRange(); r.selectNodeContents(e);
+  const t = r.getBoundingClientRect(); return { left: Math.round(t.left - b.left), right: Math.round(b.right - t.right), font: getComputedStyle(e).fontFamily }; });
+check(gap && gap.left >= 10 && gap.right >= 10 && /Georgia/.test(gap.font), `...on a padded line, not at the card's edge (${JSON.stringify(gap)})`);
+
+// A remembered tab that is gone (Earlier, Backups) opens Recent.
+await page.evaluate(() => localStorage.setItem("pdfreview.recentTab", "backups"));
+await dialog();
+check(/^recent:\d+\*/.test(await tabs()), "a remembered tab that is gone falls back to Recent", await tabs());
 
 if (PHONE) {
   // No connection: the phone keeps the last book list, so the tabs stay.
@@ -130,7 +165,7 @@ if (PHONE) {
   await dialog();
   await wait(500);
   check(!(await tabsShown()) && (await title()) === "Recent PDFs", "with no book files the dialog is the Recent list alone", `${await tabs()} | ${await title()}`);
-  check((await rows()).some((x) => x.name === "ch2.pdf"), "...a remembered book tab falls back to Recent");
+  check((await rows()).length > 0 && !(await rows()).some((x) => x.name === "ch2.pdf"), "...a remembered book tab falls back to Recent");
   await page.unroute(/\/api\/books/);
   await page.route(/\/api\/books/, (q) => q.abort("failed"));
   await dialog();
@@ -143,4 +178,5 @@ if (PHONE) {
 check(!errors.length, "no page errors", errors.join(" | "));
 await browser.close();
 await srv.stop();
+rmSync(FLAG, { force: true });
 finish();

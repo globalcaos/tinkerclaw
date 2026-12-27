@@ -12,8 +12,8 @@ Pick the source by what the target is and what auth is available.
 ## 2. `backlinks` — backlinks.sh (Common Crawl web graph)
 
 - Target: a bare domain (`thetinkerzone.com`).
-- Endpoint: `GET https://api.backlinks.sh/v1/backlinks?domain=<d>`, header `x-api-key: <key>`.
-- Auth: env `BACKLINKS_SH_API_KEY`. Sign up at https://backlinks.sh — **3 free calls**, then pay-as-you-go (~$0.01/call, no subscription). 3 free = exactly our 3 domains for a one-time snapshot.
+- Endpoint: `GET https://api.backlinks.sh/v1/backlinks?target=<d>`, header `x-api-key: <key>`.
+- Auth: env `BACKLINKS_SH_API_KEY`, or `api_key` in `~/.config/backlinks-sh/credentials.json`. Sign up at https://backlinks.sh — **3 free calls**, then pay-as-you-go (~$0.01/call, no subscription). 3 free = exactly our 3 domains for a one-time snapshot.
 - Returns up to ~10k referring domains. Response shape is parsed defensively (backlinks/referring_domains/results array; string or object items). If the live shape differs, adjust `fromBacklinks` in the script.
 - Best for: a real crawl-based backlink list for any owned site; one-shot audits.
 
@@ -27,7 +27,7 @@ Pick the source by what the target is and what auth is available.
 
 ## Classification (all sources)
 
-Edit `assets/ours-allowlist.json`. A link is **ours** if its source host (and optional `path_prefix`) matches a rule; hosts in `ambiguous_domains` that no path rule resolves are reported **ambiguous** (e.g. a link from github.com could be our authored comment or someone else's — resolve from `engagement-state.json#github.known_comments`); everything else is **organic** (external).
+Edit `assets/ours-allowlist.json`. A link is **ours** if its URL is listed in `ours_urls`, or its source host (and optional `path_prefix`) matches a rule; hosts in `ambiguous_domains` that no path rule resolves are reported **ambiguous** (e.g. a link from github.com could be our authored comment or someone else's — check `engagement-state.json#github.known_comments` yourself and add ours to `ours_urls`); everything else is **organic** (external).
 
 ## Feeding the pulse graph
 

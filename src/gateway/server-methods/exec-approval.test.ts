@@ -56,6 +56,8 @@ describe("exec approval handlers", () => {
 
     const respond = vi.fn();
     const context = {
+      // Without a client that can answer, the gate does not wait: decision null, at once.
+      hasExecApprovalClients: () => true,
       broadcast: (event: string, payload: unknown) => {
         broadcasts.push({ event, payload });
       },
@@ -66,6 +68,14 @@ describe("exec approval handlers", () => {
         command: "echo ok",
         cwd: "/tmp",
         host: "node",
+        nodeId: "node-1",
+        systemRunPlan: {
+          argv: ["/usr/bin/echo", "ok"],
+          cwd: "/tmp",
+          commandText: "/usr/bin/echo ok",
+          agentId: "main",
+          sessionKey: "agent:main:main",
+        },
         timeoutMs: 2000,
       },
       respond,
@@ -116,6 +126,7 @@ describe("exec approval handlers", () => {
     };
 
     const context = {
+      hasExecApprovalClients: () => true,
       broadcast: (event: string, payload: unknown) => {
         if (event !== "exec.approval.requested") {
           return;
@@ -139,6 +150,14 @@ describe("exec approval handlers", () => {
         command: "echo ok",
         cwd: "/tmp",
         host: "node",
+        nodeId: "node-1",
+        systemRunPlan: {
+          argv: ["/usr/bin/echo", "ok"],
+          cwd: "/tmp",
+          commandText: "/usr/bin/echo ok",
+          agentId: "main",
+          sessionKey: "agent:main:main",
+        },
         timeoutMs: 2000,
       },
       respond,
@@ -165,6 +184,7 @@ describe("exec approval handlers", () => {
 
     const respond = vi.fn();
     const context = {
+      hasExecApprovalClients: () => true,
       broadcast: (event: string, payload: unknown) => {
         broadcasts.push({ event, payload });
       },

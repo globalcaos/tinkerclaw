@@ -200,14 +200,37 @@ export class OwnFiles {
     }
   }
 
+  /** Of these paths, the files that are the agent's own right now: taken before a call, for `noteCall`. */
+  ownFilesAmong(paths: Iterable<string>): Set<string> {
+    const out = new Set<string>();
+    for (const p of paths) {
+      const rec = this.map.get(p);
+      if (rec && !rec.dir && this.isOwn(p)) out.add(p);
+    }
+    return out;
+  }
+
+  /** True when a listed file is not as the agent left it: somebody else changed or replaced it since. */
+  changedByOthers(p: string): boolean {
+    const rec = this.map.get(p);
+    if (!rec || rec.dir) return false;
+    try {
+      return !matches(rec, lstatSync(p));
+    } catch {
+      return false; // gone: nothing is left at the path to protect
+    }
+  }
+
   /**
    * After a tool call: record what it gave birth to. `before` is the listing taken at its pre-tool seam, `absent` the
-   * paths its text writes that did not exist then, `written` every path its text writes, `t0` the time of that seam.
+   * paths its text writes that did not exist then, `written` every path its text writes, `mine` the files that were the
+   * agent's own at that seam (`ownFilesAmong`), `t0` the time of that seam.
    */
   noteCall(o: {
     before: TreeListing | null;
     absent: readonly string[];
     written: readonly string[];
+    mine?: ReadonlySet<string>;
     t0: number;
     now: number;
   }): void {
@@ -219,13 +242,16 @@ export class OwnFiles {
       const st = statOwn(p);
       if (st && inCall(st.birthtimeMs)) recs.set(p, recordOf(p, st, o.now));
     };
-    // The agent's own later write to a file it owns keeps it its own.
+    // The agent's own later write to a file it owns keeps it its own, also when the write puts a new file at the path (an
+    // atomic save, as Claude Code's Edit and Write do). A file of `mine` was as recorded when the call began, so what is
+    // different now changed during the call. A file the owner had changed before the call is not in it.
     const rewritten = (p: string): void => {
       const rec = this.map.get(p);
       if (!rec || rec.dir || recs.has(p)) return;
       const st = statOwn(p);
-      if (!st || st.ino !== rec.ino || st.birthtimeMs !== rec.born) return;
-      if (st.mtimeMs !== rec.mtime && inCall(st.mtimeMs)) recs.set(p, recordOf(p, st, o.now));
+      if (!st || st.isDirectory() || matches(rec, st)) return;
+      const same = st.ino === rec.ino && st.birthtimeMs === rec.born;
+      if (o.mine ? o.mine.has(p) : same && inCall(st.mtimeMs)) recs.set(p, recordOf(p, st, o.now));
     };
     o.absent.forEach(born);
     o.written.forEach(rewritten);

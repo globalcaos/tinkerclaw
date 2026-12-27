@@ -47,7 +47,7 @@ export function buildThalamusCatalog(
 }
 
 /**
- * The architect's suggestion for the dial's current stop (the architect, 2026-10-02), as the router wants it: the key
+ * The architect's suggestion for the dial's current stop (2026-10-02), as the router wants it: the key
  * normalised the way the catalog's keys are, so a file written as `claude-opus-5-5` meets the board's key. The ONE
  * reader both the per-turn router (model-selection.ts) and the per-call router (thalamus-board.ts) call, so they
  * cannot suggest different things.

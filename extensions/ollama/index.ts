@@ -208,11 +208,16 @@ export default definePluginEntry({
         await ensureOllamaModelPulled({ config, model, prompter });
       },
       createStreamFn: ({ config, model, provider }) => {
+        const configuredProvider = resolveConfiguredOllamaProviderConfig({
+          config,
+          providerId: provider,
+        });
+        const modelEndpoint = configuredProvider?.models
+          ?.find(({ id }) => id === model.id)
+          ?.baseUrl?.trim();
         return createConfiguredOllamaStreamFn({
           model,
-          providerBaseUrl: readProviderBaseUrl(
-            resolveConfiguredOllamaProviderConfig({ config, providerId: provider }),
-          ),
+          providerBaseUrl: modelEndpoint || readProviderBaseUrl(configuredProvider),
         });
       },
       ...OPENAI_COMPATIBLE_REPLAY_HOOKS,

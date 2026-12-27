@@ -1,0 +1,10 @@
+# FORK 2026-12-22 (docket clearing): once a night, after the night's jobs settle.
+[Unit]
+Description=Nightly Docket clearing pass
+
+[Timer]
+OnCalendar=*-*-* 04:20
+Persistent=true
+
+[Install]
+WantedBy=timers.target

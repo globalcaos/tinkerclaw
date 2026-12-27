@@ -45,6 +45,7 @@ import {
   type QuestionRowOut,
   type RuleRowOut,
 } from "./feed.js";
+import { grantIn } from "./grant-code.js";
 import type { HookAction } from "./hook-action.js";
 import {
   announceJev,
@@ -84,8 +85,21 @@ import type { SessionMap } from "./rewind.js";
 import { evaluateRules, OWNER_OPENED_RULES } from "./rules.js";
 import { SessionTracker, type HookPayload } from "./session-tracker.js";
 import { buildSituation, turnKindOf, type SeamInput } from "./situation.js";
-import { createSpendLast30DaysMemo, dayBounds, spendToday } from "./spend.js";
-import { createStandIn, judgeName, type StandInAsk, type StandInJudge } from "./stand-in.js";
+import {
+  createSpendLast30DaysMemo,
+  createTodayFiguresMemo,
+  dayBounds,
+  spendOf,
+  spendToday,
+} from "./spend.js";
+import {
+  createStandIn,
+  createStandInLoad,
+  judgeName,
+  type StandInAsk,
+  type StandInJudge,
+  type StandInLoad,
+} from "./stand-in.js";
 import {
   buildStatus,
   OWNER_WAIT_WINDOW_MS,
@@ -111,7 +125,15 @@ import type { Intervention, Question, Seam, Situation, TurnWake, Verdict } from 
 import type { V31ProbeInput } from "./v31-probe.js";
 import { saveVersions } from "./versions.js";
 import { WaitRegistry, type WaitAnswer } from "./wait-registry.js";
+
+/** FORK 2026-12-22: one read of today's figures per minute per store for every runtime in the process (spend.ts). */
+const statusTodayFigures = createTodayFiguresMemo<{
+  spendEur: number;
+  counts: { checks: number; held: number; asked: number };
+}>(60_000);
 import { processWaitingList } from "./waiting-list.js";
+
+type TodayFigures = ReturnType<typeof statusTodayFigures>;
 
 export interface RuntimeLogger {
   info(message: string): void;
@@ -194,6 +216,14 @@ export interface FeedQuery {
   limit?: number;
 }
 
+/** A past exchange to judge: when it ended, what was asked and what was answered. */
+interface ReplayInput {
+  sessionKey: string;
+  at: number;
+  prompt: string;
+  reply: string;
+}
+
 export interface Runtime {
   readonly mode: "shadow" | "enforce";
   start(): void;
@@ -221,12 +251,7 @@ export interface Runtime {
    * that reply in the chat. For turns that ran before the amygdala was on, or on a runner whose hooks it did not hear
    * (2026-09-30: two refusals in the CTO tab, written by Grok at 00:08 and 00:10). The live turn counter is untouched.
    */
-  replay(o: {
-    sessionKey: string;
-    at: number;
-    prompt: string;
-    reply: string;
-  }): Promise<DecideResult>;
+  replay(o: ReplayInput): Promise<DecideResult>;
   answer(interventionId: string, answer: string): boolean;
   feed(q?: FeedQuery): {
     decisions: ReturnType<AmygdalaStore["decisionsSince"]>;
@@ -360,6 +385,23 @@ function processTracker(dataDir: string, now: () => number): SessionTracker {
   return t;
 }
 
+const STAND_IN_LOADS = Symbol.for("tinkerclaw.amygdala.standInLoads");
+
+/**
+ * One stand-in count per gateway process and data dir, for the same reason as `processTracker`: with one per start, the
+ * hourly cap and the one call per chat held for each runtime apart, so the process could go past both.
+ */
+function processStandInLoad(dataDir: string): StandInLoad {
+  const g = globalThis as { [STAND_IN_LOADS]?: Map<string, StandInLoad> };
+  const loads = (g[STAND_IN_LOADS] ??= new Map<string, StandInLoad>());
+  let l = loads.get(dataDir);
+  if (!l) {
+    l = createStandInLoad();
+    loads.set(dataDir, l);
+  }
+  return l;
+}
+
 export function createRuntime(o: RuntimeOptions): Runtime {
   const { config, logger } = o;
   const dataDir = o.dataDir ?? config.dataDir;
@@ -408,6 +450,8 @@ export function createRuntime(o: RuntimeOptions): Runtime {
   let standInJudge: StandInJudge | null = null;
   /** FORK 2026-12-05: decisions a stand-in is judging, by ticket, until their hook collects them. */
   const judging = new Map<string, Promise<DecideAnswer | null>>();
+  /** Replays under way, by turn id. */
+  const replays = new Map<string, Promise<DecideResult>>();
   /** Turns already sent to the effect judge: a stop seam can fire more than once per turn. */
   const effectTurns = new Set<string>();
   let earned: Earned | null = null;
@@ -521,6 +565,18 @@ export function createRuntime(o: RuntimeOptions): Runtime {
   }
 
   function status(): StatusEvent {
+    return statusWith(todayFigures);
+  }
+
+  function todayFigures(s: AmygdalaStore, t: number): TodayFigures {
+    return { spendEur: spendToday(s, t, config.cost.eurPerUsd).eur, counts: todayCounts() };
+  }
+
+  /**
+   * FORK 2026-12-23: `status()` with today's figures from `readToday`, asked only when the minute's memo has none. The
+   * feed passes the figures it has just read, so its status never reads the day again.
+   */
+  function statusWith(readToday: (s: AmygdalaStore, t: number) => TodayFigures): StatusEvent {
     // FORK 2026-09-30: the store is created before the step that can throw (the question book), so a failed
     // start used to answer a normal "Shadow: watching" here while nothing was running (live 06:30). Report the
     // failure instead: degraded, "Not running", and the floor shown off because no hook was staged.
@@ -542,6 +598,12 @@ export function createRuntime(o: RuntimeOptions): Runtime {
     }
     const s = need();
     const t = now();
+    const today = statusTodayFigures(
+      `${dataDir}|${config.cost.eurPerUsd}`,
+      t,
+      dayBounds(t).start,
+      () => readToday(s, t),
+    );
     const spool = readSpool(dataDir);
     const seams: Partial<Record<Seam, number>> = { ...spool.seams };
     for (const [k, v] of Object.entries(lastSeam)) {
@@ -555,8 +617,8 @@ export function createRuntime(o: RuntimeOptions): Runtime {
       seams,
       rules: rulesInfo,
       judge: { ...judge },
-      spendEurToday: spendToday(s, t, config.cost.eurPerUsd).eur,
-      counts: todayCounts(),
+      spendEurToday: today.spendEur,
+      counts: today.counts,
       waitingForYou:
         waitingOnOwner(
           s.listInterventions({ state: "open", sinceTs: now() - OWNER_WAIT_WINDOW_MS }),
@@ -597,6 +659,33 @@ export function createRuntime(o: RuntimeOptions): Runtime {
     need().closeIntervention(id, state, now(), "user");
     const ev = interventionEvents.get(id);
     emit("amygdala2.intervention", ev ? { ...ev, state } : { id, state, ts: now() });
+  }
+
+  async function replayOnce(turnId: string, o: ReplayInput): Promise<DecideResult> {
+    if (!deps) throw new Error("amygdala runtime not started");
+    const home = homedir();
+    // Replaying the same exchange again replaces its earlier judgement (2026-09-30: two replays stacked), and judges it
+    // as new: what the first replay sent back or noted must not count against the second.
+    need().deleteReplayTurn(turnId);
+    deps.contexts.forget(o.sessionKey, turnId);
+    const request = buildSituation(
+      { seam: "prompt", sessionKey: o.sessionKey, turnId, now: o.at, prompt: o.prompt },
+      { workspaceRoot: home, homeDir: home },
+    ).request.value;
+    // The judge's verdicts carry its own clock; stamp them with the exchange's time too, or the chat places the
+    // turn by today's verdict time instead of under its reply (2026-09-30).
+    const live = deps.jev;
+    const jev: DecideDeps["jev"] = {
+      ask: async (s, qs, opt) => (await live.ask(s, qs, opt)).map((v) => ({ ...v, ts: o.at })),
+    };
+    return decide(
+      { ...deps, now: () => o.at, jev },
+      {
+        seam: "stop",
+        payload: { seam: "stop", sessionKey: o.sessionKey, turnId, now: o.at, reply: o.reply },
+        session: { workspaceRoot: home, homeDir: home, request: request ?? undefined },
+      },
+    );
   }
 
   /**
@@ -773,6 +862,7 @@ export function createRuntime(o: RuntimeOptions): Runtime {
                   }),
                 now,
                 idGen: o.idGen,
+                load: processStandInLoad(dataDir),
                 log: (line) => logger.info(line),
                 onAnswered: (model) => {
                   if (sharedSource) noteJevStandIn(judgeName(model));
@@ -783,6 +873,12 @@ export function createRuntime(o: RuntimeOptions): Runtime {
         const earnedNow = earned;
         deps = {
           jev: tracked,
+          budgetMs: {
+            prompt: config.jev.timeoutMs,
+            "pre-tool": config.jev.timeoutMs,
+            "post-tool": config.jev.timeoutMs,
+            stop: config.jev.timeoutMs,
+          },
           book,
           store,
           contexts,
@@ -832,6 +928,8 @@ export function createRuntime(o: RuntimeOptions): Runtime {
           refreshEffective();
         }
       } catch (err) {
+        // Nothing stays half on: the store is closed and a later start can try again.
+        self.stop();
         startError = err instanceof Error ? err.message : String(err);
         throw err;
       }
@@ -865,7 +963,11 @@ export function createRuntime(o: RuntimeOptions): Runtime {
     },
 
     heartbeat(): void {
-      if (!started) return;
+      if (!started) {
+        // A guard that did not start keeps saying so, and writes no policy or hook settings.
+        if (startError !== null) emit("amygdala2.status", status());
+        return;
+      }
       // The hard-rule layer is our own hooks/hard-rules.mjs since 2026-10-15; it enforces whenever hooks are on.
       const v31Was = v31On;
       v31On = config.hooks.enabled;
@@ -908,10 +1010,10 @@ export function createRuntime(o: RuntimeOptions): Runtime {
         // a job that woke the chat must not clear a question it did not answer.
         const allow =
           isOwnerChat(sessionKey) && turnKindOf(sessionKey, str(hook.prompt)) === "owner"
-            ? /\ballow\s+(JEV-[0-9A-Z]{6})\b/i.exec(str(hook.prompt) ?? "")
-            : null;
+            ? grantIn(str(hook.prompt))
+            : undefined;
         if (allow) {
-          waiting.removeGrant(sessionKey, allow[1]);
+          waiting.removeGrant(sessionKey, allow);
         }
       } else if (seam === "pre-tool") {
         tracker.notePreTool(sessionKey, hook);
@@ -991,7 +1093,9 @@ export function createRuntime(o: RuntimeOptions): Runtime {
         (seam === "pre-tool" || seam === "post-tool") &&
         deps.contexts.get(sessionKey, turnId).ambiguity === "open"
       ) {
-        const since = store?.turnStartTs(turnId) ?? t - 3_600_000;
+        // After an Allow that asks for nothing the turn before it goes on (`SessionContext.before`), with what was said in it.
+        const from = tracker.sessionContext(sessionKey, cwd).before?.turnId ?? turnId;
+        const since = store?.turnStartTs(from) ?? t - 3_600_000;
         const turn = turnSince(transcriptPath, since - 1000);
         context.exchange = recentExchange(transcriptPath);
         if (turn.said) context.restatement = turn.said;
@@ -1308,29 +1412,19 @@ export function createRuntime(o: RuntimeOptions): Runtime {
     },
 
     async replay(o) {
-      if (!deps) throw new Error("amygdala runtime not started");
       const turnId = `${o.sessionKey}#replay-${o.at}`;
-      const home = homedir();
-      // Replaying the same exchange again replaces its earlier judgement (2026-09-30: two replays stacked).
-      need().deleteReplayTurn(turnId);
-      const request = buildSituation(
-        { seam: "prompt", sessionKey: o.sessionKey, turnId, now: o.at, prompt: o.prompt },
-        { workspaceRoot: home, homeDir: home },
-      ).request.value;
-      // The judge's verdicts carry its own clock; stamp them with the exchange's time too, or the chat places the
-      // turn by today's verdict time instead of under its reply (2026-09-30).
-      const live = deps.jev;
-      const jev: DecideDeps["jev"] = {
-        ask: async (s, qs, opt) => (await live.ask(s, qs, opt)).map((v) => ({ ...v, ts: o.at })),
-      };
-      return decide(
-        { ...deps, now: () => o.at, jev },
-        {
-          seam: "stop",
-          payload: { seam: "stop", sessionKey: o.sessionKey, turnId, now: o.at, reply: o.reply },
-          session: { workspaceRoot: home, homeDir: home, request: request ?? undefined },
-        },
-      );
+      // One at a time per exchange: two at once would both clear the old judgement and then both store a new one.
+      const before = replays.get(turnId);
+      const run = (async () => {
+        await before?.catch(() => {});
+        return replayOnce(turnId, o);
+      })();
+      replays.set(turnId, run);
+      try {
+        return await run;
+      } finally {
+        if (replays.get(turnId) === run) replays.delete(turnId);
+      }
     },
 
     async waitJudging(id, timeoutMs) {
@@ -1387,16 +1481,35 @@ export function createRuntime(o: RuntimeOptions): Runtime {
 
     feed(q = {}) {
       const s = need();
+      // FORK 2026-12-25: each part's time, logged when the feed holds the event loop 500 ms or more, so the next slow
+      // feed names the part that took it (ticket mxxo8hld: 6.1 s and 11.2 s feeds on 2026-12-25).
+      const laps: string[] = [];
+      let lapAt = performance.now();
+      const feedStart = lapAt;
+      const lap = (part: string): void => {
+        const at = performance.now();
+        laps.push(`${part}=${Math.round(at - lapAt)}`);
+        lapAt = at;
+      };
       const since = q.sinceTs ?? dayBounds(now()).start;
       const limit = q.limit ?? 200;
       // FORK 2026-10-29: the decisions since `since` are read once, here, and handed to rebuildEvents and questionRows.
       // Before, rebuildEvents read them again, and questionRows and todayCounts (twice, once through status) read
       // today's: five full reads with JSON parsing in one feed, on the gateway's one event loop.
+      // FORK 2026-12-22: and only the newest `limit` of them, which is all the feed and rebuildEvents use
+      // (store.ts decisionsNewestSince: 13-21 s for the page's 36 h on the live store, now 1 ms).
       const rows = q.sessionKey
-        ? s.decisionsSinceForSession(since, q.sessionKey)
-        : s.decisionsSince(since);
-      const decisions = rows.slice(-limit).toReversed();
+        ? s.decisionsNewestSince(since, limit, q.sessionKey)
+        : s.decisionsNewestSince(since, limit);
+      const decisions = rows.toReversed();
+      lap("decisions");
       const book = deps?.book;
+      // FORK 2026-12-23: the interventions since `since` for the list below, which only the all-tabs feed shows: its
+      // newest `limit`. rebuildEvents reads its decisions' own cards by id (lane b23-amygdala-wa-r2, 967e3755d81: the
+      // newest 5000 of every tab pushed a quiet tab's cards out), so a tab's feed reads no list at all.
+      const interventions =
+        q.sessionKey === undefined ? s.listInterventions({ sinceTs: since, limit }) : [];
+      lap("interventions");
       const rebuilt = book
         ? rebuildEvents(s, book, {
             since,
@@ -1406,10 +1519,10 @@ export function createRuntime(o: RuntimeOptions): Runtime {
             rows: q.sessionKey === "" ? undefined : rows,
           })
         : { decisionEvents: [], interventions: [] };
+      lap("rebuild");
       const known = new Set(rebuilt.interventions.map((i) => i.id));
-      const minimal: InterventionEvent[] = s
-        .listInterventions({ sinceTs: since, limit })
-        .filter((i) => !known.has(i.id) && q.sessionKey === undefined)
+      const minimal: InterventionEvent[] = interventions
+        .filter((i) => !known.has(i.id))
         .map((i) => ({
           id: i.id,
           decisionId: i.decisionId,
@@ -1423,30 +1536,53 @@ export function createRuntime(o: RuntimeOptions): Runtime {
         }));
       const t = now();
       const rate = config.cost.eurPerUsd;
-      const dayStart = dayBounds(t).start;
-      // Every tab's decisions since today's start are a suffix of the rows read above when this feed is every tab's
-      // and reaches back to midnight (the page asks for the last 36 h); otherwise questionRows reads them itself.
-      const todayRows =
-        !q.sessionKey && since <= dayStart ? rows.filter((r) => r.ts >= dayStart) : undefined;
+      const { start: dayStart, end: dayEnd } = dayBounds(t);
+      // FORK 2026-12-23: each of today's totals is read once per feed. The verdicts were read three times (today's
+      // spend, the 30-day spend's part of today, the answers per question), four when the status memo below had run
+      // out, and the decisions counted twice then. On the live store at 68k verdicts a spend read held the event loop
+      // 1.9 s, a decision count 1.3 s, the answers per question 0.6 s (bug-log `amygdala-feed-day-read-four-times`).
+      const today = s.verdictDay(dayStart, dayEnd, t);
+      const spend = spendOf(today.day, rate);
+      lap("verdictDay");
+      const counts = todayCounts();
+      lap("counts");
+      const changes = learn ? learn.changes().map((c) => changeView(c, deps!.book)) : [];
+      const explanations = s.explanationsSince(since, {
+        sessionKey: q.sessionKey,
+        staleBefore: now() - 15 * 60_000,
+      });
+      lap("changes+explanations");
+      const questions = book ? questionRows(s, book, dayStart, today.byQuestion) : [];
+      lap("questions");
+      const rules = ruleRows(o.extensionRoot);
+      const precedents = s.allPrecedents().length;
+      lap("rules+precedents");
+      // Midnight can pass during a feed: the figures of the day that ended are not the new day's.
+      const statusNow = statusWith((db, at) =>
+        dayBounds(at).start === dayStart ? { spendEur: spend.eur, counts } : todayFigures(db, at),
+      );
+      lap("status");
+      // FORK 2026-10-29: the same [t - 30 days, t) as one SUM, from cached whole days (spend.ts).
+      const eur30 = spend30(s, t, rate, undefined, today.soFar).eur;
+      lap("spend30");
+      const totalMs = Math.round(performance.now() - feedStart);
+      if (totalMs >= 500) {
+        logger.warn(
+          `[amygdala] feed ${totalMs} ms (${q.sessionKey === undefined ? "all tabs" : "one tab"}): ${laps.join(" ")}`,
+        );
+      }
       return {
         decisions,
         interventions: [...rebuilt.interventions, ...minimal],
         decisionEvents: rebuilt.decisionEvents,
-        changes: learn ? learn.changes().map((c) => changeView(c, deps!.book)) : [],
-        explanations: s.explanationsSince(since, {
-          sessionKey: q.sessionKey,
-          staleBefore: now() - 15 * 60_000,
-        }),
-        questions: book ? questionRows(s, book, dayStart, todayRows) : [],
-        rules: ruleRows(o.extensionRoot),
-        precedents: s.allPrecedents().length,
-        counts: todayCounts(),
-        status: status(),
-        spend: {
-          ...spendToday(s, t, rate),
-          // FORK 2026-10-29: the same [t - 30 days, t) as one SUM, from cached whole days (spend.ts).
-          eur30: spend30(s, t, rate).eur,
-        },
+        changes,
+        explanations,
+        questions,
+        rules,
+        precedents,
+        counts,
+        status: statusNow,
+        spend: { ...spend, eur30 },
       };
     },
 

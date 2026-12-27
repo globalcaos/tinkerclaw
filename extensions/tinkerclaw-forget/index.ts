@@ -29,9 +29,9 @@ import { resolveStateDir } from "openclaw/plugin-sdk/state-paths";
 import {
   compactReceipt,
   FactError,
+  finishFollowUps,
   formatReceipt,
   runForget,
-  stopFollowUps,
   type ForgetConfig,
   type ForgetEnv,
   type ForgetMode,
@@ -188,7 +188,7 @@ export default definePluginEntry({
     );
 
     api.on("gateway_stop", async () => {
-      stopFollowUps();
+      await finishFollowUps();
     });
 
     api.logger.info(

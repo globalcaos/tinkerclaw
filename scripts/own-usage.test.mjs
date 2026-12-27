@@ -109,6 +109,27 @@ describe("ownUsageReport", () => {
     ]);
   });
 
+  it("leaves out the door checks' test people that a peer on an older build still sends", () => {
+    const withTest = {
+      ...OFFICE,
+      rows: [
+        ...OFFICE.rows,
+        { id: "zz-check-user", name: "ZZ-User", status: "deleted", daily: [0, 211088, 0] },
+      ],
+    };
+    const r = ownUsageReport({
+      hours: [],
+      peers: [{ id: "office", report: cleanPeerReport(withTest) }],
+      selfName: "Grace",
+      timeZone: TZ,
+      now: NOW,
+    });
+    assert.deepEqual(
+      r.rows.map((x) => x.id),
+      ["office:ada", "office:bob", "self"],
+    );
+  });
+
   it("joins a peer's numbers by day name: a longer or shorter axis does not shift them", () => {
     const early = ownUsageReport({
       hours: [{ hour: "2026-11-13T10", calls: 1, total: 1 }], // the owner starts three days before
@@ -412,7 +433,12 @@ describe("the page server's /api/usage when a peer does not answer", () => {
     });
   before(async () => {
     const root = path.join(tmp, "root-partial");
-    for (const dir of ["scripts/lib", "scripts/hive-door", "tinker-ui/dist"]) {
+    for (const dir of [
+      "scripts/lib",
+      "scripts/hive-door",
+      "tinker-ui/dist",
+      "extensions/tinkerclaw-tinker",
+    ]) {
       fs.mkdirSync(path.join(root, dir), { recursive: true });
     }
     for (const f of [
@@ -420,6 +446,10 @@ describe("the page server's /api/usage when a peer does not answer", () => {
       "own-usage.mjs",
       "lib/checkout-drift.mjs",
       "lib/longjob-trail.mjs",
+      "../extensions/tinkerclaw-tinker/page-csp-api.mjs",
+      "lib/ui-state-merge.mjs",
+      "lib/diagram-file.mjs",
+      "lib/worker-effort-store.mjs",
       "hive-door/usage.mjs",
       "hive-door/acl.mjs",
       "hive-door/table.mjs",
@@ -512,7 +542,12 @@ describe("the page server's /api/usage", () => {
   before(async () => {
     // A copy of the real script in a temp root, like tinker-prod-ui.origin.test.mjs.
     const root = path.join(tmp, "root");
-    for (const dir of ["scripts/lib", "scripts/hive-door", "tinker-ui/dist"]) {
+    for (const dir of [
+      "scripts/lib",
+      "scripts/hive-door",
+      "tinker-ui/dist",
+      "extensions/tinkerclaw-tinker",
+    ]) {
       fs.mkdirSync(path.join(root, dir), { recursive: true });
     }
     for (const f of [
@@ -520,6 +555,10 @@ describe("the page server's /api/usage", () => {
       "own-usage.mjs",
       "lib/checkout-drift.mjs",
       "lib/longjob-trail.mjs",
+      "../extensions/tinkerclaw-tinker/page-csp-api.mjs",
+      "lib/ui-state-merge.mjs",
+      "lib/diagram-file.mjs",
+      "lib/worker-effort-store.mjs",
       "hive-door/usage.mjs",
       "hive-door/acl.mjs",
       "hive-door/table.mjs",

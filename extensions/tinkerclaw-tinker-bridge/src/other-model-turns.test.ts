@@ -1,4 +1,9 @@
 import {
+  buildErrorEnvelope,
+  outcomeFromEnvelope,
+  plainErrorText,
+} from "openclaw/plugin-sdk/fork-error-envelope";
+import {
   isAgentPrompt,
   ownerWords,
   withoutLeadingPromptBlocks,
@@ -9,6 +14,7 @@ import {
   EARLIER_CONVERSATION_OPEN,
   renderOtherModelTurns,
 } from "./fresh-start-recap.js";
+import { buildUnpromptedWakeMessage } from "./unprompted-turn.js";
 
 // REGRESSION 2026-11-30 (bug-log.md `model-switch-context-lost`). In agent:main:tinker:mx0ui8a6 the chat ran on
 // deepinfra/moonshotai/Kimi-K3 between two Claude turns. The next Claude turn resumed its own session, which never saw
@@ -170,5 +176,104 @@ describe("renderOtherModelTurns", () => {
     expect(b).toContain("The 10 prompts and replies follow");
     expect(b).toContain("50 older ones are left out");
     expect(b).toContain('"sessionKey":"agent:main:tinker:abc"');
+  });
+});
+
+// FORK 2026-12-22 (bug id repeated-instruction-lost)
+describe("an instruction given twice", () => {
+  it("is quoted twice when the first one was answered", () => {
+    const b = renderOtherModelTurns(
+      [
+        user(BEFORE),
+        claude(CLAUDE_SAW),
+        user("[Mon 2026-11-30 13:49 GMT+1] Continue"),
+        kimi("Phase one is done."),
+        user("[Mon 2026-11-30 13:52 GMT+1] Continue"),
+        kimi("Phase two is done."),
+        user(NOW),
+      ],
+      OWN,
+    ) as string;
+    expect(b.slice(b.indexOf("PROMPT:"), b.indexOf(EARLIER_CONVERSATION_CLOSE)).trim()).toBe(
+      [
+        "PROMPT:\n(Mon 2026-11-30 13:49 GMT+1) Continue",
+        "REPLY (deepinfra/moonshotai/Kimi-K3):\nPhase one is done.",
+        "PROMPT:\n(Mon 2026-11-30 13:52 GMT+1) Continue",
+        "REPLY (deepinfra/moonshotai/Kimi-K3):\nPhase two is done.",
+      ].join("\n\n"),
+    );
+  });
+});
+
+// FORK 2026-12-22 (bug id error-card-on-a-channel): there a failed turn of this bridge says so in words, not with a card.
+it("a failed turn of a chat on a channel is no proof that the session read the chat up to there", () => {
+  const card = buildErrorEnvelope({ raw: "fetch failed: ECONNRESET" });
+  const failed = { ...claude(plainErrorText(card)), outcome: outcomeFromEnvelope(card) };
+  const b = renderOtherModelTurns(
+    [user(BEFORE), claude(CLAUDE_SAW), user(MOVED), kimi(K2), user(AFTER), failed, user(NOW)],
+    OWN,
+  );
+  expect(b ?? "no block").toContain(K2);
+});
+
+// FORK 2026-12-22 (bug id reply-without-a-prompt-as-anchor): a reply of this bridge says that its session has read the
+// chat up to there, because the prompt it answers carried the missed turns. Two kinds of turn send no prompt.
+describe("a turn of this bridge that sent its session no prompt", () => {
+  const wake = buildUnpromptedWakeMessage({
+    id: "bgt-a1-b2",
+    notices: [{ taskId: "t1", status: "completed", description: "build" }],
+    liveTasks: [],
+  });
+  const QUIET = [
+    [
+      "a command of the CLI",
+      "/compact",
+      "⚙️ Compacted the Claude CLI's context (180k → 20k tokens).",
+    ],
+    [
+      "a command with instructions",
+      "/compact keep the belts",
+      "⚙️ Compacted the Claude CLI's context.",
+    ],
+    ["a background answer the worker had kept", wake, "The build is done."],
+  ] as const;
+
+  it.each(QUIET)("does not hide the other model's turns: %s", (_what, asked, answer) => {
+    const row = user(`[Mon 2026-11-30 13:58 GMT+1] ${asked}`);
+    const b = renderOtherModelTurns(
+      [user(BEFORE), claude(CLAUDE_SAW), user(MOVED), kimi(K2), row, claude(answer), user(NOW)],
+      OWN,
+    );
+    expect(b ?? "no block").toContain("The first belt moved");
+    expect(b).toContain(K2);
+    expect(b).not.toContain("Try the first belt again");
+    expect(b).toContain("The 2 prompts and replies follow");
+  });
+
+  it("does not hide them either when a plugin's block stands in front of the wake", () => {
+    const row = user(
+      `<pace level="low">\nKeep it short.\n</pace>\n\n[Mon 2026-11-30 13:58 GMT+1] ${wake}`,
+    );
+    const b = renderOtherModelTurns(
+      [user(BEFORE), claude(CLAUDE_SAW), user(MOVED), kimi(K2), row, claude("Done."), user(NOW)],
+      OWN,
+    );
+    expect(b ?? "no block").toContain(K2);
+  });
+
+  it.each(QUIET)("is not one of the other model's turns: %s", (_what, asked, answer) => {
+    const row = user(`[Mon 2026-11-30 13:54 GMT+1] ${asked}`);
+    const b = renderOtherModelTurns(
+      [user(MOVED), kimi(K2), row, claude(answer), user(RETRIED), kimi(K3), user(NOW)],
+      OWN,
+    );
+    expect(b).toContain("The 4 prompts and replies follow");
+    expect(b).not.toContain("13:54");
+  });
+
+  it.each(QUIET)("changes nothing once a real prompt was answered: %s", (_what, asked, answer) => {
+    const row = user(`[Mon 2026-11-30 13:58 GMT+1] ${asked}`);
+    const answered = [user(MOVED), kimi(K2), user(AFTER), claude("It runs."), row, claude(answer)];
+    expect(renderOtherModelTurns([...answered, user(NOW)], OWN)).toBeNull();
   });
 });

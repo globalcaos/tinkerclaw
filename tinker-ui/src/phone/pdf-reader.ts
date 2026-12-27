@@ -16,14 +16,58 @@ export function pdfViewerUrl(where: string | null): string {
   return `${viewer}?file=${encodeURIComponent(path)}`;
 }
 
+/** A deck link names a file already served by our reader. Never pass it to the disk opener. */
+export function servedDeckPath(input: string): string | null {
+  const path = input.trim();
+  const mount = PDF_BASE + "/papers/";
+  if (!path.startsWith(mount) && !/^https?:\/\//i.test(path)) return null;
+  try {
+    const url = new URL(path, location.origin);
+    if (url.origin !== location.origin || !url.pathname.startsWith(mount)) return null;
+    const where = decodeURIComponent(url.pathname.slice(PDF_BASE.length));
+    if (where.split("/").includes("..")) return null;
+    return /\.html?$/i.test(where) ? where : null;
+  } catch {
+    return null;
+  }
+}
+
 export function isPdfPath(path: string): boolean {
-  return /\.pdf$/i.test(path.trim());
+  return /\.pdf$/i.test(path.trim()) || servedDeckPath(path) !== null;
+}
+
+/** Preserve downloads, modified clicks and every link outside this reader. */
+export function onPhoneDeckClick(ev: MouseEvent): void {
+  if (
+    !document.body.classList.contains("phone") ||
+    ev.defaultPrevented ||
+    ev.button !== 0 ||
+    ev.ctrlKey ||
+    ev.metaKey ||
+    ev.shiftKey ||
+    ev.altKey ||
+    !(ev.target instanceof Element)
+  ) {
+    return;
+  }
+  const link = ev.target.closest<HTMLAnchorElement>("a[href]");
+  if (!link || link.hasAttribute("download") || !servedDeckPath(link.href)) return;
+  ev.preventDefault();
+  void openPdfReader(link.href);
 }
 
 type Fetch = typeof fetch;
 
 /** The served path of a file on the gateway's disk; throws with the server's reason. */
 export async function servePdf(path: string, f: Fetch = fetch): Promise<string> {
+  // Already served links need no disk lookup. Only admit the reader's papers mount.
+  if (/^\/pdf\/papers\/[^?#]+\.html?$/i.test(path.trim())) {
+    const where = decodeURIComponent(new URL(path.trim(), "https://local.invalid").pathname);
+    if (!where.startsWith("/pdf/papers/") || where.split("/").includes("..")) {
+      throw new Error("Outside the reader's papers folder");
+    }
+    return where.slice(PDF_BASE.length);
+  }
   const r = await f(`${PDF_BASE}/api/open`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -135,11 +179,17 @@ export function pdfReaderOpen(doc: Document = document): boolean {
   return Boolean(doc.getElementById(LAYER_ID));
 }
 
+/** The layer on top: a page opened from inside another one (a PDF from a Zen Mail card) lies over it. */
+function topLayer(doc: Document): Element | null {
+  return [...doc.querySelectorAll(`#${LAYER_ID}`)].at(-1) ?? null;
+}
+
+/** Closes the layer on top; one Back, one layer. */
 export function closePdfReader(doc: Document = document): boolean {
-  const layer = doc.getElementById(LAYER_ID);
+  const layer = topLayer(doc);
   if (!layer) return false;
   layer.remove();
-  doc.body.classList.remove("pdf-reader-open");
+  if (!topLayer(doc)) doc.body.classList.remove("pdf-reader-open");
   return true;
 }
 
@@ -152,7 +202,17 @@ export function showPdfReader(
   doc: Document = document,
   title = "PDF reader",
 ): HTMLElement {
-  closePdfReader(doc);
+  while (closePdfReader(doc));
+  return showPageOver(url, doc, title);
+}
+
+/** The same layer for any page of ours, laid over what is open (FORK 2026-12-20): in the app, a link tapped inside
+ *  Zen Mail must not throw away the card and the reply being written there. */
+export function showPageOver(
+  url: string,
+  doc: Document = document,
+  title = "Page opened from the chat",
+): HTMLElement {
   const layer = doc.createElement("div");
   layer.id = LAYER_ID;
   const frame = doc.createElement("iframe");
@@ -165,9 +225,8 @@ export function showPdfReader(
   return layer;
 }
 
-/** Open `path` (a file on the gateway's disk) or, with null, the PDF read last. A file link needs the
- *  Pi to serve the file, so it still fails when the Pi is out of reach; the PDF read last does not
- *  (above): it opens from this device and never throws for a Pi that is silent. */
+/** Open a disk PDF, a served deck, or (with null) the most recent document.
+ *  Only a disk link needs /api/open. The most recent document can reopen from this device. */
 export async function openPdfReader(
   path: string | null,
   f: Fetch = fetch,
@@ -177,7 +236,7 @@ export async function openPdfReader(
   const reason = (err: unknown) => (err instanceof Error ? err.message : String(err));
   if (path) {
     try {
-      const where = await servePdf(path, f);
+      const where = servedDeckPath(path) ?? (await servePdf(path, f));
       showPdfReader(pdfViewerUrl(where), doc);
       logOpen({ via: "link", path: where, ms: Date.now() - t0 }, f);
     } catch (err) {
@@ -209,7 +268,7 @@ export async function openPdfReader(
  *  that box (the viewer's window.__pdfDictate, apps/pdf-review tools.js) instead of the chat.
  *  true = the viewer took them; false = no layer, no open comment box, or a frame from elsewhere. */
 export function pdfDictate(text: string, doc: Document = document): boolean {
-  const frame = doc.querySelector<HTMLIFrameElement>(`#${LAYER_ID} iframe`);
+  const frame = topLayer(doc)?.querySelector("iframe");
   try {
     const dictate = (
       frame?.contentWindow as (Window & { __pdfDictate?: (t: string) => boolean }) | null

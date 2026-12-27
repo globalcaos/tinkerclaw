@@ -84,6 +84,16 @@ and emails of the architect's contacts, built from the phone book by a private s
 repo, rebuilt before each publish. Without the file the hook warns and checks only the first two layers.
 Bank names and device models count as private too: they are what a phishing message would borrow.
 
+**Reviewed line exemptions (2026-12-27).** Some public lines match a private rule and are not private:
+a stock text-to-speech voice name in a vendor list, a word in a stock tokenizer vocabulary. Before this,
+the only way past the hook was `PII_GUARD=off`, which drops every layer for the whole push. The hook now
+reads `$TINKERCLAW_PII_EXEMPT` (default `~/.config/tinkerclaw/publish/pii-exempt.json`, outside the
+repo). Each `lines[]` entry names one path and the sha256 of one exact line, with its evidence. The
+filter `scripts/pii-exempt-lines.mjs` drops that line, in that file only, from what the regex and roster
+layers read; the phone layer still reads it. A changed line has another sha256 and is scanned again.
+Whole-file entries are not applied, because a file that is in the patch has changed. A malformed file,
+an entry without evidence or a failed filter blocks the push. The hook lists each allowed path.
+
 **Why it moved here from `~/src/jarvis-icu/CLAUDE.md` (2026-08-02).** The previous text named a file in the
 **private** repo as canonical for a gate that protects the **public** one. That is unsound three ways: the
 public fork must be self-contained (a contributor cloning `tinkerclaw` has no `jarvis-icu`), the gate would
@@ -164,10 +174,11 @@ test: duplicating the assignment inside `scripts/pii-pre-push.sh` was green befo
 ## Don't regress
 
 - The leak-grep regex has exactly ONE executable home: `PII_RE` in `scripts/pii-pre-push.sh`. This file
-  describes intent only and holds no literal. If you find yourself pasting the pattern anywhere, stop — the
-  second `verify:` block above will fail the build, by design.
-- **That applies to `scripts/bible/pii-*.mjs` as much as to this file.** They source the pattern; they never
-  carry it. A literal pasted into either script would be a second definition, it would be scanned by the very
+  describes intent only and holds no literal. If you find yourself pasting the pattern anywhere, stop: in an
+  optic the first `verify:` block above fails the build, and a second `PII_RE=` in a shell script fails the
+  second one, by design.
+- **That applies to `scripts/bible/pii-*.mjs` as much as to this file.** `pii-optics-clean.mjs` sources the pattern,
+  `pii-pattern-single-home.mjs` only counts its definitions in `.sh` files, and neither carries it. A literal pasted into either script would be a second definition, it would be scanned by the very
   gate it implements, and — because those scripts are not on the pre-push hook's self-exclusion list — it
   would block the next push. Keep the liveness probe deriving its own test strings from the sourced pattern.
 - Never replace the glob with a file list. The list is what broke this gate for 17 optics.

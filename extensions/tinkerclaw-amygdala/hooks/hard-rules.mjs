@@ -30,7 +30,9 @@ import {
   readSync,
   fstatSync,
   closeSync,
+  existsSync,
   lstatSync,
+  mkdirSync,
   readdirSync,
   realpathSync,
 } from "node:fs";
@@ -40,7 +42,7 @@ import { fileURLToPath } from "node:url";
 import { onlyMentions } from "./as-run.mjs";
 
 const DATA_DIR = process.env.AMYGDALA_DATA_DIR || join(homedir(), ".openclaw", "data", "amygdala");
-// One amygdala (2026-10-15, the architect): this is the AEGIS hard-rule layer of the digital amygdala (J11 v6.7 §6.1), moved
+// One amygdala (2026-10-15): this is the AEGIS hard-rule layer of the digital amygdala (J11 v6.7 §6.1), moved
 // here from tinkerclaw-learned-intuition. It reads the rules the amygdala compiles from src/rules.ts
 // (AMYGDALA_POLICY_PATH); the decision spool and the owner grants keep their old place in DATA_DIR, so the chat's
 // bubbles and the "allow <code>" history carry on.
@@ -49,9 +51,12 @@ const SPOOL_PATH = join(DATA_DIR, "hook-decisions.jsonl");
 // The agent's own files (2026-11-16): the list the gateway keeps beside the policy (src/own-files.ts, OWN_FILES_NAME).
 const OWN_FILES_PATH = join(dirname(POLICY_PATH), "own-files.jsonl");
 const GRANTS_USED_PATH = join(DATA_DIR, "owner-grants-used.jsonl");
+// One empty file per used code (2026-12-22). Only one process can create it, so two hooks that run at once cannot both
+// use the same Allow.
+const GRANTS_USED_DIR = join(DATA_DIR, "owner-grants-used.d");
 
 /**
- * Owner grant (the architect, 2026-10-12): an enforced deny can be lifted for ONE exact
+ * Owner grant (2026-10-12): an enforced deny can be lifted for ONE exact
  * command, only by the owner's own typed words. The deny carries a challenge code
  * derived from rule id + exact command text; if the owner's latest typed chat
  * message says "allow <code>" (within GRANT_MAX_AGE_MS), the identical command
@@ -95,6 +100,14 @@ function readTail(path, bytes) {
   }
 }
 
+/**
+ * His Allow for an upload that the judge layer stopped only as a send (2026-12-23, src/grant-code.ts), and nothing else.
+ * Nothing stopped that upload before, so this Allow opens nothing here: every reader of his words below goes on to the
+ * message before it.
+ */
+const UPLOAD_ALLOW_RE =
+  /^\s*(?:🔘 Sent by a tap on the button "[^"\n]*"\s*)?(?:allow\s+JEV-UP-[0-9A-Z]{6}\b\s*)+$/iu;
+
 /** The owner's own words in a user-turn text, or null when it is not an owner turn. */
 function ownerWords(text) {
   if (text.includes("</turn_context>") || text.includes("Sender (untrusted metadata)")) {
@@ -107,12 +120,12 @@ function ownerWords(text) {
     let words = text.slice(last.index + last[0].length);
     const cut = words.indexOf("<!-- TINKERCLAW");
     if (cut >= 0) words = words.slice(0, cut);
-    if (words.includes("⟦AGENT:")) return null;
+    if (words.includes("⟦AGENT:") || UPLOAD_ALLOW_RE.test(words)) return null;
     return words;
   }
   const t = text.trimStart();
   if (!t || t.startsWith("<")) return null; // task notifications, system reminders
-  return text;
+  return UPLOAD_ALLOW_RE.test(text) ? null : text;
 }
 
 /**
@@ -245,6 +258,9 @@ function storesOwnerPastedSecret(transcriptPath, cmd) {
 }
 
 function grantAlreadyUsed(code) {
+  if (existsSync(join(GRANTS_USED_DIR, code))) {
+    return true;
+  }
   try {
     return readFileSync(GRANTS_USED_PATH, "utf-8").includes(`"${code}"`);
   } catch {
@@ -252,7 +268,21 @@ function grantAlreadyUsed(code) {
   }
 }
 
-/** True when the owner granted exactly this command once; records the use. */
+/** Uses up a code: true for the one caller that took it, false when it is taken or its use cannot be recorded. */
+function useGrant(code) {
+  if (grantAlreadyUsed(code)) {
+    return false;
+  }
+  try {
+    mkdirSync(GRANTS_USED_DIR, { recursive: true, mode: 0o700 });
+    closeSync(openSync(join(GRANTS_USED_DIR, code), "wx", 0o600)); // EEXIST: a hook running at the same time took it
+    appendFileSync(GRANTS_USED_PATH, JSON.stringify({ code, ts: new Date().toISOString() }) + "\n");
+  } catch {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Deletion intent (2026-10-13): a request to free disk space is a request for
  * help, not an instruction to delete. A delete rule passes only when the owner's latest typed
@@ -656,17 +686,12 @@ function deletesOnlyFreshFiles(command, ruleRe) {
   return sawDelete ? (usedOwn ? "own" : "fresh") : false;
 }
 
+/** True when the owner granted exactly this command once; records the use. */
 function ownerGranted(code, transcriptPath) {
   const msg = latestOwnerMessage(transcriptPath);
   if (!msg || !Number.isFinite(msg.ts) || Date.now() - msg.ts > GRANT_MAX_AGE_MS) return false;
   if (!new RegExp(`\\ballow\\s+${code}\\b`, "i").test(msg.words)) return false;
-  if (grantAlreadyUsed(code)) return false;
-  try {
-    appendFileSync(GRANTS_USED_PATH, JSON.stringify({ code, ts: new Date().toISOString() }) + "\n");
-  } catch {
-    return false; // cannot record the spend → do not allow
-  }
-  return true;
+  return useGrant(code);
 }
 
 /**
@@ -741,17 +766,7 @@ function allowPressCoversRetry(transcriptPath, command) {
   if (pressTs === null) return false;
   if (![...refused].some((id) => commands.get(id) === command)) return false;
   const h = createHash("sha256").update(`${pressTs}\n${command}`).digest("hex");
-  const spent = `RETRY-${h.slice(0, 12)}`;
-  if (grantAlreadyUsed(spent)) return false;
-  try {
-    appendFileSync(
-      GRANTS_USED_PATH,
-      JSON.stringify({ code: spent, ts: new Date().toISOString() }) + "\n",
-    );
-  } catch {
-    return false; // cannot record the spend → do not allow
-  }
-  return true;
+  return useGrant(`RETRY-${h.slice(0, 12)}`);
 }
 
 /** Tool names whose input is execution-tool command text. */
@@ -1030,7 +1045,7 @@ async function main() {
       }
     }
     if (r.enforce && enforcement) {
-      const code = freshGrantCode(r.id, execText || allText);
+      let code = freshGrantCode(r.id, execText || allText);
       if (ownerGranted(code, payload.transcript_path)) {
         spool({
           ts: new Date().toISOString(),
@@ -1044,6 +1059,8 @@ async function main() {
         });
         return; // the owner allowed this exact command once
       }
+      // Another hook may have used that code just now; the refusal must offer one that still works.
+      code = freshGrantCode(r.id, execText || allText);
       // 2026-11-28: the chat bubble shows the owner what the agent was told, so the row keeps the words.
       const said =
         // A general "yes, do it" in chat does not clear this deny (2026-10-12, a Pi SSD

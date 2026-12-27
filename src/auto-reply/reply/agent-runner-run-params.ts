@@ -1,4 +1,5 @@
 import { resolveEffectiveModelFallbacks } from "../../agents/agent-scope.js";
+import { fallbackThinkLevel } from "../../shared/thalamus-role-routing.js";
 import type { resolveProviderScopedAuthProfile } from "./agent-runner-auth-profile.js";
 import type { FollowupRun } from "./queue.js";
 
@@ -98,7 +99,12 @@ export function buildEmbeddedRunBaseParams(params: {
     provider: params.provider,
     model: params.model,
     ...params.authProfile,
-    thinkLevel: params.run.thinkLevel,
+    thinkLevel: fallbackThinkLevel({
+      thinkSource: params.run.thinkSource,
+      thinkLevel: params.run.thinkLevel,
+      primaryKey: `${params.run.provider}/${params.run.model}`,
+      key: `${params.provider}/${params.model}`,
+    }),
     // FORK 2026-10-09 (effort slider): who chose the level, and Thalamus's ultracode call, travel
     // with it toward the attempt's `__openclawThinkSource` / `__openclawUltracode` smuggle keys.
     thinkSource: params.run.thinkSource,

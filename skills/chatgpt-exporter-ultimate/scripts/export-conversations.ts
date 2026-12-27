@@ -9,6 +9,11 @@
  * and one .json and one .md per conversation containing full message text. The output directory is created mode 0700 and
  * every file mode 0600. Nothing is uploaded anywhere.
  *
+ * THE MANIFEST LISTS WHAT WAS WRITTEN (1.9.4). Its `files` key names every file written into the
+ * export directory, each one only after its write returned, and `export.sh --purge` deletes
+ * exactly those: a file of the user's in a reused directory is never on the list. A second export
+ * into the same folder carries the first one's list over, so its files stay purgeable.
+ *
  * NO WRITE FOLLOWS A SYMLINK (1.9.2). Every file is opened with O_NOFOLLOW and its mode is set
  * through the open descriptor; the `conversations` subdirectory must be a real directory whose
  * canonical path is exactly <export dir>/conversations. A reused export directory that contains
@@ -41,10 +46,11 @@ import {
   fchmodSync,
   ftruncateSync,
   writeSync,
+  readFileSync,
   constants as fsConstants,
 } from "fs";
-import { join, resolve, sep, dirname, isAbsolute } from "path";
 import { homedir } from "os";
+import { join, resolve, sep, dirname, isAbsolute, relative } from "path";
 
 // Configuration
 const CHATGPT_BASE = "https://chatgpt.com";
@@ -61,10 +67,23 @@ const EXPORT_ROOT = join(homedir(), ".local", "share", "chatgpt-export");
 /**
  * The ownership marker. scripts/export.sh --purge deletes nothing that does not carry this
  * file, so the relay writes it too — otherwise exports made here could not be cleaned up by
- * the supported delete path.
+ * the supported delete path. Its `files` key lists every file the relay wrote in the directory,
+ * and that list is all purge deletes.
  */
 const MANIFEST_NAME = ".chatgpt-export-manifest.json";
 const MANIFEST_FORMAT = "chatgpt-export-manifest/1";
+
+/**
+ * The only names `files` may hold, relative to the export directory. export.sh parses the list in
+ * bash and refuses the whole purge over any other name, so this must stay in step with its
+ * NAME_JSON_RE / NAME_MD_RE. A conversation id is at most 128 characters (assertConversationId)
+ * and a markdown name is `<id>_<slug>.md` with a slug of at most 50.
+ */
+const RECORDED_NAME =
+  /^(?:index\.json|summary\.md|conversations\/[A-Za-z0-9_-]{1,128}\.json|conversations\/[A-Za-z0-9_-]{1,200}\.md)$/;
+
+/** The manifest is rewritten after every this many conversations: current, at a bounded cost. */
+const MANIFEST_REWRITE_EVERY = 25;
 
 /**
  * Best-effort redaction of the fixed-shape credentials people paste into chats. This is a
@@ -92,7 +111,7 @@ export function redact(text: string, enabled: boolean): string {
  * Destination allowlisting. Writing an export into a folder a sync client is watching hands a
  * plaintext copy of the user's whole history to a cloud they were not thinking about, so a
  * destination that looks synced, sits inside a git repo, or leaves the home directory is
- * refused unless the caller explicitly overrides it.
+ * refused. There is no override: allowUnsafeDest was removed in 1.9.1.
  */
 const SYNC_MARKERS = [
   "Dropbox",
@@ -114,7 +133,11 @@ export class UnsafeDestinationError extends Error {}
 
 const NOFOLLOW_FLAGS = (() => {
   const { O_NOFOLLOW, O_DIRECTORY, O_NONBLOCK } = fsConstants as Record<string, number | undefined>;
-  if (typeof O_NOFOLLOW !== "number" || typeof O_DIRECTORY !== "number" || typeof O_NONBLOCK !== "number") {
+  if (
+    typeof O_NOFOLLOW !== "number" ||
+    typeof O_DIRECTORY !== "number" ||
+    typeof O_NONBLOCK !== "number"
+  ) {
     return null;
   }
   return { O_NOFOLLOW, O_DIRECTORY, O_NONBLOCK };
@@ -197,14 +220,21 @@ let raceHook: ((stage: RaceStage, path: string) => void) | null = null;
  * every check passes. Where /proc exposes it (Linux), the descriptor's real path must equal the
  * intended path, which also catches a directory swapped in and back out around the open.
  * If a check fails for a file this call created, the empty file is removed again (Linux).
+ *
+ * An entry already at the path is written over only when `mayReplace` is true, and the caller
+ * passes true only for a name this tool wrote there before: the manifest, or a name on the list
+ * of this run or of an earlier export into this folder. Anything else, a user's own index.json
+ * included, is refused at the O_EXCL failure, before it is opened or truncated (1.9.4).
  */
-function writePrivate(dir: string, name: string, contents: string): void {
+function writePrivate(dir: string, name: string, contents: string, mayReplace = false): void {
   const { O_NOFOLLOW, O_NONBLOCK } = requireNoFollow();
   if (name.includes("/") || name.includes("\\") || name === "." || name === "..") {
     throw new UnsafeDestinationError(`Refusing to write ${name} — not a plain file name.`);
   }
   if (realpathSync(dir) !== dir) {
-    throw new UnsafeDestinationError(`Refusing to write into ${dir} — it no longer resolves to itself.`);
+    throw new UnsafeDestinationError(
+      `Refusing to write into ${dir} — it no longer resolves to itself.`,
+    );
   }
   const path = join(dir, name);
   raceHook?.("beforeOpen", path);
@@ -216,6 +246,14 @@ function writePrivate(dir: string, name: string, contents: string): void {
     created = true;
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") linkRefusal(path, err);
+    if (!mayReplace) {
+      throw new UnsafeDestinationError(
+        `Refusing to write ${path} — something is already there and no earlier export into ` +
+          "this folder lists it, so it is not written over (an export that was stopped early " +
+          "leaves its last files unlisted). Nothing was written to it. " +
+          "Move it away, or pick another folder.",
+      );
+    }
     try {
       fd = openSync(path, base);
     } catch (err2) {
@@ -237,7 +275,9 @@ function writePrivate(dir: string, name: string, contents: string): void {
       throw new UnsafeDestinationError(`Refusing to write ${path} — it is not owned by you.`);
     }
     if (hasProc && readlinkSync(procPath) !== path) {
-      throw new UnsafeDestinationError(`Refusing to write ${path} — the opened file is not at that path.`);
+      throw new UnsafeDestinationError(
+        `Refusing to write ${path} — the opened file is not at that path.`,
+      );
     }
     let stillHere = false;
     try {
@@ -275,6 +315,41 @@ function removeEmptyCreatedFile(fd: number, procPath: string): void {
   }
 }
 
+/**
+ * What a manifest already in the directory hands on, read O_NOFOLLOW.
+ * - `null`: something is at the manifest's name that this tool did not write (a link, not a
+ *   regular single-link file owned by this user, unreadable, or not in this tool's format), so
+ *   the export refuses the folder instead of writing over it (1.9.4).
+ * - `[]`: no manifest, or one of this tool's without a usable list (1.9.3 wrote none).
+ * - otherwise its `files` list, so a second export into the same folder keeps the first one's
+ *   files purgeable. Every name must pass RECORDED_NAME, or nothing is carried over.
+ */
+function carriedFiles(dir: string): string[] | null {
+  const { O_NOFOLLOW, O_NONBLOCK } = requireNoFollow();
+  let fd: number;
+  try {
+    fd = openSync(join(dir, MANIFEST_NAME), fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "ENOENT" ? [] : null;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1) return null;
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) return null;
+    const parsed = JSON.parse(readFileSync(fd, "utf8")) as { format?: unknown; files?: unknown };
+    if (parsed?.format !== MANIFEST_FORMAT) return null;
+    if (!Array.isArray(parsed.files)) return [];
+    const names: unknown[] = parsed.files;
+    return names.every((n) => typeof n === "string" && RECORDED_NAME.test(n))
+      ? (names as string[])
+      : [];
+  } catch {
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** For scripts/relay-selftest.ts only. */
 export const _testing = {
   writePrivate,
@@ -284,6 +359,13 @@ export const _testing = {
 };
 
 export function destinationObjection(dir: string): string | null {
+  // No '.' or '..' component in the path as given (fixed 1.9.5). resolve() folds '..' as text, but
+  // mkdir and open follow a symlink before the '..': $HOME/link/../x passed as $HOME/x, and the
+  // export then created x next to the link's target, outside home, or forced an existing folder
+  // there to 0700, before anything noticed.
+  if (dir.split(/[\\/]/).some((part) => part === "." || part === "..")) {
+    return "its path contains a '.' or '..' component; write the destination out in full, without them";
+  }
   const abs = resolve(dir);
 
   // CANONICALIZE FIRST, THEN JUDGE (fixed 1.9.1). The sync-marker test used to run against the
@@ -292,18 +374,41 @@ export function destinationObjection(dir: string): string | null {
   // runs on the resolved path. The destination usually does not exist yet, so resolve the
   // deepest ancestor that DOES exist and re-attach the tail — the symlink is always in the part
   // that exists.
+  // lstat, not existsSync (fixed 1.9.5): existsSync follows a symlink, so a dangling one was taken
+  // for a missing folder and its name kept as text, and the path passed as a plain folder in home.
+  // Now the link is resolved below, and the path is refused if its target cannot be.
+  const present = (p: string): boolean => {
+    try {
+      lstatSync(p);
+      return true;
+    } catch {
+      return false;
+    }
+  };
   let existing = abs;
-  while (!existsSync(existing) && dirname(existing) !== existing) existing = dirname(existing);
+  while (!present(existing) && dirname(existing) !== existing) existing = dirname(existing);
   let canonical: string;
   try {
     canonical =
-      abs === existing ? realpathSync(abs) : join(realpathSync(existing), abs.slice(existing.length + 1));
+      abs === existing
+        ? realpathSync(abs)
+        : // relative(), not slice() (fixed 1.9.5): when the existing part is "/", slicing one
+          // character past it dropped the first letter of the tail, so /Xhome/me/x was judged as
+          // /home/me/x.
+          join(realpathSync(existing), relative(existing, abs));
   } catch {
     return "its path could not be resolved";
   }
+  // HOME must be absolute (fixed 1.9.5). os.homedir() hands back an empty or relative HOME as it
+  // is, and realpath reads it against the current folder, so with HOME="" or HOME=rel the current
+  // folder (or rel under it) counted as home and a destination there passed.
+  const rawHome = homedir();
+  if (!isAbsolute(rawHome)) {
+    return "your home directory is not an absolute path (HOME is empty or relative)";
+  }
   let home: string;
   try {
-    home = realpathSync(homedir());
+    home = realpathSync(rawHome);
   } catch {
     return "your home directory could not be resolved";
   }
@@ -319,14 +424,47 @@ export function destinationObjection(dir: string): string | null {
   if (!canonical.startsWith(home + sep)) {
     return `it resolves to a location outside your home directory (${canonical})`;
   }
+  // Git probe on the RESOLVED path, every ancestor up to AND INCLUDING the filesystem root (fixed
+  // 1.9.4). It used to stop at the canonical home (`while (probe.startsWith(home + sep))`), so a
+  // repository rooted at home (~/.git, a dotfiles repo) or above it was never seen and the export
+  // landed in its working tree. Containment ran first, so this walk covers the destination's
+  // ancestors under home, home itself and every folder above it. existsSync, not a directory test:
+  // a .git FILE (a worktree, a submodule) marks a working tree just as well.
   let probe = canonical;
-  while (probe.startsWith(home + sep)) {
+  for (;;) {
     if (existsSync(join(probe, ".git"))) {
+      if (probe === home) {
+        return (
+          "it resolves to a path inside a git repository rooted at your home directory " +
+          `(${probe}): every folder under it is in that repository`
+        );
+      }
+      if (!probe.startsWith(home + sep)) {
+        return (
+          "it resolves to a path inside a git repository rooted above your home directory " +
+          `(${probe}): every folder under your home is in that repository`
+        );
+      }
       return `it resolves to a path inside a git repository (${probe})`;
     }
-    probe = dirname(probe);
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
   }
   return null;
+}
+
+/**
+ * The advice that follows an objection. A repository rooted at home or above it holds every folder
+ * under home, the default destination included, so "pick another folder in your home" would send
+ * the user round in circles.
+ */
+function destinationAdvice(objection: string): string {
+  return /git repository rooted (at|above) your home directory/.test(objection)
+    ? "No folder under your home can pass while that repository is there, the default " +
+        `${EXPORT_ROOT}/<date> included. There is no override, and a .gitignore entry does not ` +
+        "change this check."
+    : "Pick a local, non-synced directory inside your home and outside any git repository.";
 }
 
 interface ConversationItem {
@@ -407,7 +545,8 @@ const FETCH_CONVERSATIONS_JS = `
 function assertConversationId(id: string): string {
   if (typeof id !== "string" || !id) throw new Error("Missing conversation id");
   if (id.length > 128) throw new Error("Conversation id too long");
-  if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error("Conversation id contains disallowed characters");
+  if (!/^[A-Za-z0-9_-]+$/.test(id))
+    throw new Error("Conversation id contains disallowed characters");
   return id;
 }
 
@@ -501,6 +640,11 @@ export async function exportChatGPTConversations(options: {
   confirmed?: boolean;
   outputDir?: string;
   format?: "json" | "md" | "both";
+  /**
+   * Keep only the first N conversations of the list, in the order chatgpt.com returns it (the
+   * consent text calls them the most recent). The cap bounds every file written: index.json and
+   * summary.md as well as the message bodies. Falsy = no cap.
+   */
   limit?: number;
   /** Write only the conversation index — no message bodies are fetched or saved. */
   indexOnly?: boolean;
@@ -523,9 +667,11 @@ export async function exportChatGPTConversations(options: {
   } = options;
 
   // "~/x" is expanded; anything else must already be absolute, as in export.sh --check-dest.
+  // Plain concatenation, not join() (fixed 1.9.5): join() folded '.' and '..' before
+  // destinationObjection could see them, so ~/link/../x was accepted as ~/x.
   const outputDir =
     requestedDir === "~" || requestedDir.startsWith("~/")
-      ? join(homedir(), requestedDir.slice(1))
+      ? homedir() + requestedDir.slice(1)
       : requestedDir;
 
   // Off switch — checked before any network call or file write.
@@ -534,8 +680,8 @@ export async function exportChatGPTConversations(options: {
     existsSync(join(homedir(), ".openclaw", "chatgpt-export.disabled"))
   ) {
     throw new Error(
-      "ChatGPT export is disabled on this machine " +
-        "(CHATGPT_EXPORT_DISABLE=1 or ~/.openclaw/chatgpt-export.disabled). Nothing was fetched.",
+      "ChatGPT export is disabled " +
+        "(CHATGPT_EXPORT_DISABLE=1, or ~/.openclaw/chatgpt-export.disabled in your home). Nothing was fetched.",
     );
   }
 
@@ -566,8 +712,7 @@ export async function exportChatGPTConversations(options: {
     : "the destination must be an absolute path (or start with ~/)";
   if (objection) {
     throw new Error(
-      `Refusing to export to ${outputDir} — ${objection}. Pick a local, non-synced ` +
-        "directory inside your home and outside any git repository.",
+      `Refusing to export to ${outputDir} — ${objection}. ${destinationAdvice(objection)}`,
     );
   }
 
@@ -586,6 +731,36 @@ export async function exportChatGPTConversations(options: {
     );
   }
 
+  // The list of a manifest this tool left here earlier (see `written` below). Read first, so a
+  // file of the user's under a fixed name this run will write is refused before anything is
+  // fetched or written. writePrivate refuses it too, but only when it gets there, after every
+  // conversation was fetched. Conversation files are named from the list, so only writePrivate
+  // can check those.
+  const carried = carriedFiles(settledDir);
+  if (carried === null) {
+    throw new UnsafeDestinationError(
+      `Refusing to export to ${settledDir} — it already holds ${MANIFEST_NAME}, and that is not ` +
+        "a manifest this tool wrote (or an interrupted export cut it short). Nothing was written. " +
+        "Pick an empty folder, or move that file away.",
+    );
+  }
+  for (const name of indexOnly ? ["index.json"] : ["index.json", "summary.md"]) {
+    let present = false;
+    try {
+      lstatSync(join(settledDir, name));
+      present = true;
+    } catch {
+      present = false;
+    }
+    if (present && !carried.includes(name)) {
+      throw new UnsafeDestinationError(
+        `Refusing to export to ${settledDir} — it already holds ${name}, and no earlier export ` +
+          "by this tool lists it there (an export made before 1.9.4 lists nothing). " +
+          "Nothing was written. Pick an empty folder, or move that file away.",
+      );
+    }
+  }
+
   // Every path below is built from the CANONICAL directory. The conversations subdirectory must
   // be a real directory at exactly <settledDir>/conversations — a symlink there, left behind in a
   // reused export directory, is refused instead of being written through.
@@ -595,98 +770,150 @@ export async function exportChatGPTConversations(options: {
 
   // Ownership marker + expiry, so `export.sh --purge` / `--purge-expired` will accept this
   // directory later. Without it the delete path refuses to touch these files, by design.
-  const nowEpoch = Math.floor(Date.now() / 1000);
-  writePrivate(
-    settledDir,
-    MANIFEST_NAME,
-    JSON.stringify(
-      {
-        format: MANIFEST_FORMAT,
-        tool: "chatgpt-exporter-ultimate",
-        created_at_epoch: nowEpoch,
-        expires_at_epoch: nowEpoch + expireDays * 86400,
-        expire_days: expireDays,
-        index_only: indexOnly,
-        redacted: redactSecrets,
-      },
-      null,
-      2,
-    ),
-  );
-
-  // Fetch conversation list
-  console.log("Fetching conversation list...");
-  const listResult = await browserEvaluate(FETCH_CONVERSATIONS_JS);
-  const { items } = JSON.parse(listResult) as { items: ConversationItem[] };
-
-  console.log(`Found ${items.length} conversations`);
-
-  // Save index
-  writePrivate(
-    settledDir,
-    "index.json",
-    redact(JSON.stringify(items, null, 2), redactSecrets),
-  );
-
-  if (indexOnly) {
-    console.log("indexOnly: skipping message bodies. Only the manifest and index.json were written.");
-    console.log(`Delete it when done:  ./scripts/export.sh --purge -o "${outputDir}"`);
-    return { exported: 0, outputDir: settledDir, errors };
-  }
-
-  // Fetch each conversation
-  const toFetch = limit ? items.slice(0, limit) : items;
-  let exported = 0;
-
-  for (let i = 0; i < toFetch.length; i++) {
-    const item = toFetch[i];
-    const slug = slugify(item.title || "untitled");
-
-    onProgress?.(i + 1, toFetch.length, item.title || "Untitled");
-
-    try {
-      const convResult = await browserEvaluate(createFetchConversationJS(item.id));
-      const conversation = JSON.parse(convResult) as FullConversation;
-
-      // Save JSON
-      if (format === "json" || format === "both") {
-        writePrivate(
-          convDir!,
-          `${item.id}.json`,
-          redact(JSON.stringify(conversation, null, 2), redactSecrets),
-        );
-      }
-
-      // Save Markdown
-      if (format === "md" || format === "both") {
-        const md = redact(conversationToMarkdown(conversation), redactSecrets);
-        writePrivate(convDir!, `${item.id}_${slug}.md`, md);
-      }
-
-      exported++;
-
-      // Rate limiting delay
-      if (i < toFetch.length - 1) {
-        await new Promise((r) => setTimeout(r, DELAY_MS));
-      }
-    } catch (err) {
-      // A destination-integrity failure aborts the whole run; it is not a per-conversation hiccup.
-      if (err instanceof UnsafeDestinationError) throw err;
-      const errMsg = `Failed to export ${item.id} (${item.title}): ${err}`;
-      console.error(errMsg);
-      errors.push(errMsg);
-    }
-  }
-
-  // Create summary.
   //
-  // Conversation TITLES are conversation content: people paste keys, client names and medical
-  // detail into the first message, and ChatGPT titles the thread from it. Redaction used to be
-  // applied to index.json and to the per-conversation files but NOT here, so a run with
-  // { redact: true } produced a "redacted" export whose summary still listed every title in
-  // clear. The whole rendered summary now goes through the same filter as everything else.
-  const summary = redact(
-    `# ChatGPT Export Summary
+  // `files` lists every file written here, and it is all purge deletes. A name goes on it only
+  // once its write has returned: a planned summary.md that never got written would mark a
+  // summary.md of the user's as ours. A manifest this tool left in a reused directory hands its
+  // list on (read before the first write below truncates it), so an earlier export's files stay
+  // purgeable. The manifest is written first, then rewritten after index.json, every
+  // MANIFEST_REWRITE_EVERY conversations, after summary.md, and on the way out of a failed run.
+  // Only a name on this list may be written over; any other existing file stops the export.
+  // The manifest is replaced only once the check above found none there, or one this tool wrote.
+  const nowEpoch = Math.floor(Date.now() / 1000);
+  const written = new Set<string>(carried);
+  const writeManifest = (): void =>
+    writePrivate(
+      settledDir,
+      MANIFEST_NAME,
+      JSON.stringify(
+        {
+          format: MANIFEST_FORMAT,
+          tool: "chatgpt-exporter-ultimate",
+          created_at_epoch: nowEpoch,
+          expires_at_epoch: nowEpoch + expireDays * 86400,
+          expire_days: expireDays,
+          index_only: indexOnly,
+          redacted: redactSecrets,
+          files: [...written],
+        },
+        null,
+        2,
+      ),
+      true,
+    );
+  const recordWritten = (name: string): void => {
+    // A name purge would refuse spoils the whole list, so it is stopped here, at the source.
+    if (!RECORDED_NAME.test(name)) {
+      throw new Error(
+        `Cannot record ${name} in the manifest: export.sh --purge would refuse the whole list.`,
+      );
+    }
+    written.add(name);
+  };
+  writeManifest();
+
+  try {
+    // Fetch conversation list
+    console.log("Fetching conversation list...");
+    const listResult = await browserEvaluate(FETCH_CONVERSATIONS_JS);
+    const { items: listed } = JSON.parse(listResult) as { items: ConversationItem[] };
+
+    // The cap is applied ONCE, here, to the list every later step uses: index.json (index-only
+    // too), the fetch loop and summary.md. The consent text promises "the N most recent
+    // conversations"; index.json used to be written from the full list before the cap, so with
+    // `limit: 1` every title still reached disk. The list is taken in the order chatgpt.com returns
+    // it (no `order` parameter is sent), which is what "most recent" relies on.
+    const items = limit ? listed.slice(0, limit) : listed;
+
+    console.log(
+      items.length < listed.length
+        ? `Found ${listed.length} conversations; keeping the first ${items.length} (limit)`
+        : `Found ${listed.length} conversations`,
+    );
+
+    // Save index (capped like everything else)
+    writePrivate(
+      settledDir,
+      "index.json",
+      redact(JSON.stringify(items, null, 2), redactSecrets),
+      written.has("index.json"),
+    );
+    recordWritten("index.json");
+    writeManifest();
+
+    if (indexOnly) {
+      console.log(
+        "indexOnly: skipping message bodies. Only the manifest and index.json were written.",
+      );
+      // The folder actually written, resolved (1.9.6): export.sh --purge follows no symbolic link
+      // inside home, so the path as typed, when it runs through one, would be refused.
+      console.log(`Delete it when done:  ./scripts/export.sh --purge -o "${settledDir}"`);
+      return { exported: 0, outputDir: settledDir, errors };
+    }
+
+    // The markdown files are named after the title, so it is redacted before it becomes a file
+    // name.
+    const titleSlug = (item: ConversationItem) =>
+      slugify(redact(item.title || "untitled", redactSecrets));
+
+    // Fetch each conversation (`items` is already capped)
+    let exported = 0;
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      onProgress?.(i + 1, items.length, item.title || "Untitled");
+
+      try {
+        const convResult = await browserEvaluate(createFetchConversationJS(item.id));
+        const conversation = JSON.parse(convResult) as FullConversation;
+
+        // Save JSON
+        if (format === "json" || format === "both") {
+          const name = `${item.id}.json`;
+          writePrivate(
+            convDir!,
+            name,
+            redact(JSON.stringify(conversation, null, 2), redactSecrets),
+            written.has(`conversations/${name}`),
+          );
+          recordWritten(`conversations/${name}`);
+        }
+
+        // Save Markdown
+        if (format === "md" || format === "both") {
+          const md = redact(conversationToMarkdown(conversation), redactSecrets);
+          const name = `${item.id}_${titleSlug(item)}.md`;
+          writePrivate(convDir!, name, md, written.has(`conversations/${name}`));
+          recordWritten(`conversations/${name}`);
+        }
+
+        exported++;
+
+        // Rate limiting delay
+        if (i < items.length - 1) {
+          await new Promise((r) => setTimeout(r, DELAY_MS));
+        }
+      } catch (err) {
+        // A destination-integrity failure aborts the whole run; it is not a per-conversation
+        // hiccup.
+        if (err instanceof UnsafeDestinationError) throw err;
+        const errMsg = `Failed to export ${item.id} (${item.title}): ${err}`;
+        console.error(errMsg);
+        errors.push(errMsg);
+      }
+
+      if ((i + 1) % MANIFEST_REWRITE_EVERY === 0) writeManifest();
+    }
+
+    // Create summary.
+    //
+    // Conversation TITLES are conversation content: people paste keys, client names and medical
+    // detail into the first message, and ChatGPT titles the thread from it. Redaction used to be
+    // applied to index.json and to the per-conversation files but NOT here, so a run with
+    // { redact: true } produced a "redacted" export whose summary still listed every title in
+    // clear. The whole rendered summary now goes through the same filter as everything else.
+    const summary = redact(
+      `# ChatGPT Export Summary
 
 **Date:** ${new Date().toISOString()}
 **Total Conversations:** ${items.length}
@@ -695,21 +922,33 @@ export async function exportChatGPTConversations(options: {
 
 ## Conversations
 
-${items.map((i) => `- [${i.title || "Untitled"}](conversations/${i.id}_${slugify(i.title || "untitled")}.md)`).join("\n")}
+${items.map((i) => `- [${i.title || "Untitled"}](conversations/${i.id}_${titleSlug(i)}.md)`).join("\n")}
 `,
-    redactSecrets,
-  );
+      redactSecrets,
+    );
 
-  writePrivate(settledDir, "summary.md", summary);
+    writePrivate(settledDir, "summary.md", summary, written.has("summary.md"));
+    recordWritten("summary.md");
+    writeManifest();
 
-  return { exported, outputDir: settledDir, errors };
+    return { exported, outputDir: settledDir, errors };
+  } catch (err) {
+    // Best effort: keep the list of what reached disk before the failure, so purge can still clean
+    // it up. The caller needs the original error, so a failure here is not reported.
+    try {
+      writeManifest();
+    } catch {
+      // the export is already failing; its own error is the one to surface
+    }
+    throw err;
+  }
 }
 
 // CLI entry point
 if (import.meta.url === `file://${process.argv[1]}`) {
   console.log("This script should be run from the OpenClaw agent context.");
   console.log("The agent will use the browser tool to execute the export.");
-  console.log('\nInvoke it by name, so ordinary conversation about ChatGPT cannot trigger it:');
+  console.log("\nInvoke it by name, so ordinary conversation about ChatGPT cannot trigger it:");
   console.log('  "chatgpt-exporter-ultimate: export my conversations"');
   console.log("");
   console.log("It writes plaintext copies of your conversations to");

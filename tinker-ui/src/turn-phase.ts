@@ -1,4 +1,4 @@
-// FORK 2026-08-13 (the architect) — "preparing context" is a GUESS; these helpers render the
+// FORK 2026-08-13 — "preparing context" is a GUESS; these helpers render the
 // gateway's own account of the pre-turn gap.
 //
 // After `chat.send` resolves, the gateway spends a measured 21-36s assembling the turn

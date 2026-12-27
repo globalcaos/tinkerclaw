@@ -1,7 +1,10 @@
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-types";
 import { resolveLivePluginConfigObject } from "openclaw/plugin-sdk/plugin-config-runtime";
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
-import { createCodexAppServerAgentHarness } from "./harness.js";
+import {
+  createCodexAppServerAgentHarness,
+  interruptActiveCodexTurnsAtGatewayStop,
+} from "./harness.js";
 import { buildCodexMediaUnderstandingProvider } from "./media-understanding-provider.js";
 import { buildCodexProvider } from "./provider.js";
 import { createCodexBillingSeatService } from "./src/app-server/billing-seat.js";
@@ -37,5 +40,7 @@ export default definePluginEntry({
       }),
     );
     api.onConversationBindingResolved?.(handleCodexConversationBindingResolved);
+    // A turn left running in the app-server after this gateway exits has every hook call refused.
+    api.on("gateway_stop", () => interruptActiveCodexTurnsAtGatewayStop());
   },
 });

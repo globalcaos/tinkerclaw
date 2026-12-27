@@ -15,7 +15,7 @@ export const FIRST_CONTACT_DAYS = 90;
 /** Messages in the recipient's chat since `sinceMs`, either direction; null when unknown. */
 export type ChatHistory = (recipient: string, sinceMs: number) => number | null;
 
-/** The archive's chat id: `+34 600 00 00 09` → `34600000009@s.whatsapp.net`, an 18-digit group id → `…@g.us`. */
+/** The archive's chat id: `+34 600 000 001` → `34600000001@s.whatsapp.net`, an 18-digit group id → `…@g.us`. */
 export function chatJid(recipient: string): string | null {
   const r = recipient.trim();
   if (/^[\w.+-]+@(?:s\.whatsapp\.net|g\.us|lid)$/.test(r)) return r;

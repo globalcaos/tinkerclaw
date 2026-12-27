@@ -49,17 +49,17 @@ credentials configured, what the UI actually renders. Write the numbers down. Tw
 numbers are config, not code, and no pull carries them: `models.list` on both gateways (entries,
 and how many carry `rank`; the picker folds to the smart models only when ranks exist, and the
 model-rank cron runs on the laptop only), and the allowlist `agents.defaults.models` compared BY ID, never by count (models removed on the
-laptop stay on the clone, models added on the laptop never arrive; on 2026-10-05 Goku had FEWER
+laptop stay on the clone, models added on the laptop never arrive; on 2026-10-05 the clone had FEWER
 models and still lacked Opus 5.5), plus the default `agents.defaults.model.primary` and
 `claude --version` on both (a new model id needs a minimum Claude Code: Opus 5.5 2.1.280, Sonnet 5.5
 2.1.284). Prove a new default with one short `claude -p --model <id>` call on the clone.
 The picker cuts at the first `copilot/` id in INTELLIGENCE order (not rank), so also copy each
 shared model's `rank` AND `intelligenceIndex`, and keep the `copilot/copilot-think-deeper` entry on the
 clone (placeholder apiKey; the bridge exists on the laptop only). The proof is a headless login as
-the architect that lists the picker's chip names on both pages: same models, same order (17 on 2026-10-05). Copy the laptop's ranks onto the clone's shared ids and drop what
+the owner that lists the picker's chip names on both pages: same models, same order (17 on 2026-10-05). Copy the laptop's ranks onto the clone's shared ids and drop what
 the laptop dropped, both host config. Also compare the laptop checkout's UNCOMMITTED changes
 (`git -C ~/src/tinkerclaw status --short`): the laptop's live page builds from that working tree,
-so a change the architect asked for that was never committed shows on the laptop and can never reach the clone. Memory is what
+so a change the owner asked for that was never committed shows on the laptop and can never reach the clone. Memory is what
 produced the last wrong guess — on 2026-09-08 a stored note said `skills/` was gitignored, while
 `git ls-files` showed 132 tracked files, which would have sent the whole iteration at a
 non-existent problem.
@@ -148,13 +148,13 @@ config: copy it with paths rewritten and name its MCP server after the clone's a
 - **2026-10-05, "way too many models, it should look exactly like this one".** Four layers, found one
   at a time: no ranks, a code path that skipped discovered models (fixed 6e3698c500c), the missing
   Copilot cut point, and stale `intelligenceIndex` values that sorted Qwen below the cut. 50 chips on
-  Goku against 17 here; after all four, same 17 in the same order. The earlier steps claimed "fixed" on
+  the clone against 17 here; after all four, same 17 in the same order. The earlier steps claimed "fixed" on
   a count of ranks; only the chip names on the rendered page proved it.
 
-- **2026-10-05, install died with ENOSPC.** Goku's disk was 100% full (48 MB free): five old deploy copies of 7 to 13 GB each. The update stopped at `pnpm install`; the live gateway was untouched. Freed 32 GB by deleting the half-built tree and the 21 and 23 September copies, then reran the update. Step 6 now checks `df` first.
+- **2026-10-05, install died with ENOSPC.** The clone's disk was 100% full (48 MB free): five old deploy copies of 7 to 13 GB each. The update stopped at `pnpm install`; the live gateway was untouched. Freed 32 GB by deleting the half-built tree and the 21 and 23 September copies, then reran the update. Step 6 now checks `df` first.
 
-- **2026-10-05, "too many models" and THALAMUS out of place on Goku.** The clone showed too
-  many models in the picker, and THALAMUS was not right under the picker. Goku's 40 models carried no `rank` (the laptop's 50 did) and kept two Copilot
+- **2026-10-05, "too many models" and THALAMUS out of place on the clone.** The clone showed too
+  many models in the picker, and THALAMUS was not right under the picker. The clone's 40 models carried no `rank` (the laptop's 50 did) and kept two Copilot
   models removed on 2026-09-10; the THALAMUS move he asked for on 2026-10-04 had sat uncommitted in
   the laptop checkout for a day. Step 0 now measures both.
 

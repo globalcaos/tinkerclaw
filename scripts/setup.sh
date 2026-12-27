@@ -181,6 +181,14 @@ echo "   • download daemon  (node scripts/downloader/setup.mjs)"
 echo "   • multi-user door  (company setting only: node scripts/hive-door/setup.mjs)"
 
 # ---- 6. Done ----------------------------------------------------------------
+CONFIG_PATH="${OPENCLAW_CONFIG_PATH:-${OPENCLAW_STATE_DIR:-${OPENCLAW_HOME:-$HOME}/.openclaw}/openclaw.json}"
+if [ "$RUN_MODE" = production ] && [ ! -e "$CONFIG_PATH" ]; then
+  START_NOTE="Start Tinker locally: ${BOLD}node scripts/tinker-local.mjs${N}   (stop it with Ctrl+C)
+Open the private link it prints within 30 seconds. Keep the terminal open."
+else
+  START_NOTE="Keep your existing gateway start command (for an installed service: ${BOLD}openclaw gateway start${N}).
+For a fresh local launch, build the production UI first. See GUIDE.md."
+fi
 cat <<DONE
 
 $(printf "${BOLD}Setup complete.${N}")
@@ -193,8 +201,7 @@ $(printf "${BOLD}Setup complete.${N}")
   Memory search : $MEMFIT_STATUS
                   Re-measure any time: ${BOLD}openclaw doctor --fix${N} (also automatic when the machine changes)
 
-Start the gateway:   ${BOLD}openclaw gateway start${N}     (or: node openclaw.mjs)
-Open the UI:         the address the gateway prints on start.
+$START_NOTE
 ${CRON_NOTE:+
 $CRON_NOTE}
 ${HIVE_NOTE:+

@@ -143,8 +143,13 @@ export async function createMatrixInboundEventDeduper(params: {
   const pending = new Set<string>();
   const persistLock = createAsyncLock();
 
-  try {
+  // FORK 2026-12-23: false until the stored events are in `seen`. persist() must not write before
+  // that: it would replace events this process never read.
+  let loaded = false;
+  const loadStoredEvents = async () => {
     const stored = await readStoredState(storagePath);
+    const current = Array.from(seen);
+    seen.clear();
     for (const entry of stored?.entries ?? []) {
       if (!entry || typeof entry.key !== "string") {
         continue;
@@ -156,7 +161,17 @@ export async function createMatrixInboundEventDeduper(params: {
       }
       seen.set(key, ts);
     }
+    // Events seen meanwhile are the newest, and pruning drops from the front.
+    for (const [key, ts] of current) {
+      seen.delete(key);
+      seen.set(key, ts);
+    }
     pruneSeenEvents({ seen, ttlMs, maxEntries, nowMs: nowMs() });
+    loaded = true;
+  };
+
+  try {
+    await loadStoredEvents();
   } catch (err) {
     LogService.warn("MatrixInboundDedupe", "Failed loading Matrix inbound dedupe store:", err);
   }
@@ -167,13 +182,16 @@ export async function createMatrixInboundEventDeduper(params: {
 
   const persist = async () => {
     dirty = false;
-    const payload = toStoredState({
-      seen,
-      ttlMs,
-      maxEntries,
-      nowMs: nowMs(),
-    });
     try {
+      if (!loaded) {
+        await loadStoredEvents();
+      }
+      const payload = toStoredState({
+        seen,
+        ttlMs,
+        maxEntries,
+        nowMs: nowMs(),
+      });
       await persistLock(async () => {
         await writeJsonFileAtomically(storagePath, payload);
       });

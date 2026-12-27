@@ -1,27 +1,45 @@
 // extensions/prefrontal/forcing-questions.ts
 // FORK: Pre-action forcing questions — injects structured thinking prompts
 // before complex tasks. Follows GStack's "office hours" pattern.
+import { hasKeyword } from "./keyword-match.js";
 
 export interface ForcingQuestionsContext {
   trigger?: string;
 }
 
 const COMPLEXITY_KEYWORDS = [
-  "implement",
-  "refactor",
+  "implement*",
+  "refactor*",
   "debug",
+  "debuga*",
+  "debugu*",
   "fix and test",
   "redesign",
   "migrate",
   "rewrite",
   "architect",
+  "architecture",
+  "architectural",
   "optimize",
   "integrate",
 ];
 
 const MIN_LENGTH_THRESHOLD = 500;
 const MIN_FILE_PATHS = 3;
-const FILE_PATH_REGEX = /(?:\/[\w.-]+){2,}/g;
+
+/**
+ * Does this word name a file or a folder? With one slash it must start at `/`, `.`, `..` or `~`, or end in a file
+ * extension: "and/or" is no path, and "/tmp" cannot be told from a slash command.
+ */
+function isFilePath(word: string): boolean {
+  const parts = word.split("/");
+  if (parts.length < 2 || word.includes("://") || !/[a-z]/i.test(word)) {
+    return false;
+  }
+  return (
+    parts.length > 2 || /^(?:~|\.\.?)$/.test(parts[0]) || /\.[a-z]\w*(?::\d+)*$/i.test(parts[1])
+  );
+}
 
 export function shouldInjectForcingQuestions(
   userMessage: string,
@@ -34,10 +52,8 @@ export function shouldInjectForcingQuestions(
     return false;
   }
 
-  const lower = userMessage.toLowerCase();
-
   // Check for complexity keywords
-  if (COMPLEXITY_KEYWORDS.some((kw) => lower.includes(kw))) {
+  if (COMPLEXITY_KEYWORDS.some((kw) => hasKeyword(userMessage, kw))) {
     return true;
   }
 
@@ -47,12 +63,8 @@ export function shouldInjectForcingQuestions(
   }
 
   // Check for multiple file paths
-  const paths = userMessage.match(FILE_PATH_REGEX) ?? [];
-  if (paths.length >= MIN_FILE_PATHS) {
-    return true;
-  }
-
-  return false;
+  const words = userMessage.split(/[\s,;()<>"'`]+/).map((word) => word.replace(/[.:!?]+$/, ""));
+  return words.filter(isFilePath).length >= MIN_FILE_PATHS;
 }
 
 export function getForcingQuestionsPrompt(): string {

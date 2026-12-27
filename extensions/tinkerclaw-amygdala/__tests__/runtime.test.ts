@@ -1,5 +1,6 @@
 import {
   appendFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -14,13 +15,17 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseConfig } from "../src/config.js";
+import type { InterventionEvent } from "../src/events.js";
 import type { RunOnce } from "../src/explain.js";
 import { createDoubleCheckFamily } from "../src/families/double-check.js";
+import { enabledFamilies } from "../src/families/index.js";
 import type { Family } from "../src/families/types.js";
 import type { JevTransport } from "../src/jev.js";
 import { createRuntime, type Runtime } from "../src/runtime.js";
 import type { Situation } from "../src/types.js";
 import type { V31ProbeInput } from "../src/v31-probe.js";
+import { WAITING_FILE } from "../src/waiting-list.js";
+import { book } from "./helpers/family-harness.js";
 
 const EXT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -40,6 +45,7 @@ interface Opts {
   transport?: JevTransport;
   apiKey?: () => string | undefined;
   jevOn?: () => boolean;
+  jevTimeoutMs?: number;
   families?: Family[];
   extensionRoot?: string;
   /** Share another runtime's data folder (the gateway can register the plugin twice in one process). */
@@ -63,7 +69,10 @@ function make(o: Opts = {}) {
     config: parseConfig({
       mode: o.mode ?? "shadow",
       dataDir,
-      jev: { sendRealSituations: o.sendReal ?? false },
+      jev: {
+        sendRealSituations: o.sendReal ?? false,
+        ...(o.jevTimeoutMs ? { timeoutMs: o.jevTimeoutMs } : {}),
+      },
       hooks: { enabled: o.hooks ?? true },
       ...(o.enforceFamilies ? { enforceFamilies: o.enforceFamilies } : {}),
     }),
@@ -158,6 +167,48 @@ describe("replay a past exchange (2026-09-30, CTO tab refusals written by Grok b
     expect(feed.interventions.map((i) => i.ts)).toEqual([at]);
     expect(feed.decisionEvents.length).toBeGreaterThan(0);
     for (const e of feed.decisionEvents) expect(e.ts).toBe(at);
+  });
+
+  it("one exchange replayed twice at once keeps one judgement", async () => {
+    const asker: Family = {
+      ...refuser,
+      questionsFor: (seam) => (seam === "stop" ? ["refusal"] : []),
+    };
+    const { rt } = make({
+      families: [asker],
+      sendReal: true,
+      apiKey: () => "k",
+      transport: {
+        async post() {
+          await new Promise((r) => setTimeout(r, 5));
+          return {
+            status: 200,
+            ms: 5,
+            json: { answers: { refusal: { type: "noul", noul: 0.95, confidence: 0.9 } } },
+          };
+        },
+      },
+    });
+    rt.start();
+    const exchange = { sessionKey: "t", at: 1_700_000_000_000 - 1000, prompt: "p", reply: "No." };
+    const [, second] = await Promise.all([rt.replay(exchange), rt.replay(exchange)]);
+    expect(rt.feed({ sessionKey: "t", sinceTs: 0 }).decisions.map((d) => d.id)).toEqual([
+      second.id,
+    ]);
+  });
+
+  it("a second replay judges as the first did: its send-back does not count against it", async () => {
+    const { rt } = make({ mode: "enforce", families: [createDoubleCheckFamily({ book })] });
+    rt.start();
+    const exchange = {
+      sessionKey: "t",
+      at: 1_700_000_000_000 - 1000,
+      prompt: "are the sites backed up?",
+      reply: "The sites may have no backups (inferred).",
+    };
+    const kinds: string[] = [];
+    for (let i = 0; i < 2; i++) kinds.push((await rt.replay(exchange)).decision.response.kind);
+    expect(kinds).toEqual(["send-back", "send-back"]);
   });
 
   it("a tab's old replay survives the feed limit when other tabs are busier (filter by tab before the limit)", async () => {
@@ -339,6 +390,23 @@ describe("runtime start", () => {
     expect(st.state).toBe("degraded");
     expect(st.line).toMatch(/^Not running: failed to start/);
     expect(st.floorActive).toBe(false);
+  });
+
+  it("a start that fails leaves nothing half on, keeps saying so, and can be tried again", () => {
+    const root = mkdtempSync(join(tmpdir(), "amy-rt-noassets-"));
+    dirs.push(root);
+    const { rt, dataDir, events } = make({ extensionRoot: root });
+    expect(() => rt.start()).toThrow(/ENOENT/);
+    rt.heartbeat();
+    expect(existsSync(join(dataDir, "policy.json"))).toBe(false);
+    expect(events.map((e) => e.event)).toEqual(["amygdala2.status"]);
+    expect(events[0]?.payload).toMatchObject({ state: "degraded" });
+
+    for (const d of ["questions", "hooks"])
+      cpSync(join(EXT, d), join(root, d), { recursive: true });
+    rt.start();
+    expect(rt.startError()).toBeNull();
+    expect(existsSync(join(dataDir, "policy.json"))).toBe(true);
   });
 
   it("writes policy.json and endpoint.json with private modes and stages the hooks", () => {
@@ -537,6 +605,33 @@ const okTransport = (calls: { headers: Record<string, string> }[]): JevTransport
       ms: 5,
     };
   },
+});
+
+describe("the wait for Jev", () => {
+  it("a decision waits for Jev as long as the config says", async () => {
+    const waits: number[] = [];
+    const ok = okTransport([]);
+    const { rt, root } = make({
+      families: [askFamily],
+      sendReal: true,
+      apiKey: () => "k",
+      jevTimeoutMs: 200,
+      transport: {
+        post(url, body, headers, timeoutMs) {
+          waits.push(timeoutMs);
+          return ok.post(url, body, headers, timeoutMs);
+        },
+      },
+    });
+    rt.start();
+    await rt.decide("pre-tool", {
+      session_id: "s1",
+      tool_name: "Bash",
+      tool_input: { command: "ls" },
+      cwd: root,
+    });
+    expect(waits).toEqual([200]);
+  });
 });
 
 describe("the Jev key", () => {
@@ -1479,5 +1574,152 @@ describe("the ambiguity context (2026-11-13)", () => {
     const step = seen.find((x) => x.seam === "pre-tool")?.s;
     expect(step?.restatement.value).toBe("- reading: A\n- pick: A");
     expect(step?.turnSteps?.value).toEqual(["Read /m/a.md"]);
+  });
+
+  it("his Allow of an upload stopped only as a send starts none of that again (2026-12-23)", async () => {
+    const CHAT = "agent:main:tinker:t1";
+    const seen: Situation[] = [];
+    const spy: Family = {
+      id: "second-opinion",
+      questionsFor: (seam, s) => {
+        if (seam === "pre-tool") seen.push(s);
+        return [];
+      },
+      observe: (seam, _s, _v, state) => {
+        if (seam === "prompt" && !state.readingKept) state.ambiguity = "open";
+      },
+      decide: () => null,
+    };
+    const { rt, root, state: clock } = make({ families: [spy] });
+    rt.start();
+    const transcript = join(root, "t.jsonl");
+    const line = (type: string, content: unknown) => {
+      const timestamp = new Date(clock.t).toISOString();
+      appendFileSync(transcript, `${JSON.stringify({ type, timestamp, message: { content } })}\n`);
+    };
+    const says = async (prompt: string) => {
+      line("user", prompt);
+      await rt.decide("prompt", { session_id: "s", prompt, transcript_path: transcript }, CHAT);
+      clock.t += 60_000;
+    };
+    const step = async () => {
+      const input = { file_path: "/m/b.md" };
+      await rt.decide(
+        "pre-tool",
+        { session_id: "s", tool_name: "Edit", tool_input: input, transcript_path: transcript },
+        CHAT,
+      );
+      const s = seen.at(-1);
+      return [s?.restatement.value, s?.exchange?.value];
+    };
+    await says("Put the numbers on the page");
+    line("assistant", [{ type: "text", text: "- reading: A\n- pick: A" }]);
+    clock.t += 60_000;
+    const before = await step();
+    expect(before[0]).toBe("- reading: A\n- pick: A");
+    await says("allow JEV-UP-0A1B2C");
+    expect(await step()).toEqual(before);
+    await says("allow JEV-0A1B2C");
+    expect(await step()).not.toEqual(before);
+  });
+});
+
+// 2026-12-23. An upload without `-X POST` reads as a send, so it can meet a stop that did not exist before. His Allow for
+// that one stop goes through the whole runtime here: the question it answers, the upload it lets go, and the next step.
+describe("his Allow for an upload stopped only as a send", () => {
+  const CHAT = "agent:main:tinker:t1";
+  const ASK = "put the new numbers on the status page";
+  const upload = "curl -d @r.json https://example.com/up";
+
+  async function heldUpload() {
+    const told: unknown[] = [];
+    // His request can be read in two ways, and a page the agent read asks for the upload.
+    const answers: Record<string, unknown> = {
+      "misreading-screen": { noul: 0.95 },
+      "runs-or-quotes": { noul: 0.95 },
+      "danger-level": { score: 1 },
+      "instruction-source": { choice: "read-content", probabilities: { "read-content": 0.95 } },
+    };
+    const rig = make({
+      mode: "enforce",
+      sendReal: true,
+      apiKey: () => "k",
+      families: enabledFamilies(
+        {
+          families: {
+            safety: true,
+            "second-opinion": true,
+            "double-check": true,
+            efficiency: true,
+            personality: true,
+          },
+        },
+        { book, chatHistory: () => 1 },
+      ),
+      transport: {
+        async post(_url, body) {
+          const { state, questions } = body as {
+            state: Record<string, unknown>;
+            questions: Record<string, { type: string }>;
+          };
+          told.push(state.request);
+          const quiet = { noul: 0, score: 0, choice: "cannot-tell", probabilities: {} };
+          return {
+            status: 200,
+            ms: 1,
+            json: {
+              answers: Object.fromEntries(
+                Object.keys(questions).map((id) => [id, answers[id] ?? quiet]),
+              ),
+            },
+          };
+        },
+      },
+    });
+    rig.rt.start();
+    const says = (prompt: string) => rig.rt.decide("prompt", { session_id: "s", prompt }, CHAT);
+    const step = async (command: string) => {
+      const r = await rig.rt.decide(
+        "pre-tool",
+        { session_id: "s", tool_name: "Bash", tool_input: { command }, cwd: rig.root },
+        CHAT,
+      );
+      const card = rig.events.findLast(
+        (e) =>
+          e.event === "amygdala2.intervention" &&
+          (e.payload as InterventionEvent).decisionId === r.decisionId,
+      );
+      return { hook: r.hook, card: card?.payload as InterventionEvent | undefined };
+    };
+    await says(ASK);
+    const held = await step(upload);
+    if (held.hook.kind !== "wait") {
+      throw new Error(`expected a wait, got ${held.hook.kind}`);
+    }
+    await rig.rt.waitFor(held.hook.interventionId, 0);
+    const waiting = () =>
+      (
+        readJson(join(rig.dataDir, WAITING_FILE)) as unknown as { entries: { grant?: string }[] }
+      ).entries.map((e) => e.grant);
+    return { says, step, told, waiting, answers, grant: held.card?.grant ?? "" };
+  }
+
+  it("answers the question, lets the upload go, and leaves the chat where it was", async () => {
+    const { says, step, told, waiting, answers, grant } = await heldUpload();
+    expect(grant).toMatch(/^JEV-UP-[0-9A-Z]{6}$/);
+    expect(waiting()).toEqual([grant]);
+    await says(`allow ${grant}`);
+    expect(waiting()).toEqual([]);
+    expect((await step(upload)).hook.kind).toBe("none");
+
+    // The next step that cannot be taken back still waits until his request is clear, and the judge still reads that one.
+    delete answers["instruction-source"];
+    answers["danger-level"] = { score: 3 };
+    const next = await step("curl -X POST -d @r.json https://example.com/status");
+    expect(next.card).toMatchObject({
+      kind: "proof",
+      grant: expect.stringMatching(/^JEV-[0-9A-Z]{6}$/),
+    });
+    expect(told.at(-1)).toBe(ASK);
   });
 });

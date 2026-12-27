@@ -1,0 +1,146 @@
+{
+  "_for": "Example profile: a three-week stay in the Bay Area. Goals: meet AI builders, get an open-source project seen, find clients for a web build + UX offer.",
+  "_derived": "Written for a real stay in October 2026; copy it and change base, dates, busy days and keywords.",
+  "_change": "New trip, new goals, or a keyword that keeps pulling noise. Date every change.",
+  "base": {
+    "name": "Downtown San Jose",
+    "coord": [37.3337, -121.8907],
+    "tz": "America/Los_Angeles"
+  },
+  "from": "2026-10-22",
+  "to": "2026-11-09",
+  "radius_km": 80,
+  "stage_bonus": 2,
+  "busy": {
+    "2026-10-27": "example: a site visit already planned 13:00"
+  },
+  "goals": [
+    {
+      "id": "tinkerclaw",
+      "weight": 5,
+      "keywords": [
+        "ai agent",
+        "ai agents",
+        "agentic",
+        "agents",
+        "claude",
+        "claude code",
+        "mcp",
+        "model context protocol",
+        "open source",
+        "open-source",
+        "local-first",
+        "self-hosted",
+        "personal ai",
+        "ai assistant",
+        "coding agent",
+        "tinkerers",
+        "llm",
+        "llms",
+        "agent memory",
+        "openclaw",
+        "codex",
+        "cursor",
+        "hermes agent",
+        "opencode",
+        "goose",
+        "cline",
+        "aider",
+        "agent harness",
+        "coding agents",
+        "gemini cli"
+      ]
+    },
+    {
+      "id": "web-services",
+      "weight": 4,
+      "keywords": [
+        "founder",
+        "founders",
+        "startup",
+        "startups",
+        "early-stage",
+        "small business",
+        "ux",
+        "ui/ux",
+        "product design",
+        "designer",
+        "designers",
+        "web development",
+        "web dev",
+        "website",
+        "figma",
+        "webflow",
+        "indie hacker",
+        "bootstrapped",
+        "solopreneur",
+        "saas",
+        "product launch"
+      ]
+    },
+    {
+      "id": "brain-ai",
+      "weight": 3,
+      "keywords": [
+        "neuroscience",
+        "brain",
+        "cognitive",
+        "world model",
+        "world models",
+        "computer vision",
+        "vision",
+        "robotics",
+        "embodied",
+        "physical ai"
+      ]
+    },
+    {
+      "id": "builders",
+      "weight": 1.5,
+      "keywords": ["hackathon", "builders", "demo", "demos", "hack night", "meetup", "mixer"]
+    }
+  ],
+  "avoid": ["web3", "crypto", "blockchain", "nft", "speed dating", "run club", "yoga"],
+  "luma": {
+    "place_id": "discplace-BDj7GNbGlsF7Cka",
+    "queries": [
+      "",
+      "AI agents",
+      "agents",
+      "open source",
+      "Claude",
+      "MCP",
+      "LLM",
+      "founders",
+      "startup",
+      "UX",
+      "design",
+      "web development",
+      "demo night",
+      "computer vision",
+      "robotics",
+      "San Jose",
+      "Palo Alto",
+      "Mountain View",
+      "OpenClaw",
+      "Claude Code",
+      "Codex",
+      "coding agents"
+    ]
+  },
+  "meetup": {
+    "locations": ["us--ca--San Jose", "us--ca--Palo Alto", "us--ca--San Francisco"],
+    "keywords": [
+      "AI agents",
+      "LLM",
+      "open source",
+      "UX design",
+      "web development",
+      "startup founders",
+      "demo night",
+      "OpenClaw",
+      "Claude Code",
+      "coding agents"
+    ]
+  }
+}

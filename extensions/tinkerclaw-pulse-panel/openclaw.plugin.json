@@ -72,7 +72,7 @@
             "id": { "type": "string", "description": "Metric id, e.g. graph.stars.myrepo" },
             "source": {
               "type": "string",
-              "description": "\"<pollerKey>:<args>\". Keys: github.stargazers, github.forks, github.open_issues, github.traffic.daily, github.activity, npm.downloads.weekly, npm.downloads.monthly, ga4.sessions, moltbook.{karma,posts,comments,followers}, youtube.channelStats, localstate (\"<file>.json#dot.path\", file confined to ~/.openclaw/workspace/memory/online-presence/), demo.website.visits. Example: github.activity:commits:owner/repo"
+              "description": "\"<pollerKey>:<args>\". Keys: github.stargazers, github.forks, github.open_issues, github.traffic.daily, github.activity, npm.downloads.weekly, npm.downloads.monthly, ga4.sessions, moltbook.{karma,posts,comments,followers}, youtube.channelStats, localstate (\"<file>.json#dot.path\", file confined to ~/.openclaw/workspace/memory/online-presence/ and written within the last 10 days plus the metric's cadence), demo.website.visits. Example: github.activity:commits:owner/repo"
             },
             "cadenceSeconds": {
               "type": "number",

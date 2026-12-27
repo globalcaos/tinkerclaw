@@ -19,7 +19,9 @@
  * core <-> plugin seam still has to be DECLARED rather than hidden.
  */
 import { registerInflightSteerHook } from "openclaw/plugin-sdk/fork-inflight-steer";
-import type { ClaudeCodeWorker } from "./worker.js";
+import { isCronSessionKey, isSubagentSessionKey } from "openclaw/plugin-sdk/routing";
+import { keepSteeredPrompt } from "./first-prompt.js";
+import type { ClaudeCodeWorker, WorkerTurnMetaWithRun } from "./worker.js";
 
 // openclawSessionId -> the worker running its CURRENT turn (live only during
 // worker.send). Module-level is fine: the tinker-bridge worker pool + this map live
@@ -39,6 +41,34 @@ export function unregisterInflightWorker(sessionId: string, worker: ClaudeCodeWo
   }
 }
 
+/**
+ * Is this the turn of a scheduled job itself, which the cron service starts anew after a restart? The id of its run ends the key
+ * of its session. A person can write in that chat, too (FORK 2026-12-23), and nobody starts that turn anew.
+ */
+export function isTurnOfJob(
+  sessionKey: string | undefined,
+  turn: WorkerTurnMetaWithRun | null,
+): boolean {
+  return (
+    isCronSessionKey(sessionKey) &&
+    (!turn?.runId || sessionKey?.endsWith(`:${turn.runId}`) === true)
+  );
+}
+
+/**
+ * Does the turn that this session's run has in hand go on without this process (FORK 2026-12-22)? On files it does, also
+ * where it could not be frozen (FORK 2026-12-23: systemd before 246 cannot, and the turn was ended here). Not the turn of a
+ * sub-agent or a scheduled job, which begins anew after a restart: it would be done twice.
+ */
+export function doesRunningTurnOutlive(sessionId: string): boolean {
+  const worker = liveWorkers.get(sessionId);
+  if (!worker?.isFileTransport() || worker.isHeld()) {
+    return worker?.isHeld() === true;
+  }
+  const key = worker.openclawSessionKey;
+  return !isSubagentSessionKey(key) && !isTurnOfJob(key, worker.turnAtWork());
+}
+
 // Install the steer hook ONCE when this module loads (it loads when stream.ts,
 // which imports it, is loaded — i.e. when the tinker-bridge provider is active).
 registerInflightSteerHook((sessionId, text) => {
@@ -46,5 +76,9 @@ registerInflightSteerHook((sessionId, text) => {
   if (!worker) {
     return false; // no live tinker-bridge turn → caller falls back to pi steer
   }
-  return worker.steer(text);
+  const taken = worker.steer(text);
+  if (taken) {
+    keepSteeredPrompt(sessionId, text);
+  }
+  return taken;
 });

@@ -273,17 +273,20 @@ export function supplyStateFrom(
     windows.push({ label: e.label, used, resetAtMs: e.resetAtMs, lengthMs, elapsed, pace });
   }
 
-  const spentWindow = windows.find((w) => w.used * 100 >= EXHAUSTED_PERCENT);
+  // FORK 2026-12-22: past its reset a window's share says nothing of the next one. It stays in `windows`:
+  // that the supply has a short clock still counts for a burst.
+  const live = windows.filter((w) => w.resetAtMs === undefined || w.resetAtMs > nowMs);
+  const spentWindow = live.find((w) => w.used * 100 >= EXHAUSTED_PERCENT);
   // The binding window is the one that hurts most: the spent one if any, else the one furthest
   // ahead of pace, else the most used. A supply is priced by its tightest constraint, the same
   // way `providerExhausted` reads the first exhausted window rather than an average.
-  const paced = windows.filter((w) => w.pace !== undefined);
+  const paced = live.filter((w) => w.pace !== undefined);
   const binding =
     spentWindow ??
     (paced.length > 0
       ? paced.reduce((hi, w) => ((w.pace as number) > (hi.pace as number) ? w : hi))
-      : windows.length > 0
-        ? windows.reduce((hi, w) => (w.used > hi.used ? w : hi))
+      : live.length > 0
+        ? live.reduce((hi, w) => (w.used > hi.used ? w : hi))
         : undefined);
 
   let shadow = binding?.pace ?? 0;
@@ -305,7 +308,7 @@ export function supplyStateFrom(
     burning.length > 0 &&
     windows.every((w) => burning.includes(w) || w.pace === undefined || w.pace <= 0);
 
-  const resets = windows.map((w) => w.resetAtMs).filter((n): n is number => typeof n === "number");
+  const resets = live.map((w) => w.resetAtMs).filter((n): n is number => typeof n === "number");
 
   return {
     id,

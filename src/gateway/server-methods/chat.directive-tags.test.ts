@@ -1902,7 +1902,12 @@ describe("chat directive tag stripping for non-streaming final payloads", () => 
     const finalBroadcast = (
       context.broadcast as unknown as ReturnType<typeof vi.fn>
     ).mock.calls.find((call) => call[0] === "chat" && call[1]?.state === "final")?.[1];
-    expect(finalBroadcast).toBeUndefined();
+    // The backstop final (2026-05-10): sent even when the run's own lifecycle event is lost.
+    expect(finalBroadcast).toMatchObject({
+      runId: "idem-user-transcript-agent-run",
+      sessionKey: "main",
+      message: { role: "assistant", text: "ok" },
+    });
   });
 
   it("adds persisted media paths to the user transcript update", async () => {

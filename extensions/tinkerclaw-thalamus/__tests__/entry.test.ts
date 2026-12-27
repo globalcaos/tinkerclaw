@@ -1,8 +1,9 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getRoutingReadProvider } from "openclaw/plugin-sdk/fork-thalamus";
+import { setBillingSeatReader } from "openclaw/plugin-sdk/fork-usage-metrics";
 import { createTestPluginApi } from "openclaw/plugin-sdk/plugin-test-api";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import plugin from "../index.js";
@@ -103,7 +104,7 @@ describe("the plugin entry", () => {
     }
   });
 
-  it("in shadow registers one loopback route, twelve methods and one hook, and nothing else", () => {
+  it("in shadow registers one loopback route, fourteen methods and one hook, and nothing else", () => {
     const r = register({ mode: "shadow" });
     expect(r.routes).toEqual(["plugin exact /plugins/thalamus/shortlist"]);
     expect(r.methods.toSorted()).toEqual([
@@ -116,6 +117,8 @@ describe("the plugin entry", () => {
       "thalamus.lessons.run",
       "thalamus.panel",
       "thalamus.plan.preview",
+      "thalamus.refusalRerun",
+      "thalamus.refusalReruns",
       "thalamus.retryPick",
       "thalamus.roleLedger",
       "thalamus.status",
@@ -251,6 +254,54 @@ describe("the plugin entry", () => {
     expect(out!.prependContext).toContain("None of these may fit");
     // Jev is off here, so the entry is recall's own pick: it carries no percentage, which would be a made-up number.
     expect(out!.prependContext!.split("\n")[1]).toMatch(/^1\. skill zyxq-frobnicator: /);
+  });
+
+  it("the sparring note is enforce's too: shadow hands the agent nothing", async () => {
+    // A ChatGPT seat with room, and a helper script that exists: all the note itself asks for.
+    const account = "seat";
+    const seat = (provider: string, endpoint?: string) =>
+      setBillingSeatReader(provider, () => ({
+        route: { provider, auth: "oauth", account, ...(endpoint ? { endpoint } : {}) },
+        evidence: {
+          route: "chatgpt",
+          account,
+          fetchedAtMs: Date.now() - 1000,
+          windows: [{ usedPercent: 10, resetAtMs: Date.now() + 3_600_000 }],
+          overageDisabled: true,
+        },
+      }));
+    seat("codex");
+    seat("openai-codex", "https://chatgpt.com/backend-api");
+    vi.stubEnv("OPENCLAW_ASTRA_SPAR_BIN", join(root, "index.ts"));
+    try {
+      const ask = async (mode: string) => {
+        const r = register({ mode });
+        await running(r);
+        return (await (r.hooks.before_prompt_build as (e: unknown, c: unknown) => Promise<unknown>)(
+          { prompt: "Which approach should we use, option A or option B?", messages: [] },
+          { runId: "run-1", sessionKey: "agent:main:tinker:x", trigger: "user" },
+        )) as { prependContext?: string } | undefined;
+      };
+      expect(await ask("shadow")).toBeUndefined();
+      expect((await ask("enforce"))?.prependContext).toContain("## Sparring partner");
+    } finally {
+      vi.unstubAllEnvs();
+      for (const p of ["codex", "openai-codex"]) setBillingSeatReader(p, () => undefined);
+    }
+  });
+
+  it("a runtime that fails to start leaves no heartbeat behind", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const file = join(mkdtempSync(join(tmpdir(), "thalamus-nostart-")), "file");
+      dirs.push(dirname(file));
+      writeFileSync(file, "");
+      register({ mode: "shadow", dataDir: join(file, "data") }); // no folder can be made under a file
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.waitFor(() => expect(vi.getTimerCount()).toBe(0));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("enforce: a prompt no enhancement fits gets nothing added", async () => {

@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { InternalHookEvent } from "../hooks/internal-hooks.js";
 
@@ -62,6 +65,8 @@ vi.mock("../logging/subsystem.js", () => ({
 }));
 
 const { createGatewayCloseHandler } = await import("./server-close.js");
+const { loadSessionStore, saveSessionStore, updateSessionStore } =
+  await import("../config/sessions/store.js");
 type GatewayCloseHandlerParams = Parameters<typeof createGatewayCloseHandler>[0];
 type GatewayCloseClient = GatewayCloseHandlerParams["clients"] extends Set<infer T> ? T : never;
 
@@ -423,5 +428,68 @@ describe("createGatewayCloseHandler", () => {
     });
 
     await expect(close({ reason: "startup failed before bind" })).resolves.toBeUndefined();
+  });
+
+  describe("a chat that is stored on the way out, as a Stop does it", () => {
+    const sessionKey = "agent:main:main";
+    let storePath = "";
+    let letWriteGoOn: (() => void) | undefined;
+    let stored: Promise<void> = Promise.resolve();
+
+    beforeEach(async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-close-"));
+      storePath = path.join(dir, "sessions.json");
+      await saveSessionStore(storePath, {
+        [sessionKey]: { sessionId: "session-1", updatedAt: Date.now(), status: "running" },
+      });
+      letWriteGoOn = undefined;
+      stored = updateSessionStore(storePath, async (store) => {
+        await new Promise<void>((resolve) => {
+          letWriteGoOn = resolve;
+        });
+        store[sessionKey] = { ...store[sessionKey], status: "done" };
+      });
+      await vi.waitFor(() => expect(letWriteGoOn).toBeDefined());
+    });
+
+    afterEach(async () => {
+      vi.useRealTimers();
+      letWriteGoOn?.();
+      await stored;
+      fs.rmSync(path.dirname(storePath), { recursive: true, force: true });
+    });
+
+    it("is on the disk when the gateway has closed", async () => {
+      const lastStep = vi.fn();
+      const close = createGatewayCloseHandler(
+        createGatewayCloseTestDeps({ releasePluginRouteRegistry: lastStep }),
+      );
+      let closed = false;
+      const closing = close({ reason: "gateway stopping" }).then(() => {
+        closed = true;
+      });
+      await vi.waitFor(() => expect(lastStep).toHaveBeenCalled());
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(closed).toBe(false);
+
+      letWriteGoOn?.();
+      await closing;
+      expect(loadSessionStore(storePath, { skipCache: true })[sessionKey]?.status).toBe("done");
+    });
+
+    it("does not hold the gateway for more than five seconds", async () => {
+      vi.useFakeTimers();
+      const close = createGatewayCloseHandler(createGatewayCloseTestDeps());
+
+      const closing = close({ reason: "gateway stopping" });
+      await vi.advanceTimersByTimeAsync(5_000);
+      await closing;
+
+      expect(
+        mocks.logWarn.mock.calls.some(([message]) =>
+          String(message).includes("session store writes still pending after 5000ms"),
+        ),
+      ).toBe(true);
+    });
   });
 });

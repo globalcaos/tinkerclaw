@@ -236,7 +236,7 @@ async function withAcpSessionEnvInfo(
   });
 }
 
-function createRunTurnFromTextDeltas(chunks: string[]) {
+function createRunTurnFromTextDeltas(chunks: string[], stopReason = "stop") {
   return vi.fn(async (paramsUnknown: unknown) => {
     const params = paramsUnknown as {
       onEvent?: (event: { type: string; text?: string; stopReason?: string }) => Promise<void>;
@@ -244,7 +244,7 @@ function createRunTurnFromTextDeltas(chunks: string[]) {
     for (const text of chunks) {
       await params.onEvent?.({ type: "text_delta", text });
     }
-    await params.onEvent?.({ type: "done", stopReason: "stop" });
+    await params.onEvent?.({ type: "done", stopReason });
   });
 }
 
@@ -363,6 +363,22 @@ describe("agentCommand ACP runtime routing", () => {
         userContent: "  ping\n",
         assistantText: "  ACP_OK\n",
       });
+    });
+  });
+
+  // FORK 2026-12-23: a gateway that is on its way out stores every end without `answered` as cut.
+  it.each([
+    ["has answered", ["ACP_OK"], "end_turn", true],
+    ["had nothing to say", [], "end_turn", false],
+    ["was cancelled in the middle of its answer", ["ACP_"], "cancelled", false],
+  ])("says in its end that an ACP turn %s", async (_name, chunks, stopReason, answered) => {
+    await withAcpSessionEnv(async () => {
+      mockAcpManager({ runTurn: createRunTurnFromTextDeltas(chunks, stopReason) });
+      await agentCommand({ message: "ping", sessionKey: "agent:codex:acp:test" }, runtime);
+
+      expect(attemptExecutionMocks.emitAcpLifecycleEnd.mock.calls).toEqual([
+        [{ runId: expect.any(String), answered }],
+      ]);
     });
   });
 

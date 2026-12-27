@@ -256,6 +256,62 @@ describe("handleAgentEnd", () => {
     expect(ctx.log.debug).toHaveBeenCalledWith("embedded run agent end: runId=run-1 isError=false");
   });
 
+  // FORK 2026-12-22 (bug-log `error-card-on-a-channel`)
+  it("tells the typed outcome of the last message with the end", async () => {
+    const outcome = { kind: "network", recoverable: true, headline: "Network error" };
+    const words = [{ type: "text", text: "⚠️ Network error" }];
+    vi.mocked(emitAgentEvent).mockClear();
+    await handleAgentEnd(
+      createContext({ role: "assistant", stopReason: "stop", content: words, outcome }),
+    );
+    await handleAgentEnd(createContext({ role: "assistant", stopReason: "stop", content: words }));
+
+    const ends = vi
+      .mocked(emitAgentEvent)
+      .mock.calls.map(([event]) => event.data)
+      .filter((data) => data.phase === "end");
+    expect(ends).toEqual([
+      expect.objectContaining({ outcome }),
+      expect.not.objectContaining({ outcome: expect.anything() }),
+    ]);
+  });
+
+  // FORK 2026-12-23 (bug-log `pipe-turn-cut-at-the-signal`): a gateway that is on its way out stores every other end as cut.
+  it.each<[string, Record<string, unknown>, boolean]>([
+    ["an answer", { stopReason: "stop", content: "It is painted." }, true],
+    [
+      "a turn the bridge says was cut",
+      {
+        stopReason: "stop",
+        content: `The first coat is on.\n\n__ERR_ENV__:${JSON.stringify({ kind: "error", category: "interrupted", headline: "Gateway restarted" })}`,
+      },
+      false,
+    ],
+    [
+      "a failure told in words",
+      {
+        stopReason: "stop",
+        content: "⚠️ Network error",
+        outcome: { kind: "network", recoverable: true, headline: "Network error", source: "cli" },
+      },
+      false,
+    ],
+    ["nothing", { stopReason: "stop", content: "" }, false],
+    ["half an answer", { stopReason: "aborted", content: "It is pain" }, false],
+    ["a tool that was at work", { stopReason: "toolUse", content: "I look for the brush." }, false],
+  ])("says with the end if the run has answered: %s", async (_name, message, answered) => {
+    vi.mocked(emitAgentEvent).mockClear();
+    const content = [{ type: "text", text: message.content }];
+    await handleAgentEnd(createContext({ role: "assistant", ...message, content }));
+
+    const end = vi
+      .mocked(emitAgentEvent)
+      .mock.calls.map(([event]) => event.data)
+      .find((data) => data.phase === "end");
+    expect(end).toBeDefined();
+    expect(end?.answered).toBe(answered || undefined);
+  });
+
   it("surfaces replay-invalid paused lifecycle end state when present", async () => {
     const onAgentEvent = vi.fn();
     const ctx = createContext(undefined, { onAgentEvent });

@@ -1,7 +1,34 @@
 import { onAgentEvent } from "openclaw/plugin-sdk/agent-harness-runtime";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { EffortRecord } from "./effort-handshake.js";
-import { effortEventSink } from "./stream.js";
+
+/** What the CLI prints in a turn; the last line is its result. */
+const cli = vi.hoisted(() => ({ lines: [] as unknown[] }));
+
+vi.mock("./worker-pool.js", () => ({
+  getPool: () => ({
+    getOrCreate: () => {
+      const listeners = new Set<(evt: { type: string; line: unknown }) => void>();
+      return {
+        on: (_event: string, listener: never) => listeners.add(listener),
+        off: (_event: string, listener: never) => listeners.delete(listener),
+        kill: () => undefined,
+        send: async ({ onOpen }: { onOpen: () => void }) => {
+          onOpen();
+          for (const line of cli.lines) {
+            for (const listener of listeners) {
+              listener({ type: "stream_line", line });
+            }
+          }
+          return cli.lines.at(-1);
+        },
+      };
+    },
+    takeThinkLevelPending: () => undefined,
+  }),
+}));
+
+import { createClaudeCodeStreamFn, effortEventSink } from "./stream.js";
 
 // FORK 2026-12-13 (Thalamus role review L2): a turn's effort record reaches the bus as lifecycle phase "effort", the
 // path the final-text event takes, with exactly the contract fields L1 stores (PLAN.md, contract L2 -> L1). Watched on
@@ -69,5 +96,62 @@ describe("effortEventSink", () => {
       off();
     }
     expect(seen).toEqual(["run-A:timeout", "run-B:applied", "run-A:late"]);
+  });
+});
+
+// FORK 2026-12-22 (bug id redacted-counted-as-thinking): a block the provider redacts shows as a placeholder in the
+// reasoning bubble. The effort event says whether the turn had readable thinking, and a placeholder is none.
+describe("the effort event of a turn", () => {
+  const step = (id: string, thinking: object, text: string) => ({
+    type: "assistant",
+    message: { id, role: "assistant", content: [thinking, { type: "text", text }] },
+  });
+  const REDACTED = { type: "redacted_thinking", data: "opaque" };
+  const RESULT = {
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    result: "Done.",
+    usage: {},
+  };
+
+  async function finalEffort(lines: unknown[]): Promise<unknown> {
+    cli.lines = lines;
+    const seen: unknown[] = [];
+    const off = onAgentEvent((evt) => {
+      if (evt.runId === "run-thinks" && evt.stream === "effort" && evt.data.phase === "final") {
+        seen.push(evt.data);
+      }
+    });
+    try {
+      const stream = await createClaudeCodeStreamFn()(
+        { api: "anthropic-messages", provider: "claude-code", id: "claude-haiku-4-5" } as never,
+        { systemPrompt: "effort", messages: [{ role: "user", content: "Go on." }] } as never,
+        { __openclawRunId: "run-thinks", __openclawSessionKey: "agent:main:tinker:t" } as never,
+      );
+      await stream.result();
+    } finally {
+      off();
+    }
+    expect(seen).toHaveLength(1);
+    return seen[0];
+  }
+
+  it("has no real thinking when all of it was redacted", async () => {
+    expect(await finalEffort([step("m1", REDACTED, "Done."), RESULT])).toMatchObject({
+      hadRealThinking: false,
+      redacted: true,
+    });
+  });
+
+  it("has none either when a second step was redacted, too", async () => {
+    const lines = [step("m1", REDACTED, "First."), step("m2", REDACTED, "Done."), RESULT];
+    expect(await finalEffort(lines)).toMatchObject({ hadRealThinking: false, redacted: true });
+  });
+
+  it("CONTROL: has some when one step can be read", async () => {
+    const readable = { type: "thinking", thinking: "Look." };
+    const lines = [step("m1", REDACTED, "First."), step("m2", readable, "Done."), RESULT];
+    expect(await finalEffort(lines)).toMatchObject({ hadRealThinking: true, redacted: true });
   });
 });

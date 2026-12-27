@@ -39,6 +39,8 @@ describe("markdownToWhatsApp", () => {
     ["returns empty string for empty input", "", ""],
     ["returns plain text unchanged", "no formatting here", "no formatting here"],
     ["handles bold inside a sentence", "This is **very** important", "This is *very* important"],
+    ["keeps inline code followed by a digit", "Run `ls`2 times", "Run `ls`2 times"],
+    ["keeps a code block followed by a digit", "```\nls\n```2 times", "```\nls\n```2 times"],
   ] as const)("handles markdown-to-whatsapp conversion: %s", (_name, input, expected) => {
     expect(markdownToWhatsApp(input)).toBe(expected);
   });

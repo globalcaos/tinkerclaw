@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check("sticky" in c and "tiny note" in c, "rebuild: sticky note and tiny highlight kept")
     subprocess.run(["python3", str(ROOT / "md2pdf.py"), str(md), str(pdf), "--keep-marks"], check=True, capture_output=True)
     check(comments(pdf).count("fox note") == 1, "second rebuild: no duplicates")
-    # Apply comments: the default rebuild is clean (the architect 2026-10-16: a processed comment must not linger).
+    # Apply comments: the default rebuild is clean (2026-10-16: a processed comment must not linger).
     subprocess.run(["python3", str(ROOT / "md2pdf.py"), str(md), str(pdf)], check=True, capture_output=True)
     check("fox note" not in comments(pdf) and "sticky" not in comments(pdf), "default rebuild (after Apply comments): no marks left")
 

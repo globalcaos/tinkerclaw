@@ -27,7 +27,7 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.longOrNull
 
 /**
- * FORK 2026-10-23 (plan "phone app self-update", layer 1; the architect 17:45 "Build it"). The fixed set of
+ * FORK 2026-10-23 (plan "phone app self-update", layer 1; approved by the owner). The fixed set of
  * phone actions that the page (JarvisNative.buzz/say/play/notify/open/keepAwake), the Pi (node
  * commands jarvis.<verb>) and content-pack scripts (JarvisScript) all share, so a new phone feature is
  * a page, Pi or pack change instead of a new APK. Each verb takes a JSON object and answers one.

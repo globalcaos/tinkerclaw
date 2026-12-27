@@ -22,11 +22,19 @@ const COPILOT_LOGO_IMG = `<img src="${ASSET_BASE}copilot-logo.svg" width="14" he
 export const GOOGLE_G_LOGO_SVG = `<svg width="14" height="14" viewBox="0 0 48 48"><path d="M43.6 20.5H42V20H24v8h11.3C33.6 33.4 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 8 3l5.7-5.7C34 6 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.2-.1-2.3-.4-3.5z" fill="#FFC107"/><path d="M6.3 14.7l6.6 4.8C14.5 15.9 18.9 13 24 13c3.1 0 5.8 1.2 8 3l5.7-5.7C34 6 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z" fill="#FF3D00"/><path d="M24 44c5.2 0 9.9-1.9 13.5-5l-6.2-5.3c-2 1.5-4.5 2.3-7.3 2.3-5.2 0-9.6-3.5-11.2-8.2l-6.5 5C9.5 39.6 16.2 44 24 44z" fill="#4CAF50"/><path d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4 5.7l6.2 5.3C37 39.4 44 34 44 24c0-1.2-.1-2.3-.4-3.5z" fill="#1976D2"/></svg>`;
 
 export const PROVIDER_LOGO_SVG: Record<string, string> = {
+  // Official mark, https://subq.ai/favicon.svg (2026-12-22).
+  subquadratic: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="14" height="14">
+  <rect width="16" height="16" fill="#FFE237"/>
+  <rect x="16" y="16" width="16" height="16" fill="#999489"/>
+  <rect x="32" width="16" height="16" fill="#EB521E"/>
+  <rect y="32" width="16" height="16" fill="#3F7D31"/>
+  <rect x="32" y="32" width="16" height="16" fill="#0834BC"/>
+</svg>`,
   anthropic: ANTHROPIC_LOGO_SVG,
   // FORK: tinker-bridge = claude CLI; keep Anthropic branding in timeline/treemap.
   "claude-code": ANTHROPIC_LOGO_SVG,
   google: GOOGLE_G_LOGO_SVG,
-  // FORK 2026-08-28 (the architect: chart ChatGPT bubbles used a white "AI" disc).
+  // FORK 2026-08-28 (the owner: chart ChatGPT bubbles used a white "AI" disc).
   // Same blossom as PROVIDER_ICONS.openai in app.ts (models panel), tinted the
   // EEG / circle colour #10A37F so the mark and the ring agree.
   openai: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M22.28 9.37a5.88 5.88 0 0 0-.51-4.86 5.97 5.97 0 0 0-6.43-2.83A5.9 5.9 0 0 0 10.87 0a5.97 5.97 0 0 0-5.69 4.13 5.88 5.88 0 0 0-3.93 2.85 5.97 5.97 0 0 0 .74 6.99 5.88 5.88 0 0 0 .51 4.86 5.97 5.97 0 0 0 6.43 2.83A5.9 5.9 0 0 0 13.4 24a5.97 5.97 0 0 0 5.69-4.13 5.88 5.88 0 0 0 3.93-2.85 5.97 5.97 0 0 0-.74-6.99zM13.4 22.3a4.42 4.42 0 0 1-2.84-1.03l.14-.08 4.72-2.73a.77.77 0 0 0 .39-.67v-6.66l2 1.15a.07.07 0 0 1 .04.06v5.52a4.46 4.46 0 0 1-4.46 4.44zM3.48 18.2a4.42 4.42 0 0 1-.53-2.97l.14.08 4.72 2.73a.77.77 0 0 0 .77 0l5.76-3.33v2.31a.07.07 0 0 1-.03.06l-4.77 2.76a4.46 4.46 0 0 1-6.06-1.64zM2.2 7.87A4.42 4.42 0 0 1 4.52 5.9v5.62a.77.77 0 0 0 .39.67l5.76 3.33-2 1.15a.07.07 0 0 1-.07 0L3.83 13.9A4.46 4.46 0 0 1 2.2 7.87zm17.33 4.03l-5.76-3.33 2-1.15a.07.07 0 0 1 .07 0l4.77 2.76a4.46 4.46 0 0 1-.69 8.05v-5.66a.77.77 0 0 0-.39-.67zM21.5 9.7l-.14-.08-4.72-2.73a.77.77 0 0 0-.77 0L10.1 10.2V7.9a.07.07 0 0 1 .03-.06l4.77-2.76a4.46 4.46 0 0 1 6.6 4.62zM8.93 13.34l-2-1.15a.07.07 0 0 1-.04-.06V6.61a4.46 4.46 0 0 1 7.3-3.42l-.14.08-4.72 2.73a.77.77 0 0 0-.39.67zm1.08-2.34L12 9.77l1.99 1.15v2.3L12 14.36l-1.99-1.15z" fill="#10A37F"/></svg>`,
@@ -35,11 +43,11 @@ export const PROVIDER_LOGO_SVG: Record<string, string> = {
   // the neutral router glyph on the chart and dossier. Same ribbon as GitHub Copilot.
   copilot: COPILOT_LOGO_IMG,
   ollama: `<svg width="14" height="14" viewBox="0 0 14 14"><rect width="14" height="14" rx="3" fill="#ff6b35"/><text x="7" y="11" text-anchor="middle" font-size="9">🦙</text></svg>`,
-  // FORK 2026-07-21 (the architect): Grok/xAI "planet with one ring" mark (white on dark).
+  // FORK 2026-07-21: Grok/xAI "planet with one ring" mark (white on dark).
   xai: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M18.6 8.9 A7.3 7.3 0 0 1 8.9 18.6" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/><path d="M5.4 15.1 A7.3 7.3 0 0 1 15.1 5.4" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/><path d="M3.2 20.8 L8 16 M16 8 L20.8 3.2" stroke="#fff" stroke-width="1.9" stroke-linecap="round"/></svg>`,
 };
 PROVIDER_LOGO_SVG.grok = PROVIDER_LOGO_SVG.xai;
-// FORK 2026-07-22 (the architect): codex / openai-codex (gpt-5.5/5.6 on the ChatGPT sub)
+// FORK 2026-07-22: codex / openai-codex (gpt-5.5/5.6 on the ChatGPT sub)
 // = OpenAI mark.
 PROVIDER_LOGO_SVG.codex = PROVIDER_LOGO_SVG.openai;
 PROVIDER_LOGO_SVG["openai-codex"] = PROVIDER_LOGO_SVG.openai;
@@ -66,6 +74,7 @@ const UNKNOWN_MARK_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="
 // PROVIDER_LOGO_SVG keys. Only vendors whose official art we already ship appear
 // here — this table resolves identity, it never invents it.
 const ROUTED_VENDOR_ALIASES: Record<string, string> = {
+  subquadratic: "subquadratic",
   google: "google",
   openai: "openai",
   anthropic: "anthropic",
@@ -428,7 +437,7 @@ export function getRoutedLogoSvg(modelId: string, provider: string): string {
   return getFamilyLogoSvg(modelId) ?? UNKNOWN_MARK_SVG;
 }
 
-// FORK 2026-08-04 (the architect): the OpenRouter vendors (Kimi, Qwen, GLM, DeepSeek) all
+// FORK 2026-08-04: the OpenRouter vendors (Kimi, Qwen, GLM, DeepSeek) all
 // report provider "openrouter", so getProviderLogoSvg fell through to its Anthropic
 // default and painted a Claude sparkle next to a Kimi model. Identity for these is
 // carried by the MODEL id, so callers that have one should prefer this function and

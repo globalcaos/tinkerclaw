@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# FORK 2026-10-19 (the architect: phone app) — create the one Jarvis signing key that every thirdParty build
+# FORK 2026-10-19 (the owner: phone app) — create the one Jarvis signing key that every thirdParty build
 # uses (app/build.gradle.kts reads the properties file). Run once per owner, then copy the two files to
 # any other build machine: the same key is what lets a new APK install over the old one.
 # Does nothing when the properties file already exists. Never prints the passwords.

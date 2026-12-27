@@ -72,20 +72,23 @@ describe("native hook relay CLI", () => {
     expect(stderr.text()).toBe("err");
   });
 
-  it("returns a nonzero code for malformed hook input without touching the gateway", async () => {
+  it("denies malformed PreToolUse input without touching the gateway", async () => {
     const callGateway = vi.fn();
+    const stdout = createWritableTextBuffer();
     const stderr = createWritableTextBuffer();
 
     const exitCode = await runNativeHookRelayCli(
       { provider: "codex", relayId: "relay-1", event: "pre_tool_use" },
       {
         stdin: createReadableTextStream("{nope"),
+        stdout,
         stderr,
         callGateway: callGateway as never,
       },
     );
 
-    expect(exitCode).toBe(1);
+    expect(exitCode).toBe(0);
+    expect(JSON.parse(stdout.text()).hookSpecificOutput.permissionDecision).toBe("deny");
     expect(stderr.text()).toContain("failed to read native hook input");
     expect(callGateway).not.toHaveBeenCalled();
   });

@@ -1,7 +1,9 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   __setMainSessionRecoveryStateForTest as setState,
+  getMainSessionRecoveryVerdict,
   isMainSessionRecoveryPending as pending,
+  scheduleRestartAbortedMainSessionRecovery,
 } from "./main-session-restart-recovery.js";
 
 // bug-log `ledger-replayed-ahead-of-recovery` (2026-12-11 17:52): the prompt ledger asks this before it
@@ -42,5 +44,19 @@ describe("isMainSessionRecoveryPending", () => {
   it("a process that never scheduled recovery holds nothing back", () => {
     setState({ scheduled: false, firstPassEnded: false });
     expect(pending("any")).toBe(false);
+  });
+
+  // FORK 2026-12-22 (bug-log `heartbeat-ahead-of-recovery`): without a supervisor a restart stays in the same process.
+  it("a restart in the same process makes every session pending again", () => {
+    vi.useFakeTimers();
+    try {
+      setState({ scheduled: true, firstPassEnded: true, verdicts: { a: "resumed" } });
+      scheduleRestartAbortedMainSessionRecovery();
+      expect(pending("a")).toBe(true);
+      expect(pending("never-interrupted-before")).toBe(true);
+      expect(getMainSessionRecoveryVerdict("a")).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -364,3 +364,25 @@ html.pdfDark .wrFramePage::before { content: ""; position: absolute; inset: 0; z
 /* Apply in the comment box, between Cancel and Done (autoreload.js): the robot before the word. */
 #commentManagerApplyButton::before { content: ""; display: inline-block; width: 16px; height: 16px; margin-inline-end: 6px;
   vertical-align: -3px; background: url(images/tb-apply.svg) center / contain no-repeat; }
+/* 2026-12-22: an empty tab, Loading… or a load error: one line padded like a row (autoreload.js emptyLine). */
+.recentEmpty { padding: 10px 14px; font: 14px Georgia, serif; color: #8a7060; }
+
+/* 2026-12-23: a locked comment, on its card and in the Comments list, names the chat applying it and the round's
+   state, as a link that opens that chat (autoreload.js paintWhere). */
+a.applyWith { display: block; margin-top: 6px; font: 12px Georgia, serif; color: #7a4a18; text-decoration: underline; white-space: normal; cursor: pointer; }
+a.applyWith:hover { color: #4a2a08; }
+
+/* Print (2026-12-23: a 28-page book chapter printed as one page with a scroll bar). The phone row's
+   `html, body { overflow-x: hidden }` (above) makes the page-high body a scroll box, and on paper a scroll box is one
+   page: the print layout pdf.js draws into #printContainer stopped after its first page. On paper nothing scrolls.
+   Only #printContainer prints: no comment bar, note or dialog of ours lands on a page.
+   Chrome's own Print (its ⋮ menu, a right click) cannot wait for pdf.js to draw the pages (its beforeprint cannot
+   be held), so pdf.js ignores it and Chrome would print the screen, one page. It prints this sentence instead. */
+@media print {
+  html, body { overflow: visible !important; }
+  body > :not(#printContainer), dialog::backdrop { display: none !important; }
+  body:not([data-pdfjsprinting])::after {
+    content: "To print every page, close this preview and use Print in the reader's toolbar (or Ctrl+P).";
+    display: block; padding: 15mm; color: #000; font: 14pt/1.5 Georgia, serif;
+  }
+}

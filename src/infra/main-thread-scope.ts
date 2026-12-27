@@ -13,7 +13,8 @@
  */
 import { performance } from "node:perf_hooks";
 
-export type MainThreadScopeKind = "rpc" | "hook" | "timer" | "event";
+// FORK 2026-12-21: "http" (a plugin route) and "stage" (a synchronous turn stage) joined; both froze the loop unnamed.
+export type MainThreadScopeKind = "rpc" | "hook" | "timer" | "event" | "http" | "stage";
 
 export type MainThreadScope = {
   id: number;

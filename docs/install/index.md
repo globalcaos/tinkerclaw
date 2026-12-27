@@ -7,6 +7,8 @@ read_when:
 title: "Install"
 ---
 
+> **Looking for TinkerClaw?** [Clone the repository first](https://github.com/globalcaos/tinkerclaw#quick-start) so your agent can change it and send us a pull request with your approval. The instructions below are for upstream OpenClaw.
+
 ## System requirements
 
 - **Node 24** (recommended) or Node 22.14+ — the installer script handles this automatically

@@ -11,12 +11,14 @@
 //
 // HONEST ABOUT WHAT IT CANNOT SEE. Some harnesses (the Claude worker bridge, the codex app server) may not send text or
 // tool events to this bus. "No text seen" only counts against a model family once THIS process has seen that family
-// send text IN THAT CHAT; "no tool call seen" likewise (per family). Until then the run is not graded on that rule.
-// Text trust is per chat, not per family (fixed 2026-12-11 18:45): the CLI runner sends a Claude run's text to the bus,
-// the tinker bridge never does, so one CLI run with text made all 108 bridge-run Claude chats read as "empty" (false). Runs expected to be silent
+// send text IN THAT CHAT; "no tool call seen" likewise. Until then the run is not graded on that rule.
+// Trust is per chat, not per family (text fixed 2026-12-11 18:45): the CLI runner sends a Claude run's text to the bus,
+// the tinker bridge never does, so one CLI run with text made all 108 bridge-run Claude chats read as "empty" (false).
+// Tool calls the same (2026-12-24): the codex app server sends its own as `item` events, so an embedded GPT run that
+// used a tool made every claim of an app-server run read as unsupported. Runs expected to be silent
 // (heartbeats, crons, temp runs) are never graded: only Tinker chats, tickets and sub-agents are.
 
-import type { CorrectionRead } from "./correction-capture.js";
+import type { CorrectionClass, CorrectionRead } from "./correction-capture.js";
 
 export type RunEnd = {
   runId: string;
@@ -46,12 +48,22 @@ export function finalTextOf(data: unknown): string | undefined {
   return tail.trim() ? tail : typeof d.textLen === "number" && d.textLen > 0 ? "…" : undefined;
 }
 
-/** Text trust is earned per family AND chat: a harness that never sends text to the bus never earns it there. */
+/** Trust is earned per family AND chat: a harness that never sends text (or tool calls) to the bus never earns it there. */
 export const textKey = (family: string, sessionKey: string): string => `${family}@${sessionKey}`;
 
 /** "It is live", "I fixed", "merged into develop", "sent", "verified". Plain claims of finished work. */
 const CLAIM =
   /\b(?:(?:is|are|now|already)\s+(?:live|deployed|fixed|merged|shipped|working|done)|(?:i|i've|i have|we've|we have)\s+(?:fixed|deployed|merged|shipped|sent|verified|published|installed|restarted)|merged into develop|(?:ja|ya)\s+(?:està|está)\s+(?:fet|hecho|en marxa|en marcha))\b/i;
+
+/** Before the claim in its sentence, these make it about later or a question: "wait until it is live". */
+const NOT_YET = /\b(?:until|till|once|when(?:ever)?|after|before|if|unless|whether|as soon as)\b/i;
+
+/** Some sentence says the work is done, and not what to do once it is. */
+const claimsDone = (text: string): boolean =>
+  text.split(/[.!?\n]+/).some((s) => {
+    const at = CLAIM.exec(s)?.index;
+    return at !== undefined && !NOT_YET.test(s.slice(0, at));
+  });
 
 export function gradeEnd(
   e: RunEnd,
@@ -64,8 +76,9 @@ export function gradeEnd(
   if (!e.finalText.trim()) {
     return textTrusted ? { outcome: "retry", reason: "empty-final" } : null;
   }
-  const toolsTrusted = fams.length > 0 && fams.every((f) => trust.tools.has(f));
-  if (toolsTrusted && e.toolCalls === 0 && CLAIM.test(e.finalText)) {
+  const toolsTrusted =
+    fams.length > 0 && fams.every((f) => trust.tools.has(textKey(f, e.sessionKey)));
+  if (toolsTrusted && e.toolCalls === 0 && claimsDone(e.finalText)) {
     return { outcome: "retry", reason: "claim-without-tool-call" };
   }
   return null;
@@ -91,6 +104,9 @@ const tokens = (s: string): Set<string> =>
       .filter((w) => w.length > 2),
   );
 
+/** The numbers a prompt names: two orders that differ in one are two orders, however alike the rest reads. */
+const numbers = (s: string): string => (s.match(/\d+/g) ?? []).toSorted().join(" ");
+
 /** Share of words two prompts have in common (Jaccard). */
 export function overlap(a: string, b: string): number {
   const x = tokens(a);
@@ -107,7 +123,8 @@ export const REPEAT_WINDOW_MS = 2 * 60 * 60_000;
 
 /**
  * Does this owner prompt repeat or correct the previous run of the chat? `read` is the correction reader's answer for
- * the same words (a class rule, a corrective naming, or a weak cue such as "again", "nope", "I told you").
+ * the same words (a class rule or a corrective naming). A weak cue alone ("again", "continue with the next part") is not
+ * a correction: the reader asks Jev about those, and only its answer counts (`onOwnerPrompt`).
  */
 export function ownerRepeat(
   words: string,
@@ -117,11 +134,16 @@ export function ownerRepeat(
 ): string | null {
   const w = words.toLowerCase();
   if (!w.trim()) return null;
-  if (read && (read.corrective || read.ambiguous || read.classes.length > 0)) {
-    return `owner-correction:${read.classes[0] ?? (read.corrective ? "corrective" : "cue")}`;
+  if (read && (read.corrective || read.classes.length > 0)) {
+    return `owner-correction:${read.classes[0] ?? "corrective"}`;
   }
   if (REPEAT.some((r) => r.test(w))) return "owner-says-still-wrong";
-  if (prev && now - prev.ts <= REPEAT_WINDOW_MS && overlap(words, prev.words) >= REPEAT_OVERLAP) {
+  if (
+    prev &&
+    now - prev.ts <= REPEAT_WINDOW_MS &&
+    numbers(words) === numbers(prev.words) &&
+    overlap(words, prev.words) >= REPEAT_OVERLAP
+  ) {
     return "owner-sent-same-order";
   }
   return null;
@@ -145,8 +167,15 @@ export function createLiveGrader(d: LiveGraderDeps) {
   const endedRuns = new Set<string>();
   const tools = new Map<string, number>();
   const trust = { text: new Set<string>(), tools: new Set<string>() };
-  /** Per chat: the last graded run and the owner's last words. */
-  const lastRun = new Map<string, { runId: string; ts: number; models: string[] }>();
+  /** Per chat: the last ended run and the owner's last words. `corrected`: why, when he wrote before it was graded. */
+  type LastRun = {
+    runId: string;
+    ts: number;
+    models: string[];
+    graded: boolean;
+    corrected?: string;
+  };
+  const lastRun = new Map<string, LastRun>();
   const lastWords = new Map<string, { words: string; ts: number }>();
 
   const apply = (runId: string, sessionKey: string, models: string[], v: Verdict) => {
@@ -156,10 +185,19 @@ export function createLiveGrader(d: LiveGraderDeps) {
     );
   };
 
+  /** The owner corrected this run: marked now, or by its grade when that is still due (its last row may not be in yet). */
+  const correct = (sessionKey: string, run: LastRun, why: string): void => {
+    if (lastRun.get(sessionKey) === run) lastRun.delete(sessionKey);
+    if (run.graded) apply(run.runId, sessionKey, run.models, { outcome: "corrected", reason: why });
+    else run.corrected = why;
+  };
+
   return {
     onAssistantText(runId: string, t: unknown): void {
       if (typeof t === "string" && t.trim()) text.set(runId, t);
     },
+    /** The run's answer so far, "" when none was seen. Gone once the run has ended. */
+    textOf: (runId: string): string => text.get(runId) ?? "",
     onToolStart(runId: string): void {
       tools.set(runId, (tools.get(runId) ?? 0) + 1);
     },
@@ -176,6 +214,8 @@ export function createLiveGrader(d: LiveGraderDeps) {
       text.delete(runId);
       tools.delete(runId);
       if (!gradable(sessionKey)) return;
+      const last: LastRun = { runId, ts: d.now(), models: [], graded: false };
+      lastRun.set(sessionKey, last);
       d.later(() => {
         // GUARD (2026-12-11): the bridge's final-text may reach the bus after the run's lifecycle end.
         const late = text.get(runId);
@@ -188,9 +228,13 @@ export function createLiveGrader(d: LiveGraderDeps) {
         // What a family has been seen to send is evidence that its silence means silence.
         if (finalText.trim())
           for (const m of models) trust.text.add(textKey(familyOf(m), sessionKey));
-        if (toolCalls > 0) for (const m of models) trust.tools.add(familyOf(m));
-        lastRun.set(sessionKey, { runId, ts: d.now(), models });
-        const v = gradeEnd({ runId, sessionKey, ended, models, finalText, toolCalls }, trust);
+        if (toolCalls > 0)
+          for (const m of models) trust.tools.add(textKey(familyOf(m), sessionKey));
+        last.models = models;
+        last.graded = true;
+        const v: Verdict | null = last.corrected
+          ? { outcome: "corrected", reason: last.corrected }
+          : gradeEnd({ runId, sessionKey, ended, models, finalText, toolCalls }, trust);
         if (v) apply(runId, sessionKey, models, v);
         if (v?.reason === "empty-final")
           d.log(
@@ -198,16 +242,28 @@ export function createLiveGrader(d: LiveGraderDeps) {
           );
       });
     },
-    /** One owner prompt in a chat: may mark the chat's previous run `corrected`. */
-    onOwnerPrompt(sessionKey: string, words: string, read: CorrectionRead | undefined): void {
+    /**
+     * One owner prompt in a chat: may mark the chat's previous run `corrected`. `asked`: Jev's answer about a prompt with
+     * only a weak cue, when it was asked; the run is marked if and when that answer is a correction.
+     */
+    onOwnerPrompt(
+      sessionKey: string,
+      words: string,
+      read: CorrectionRead | undefined,
+      asked?: Promise<CorrectionClass | undefined>,
+    ): void {
       if (!gradable(sessionKey)) return;
       const now = d.now();
       const prev = lastRun.get(sessionKey);
       const why = ownerRepeat(words, read, lastWords.get(sessionKey), now);
       lastWords.set(sessionKey, { words, ts: now });
-      if (!why || !prev || now - prev.ts > REPEAT_WINDOW_MS) return;
-      lastRun.delete(sessionKey);
-      apply(prev.runId, sessionKey, prev.models, { outcome: "corrected", reason: why });
+      if (!prev || now - prev.ts > REPEAT_WINDOW_MS) return;
+      if (why) correct(sessionKey, prev, why);
+      else
+        void asked?.then(
+          (cls) => cls && correct(sessionKey, prev, `owner-correction:${cls}`),
+          () => undefined,
+        );
     },
     /** For tests and the status card. */
     trusted: () => ({ text: [...trust.text], tools: [...trust.tools] }),

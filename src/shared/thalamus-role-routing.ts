@@ -1,18 +1,76 @@
 import { toGptBoardKey } from "./gpt-runtime.js";
+import { quotaShareOn } from "./thalamus-code-rule.js";
 import {
   classifyTaskDomain,
   domainStrengthFor,
   THALAMUS_CHAT_FIRST_KEY,
   THALAMUS_PEERS,
 } from "./thalamus-frontier.js";
+import { rankByShare, type QuotaOutlook } from "./thalamus-quota-share.js";
+import type { SupplyId } from "./thalamus-supply.js";
 
 export type ThalamusRole = "megachat" | "worker" | "slave";
 
+const OPUS = THALAMUS_PEERS[0][0];
+const SONNET = THALAMUS_PEERS[2][0];
+const ASTRA = THALAMUS_PEERS[1][1];
+
 export const THALAMUS_ROLE_PAIRS: Readonly<Record<ThalamusRole, readonly string[]>> = {
-  megachat: [THALAMUS_CHAT_FIRST_KEY, THALAMUS_PEERS[1][1]],
-  worker: THALAMUS_PEERS[0],
-  slave: THALAMUS_PEERS[2],
+  megachat: [THALAMUS_CHAT_FIRST_KEY, ASTRA],
+  worker: [OPUS, ASTRA],
+  slave: [SONNET, ASTRA],
 };
+
+/**
+ * ROLE LEADS (2026-12-21 13:53, owner order: every chat but the mega-chats goes to Astra at max thinking, Opus stays
+ * the supervisor in the mega-chats). A lead is a HEAD START in the quota share (`thalamus-quota-share.ts`), not a
+ * right: when the lead's subscription would run dry before its reset, the pair's other side takes the work, early.
+ * Mega-chats have no role lead; the picker's bias row leads them. (2026-12-16 to 12-21: workers Opus, slaves Sonnet,
+ * and the lead ran while it could, which emptied three Claude weeks while ChatGPT stood at 12 %.)
+ */
+export const THALAMUS_ROLE_LEAD: Readonly<Partial<Record<ThalamusRole, string>>> = {
+  worker: ASTRA,
+  slave: ASTRA,
+};
+
+/** The pair a role draws on now: the one above, or the pair of 2026-12-08 with the share switched off. */
+export function rolePair(role: ThalamusRole): readonly string[] {
+  if (quotaShareOn() || role === "megachat") return THALAMUS_ROLE_PAIRS[role];
+  return role === "worker" ? THALAMUS_PEERS[0] : THALAMUS_PEERS[2];
+}
+
+/** The role's lead now; with the share off, Opus for workers and Sonnet for slaves, as from 2026-12-16. */
+export function roleLead(role: ThalamusRole): string | undefined {
+  if (quotaShareOn()) return THALAMUS_ROLE_LEAD[role];
+  return role === "worker" ? OPUS : role === "slave" ? SONNET : undefined;
+}
+
+/** Astra always thinks at max on Auto (owner, 2026-12-21), except as the picker's row, which keeps the row's effort. */
+export const THALAMUS_FIXED_EFFORT: Readonly<Record<string, string>> = { [ASTRA]: "max" };
+
+/**
+ * The effort of a fallback model when Thalamus chose the turn's effort: Astra's max belongs to Astra, so a turn that
+ * moves to Opus runs it at medium, and a turn that moves to Astra runs at max. A level the owner pinned stays.
+ */
+export function fallbackThinkLevel<T extends string | undefined>(input: {
+  thinkSource?: string;
+  thinkLevel: T;
+  primaryKey: string;
+  key: string;
+}): T {
+  const from = toGptBoardKey(input.primaryKey);
+  const to = toGptBoardKey(input.key);
+  if (input.thinkSource !== "thalamus" || from === to) return input.thinkLevel;
+  const fixed = THALAMUS_FIXED_EFFORT[to];
+  if (fixed) return fixed as T;
+  return THALAMUS_FIXED_EFFORT[from] === input.thinkLevel ? ("medium" as T) : input.thinkLevel;
+}
+
+/** A Claude model of a role pair may run on paid extra usage, always after every model with subscription room. */
+export function mayUseClaudeExtra(key: string, leadKey?: string): boolean {
+  const board = toGptBoardKey(key);
+  return board === leadKey || board === OPUS || board === SONNET;
+}
 
 const EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -41,11 +99,11 @@ type RoleCandidate = {
   effort: string;
   headroom?: number;
   strength?: number;
-  /** Supply pace (`SupplyState.shadow` with a binding window): negative = behind an even pace to reset. */
-  pace?: number;
+  /** Could run only on paid extra usage: ranked after every model with subscription room (owner, 2026-12-21). */
+  extraUsage?: boolean;
 };
 
-/** The task strength one full unit of room may trade (10 percentile points); in paced mode, the gap strength must beat. */
+/** The task strength one full unit of room may trade (10 percentile points). */
 export const ROLE_STRENGTH_TRADE = 0.1;
 
 /** Candidates must already pass account eligibility, allowlist and cooling. Never widen the role pair. */
@@ -53,26 +111,27 @@ export function rankRoleRoutes<T extends RoleCandidate>(input: {
   role: ThalamusRole;
   promptText: string;
   candidates: readonly T[];
-  /** The model of the bias row in force (2026-12-13); it leads when it can run. */
+  /** The models this unit may run on, when it is not the role's pair (a code unit). */
+  pair?: readonly string[];
+  /** The lead: the bias row's model (mega-chats) or the role lead. */
   preferredKey?: string;
-  /** That row's effort: the preferred model runs at it when a rung exists, else at the nearest. */
+  /** The picker row in force: its model runs at its effort when a rung exists, else at the nearest. */
+  rowKey?: string;
   preferredEffort?: string;
   /**
-   * PACE (2026-12-13 13:39, the owner extended the cron pace rule to ticket chats and workers; mega-chats stay on
-   * the slider row). Ticket chats and spawned workers choose inside the pair by pace, not raw headroom: the member
-   * whose supply is furthest behind its even pace before reset wins, unless the task-strength gap is larger than
-   * `ROLE_STRENGTH_TRADE`. The preferred row no longer leads by right; its effort still applies to its model.
-   * With any member's pace unknown the old rule decides in full: the row leads, then strength + headroom.
+   * QUOTA SHARE (2026-12-21): with it, strength, room to reset and the lead's head start decide together
+   * (`thalamus-quota-share.ts`). Without it the preferred key leads whenever it can run (mega-chats).
    */
-  paced?: boolean;
+  share?: { outlooks: ReadonlyMap<SupplyId, QuotaOutlook>; warmKey?: string };
 }): T[] {
   const domain = classifyTaskDomain(input.promptText);
   const effort = EFFORTS.indexOf(taskEffort(input.promptText));
   const rowEffort = input.preferredEffort ? EFFORTS.indexOf(input.preferredEffort) : -1;
+  const rowKey = input.rowKey ?? input.preferredKey;
   const pair = [
     ...new Set([
       ...(input.preferredKey ? [input.preferredKey] : []),
-      ...THALAMUS_ROLE_PAIRS[input.role],
+      ...(input.pair ?? rolePair(input.role)),
     ]),
   ];
   const score = (c: T) => c.strength ?? domainStrengthFor(toGptBoardKey(c.key), domain)?.p;
@@ -80,11 +139,14 @@ export function rankRoleRoutes<T extends RoleCandidate>(input: {
     c.headroom != null && Number.isFinite(c.headroom)
       ? Math.min(1, Math.max(0, c.headroom))
       : undefined;
+  const targetFor = (key: string): number => {
+    const fixed = THALAMUS_FIXED_EFFORT[key];
+    if (rowEffort >= 0 && key === rowKey && !(input.share && fixed)) return rowEffort;
+    return fixed ? EFFORTS.indexOf(fixed) : effort;
+  };
   const distance = (c: T) => {
     const level = EFFORTS.indexOf(c.effort);
-    const target =
-      rowEffort >= 0 && toGptBoardKey(c.key) === input.preferredKey ? rowEffort : effort;
-    return level < 0 ? EFFORTS.length : Math.abs(level - target);
+    return level < 0 ? EFFORTS.length : Math.abs(level - targetFor(toGptBoardKey(c.key)));
   };
   const peers = pair.flatMap((key) => {
     const best = input.candidates
@@ -95,14 +157,19 @@ export function rankRoleRoutes<T extends RoleCandidate>(input: {
       )[0];
     return best ? [best] : [];
   });
-  const pace = (c: T) => (c.pace != null && Number.isFinite(c.pace) ? c.pace : undefined);
-  // Pace decides only when every member's pace is known; otherwise the old rule holds in full, row lead included.
-  const usePace = Boolean(input.paced) && peers.every((c) => pace(c) !== undefined);
+  if (input.share) {
+    return rankByShare({
+      candidates: peers,
+      promptText: input.promptText,
+      ...(input.preferredKey ? { leadKey: input.preferredKey } : {}),
+      ...input.share,
+    }).map((r) => r.candidate);
+  }
   return peers.sort((a, b) => {
-    if (!usePace) {
-      if (toGptBoardKey(a.key) === input.preferredKey) return -1;
-      if (toGptBoardKey(b.key) === input.preferredKey) return 1;
-    }
+    const paid = Number(Boolean(a.extraUsage)) - Number(Boolean(b.extraUsage));
+    if (paid) return paid;
+    if (toGptBoardKey(a.key) === input.preferredKey) return -1;
+    if (toGptBoardKey(b.key) === input.preferredKey) return 1;
     const sa = score(a),
       sb = score(b),
       ha = room(a),
@@ -110,12 +177,6 @@ export function rankRoleRoutes<T extends RoleCandidate>(input: {
     // Compare benchmark strength only when both sides were measured. A 100-point
     // headroom difference can trade at most 10 percentile points of task strength.
     const strength = sa != null && sb != null ? sb - sa : 0;
-    const pa = pace(a),
-      pb = pace(b);
-    if (usePace && pa != null && pb != null && pa !== pb) {
-      if (Math.abs(strength) > ROLE_STRENGTH_TRADE) return strength;
-      return pa - pb;
-    }
     const headroom = ha != null && hb != null ? (hb - ha) * ROLE_STRENGTH_TRADE : 0;
     return (
       strength + headroom || pair.indexOf(toGptBoardKey(a.key)) - pair.indexOf(toGptBoardKey(b.key))

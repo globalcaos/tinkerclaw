@@ -1,5 +1,5 @@
 /**
- * The unread glow across devices, end to end (FORK 2026-11-14). the architect: a chat opened on the phone
+ * The unread glow across devices, end to end (FORK 2026-11-14). The owner: a chat opened on the phone
  * stayed green on the laptop, and the other way round.
  *
  * Touches nothing live. A temporary HOME holds a desk file with three tabs, two of them unread; the

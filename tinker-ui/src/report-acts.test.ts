@@ -264,7 +264,7 @@ describe("the markup", () => {
   it("the tick and the two buttons, exactly the contract, under their key", () => {
     expect(reportActsHtml("rp:a.b.c", undefined, esc)).toBe(
       '<div class="report-end" data-report-key="rp:a.b.c">' +
-        `<div class="report-acts">${TICK()}<button type="button" class="report-read" data-report-read>Dismiss</button>` +
+        `<div class="report-acts">${TICK()}` +
         `<button type="button" class="report-discuss" data-report-discuss>Discuss</button>${HINT_UNSEEN}</div></div>`,
     );
     expect(reportActsHtml("k", "Not dismissed.", esc)).toContain(
@@ -581,7 +581,7 @@ describe("Full answer", () => {
   it("the row of three buttons, exactly the contract", () => {
     expect(reportActsHtml("rp:a.b.c", undefined, esc, KEY)).toBe(
       '<div class="report-end" data-report-key="rp:a.b.c">' +
-        `<div class="report-acts">${TICK()}<button type="button" class="report-read" data-report-read>Dismiss</button>` +
+        `<div class="report-acts">${TICK()}` +
         '<button type="button" class="report-discuss" data-report-discuss>Discuss</button>' +
         `<button type="button" class="report-full" data-report-full="${KEY}" title="Show the whole answer here, over the mega-chat">Full answer</button>${HINT_UNSEEN}</div></div>`,
     );

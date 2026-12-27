@@ -142,8 +142,9 @@ export async function readDiscordModelPickerRecentModels(params: {
   }
   const limit = Math.max(1, Math.min(params.limit ?? DEFAULT_RECENT_LIMIT, 10));
   const filePath = resolvePreferencesStorePath(params.env);
-  const store = await readPreferencesStore(filePath);
-  const entry = store.entries[key];
+  // An unreadable file means no recent models here; recording one still rejects and keeps the file.
+  const store = await readPreferencesStore(filePath).catch(() => null);
+  const entry = store?.entries[key];
   const recent = sanitizeRecentModels(entry?.recent, limit);
   if (!params.allowedModelRefs || params.allowedModelRefs.size === 0) {
     return recent;

@@ -44,6 +44,24 @@ describe("buildMatcher", () => {
     expect(hits(m.replace, jsonLine)).toBe(true);
   });
 
+  it("finds a text fact at the start of a line and across a line break, in JSON too", () => {
+    const m = buildMatcher("blue harbor");
+    for (const text of [
+      "note:\nblue harbor",
+      "note:\r\n\tBlue\r\n  harbor.",
+      "note:\u0001blue\tharbor",
+    ]) {
+      // As it is, in a chat record, and in a chat record that quotes a chat record.
+      for (const form of [text, JSON.stringify(text), JSON.stringify(JSON.stringify(text))]) {
+        expect(m.scan.test(form), form).toBe(true);
+        expect(form.replace(m.replace, "X"), form).not.toMatch(/blue|harbor/i);
+      }
+    }
+    for (const text of ["note:\nnavyblue harbor", "blue harbors", "blue/harbor"]) {
+      expect(m.scan.test(JSON.stringify(text)), text).toBe(false);
+    }
+  });
+
   it("scans UTF-8 text: a non-ASCII fact is found next to curly quotes and in any case", () => {
     const m = buildMatcher("Carrer Martí 12");
     expect(hits(m.scan, "viu al Carrer Martí 12")).toBe(true);

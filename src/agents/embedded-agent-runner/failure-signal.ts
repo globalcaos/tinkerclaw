@@ -10,7 +10,14 @@ function resolveFailureSignalCode(message: string): EmbeddedRunFailureSignal["co
       return code;
     }
   }
-  if (message.toLowerCase().includes("approval cannot safely bind")) {
+  const lowerMessage = message.toLowerCase();
+  if (
+    lowerMessage.includes("approval cannot safely bind") ||
+    // A node whose own policy is "deny".
+    message.includes("SYSTEM_RUN_DISABLED") ||
+    // The exec tool itself refuses without a code.
+    lowerMessage.startsWith("exec denied:")
+  ) {
     return "SYSTEM_RUN_DENIED";
   }
   return undefined;

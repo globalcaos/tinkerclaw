@@ -177,7 +177,7 @@ export const JUDGE_HOME = "/home/owner";
 
 /**
  * How the turn ended reaches both judges whole up to this many characters, else its head and its end (2026-11-14). It
- * was the first 600, and a reply closes on what it asks the architect and on its summary. On 11-14 the pass judge called a
+ * was the first 600, and a reply closes on what it asks the owner and on its summary. On 11-14 the pass judge called a
  * memory note "missed" because the note recorded a choice put to him, and the choice began at character 2,016 of the
  * 2,907-character reply. On 11-04 and 11-05 the end of a run's text was cut away the same way. Since 10-28 the reply was
  * longer than 600 characters on 1,005 of the 1,527 turns the pass judge read; at 4,000, 94% arrive whole.

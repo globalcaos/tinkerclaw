@@ -68,7 +68,7 @@ Return exactly one fenced JSON block, nothing after it:
 | --------------------------------------------- | ----------------------------------------------------------------- |
 | "Updated `mmr.ts` and added the ledger rows." | "Ledger rows land correctly; no follow-up needed."                |
 | "Fixed the timeout and deployed."             | "Timeout fix is deployed but unproven — no run has exercised it." |
-| "I verified the checksum."                    | "The turn's checksum claim verifies clean on disk."               |
+| "Verified the checksum."                      | "The turn's checksum claim verifies clean on disk."               |
 | "Completed the refactor across 3 files."      | "Refactor touched 3 files serially where ORCA was the default."   |
 
 Each ✗ describes work this lane did not do. Each ✓ is a judgement only this lane can offer.

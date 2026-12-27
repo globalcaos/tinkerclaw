@@ -1,0 +1,13 @@
+# Secrets inside the call ledger's compressed requests: after the plumber's pass and the nightly backup, own limits.
+[Unit]
+Description=Secret Keeper: scan of the call ledger's compressed requests
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/src/tinkerclaw/extensions/tinkerclaw-secret-keeper/scrubber/requests_scan.py
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=idle
+MemoryMax=600M
+# longer than its own limits together (wait 5 h, new 1 h, backlog 2.5 h): it ends by itself and says why
+TimeoutStartSec=9h

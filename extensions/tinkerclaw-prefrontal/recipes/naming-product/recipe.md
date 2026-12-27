@@ -83,8 +83,8 @@ readings of the brief are both plausible.
 
 **Family codenames: settle the SHAPE before generating.** One family label with
 version numbers ("X 3.2"), or one distinct name per member drawn from a shared
-universe? the architect wants the second: a character per member, members sharing traits,
-from a shared universe. Dragon Ball is reserved for agents (Goku). Offer universes
+universe? The owner wants the second: a character per member, members sharing traits,
+from a shared universe. Dragon Ball is reserved for agents. Offer universes
 first, then map members to characters.
 
 **Universes: open with the industry's schemes and their rationale, then spread
@@ -112,7 +112,7 @@ childhood or a local or themed one (that cost five rounds).
 
 **Past rejections are not bans.** A universe turned down for one family is available
 for the next ("all options we haven't used yet become available again"). Exclude only
-universes already IN USE: Dragon Ball = agents, chemical elements = ORBIS's trained
+universes already IN USE: Dragon Ball = agents, chemical elements = the company's trained
 networks, brain regions = Jarvis's modules.
 
 ### 2. Operators, not vibes
@@ -213,7 +213,7 @@ Three checks on the head term itself:
    `tinker-*` looked free compound-by-compound while Autodesk held **TINKERCAD**
    (US 5498100, class 9, software), alongside TINKERKIT and TINKER3D.
 3. Do we **actually own an instance of it**? The head we own beats the head we
-   like. the architect owned `thetinkerzone.com` but not `tinker`, `tinkerzone.com` or
+   like. The owner owned `thetinkerzone.com` but not `tinker`, `tinkerzone.com` or
    `tinkercoin.com` (held since 2013) — so the defensible family was
    **TheTinker\***, not bare **Tinker\***.
 

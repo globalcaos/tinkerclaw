@@ -15,7 +15,7 @@
 //
 // N = 23 reproduces exactly what the 53 cut admitted the day before the rescale. Move N
 // when the list stops being scannable at a glance — that, not any number, is the
-// criterion the architect has stated twice (2026-08-22, 2026-09-05).
+// criterion the owner has stated twice (2026-08-22, 2026-09-05).
 export const AA_PANEL_TOP_N = 23;
 
 /**

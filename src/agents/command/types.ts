@@ -115,6 +115,12 @@ export type AgentCommandOpts = {
   modelRun?: boolean;
   /** FORK 2026-09-29: resume the interrupted turn with Agent.continue(); the message is ignored. */
   continueFromTranscript?: boolean;
+  /**
+   * FORK 2026-12-25 (bug-log `resume-on-another-model`): recovery's run goes on with the turn a restart cut, on the model that turn
+   * ran on. Internal only: the gateway sets it from its own store (`SessionEntry.runModel`, server-methods/agent.ts), never from a
+   * name a caller gave. It is no override: the session's pin stays, and only this one run takes the model.
+   */
+  resumeModel?: { provider: string; model: string };
   /** Internal prompt-mode override for trusted local/gateway callsites. */
   promptMode?: PromptMode;
   /** Internal ACP-ready session turn source. Manual spawn turns bypass only the dispatch gate. */

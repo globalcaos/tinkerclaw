@@ -3,7 +3,7 @@
 //   node test/writer-align.mjs <some.pdf> [--phone]   (Pi: PW_CHROMIUM=/usr/bin/chromium; exit 0 = within limits)
 // The PDF and the .md beside it are COPIED to /tmp/jarvis/writer-align and served by a server this starts itself:
 // the real document is never opened, so nothing can be saved into it. Nothing is typed.
-// 2026-11-15, the book's ch02: the fixture in writer.mjs passed while real chapters were 2-17 px off (a page box
+// 2026-11-15, a book's ch02: the fixture in writer.mjs passed while real chapters were 2-17 px off (a page box
 // rounded smaller than its viewport, alternating line gaps, per-line text width); this is how that was found.
 import { createRequire } from "node:module";
 import { mkdirSync, copyFileSync, existsSync, rmSync, symlinkSync, openSync, utimesSync, statSync } from "node:fs";

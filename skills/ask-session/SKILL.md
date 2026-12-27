@@ -25,7 +25,7 @@ The fix is in the code. The two ideas that failed first, the reason that timeout
 
 That chat can still answer. Ask Session keeps a small index of every Claude Code session on your machine. When your agent is about to build something that smells familiar, it looks there first, finds the conversation that did the work, and puts one question to it. The old session wakes up, reads what has changed while it slept, answers from its own memory, and goes back to sleep. One test wake answered three questions about its own work in 14 seconds.
 
-A woken session can read files and nothing else, so an old plan to "now deploy it" stays a plan. And what it says is treated as what a colleague remembers: every file it names is checked against your disk before the answer is handed over.
+A woken session can read files and nothing else, so an old plan to "now deploy it" stays a plan. And what it says is treated as what a colleague remembers: the files it names by path are checked against your disk before the answer is handed over.
 
 **Part of [TinkerClaw](https://github.com/globalcaos/tinkerclaw)** — real-time token tracking, self-improving crons, persistent cognitive memory. This is one piece of that stack; the repo has dozens more.
 
@@ -57,6 +57,10 @@ grep -l "drains my battery" ~/.claude/projects/*/*.jsonl | xargs -r ls -t | head
 ```
 
 Skip your own session id, then `show` the top hit before you `ask` it.
+
+For a named Tinker tab, try `recall` with its exact title. Look for an explicit source session key in a handoff, then use `sessions_history` on that key. If history is empty, check the session registry’s `sessionFile` for that key and its adjacent reset archives. Confirm the archive belongs to the tab before using it. Report the tab identified and which history was available. Use a Claude catalogue hit only after its card shows work on the original task.
+
+**Failures Overcome, 2026-12-17.** A title search returned a skill-review run whose prompt quoted the owner’s task. Its final reply was a card verdict. Waking it loaded about 97,000 tokens and recovered no project context. The exact-title recall found the Tinker source key directly.
 
 ## When to use it
 
@@ -106,7 +110,8 @@ python3 -I $S find "safety checker" --kind any   # include headless 'other' runs
 # Finding the right one fast:
 #  1. Work from the last day or two? Run `catalog --since 2` first; the nightly scan may not have it yet.
 #  2. Search with the OWNER's words (what they typed: "install chrome on the pi"), not technical terms
-#     ("load-extension relay"): titles and owner prompts weigh most, so jargon ranks old chats first.
+#     ("load-extension relay"): the title (the owner's first prompt) weighs most, then the summary, then
+#     the owner prompts, so jargon ranks old chats first.
 #  3. Before waking, `show <id>` and read its owner prompts; skip sessions dormant under an hour (a live tab).
 
 # Read one card (unique id prefixes work).
@@ -121,8 +126,9 @@ python3 -I $S ask 8b4c7d70 "Why did the catalogue end up in SQLite and not JSON?
 python3 -I $S ask 8b4c7d70 "Which file holds the retry limit?" --timeout 90 --json
 
 # Read the answer of a wake the harness started for you (the note names the wake id).
-# It waits while the wake runs (--wait, default 110 s) and prints exactly what `ask` prints.
-python3 -I $S answer 20261025-140212-8b4c7d70
+# It waits while the wake runs (--wait, default 110 s) and prints what `ask` prints, without the
+# `[ask-session]` record line at its end.
+python3 -I $S answer 20261025-140212-8b4c7d70-5e1f09ab
 ```
 
 `find` prints, per hit: id, date, kind, title, days dormant, context tokens and the estimated
@@ -155,7 +161,7 @@ bar than the pointer's), it starts `sessions.py ask <id> "<the prompt>" --wake-i
 the background, with all the guards below, and the prompt's note gets one line:
 
     The harness is already asking that past chat (session 8b4c7d70) your prompt; ... Read it
-    before you search: python3 -I …/sessions.py answer 20261025-140212-8b4c7d70
+    before you search: python3 -I …/sessions.py answer 20261025-140212-8b4c7d70-5e1f09ab
 
 Run that command before you search for the same thing. If you don't, the finished answer is put
 on top of your next turn's note, once. At most 5 such wakes a day (`anticipate.wake.dailyCap`),
@@ -184,12 +190,12 @@ session's transcript grows by one exchange, so the session remembers that it was
 said, and the record stays in one place. If you want a transcript left exactly as it is, do not ask
 that session.
 
-If the session has been dormant for more than 60 minutes, the question goes in with a short
-**wake-up note** first (under about 1,500 tokens, skip it with `--no-preamble`):
+If nothing was written to the session for more than 60 minutes (an earlier wake counts as a write),
+the question goes in with a short **wake-up note** first (under about 1,500 tokens, skip it with `--no-preamble`):
 
 - the current date and time, and how long the session slept;
-- for each git repo it edited files in, `git log` since its last activity on those files
-  (10 lines per repo at most);
+- for each git repo it edited files in (the 8 with the most of them), `git log` on those files since
+  its last real work (10 lines per repo at most);
 - new entries in the memory index `~/.openclaw/agent-memory/MEMORY.md`, when you have one, dated on
   or after its last day (10 titles at most; `ASK_SESSION_MEMORY_INDEX` points it at another file);
 - a line telling it that its knowledge is from that date, to check whether any of this changes its
@@ -227,7 +233,8 @@ realistic.
 - It is your own session (`CLAUDE_CODE_SESSION_ID` matches). Claude Code's in-process subagents
   share their parent's id, so they cannot wake the session that spawned them.
 - The caller is itself a woken session (`ASK_SESSION_WAKE` is set): wakes do not chain.
-- With `--wake-id`, a refusal is also written to the wake's result file, so `answer` reports it.
+- With `--wake-id`, a refusal is also written to the wake's result file, so `answer` reports it. Only
+  the two about the caller (a woken session, a narrower reader) come before that file exists.
 - In TinkerClaw, the caller is a narrower reader: `TC_SESSION_KEY` contains `:subagent` or `tinker-sp-`, or
   `OPENCLAW_SUBAGENT` is set. `find` and `show` refuse there too. The reason is printed.
 - The session's working directory no longer exists, so `claude` could not resume it.
@@ -252,9 +259,10 @@ models). Ask one precise question per wake and put everything you need into it.
 The output starts `Session <id> (<date>) says:`, where the date is the session's last real work.
 With `--json` the same text is in `label`, next to `"testimony": true`.
 
-Before the answer is handed over, every file it names (up to 8; absolute, `~/` or relative to the
-session's folder or repo) is checked against the disk as it is now, and the result is printed
-under the answer (`checks` in `--json`):
+Before the answer is handed over, the files it names by path (up to 8; absolute, `~/` or relative to the
+session's folder or repo) are checked against the disk as it is now, and the result is printed
+under the answer (`checks` in `--json`). A path needs a folder and a file extension to be seen:
+`sessions.py`, `~/notes.md` and `/etc/hosts` are not checked.
 
     [checked against the disk now, before anyone acts on it:
       src/limits.py: changed 2026-10-23 14:02, after this testimony (2026-10-12); re-read it

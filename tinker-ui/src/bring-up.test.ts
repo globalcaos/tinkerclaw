@@ -11,6 +11,7 @@ const nodeRequire = (process as any).getBuiltinModule("node:module").createRequi
 const SERVER = "../../extensions/tinkerclaw-megachat/lib/";
 const { createBringUpApi } = nodeRequire(`${SERVER}bring-up-api.mjs`);
 const { collectBringUps } = nodeRequire(`${SERVER}bring-up-sources.mjs`);
+const { addItem, answerItem, pendingDirFor } = nodeRequire(`${SERVER}pending-decisions.mjs`);
 import {
   BRING_UP_PAUSE_MS,
   GLIMPSE_DWELL_MS,
@@ -67,8 +68,6 @@ function rig(
     },
     headers: () => ({ "X-Tinker-Seat": "s1" }),
     open: {
-      zen: (id) => opened.push(`zen:${id}`),
-      zenHome: () => opened.push("zen-home"),
       task: (a, id) => opened.push(`task:${a}:${id}`),
       decision: (a, id) => opened.push(`decision:${a}:${id}`),
       area: (a) => opened.push(`area:${a}`),
@@ -88,6 +87,12 @@ function rig(
     },
     ...over,
   };
+  // Zen Mail is a link: what the browser is told to follow is what opened (a cancelled click opens nothing).
+  document.getElementById("bring-up")!.addEventListener("click", (e) => {
+    const a = (e.target as HTMLElement).closest("a");
+    if (a && !e.defaultPrevented) opened.push(`${a.target}:${a.getAttribute("href")}`);
+    if (a) e.preventDefault();
+  });
   const bu = createBringUp(deps);
   return {
     bu,
@@ -204,8 +209,12 @@ for (const layout of ["desk", "touch"] as const) {
       expect(r.lines()[0].classList.contains("bring-up--touch")).toBe(layout === "touch");
       for (const a of ["open", "discuss", "dismiss"]) {
         expect(r.btn(a)?.getAttribute("aria-label")).toBeTruthy();
-        expect(r.btn(a)?.type).toBe("button");
       }
+      for (const a of ["discuss", "dismiss"]) expect(r.btn(a)?.type).toBe("button");
+      // Zen Mail is a page of its own: a real link, so a long press offers "open in new tab".
+      expect(r.btn("open")?.outerHTML).toContain(
+        'href="/zen/?card=work%3Ac063cfec45df0d06" target="_blank"',
+      );
       expect(document.getElementById("bring-up")!.hidden).toBe(false);
     });
 
@@ -234,6 +243,20 @@ for (const layout of ["desk", "touch"] as const) {
       r.bu.onChatSettled();
       await vi.advanceTimersByTimeAsync(BRING_UP_PAUSE_MS + 10);
       expect(r.fetchStub).not.toHaveBeenCalled();
+    });
+
+    it("the figure's click asks at once, without the pause, and says what it did", async () => {
+      const r = rig(layout, offerThen(ITEM));
+      r.set({ present: false });
+      await expect(r.bu.now()).resolves.toBe("shown");
+      expect(r.bodies[0]).toEqual({ op: "offer", sessionKey: "agent:main:tinker:root1" });
+      expect(r.lines()).toHaveLength(1);
+      await expect(r.bu.now()).resolves.toBe("shown");
+      expect(r.fetchStub).toHaveBeenCalledTimes(1);
+      const r2 = rig(layout, offerThen(null));
+      await expect(r2.bu.now()).resolves.toBe("none");
+      r2.set({ chat: null });
+      await expect(r2.bu.now()).resolves.toBe("elsewhere");
     });
 
     it("waits for the typing pause, then asks once", async () => {
@@ -353,7 +376,7 @@ for (const layout of ["desk", "touch"] as const) {
         'my half thought\n\nAbout "Lena answered the quote mail.": ',
       );
       r.btn("open")!.click();
-      expect(r.opened).toEqual(["zen:work:c063cfec45df0d06"]);
+      expect(r.opened).toEqual(["_blank:/zen/?card=work%3Ac063cfec45df0d06"]);
       await vi.advanceTimersByTimeAsync(0);
       // A tap is proof he saw it: one glimpse, nothing sent, nothing acked.
       expect(r.bodies.map((b) => b.op)).toEqual(["offer", "glimpse"]);
@@ -369,6 +392,16 @@ for (const layout of ["desk", "touch"] as const) {
       expect(d.opened).toEqual(["decision:orbis:n-mxkmj7a7seen"]);
     });
 
+    it("a Zen line left over from another chat opens nothing", async () => {
+      const r = rig(layout, offerThen(ITEM));
+      await settle(r);
+      const open = r.btn("open")!;
+      r.set({ chat: { sessionKey: "agent:main:tinker:other", area: "home" } });
+      open.click();
+      expect(r.opened).toEqual([]);
+      expect(r.lines()).toHaveLength(0);
+    });
+
     it("a redacted Zen line shows and opens only the Zen Mail home", async () => {
       const r = rig(
         layout,
@@ -379,7 +412,7 @@ for (const layout of ["desk", "touch"] as const) {
       expect(r.lines()[0].textContent).toContain("By the way, one item in ORBIS needs you.");
       expect(r.btn("open")?.getAttribute("aria-label")).toBe("Open Zen Mail");
       r.btn("open")!.click();
-      expect(r.opened).toEqual(["zen-home"]);
+      expect(r.opened).toEqual(["_blank:/zen/"]);
     });
 
     it("a redacted line of another area shows; Open goes to that area only when the page can open it", async () => {
@@ -600,7 +633,8 @@ describe("bring-up through the real API, collector and selector", () => {
     layout: "desk" | "touch",
     src: {
       cards?: object[];
-      decisions?: object[];
+      /** Filed in the panel's own store. The server offers a decision only as that store holds it (2026-12-15). */
+      decisions?: { area: string }[];
       zen?: Record<string, unknown>[];
       useDefaultArea?: boolean;
     },
@@ -619,10 +653,17 @@ describe("bring-up through the real API, collector and selector", () => {
       roots: { work: ROOT_WORK, home: ROOT_HOME },
     };
     fs.writeFileSync(desk, JSON.stringify({ choices: { "areas:book": JSON.stringify(book) } }));
+    const panel = pendingDirFor(desk);
+    const filed = (src.decisions ?? []).map((d) => {
+      const f = addItem(panel, d, NOW - 3 * H);
+      expect(f).toMatchObject({ ok: true });
+      return { area: d.area, id: f.item.id as string };
+    });
     const api = createBringUpApi({
       deskFile: () => desk,
       isOwner: async () => true,
-      gather: async () => ({ cards: src.cards ?? [], decisions: src.decisions ?? [] }),
+      // With decisions, the server gathers for itself, from the files it reads in production.
+      ...(src.decisions ? {} : { gather: async () => ({ cards: src.cards ?? [], decisions: [] }) }),
       collect: collectBringUps,
       zenDbPath: src.zen ? zenDb(dir, src.zen) : null,
       ...(src.useDefaultArea ? {} : { zenArea: "work" }),
@@ -659,7 +700,8 @@ describe("bring-up through the real API, collector and selector", () => {
         return null;
       }
     };
-    return { ...r, statuses, ledger };
+    const answer = (d: { area: string; id: string }) => answerItem(panel, d.area, d.id, 0, NOW - H);
+    return { ...r, statuses, ledger, filed, answer };
   }
 
   const flush = async () => {
@@ -684,7 +726,7 @@ describe("bring-up through the real API, collector and selector", () => {
       expect(r.lines()[0].textContent).toContain("Zen Mail");
       expect(r.lines()[0].textContent).not.toMatch(/Ana|example|private-id|Secret subject/);
       r.btn("open")!.click();
-      expect(r.opened).toEqual(["zen-home"]);
+      expect(r.opened).toEqual(["_blank:/zen/"]);
       await flush();
       expect(r.statuses).toEqual([200, 200]);
     });
@@ -701,7 +743,7 @@ describe("bring-up through the real API, collector and selector", () => {
       expect(text).not.toContain("c063cfec");
       // The server keeps the topic id for Open (only the line is redacted): his own Zen card, in a new window.
       r.btn("open")!.click();
-      expect(r.opened).toEqual(["zen:work:c063cfec45df0d06"]);
+      expect(r.opened).toEqual(["_blank:/zen/?card=work%3Ac063cfec45df0d06"]);
       // Read at once, long before the 2.5 s dwell: the glimpse goes first and the server takes the ack.
       r.btn("dismiss")!.click();
       await flush();
@@ -729,19 +771,36 @@ describe("bring-up through the real API, collector and selector", () => {
       expect(r.statuses).toEqual([200, 200]);
     });
 
+    const supplier = {
+      area: "work",
+      ticket: "agent:main:tinker:tk9",
+      by: "agent:main:tinker:tk9",
+      title: "Which supplier?",
+      why: "Two suppliers answered. The order waits for one of them.",
+      options: [
+        { label: "The first", text: "Take the first supplier." },
+        { label: "The second", text: "Take the second supplier." },
+      ],
+    };
+
     it(`${layout}: a decision of this area opens its panel card`, async () => {
-      const decision = {
-        id: "n-d1",
-        area: "work",
-        ticket: "agent:main:tinker:tk9",
-        title: "Which supplier?",
-        at: iso(NOW - 3 * H),
-        state: "open",
-      };
-      const r = live(layout, { decisions: [decision] }, WORK);
+      const r = live(layout, { decisions: [supplier] }, WORK);
       await pause(r);
+      expect(r.lines()).toHaveLength(1);
+      expect(r.lines()[0].textContent).toContain("Which supplier?");
       r.btn("open")!.click();
-      expect(r.opened).toEqual(["decision:work:n-d1"]);
+      expect(r.opened).toEqual([`decision:work:${r.filed[0].id}`]);
+      await flush();
+      expect(r.bodies.map((b) => b.op)).toEqual(["offer", "glimpse"]);
+      expect(r.statuses).toEqual([200, 200]);
+    });
+
+    it(`${layout}: a decision answered before the pause is not brought up`, async () => {
+      const r = live(layout, { decisions: [supplier] }, WORK);
+      expect(r.answer(r.filed[0])).toMatchObject({ ok: true });
+      await pause(r);
+      expect(r.statuses).toEqual([200]);
+      expect(r.lines()).toHaveLength(0);
     });
 
     it(`${layout}: another area's task never reaches this chat, not even by name`, async () => {

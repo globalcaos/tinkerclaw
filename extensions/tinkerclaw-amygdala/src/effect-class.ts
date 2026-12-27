@@ -11,7 +11,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import * as path from "node:path";
-import type { EffectClass, Field, ResolvedTarget } from "./types.js";
+import type { EffectClass, Field, ResolvedTarget, Situation } from "./types.js";
 
 interface Tok {
   text: string;
@@ -531,21 +531,155 @@ function leadingSettings(command: string): ReadonlyMap<string, string> {
   return env;
 }
 
-/** `$NAME` and `${NAME}` filled in from `env`; a word that would still hold a `$` or backtick stays as written. */
+/** `$NAME` and `${NAME}` filled in from `env`; a name it does not hold stays as written. */
+function fillKnown(word: string, env: ReadonlyMap<string, string>): string {
+  return word.replace(
+    /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g,
+    (m: string, braced?: string, bare?: string) => env.get(braced ?? bare ?? "") ?? m,
+  );
+}
+
+/** The same for a whole word: one that would still hold a `$` or backtick stays as written. */
 function fillSettings(word: string, env: ReadonlyMap<string, string>): string {
   if (env.size === 0 || !word.includes("$")) {
     return word;
   }
-  const out = word.replace(
-    /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g,
-    (m: string, braced?: string, bare?: string) => env.get(braced ?? bare ?? "") ?? m,
-  );
+  const out = fillKnown(word, env);
   return /[$`]/.test(out) ? word : out;
 }
 
+/**
+ * Uploads that curl and wget make without `-X POST` (2026-12-22). A data flag, a form or a file makes the call a POST or a
+ * PUT by itself, and `-X PUT|PATCH|DELETE` changes the far side as a POST does; they all read "other". The options are
+ * read as curl 7.68 and 7.88 and wget 1.20 were seen to read them: letters group (`-sd x`, `-sXPUT`), a long name may be
+ * cut short (`--data-b`), and `--next` starts a new request.
+ */
+const CURL_VALUE_LETTERS = "AbcCdDeEFHKmoPQrtTuUwxXyYz";
+/** `-G` turns these into the query of a GET. A form or a file is sent all the same. */
+const CURL_DATA = ["data", "data-ascii", "data-binary", "data-raw", "data-urlencode", "json"];
+const CURL_BODY = ["form", "form-string", "upload-file"];
+const WGET_VALUE_LETTERS = "aABDeiIloOPQRtTUwX";
+const WGET_BODY = ["post-data", "post-file", "body-data", "body-file"];
+const WRITING_METHOD = /^(?:POST|PUT|PATCH|DELETE)$/i;
+
+/** A long option name, whole or cut short. One letter is too little for curl or wget to know it. */
+function names(option: string, full: readonly string[]): boolean {
+  const o = option.toLowerCase();
+  return o.length > 1 && full.some((f) => f.startsWith(o));
+}
+
+/**
+ * The options of a call as [name, value]; an address has the name "". The word after a long option not in `valued` may be
+ * that option's value, so it counts as an address only when it reads as one by itself. After `--` curl and wget take every
+ * word as an address. That `--` may also be the value of the option before it (`--output --`), so the words after it count
+ * as both, all but `-G`: it could only make an upload look like a read.
+ */
+function readOptions(
+  args: string[],
+  valueLetters: string,
+  valued: readonly string[],
+): [name: string, value: string][] {
+  const out: [string, string][] = [];
+  let mayBeValue = false;
+  let ended = false;
+  const add = (name: string, value: string): void => {
+    if (!ended || (name !== "G" && !names(name, ["get"]))) {
+      out.push([name, value]);
+    }
+  };
+  for (let k = 0; k < args.length; k++) {
+    const a = args[k];
+    if (a === "--") {
+      ended = true;
+      continue;
+    }
+    if (ended) {
+      add("", a);
+    }
+    const long = /^--([^=]+)(?:=([\s\S]*))?$/.exec(a);
+    if (long) {
+      const takesNext = long[2] === undefined && names(long[1], valued);
+      add(long[1], long[2] ?? (takesNext ? (args[++k] ?? "") : ""));
+      mayBeValue = long[2] === undefined && !takesNext;
+      continue;
+    }
+    if (/^-[^-]/.test(a)) {
+      for (let j = 1; j < a.length; j++) {
+        const takesValue = valueLetters.includes(a[j]);
+        add(a[j], takesValue ? a.slice(j + 1) || (args[++k] ?? "") : "");
+        if (takesValue) {
+          break;
+        }
+      }
+    } else if (a !== "-" && (!mayBeValue || /^[a-z][\w+.-]*:\/\//i.test(a) || staysInside(a))) {
+      add("", a);
+    }
+    mayBeValue = false;
+  }
+  return out;
+}
+
+/** The host of an address, with or without a scheme, a login (`user:pw@host`) and a port. */
+const ADDRESS_HOST =
+  /^(?:[a-z][\w+.-]*:\/\/)?(?:[^@/?#\s]*@)?(\[[^\]\s]*\]|[^:/?#@\s]+)(?::(?:\d+|\$\w+|\$\{\w+\}))?(?=[/?#]|$)/i;
+
+/** An address on this machine or in the private network. A local route that passes something on is not (`RELAY_ROUTE`). */
+function staysInside(address: string): boolean {
+  const host = ADDRESS_HOST.exec(address)?.[1] ?? "";
+  return LOOPBACK_HOST.test(host) ? !RELAY_ROUTE.test(address) : PRIVATE_ADDRESS.test(host);
+}
+
+/** Every address of the upload keeps the class it had: inside, or the owner's GitLab. No address seen: it may be any. */
+function keepsClass(to: string[]): boolean {
+  return to.length > 0 && to.every((a) => staysInside(a) || postsOnlyToGitlab([a]));
+}
+
+function curlUploads(args: string[]): boolean {
+  let data = false;
+  let body = false;
+  let get = false;
+  let method = "";
+  let to: string[] = [];
+  const uploads = (): boolean =>
+    (body || (data && !get) || WRITING_METHOD.test(method)) && !keepsClass(to);
+  const valued = [...CURL_DATA, ...CURL_BODY, "request", "url"];
+  for (const [name, value] of readOptions(args, CURL_VALUE_LETTERS, valued)) {
+    if (name === "" || names(name, ["url"])) {
+      to.push(value);
+    } else if (name === ":" || names(name, ["next"])) {
+      if (uploads()) {
+        return true;
+      }
+      [data, body, get, method, to] = [false, false, false, "", []];
+    } else if (name === "G" || names(name, ["get"])) {
+      get = true;
+    } else if (name === "no-get") {
+      get = false;
+    } else if (name === "d" || names(name, CURL_DATA)) {
+      data = true;
+    } else if (name === "F" || name === "T" || names(name, CURL_BODY)) {
+      body = true;
+    } else if (name === "X" || names(name, ["request"])) {
+      method = value;
+    }
+  }
+  return uploads();
+}
+
+function wgetUploads(args: string[]): boolean {
+  const options = readOptions(args, WGET_VALUE_LETTERS, [...WGET_BODY, "method"]);
+  const uploads = options.some(
+    ([name, value]) =>
+      names(name, WGET_BODY) || (names(name, ["method"]) && WRITING_METHOD.test(value)),
+  );
+  return uploads && !keepsClass(options.filter(([name]) => name === "").map(([, value]) => value));
+}
+
+/** `uploads` off reads the call as it was read before 2026-12-22, when only `-X POST` was an upload. */
 function classifyWords(
   words: string[],
-  env: ReadonlyMap<string, string> = NO_SETTINGS,
+  env: ReadonlyMap<string, string>,
+  uploads: boolean,
 ): EffectClass | null {
   if (words.length === 0) {
     return null;
@@ -557,7 +691,7 @@ function classifyWords(
   if (SHELLS.has(name)) {
     const c = args.indexOf("-c");
     if (c !== -1 && args[c + 1] !== undefined) {
-      return classifyCommand(args[c + 1]);
+      return classifyCommand(args[c + 1], uploads);
     }
     return "other";
   }
@@ -591,6 +725,7 @@ function classifyWords(
       const inner = classifyWords(
         args.slice(k + 1).filter((w) => !/^(?:\\?;|\+)$/.test(w)),
         env,
+        uploads,
       );
       if (inner !== null) {
         out = worst(out, inner);
@@ -650,7 +785,12 @@ function classifyWords(
             : "send";
       }
     }
-    return spendOr(words, "other");
+    const sends = uploads && curlUploads(args.map((a) => fillKnown(a, env)));
+    return spendOr(words, sends ? "send" : "other");
+  }
+  if (name === "wget") {
+    const sends = uploads && wgetUploads(args.map((a) => fillKnown(a, env)));
+    return spendOr(words, sends ? "send" : "other");
   }
   if (name === "scp") {
     return fetchesOnly(args) ? "local-write" : "send";
@@ -681,7 +821,7 @@ function classifyWords(
   }
   // `timeout 60 cmd` runs cmd: its class counts, and never reads lower than "other" (2026-11-12).
   if (name === "timeout") {
-    const inner = classifyWords(afterTimeout(args), env);
+    const inner = classifyWords(afterTimeout(args), env, uploads);
     return inner === null ? "other" : worst("other", inner);
   }
   if (name === "systemctl") {
@@ -769,12 +909,12 @@ function gogChanges(args: string[]): boolean {
   return GOG_CHANGES[svc]?.has(sub) ?? false;
 }
 
-function classifyLines(command: string): EffectClass | null {
+function classifyLines(command: string, uploads: boolean): EffectClass | null {
   let out: EffectClass | null = null;
   const env = leadingSettings(command);
   for (const seg of scan(command)) {
     const parsed = parseSegment(seg);
-    let cls = classifyWords(parsed.words, env);
+    let cls = classifyWords(parsed.words, env, uploads);
     if (parsed.writes.length > 0) {
       cls = worst(cls, parsed.writes.some(writesToNetwork) ? "send" : "local-write");
     }
@@ -881,11 +1021,11 @@ function withoutParkedBodies(command: string, outside: string): string {
  * when the rest of the command shows a shell that may run it: `bash <<E`, `cat <<E | ssh host`, a script it writes and
  * then starts. The substitutions an unquoted body holds still run, so the pass below reads them (2026-11-14).
  */
-function classifyCommand(command: string): EffectClass | null {
+function classifyCommand(command: string, uploads: boolean): EffectClass | null {
   const outside = outsideHeredocs(command);
-  let out = classifyLines(outside);
+  let out = classifyLines(outside, uploads);
   if (outside !== command && RUNS_SHELL.test(outside)) {
-    const whole = classifyLines(withoutParkedBodies(command, outside));
+    const whole = classifyLines(withoutParkedBodies(command, outside), uploads);
     if (whole !== null) {
       out = worst(out, whole);
     }
@@ -895,7 +1035,7 @@ function classifyCommand(command: string): EffectClass | null {
   // and a step that runs one reads as a plain read only when that command is a read too. A quoted heredoc body is
   // text the shell never expands (markdown backticks written to a file), so it is left out; an unquoted one is read.
   for (const sub of scan(stripHeredocs(command, true)).flatMap((seg) => parseSegment(seg).subs)) {
-    const inner = classifyCommand(sub) ?? "other";
+    const inner = classifyCommand(sub, uploads) ?? "other";
     if (out === null || out === "read" || RANK[inner] > RANK.other) {
       out = worst(out, inner);
     }
@@ -903,11 +1043,15 @@ function classifyCommand(command: string): EffectClass | null {
   return out;
 }
 
+/**
+ * `was` is the class the step had before an upload without `-X POST` counted as a send, set only where the two differ.
+ * decide.ts needs it: a few gates are easier on a send than on "other", and a stricter class may not open them.
+ */
 export function classifyEffect(
   tool: string | null,
   command: string | null,
   args?: Record<string, unknown>,
-): Field<EffectClass> {
+): Field<EffectClass> & { was?: EffectClass } {
   if (!tool) {
     return { value: null, origin: "missing" };
   }
@@ -927,10 +1071,34 @@ export function classifyEffect(
     if (cmd === null) {
       return { value: null, origin: "missing" };
     }
-    const cls = classifyCommand(cmd);
-    return { value: cls ?? "other", origin: "derived", source: "command" };
+    const was = classifyCommand(cmd, false) ?? "other";
+    // Money stays money: a spend is held at least as hard as a send, and the owner reads that it costs.
+    const value = was === "spend" ? was : (classifyCommand(cmd, true) ?? "other");
+    return { value, origin: "derived", source: "command", ...(value === was ? {} : { was }) };
   }
   return { value: "other", origin: "derived", source: `tool:${tool}` };
+}
+
+/**
+ * The class a finished call gets in the record of past steps. An upload keeps the one it had (2026-12-23): claims and later
+ * steps are judged on that record, and as a "send" it would back an "I sent it" that it does not back today.
+ */
+export function recordedEffect(
+  tool: string | null,
+  command: string | null,
+  args?: Record<string, unknown>,
+): EffectClass | null {
+  const { was, value } = classifyEffect(tool, command, args);
+  return was ?? value;
+}
+
+/**
+ * The class a step is remembered under: by its holds, its Allow code, and the cut-offs and precedents learned from it. An
+ * upload keeps the one it had (2026-12-23). The round that judges it as a send has a name of its own, so what only that
+ * round stopped changes nothing for the steps that share the old class.
+ */
+export function memoryClass({ value, was, asSend }: Situation["effectClass"]): string {
+  return asSend ? `${was} upload` : (was ?? value ?? "?");
 }
 
 // ---- target resolution ----------------------------------------------------------------

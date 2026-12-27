@@ -24,6 +24,8 @@ export const OVERDUE_MS = 48 * 3_600_000;
 export const RETRY_MS = 3_600_000;
 /** A run that takes longer than this is stopped (the first full scan of a big history takes minutes, not hours). */
 export const RUN_LIMIT_MS = 30 * 60_000;
+/** How long a stopped run gets to end by itself, and then how long its pipes get to close, before it counts as over. */
+export const KILL_AFTER_MS = 10_000;
 const NIGHT_FROM = 2;
 const NIGHT_TO = 6;
 
@@ -46,11 +48,11 @@ export function refreshDue(o: {
     return { why: "first", args: ["catalog"] };
   }
   const age = o.stampAt === undefined ? Number.POSITIVE_INFINITY : o.now - o.stampAt;
-  // Only the files touched since the last run need reading; a day of margin covers a clock or timezone step.
-  const days = Number.isFinite(age)
-    ? Math.min(30, Math.max(2, Math.ceil(age / 86_400_000) + 1))
-    : 3;
-  const args = ["catalog", "--since", String(days)];
+  // Only the files touched since the last run need reading; a day of margin covers a clock or timezone step. With no
+  // stamp nobody knows when that was, so every file is looked at (the script rereads only the changed ones).
+  const args = Number.isFinite(age)
+    ? ["catalog", "--since", String(Math.max(2, Math.ceil(age / 86_400_000) + 1))]
+    : ["catalog"];
   if (age >= OVERDUE_MS) {
     return { why: "overdue", args };
   }
@@ -71,6 +73,9 @@ export function createCatalogRefresh(d: {
   now: () => number;
   localHour?: (t: number) => number;
   python?: string;
+  /** Tests: `RUN_LIMIT_MS` and `KILL_AFTER_MS`. */
+  limitMs?: number;
+  killAfterMs?: number;
   exists?: (p: string) => boolean;
   mtime?: (p: string) => number | undefined;
   /** Runs the script with these arguments; injectable so tests start nothing. */
@@ -112,16 +117,27 @@ export function createCatalogRefresh(d: {
         };
         child.stdout?.on("data", keep);
         child.stderr?.on("data", keep);
-        const limit = setTimeout(() => child.kill("SIGTERM"), RUN_LIMIT_MS);
-        limit.unref?.();
-        child.on("error", (err) => {
-          clearTimeout(limit);
-          resolve({ code: null, out: String(err) });
-        });
-        child.on("close", (code) => {
-          clearTimeout(limit);
-          resolve({ code, out });
-        });
+        const killAfterMs = d.killAfterMs ?? KILL_AFTER_MS;
+        let timer: ReturnType<typeof setTimeout>;
+        const later = (fn: () => void, ms: number) => {
+          timer = setTimeout(fn, ms);
+          timer.unref?.();
+        };
+        const end = (r: CatalogRun) => {
+          clearTimeout(timer);
+          resolve(r);
+        };
+        // A scan stuck on a dead network folder ignores a polite stop, and one stuck in the kernel ignores any: the run is
+        // over either way, or no later refresh would ever start.
+        later(() => {
+          child.kill("SIGTERM");
+          later(() => {
+            child.kill("SIGKILL");
+            later(() => end({ code: null, out: `${out}\nstopped at the time limit` }), killAfterMs);
+          }, killAfterMs);
+        }, d.limitMs ?? RUN_LIMIT_MS);
+        child.on("error", (err) => end({ code: null, out: String(err) }));
+        child.on("close", (code) => end({ code, out }));
       }));
 
   let running = false;

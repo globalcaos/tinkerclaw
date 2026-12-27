@@ -1,5 +1,5 @@
 /**
- * FRACTAL WAITS FOR THE END OF THE TASK (the architect, 2026-10-25 00:32).
+ * FRACTAL WAITS FOR THE END OF THE TASK (2026-10-25 00:32).
  *
  * Until today the page started the Fractal reflection when a TURN ended (fractal-turn.ts), even
  * while a long job or a background Workflow that turn had launched was still running. The

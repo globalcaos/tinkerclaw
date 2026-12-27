@@ -1,4 +1,4 @@
-// FORK 2026-08-02 (the architect): unified UI-state persistence.
+// FORK 2026-08-02: unified UI-state persistence.
 //
 // v1 of this file was `rpanel-collapse.test.ts` — one namespace, one hard-coded
 // default ("absent = expanded"). The module it covers now owns THREE namespaces
@@ -52,6 +52,8 @@ import {
   flushPendingUiStateMirror,
   MAX_CLOSED_TABS,
   adoptServerTabList,
+  adoptServerTombstones,
+  forgetServerTabList,
   peekUiStateTabs,
   uiStateMirrorEpoch,
   uiStateMirrorPending,
@@ -67,7 +69,7 @@ import {
 
 /**
  * Legacy keys are mirrored from the module on purpose — the test pins the WIRE
- * FORMAT that already sits in the architect's browser, not the module's constants. If the
+ * FORMAT that already sits in the owner's browser, not the module's constants. If the
  * module renames one of these, that is a data-loss bug and this file must red.
  */
 const LEGACY_SESSIONS = "sessions-collapsed";
@@ -1055,7 +1057,7 @@ describe("the durable layer — the three namespaces, backed by a file", () => {
       expect(loadTabList(s)).toEqual(sampleTabs());
     });
 
-    // The restart the architect reported, end to end: localStorage comes back EMPTY and the only
+    // The restart the owner reported, end to end: localStorage comes back EMPTY and the only
     // surviving copy is the file.
     it("hydrating into an EMPTY store restores the tabs from the file", async () => {
       const s = fakeStorage();
@@ -1238,7 +1240,7 @@ describe("the durable layer — the three namespaces, backed by a file", () => {
       expect(bodyOf(callAt(fetchMock, 0)[1])).toEqual(sampleSnapshot());
     });
 
-    // FORK 2026-08-04. The regression these two pin cost the architect his whole panel layout:
+    // FORK 2026-08-04. The regression these two pin cost the owner his whole panel layout:
     // app.ts discards hydrate's result, and migrateLegacyUiState() ends in an
     // unconditional scheduleUiStateMirror(). A hydrate that failed for ANY transient
     // reason therefore POSTed empty maps over the good file 250ms later, with no user
@@ -1623,7 +1625,7 @@ describe("the durable layer — the three namespaces, backed by a file", () => {
     });
   });
 
-  // FORK 2026-09-21 (the architect: closed and deleted tabs came back on Ctrl+Shift+R). Every path
+  // FORK 2026-09-21 (the owner: closed and deleted tabs came back on Ctrl+Shift+R). Every path
   // below used to resurrect a closed tab, because a close was only an ABSENCE from a list.
   describe("closed-tab tombstones — a closed tab stays closed on every path", () => {
     const tabsAB = () => [{ id: "tab-main" }, { id: "tab-a" }, { id: "tab-b" }];
@@ -1708,7 +1710,7 @@ describe("the durable layer — the three namespaces, backed by a file", () => {
     });
   });
 
-  // FORK 2026-10-19 (the architect: phone app) — the live tab re-sync reads the file WITHOUT applying it,
+  // FORK 2026-10-19 (the owner: phone app) — the live tab re-sync reads the file WITHOUT applying it,
   // and must be able to tell whether a local write is still on its way.
   describe("live tab re-sync — peek, pending, adopt", () => {
     const tabsAB = () => [{ id: "tab-main" }, { id: "tab-a" }, { id: "tab-b" }];
@@ -1733,16 +1735,46 @@ describe("the durable layer — the three namespaces, backed by a file", () => {
       expect(snapshot(s)).toEqual(before);
     });
 
-    it("peek answers null for a store without tabs, a degraded body, an error or a 500", async () => {
-      const { tabs: _omit, ...preTabsStore } = sampleSnapshot();
-      setFetch(vi.fn(() => Promise.resolve(jsonResponse(preTabsStore))));
-      await expect(peekUiStateTabs()).resolves.toBeNull();
+    it("peek answers null for a degraded body, an error or a 500", async () => {
       setFetch(vi.fn(() => Promise.resolve(jsonResponse({ ...sampleSnapshot(), degraded: true }))));
       await expect(peekUiStateTabs()).resolves.toBeNull();
       setFetch(vi.fn(() => Promise.reject(new Error("offline"))));
       await expect(peekUiStateTabs()).resolves.toBeNull();
       setFetch(vi.fn(() => Promise.resolve(jsonResponse({}, 500))));
       await expect(peekUiStateTabs()).resolves.toBeNull();
+    });
+
+    // FORK 2026-12-19 (Zen: closed tabs flashed back) — the gateway plugin's endpoint dropped the file's `tabs` key on
+    // every POST without them. A peek that answered null skipped the whole re-sync, tombstones and area book included.
+    it("peek of a store without tabs still answers its tombstones and choices, with tabs null", async () => {
+      const { tabs: _omit, ...noTabs } = sampleSnapshot();
+      setFetch(
+        vi.fn(() => Promise.resolve(jsonResponse({ ...noTabs, closedTabs: { "tab-x": 7 } }))),
+      );
+      await expect(peekUiStateTabs()).resolves.toEqual({
+        tabs: null,
+        closedTabs: { "tab-x": 7 },
+        choices: { "exec:tab": "sessions" },
+      });
+    });
+
+    it("adoptServerTombstones keeps every tombstone of a 20-area desk and filters the cached list", () => {
+      const s = fakeStorage();
+      const open = [{ id: "tab-main" }];
+      for (let i = 0; i < 36; i++) open.push({ id: `tab-open-${i}` });
+      writeTabList(open, s);
+      const local: Record<string, number> = {};
+      for (let i = 0; i < 50; i++) local[`tab-closed-${i}`] = 1_000 + i;
+      // Another page closed five of the open ones, and one more old tab.
+      const file: Record<string, number> = { "tab-closed-50": 900 };
+      for (let i = 0; i < 5; i++) file[`tab-open-${i}`] = 2_000 + i;
+      expect(Object.keys(adoptServerTombstones(local, s))).toHaveLength(50);
+      const all = adoptServerTombstones(file, s);
+      expect(Object.keys(all)).toHaveLength(56);
+      expect(loadClosedTabs(s)).toEqual(all);
+      const ids = loadTabList(s).map((t) => t.id);
+      expect(ids).toHaveLength(32);
+      expect(ids).not.toContain("tab-open-0");
     });
 
     it("peek drops junk entries exactly like hydrate does", async () => {
@@ -1857,6 +1889,16 @@ describe("the durable layer — the three namespaces, backed by a file", () => {
       await vi.advanceTimersByTimeAsync(MIRROR_SETTLE_MS);
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(bodyOf(callAt(fetchMock, 0)[1])).not.toHaveProperty("tabs");
+    });
+
+    it("forgetServerTabList makes the next mirror carry the whole list (repair of a file with none)", async () => {
+      const s = fakeStorage();
+      await hydrateWith(s, tabsAB());
+      forgetServerTabList();
+      scheduleUiStateMirror(s);
+      await vi.advanceTimersByTimeAsync(MIRROR_SETTLE_MS);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect((posted(0).tabs as unknown[]).length).toBe(2);
     });
 
     it("a changed list is posted, and becomes the new baseline once it lands", async () => {

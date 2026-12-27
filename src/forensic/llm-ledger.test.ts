@@ -1,17 +1,20 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { createAssistantMessageEventStream } from "@mariozechner/pi-ai";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   decodeLedgerBlob,
+  decodeLedgerRequest,
   driverForGatewayClient,
   flushLedgerWrites,
   flushLedgerWritesSync,
   insertLedgerRow,
   noteSessionDriver,
   openLedger,
+  readLedgerRequestText,
   recordLedgerCall,
   resetLedgerForTest,
   resolveDriver,
@@ -32,6 +35,7 @@ beforeEach(() => {
   process.env.OPENCLAW_LLM_LEDGER_PATH = dbPath;
   delete process.env.OPENCLAW_LLM_LEDGER;
   delete process.env.OPENCLAW_LLM_LEDGER_DEFAULT_DRIVER;
+  delete process.env.OPENCLAW_LLM_LEDGER_PARTS;
   resetLedgerForTest();
 });
 
@@ -271,5 +275,201 @@ describe("asynchronous compression", () => {
     expect(written.map((row) => row.run_id)).toEqual(
       Array.from({ length: 40 }, (_, i) => `run-${i}`),
     );
+  });
+});
+
+describe("request parts (each text stored once)", () => {
+  const sys = "You are Jarvis. ".repeat(300) + "Ünïcødé ✓ 🤖 \u2028 end";
+  const tools = [
+    { name: "exec", description: "run a command", parameters: { type: "object" } },
+    {
+      name: "read",
+      description: "read a file",
+      parameters: { type: "object", big: 12345678901234 },
+    },
+  ];
+  // Turn n re-sends turns 0..n-1: the shape that makes the ledger grow.
+  function turn(n: number) {
+    return {
+      systemPrompt: sys,
+      messages: Array.from({ length: n + 1 }, (_, i) => ({
+        role: i % 2 ? "assistant" : "user",
+        content:
+          i === 1
+            ? [undefined, { type: "text", text: 'quote " and \\ slash' }]
+            : `turn ${i} ${"x".repeat(500)}`,
+        timestamp: i,
+      })),
+      tools,
+    };
+  }
+  const request = (ctx: unknown) => {
+    const c = ctx as { systemPrompt?: unknown; messages?: unknown; tools?: unknown };
+    return JSON.stringify({
+      systemPrompt: c.systemPrompt ?? null,
+      messages: c.messages ?? [],
+      tools: c.tools ?? [],
+    });
+  };
+  function record(ctxs: unknown[]) {
+    ctxs.forEach((ctx, i) =>
+      recordLedgerCall(
+        { source: "completion", runId: `run-${i}`, sessionKey: "agent:main:main" },
+        ctx,
+        Date.now(),
+        {
+          response: { ...reply, content: [{ type: "text", text: `answer ${i}` }] },
+        },
+      ),
+    );
+  }
+  function withDb<T>(fn: (db: ReturnType<typeof openLedger>) => T): T {
+    const db = openLedger(dbPath);
+    try {
+      return fn(db);
+    } finally {
+      db.close();
+    }
+  }
+
+  it("is off by default: whole-text rows and no parts table", async () => {
+    record([turn(0)]);
+    await flush();
+    withDb((db) => {
+      expect(
+        db.prepare("SELECT name FROM sqlite_master WHERE name = 'parts'").get(),
+      ).toBeUndefined();
+      const row = db.prepare("SELECT * FROM calls").get() as Record<string, any>;
+      expect(row.request_parts).toBeUndefined();
+      expect(gunzipSync(row.request_gz).toString("utf8")).toBe(request(turn(0)));
+    });
+  });
+
+  it("stores each text once and rebuilds every request byte for byte", async () => {
+    process.env.OPENCLAW_LLM_LEDGER_PARTS = "1";
+    const ctxs = [turn(0), turn(1), turn(2), turn(3)];
+    record(ctxs);
+    await flush();
+    withDb((db) => {
+      const written = db.prepare("SELECT * FROM calls ORDER BY id").all() as Array<
+        Record<string, any>
+      >;
+      expect(written.map((r) => r.run_id)).toEqual(["run-0", "run-1", "run-2", "run-3"]);
+      for (const [i, row] of written.entries()) {
+        expect(row.request_gz).toBeNull();
+        const text = readLedgerRequestText(db, row);
+        expect(text).toBe(request(ctxs[i]));
+        expect(row.request_bytes).toBe(Buffer.byteLength(text as string));
+        expect(decodeLedgerRequest(db, row)).toEqual(JSON.parse(request(ctxs[i])));
+        const manifest = JSON.parse(gunzipSync(row.request_parts).toString("utf8"));
+        expect(Object.keys(manifest)).toEqual(["v", "systemPrompt", "messages", "tools"]);
+        expect(manifest.v).toBe(1);
+        expect(manifest.messages).toHaveLength(i + 1);
+      }
+      // 1 system prompt + 2 tools + 4 distinct messages, however many times each was sent.
+      const parts = db.prepare("SELECT * FROM parts ORDER BY id").all() as Array<
+        Record<string, any>
+      >;
+      expect(parts).toHaveLength(7);
+      for (const part of parts) {
+        const text = gunzipSync(part.gz);
+        expect(Buffer.from(part.hash).equals(createHash("sha256").update(text).digest())).toBe(
+          true,
+        );
+        expect(part.bytes).toBe(text.length);
+      }
+      expect(parts.map((p) => p.kind)).toEqual([
+        "systemPrompt",
+        "messages",
+        "tools",
+        "tools",
+        "messages",
+        "messages",
+        "messages",
+      ]);
+    });
+    if (process.env.LEDGER_FIXTURE_OUT) {
+      // Cross-language proof: the Python readers (ledger-segments.py, requests_scan.py) open this file.
+      record([turn(4)]);
+      await flush();
+      resetLedgerForTest();
+      fs.copyFileSync(dbPath, process.env.LEDGER_FIXTURE_OUT);
+    }
+  });
+
+  it("reads old whole-text rows and new parts rows from the same file", async () => {
+    record([turn(1)]);
+    await flush();
+    resetLedgerForTest();
+    process.env.OPENCLAW_LLM_LEDGER_PARTS = "on";
+    record([turn(2)]);
+    await flush();
+    withDb((db) => {
+      const [oldRow, newRow] = db.prepare("SELECT * FROM calls ORDER BY id").all() as Array<
+        Record<string, any>
+      >;
+      expect(oldRow.request_gz).not.toBeNull();
+      expect(oldRow.request_parts).toBeNull();
+      expect(newRow.request_gz).toBeNull();
+      expect(readLedgerRequestText(db, oldRow)).toBe(request(turn(1)));
+      expect(readLedgerRequestText(db, newRow)).toBe(request(turn(2)));
+    });
+  });
+
+  it("writes the same rows on the synchronous exit path and under a burst", async () => {
+    process.env.OPENCLAW_LLM_LEDGER_PARTS = "1";
+    record([turn(0), turn(1), turn(2)]);
+    await nextTurn();
+    flushLedgerWritesSync();
+    await flush();
+    record(Array.from({ length: 40 }, (_, i) => turn(i % 5)));
+    await flush();
+    withDb((db) => {
+      const written = db.prepare("SELECT * FROM calls ORDER BY id").all() as Array<
+        Record<string, any>
+      >;
+      expect(written).toHaveLength(43);
+      written.forEach((row, n) => {
+        const ctx = n < 3 ? turn(n) : turn((n - 3) % 5);
+        expect(readLedgerRequestText(db, row)).toBe(request(ctx));
+      });
+      expect((db.prepare("SELECT count(*) AS n FROM parts").get() as { n: number }).n).toBe(
+        1 + 2 + 5,
+      );
+    });
+  });
+
+  it("refuses an unknown manifest and a missing part instead of returning a wrong text", async () => {
+    process.env.OPENCLAW_LLM_LEDGER_PARTS = "1";
+    record([turn(1)]);
+    await flush();
+    withDb((db) => {
+      const row = db.prepare("SELECT * FROM calls").get() as Record<string, any>;
+      const v2 = gzipSync(JSON.stringify({ v: 2, systemPrompt: 1, messages: [], tools: [] }));
+      expect(() => readLedgerRequestText(db, { request_parts: v2 })).toThrow(
+        /unknown request_parts/,
+      );
+      const extra = gzipSync(
+        JSON.stringify({ v: 1, systemPrompt: 1, messages: [], tools: [], images: [] }),
+      );
+      expect(() => readLedgerRequestText(db, { request_parts: extra })).toThrow(
+        /unknown request_parts/,
+      );
+      db.exec("DELETE FROM parts WHERE kind = 'tools'"); // a test file, never the ledger
+      expect(() => readLedgerRequestText(db, row)).toThrow(/is missing/);
+    });
+  });
+
+  it("falls back to the whole text when a request has another shape", async () => {
+    process.env.OPENCLAW_LLM_LEDGER_PARTS = "1";
+    record([{ systemPrompt: "s", messages: { not: "an array" }, tools: [] }]);
+    await flush();
+    withDb((db) => {
+      const row = db.prepare("SELECT * FROM calls").get() as Record<string, any>;
+      expect(row.request_parts).toBeNull();
+      expect(gunzipSync(row.request_gz).toString("utf8")).toBe(
+        request({ systemPrompt: "s", messages: { not: "an array" }, tools: [] }),
+      );
+    });
   });
 });

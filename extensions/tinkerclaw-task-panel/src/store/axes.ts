@@ -116,14 +116,21 @@ export function updateAxis(cfg: ControlPanelResolvedConfig, input: AxisUpdateInp
   if (!existing) throw new Error(`[task-panel] updateAxis: no axis with id ${input.id}`);
 
   // v3.5 — same two-level cap as addAxis. Skip the check when caller is
-  // clearing the parent (parent_id === null). Also guard against self-parenting.
-  if (input.parent_id !== undefined && input.parent_id !== null) {
+  // clearing the parent (parent_id === null) or leaves it as it is: the page sends
+  // it with every drop, and a store can hold groups nested deeper since before the
+  // cap. Also guard against self-parenting.
+  if (input.parent_id != null && input.parent_id !== existing.parent_id) {
     if (input.parent_id === input.id) {
       throw new Error(`[task-panel] updateAxis: axis ${input.id} cannot be its own parent`);
     }
     if (!validateParentDepth(cfg, input.parent_id)) {
       throw new Error(
         `[task-panel] updateAxis: nesting beyond two levels is not supported (parent ${input.parent_id} is itself a sub-group, or does not exist)`,
+      );
+    }
+    if (listAxes(cfg).some((axis) => axis.parent_id === input.id)) {
+      throw new Error(
+        `[task-panel] updateAxis: nesting beyond two levels is not supported (${input.id} has sub-groups of its own)`,
       );
     }
   }
@@ -155,7 +162,8 @@ export type AxisDeleteResult = {
 
 // Deleting an axis with tasks attached needs a reassignment target — by default
 // we reassign to `meta` (the bucket for "no specific category"), but the caller
-// can override. If reassign_to is null AND there are tasks attached, refuse.
+// can override. If reassign_to is null AND there are tasks attached, refuse. A
+// group takes its sub-groups with it; their tasks count as attached.
 export function deleteAxis(
   cfg: ControlPanelResolvedConfig,
   id: string,
@@ -165,8 +173,17 @@ export function deleteAxis(
   const existing = getAxisById(cfg, id);
   if (!existing) return { removed: false, reassigned: 0 };
 
+  // task_axis.parent_id cascades: deleting a group deletes its sub-groups, so their tasks need a new
+  // axis as well.
+  const doomed = [
+    id,
+    ...listAxes(cfg)
+      .filter((axis) => axis.parent_id === id)
+      .map((axis) => axis.id),
+  ];
+  const onDoomed = `priority_axis IN (${doomed.map(() => "?").join(",")})`;
   const attached = (
-    db.prepare("SELECT COUNT(*) as n FROM task WHERE priority_axis = ?").get(id) as { n: number }
+    db.prepare(`SELECT COUNT(*) as n FROM task WHERE ${onDoomed}`).get(...doomed) as { n: number }
   ).n;
   if (attached > 0) {
     if (reassignTo === null) {
@@ -174,11 +191,13 @@ export function deleteAxis(
         `[task-panel] deleteAxis: ${id} has ${attached} tasks attached; pass reassign_to or set it to a string`,
       );
     }
-    if (reassignTo !== id) {
-      // Defensive: never accidentally re-point to the about-to-be-deleted axis.
-      const target = getAxisById(cfg, reassignTo);
-      if (!target)
-        throw new Error(`[task-panel] deleteAxis: reassign target ${reassignTo} does not exist`);
+    if (doomed.includes(reassignTo)) {
+      throw new Error(
+        `[task-panel] deleteAxis: ${id} cannot take over its own tasks (nor can its sub-groups); pass another axis as reassign_to`,
+      );
+    }
+    if (!getAxisById(cfg, reassignTo)) {
+      throw new Error(`[task-panel] deleteAxis: reassign target ${reassignTo} does not exist`);
     }
   }
 
@@ -187,8 +206,8 @@ export function deleteAxis(
     let reassigned = 0;
     if (attached > 0) {
       const res = db
-        .prepare("UPDATE task SET priority_axis = ?, updated_at = ? WHERE priority_axis = ?")
-        .run(reassignTo, now(), id);
+        .prepare(`UPDATE task SET priority_axis = ?, updated_at = ? WHERE ${onDoomed}`)
+        .run(reassignTo, now(), ...doomed);
       reassigned = res.changes;
     }
     db.prepare("DELETE FROM task_axis WHERE id = ?").run(id);

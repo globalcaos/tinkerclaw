@@ -6,6 +6,8 @@ read_when:
 title: "Getting started"
 ---
 
+> **Looking for TinkerClaw?** [Clone the repository first](https://github.com/globalcaos/tinkerclaw#quick-start) so your agent can change it and send us a pull request with your approval. The instructions below are for upstream OpenClaw.
+
 Install OpenClaw, run onboarding, and chat with your AI assistant — all in
 about 5 minutes. By the end you will have a running Gateway, configured auth,
 and a working chat session.

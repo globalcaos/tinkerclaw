@@ -259,7 +259,7 @@ export async function renderTokenBurnerTab(
   });
   body.addEventListener("keydown", (ev) => {
     const t = ev.target as HTMLInputElement;
-    if (t.dataset.tb === "custom-name" && ev.key === "Enter") {
+    if (t.dataset.tb === "custom-name" && ev.key === "Enter" && !ev.isComposing) {
       ev.preventDefault();
       t.blur();
     }

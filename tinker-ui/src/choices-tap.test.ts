@@ -69,13 +69,18 @@ describe("app.ts sends a choice tap as the owner's prompt and keeps his draft (s
     expect(gate).toBeGreaterThan(-1);
     const before = body.slice(0, gate);
     // Every put-back of the text is gated, and nothing before the gated block clears the draft or
-    // writes the box. The one saved-draft write before it is the /rewind page command's.
+    // writes the box. The two saved-draft writes before it are the /rewind and
+    // /clear page commands'; /clear's own is gated too.
     expect(before.match(/restoreComposerText\(text\)/g)).toHaveLength(2);
     expect(before.match(/if \(!keepDraft\) \{\s*restoreComposerText\(text\);/g)).toHaveLength(2);
     expect(before).not.toContain("clearDraftFor(");
     expect(before).not.toContain("chat-textarea");
     const saves = [...before.matchAll(/saveDraftFor\(/g)].map((m) => m.index);
-    expect(saves).toHaveLength(1);
+    expect(saves).toHaveLength(2);
     expect(before.lastIndexOf("if (rewindArg !== null) {", saves[0])).toBeGreaterThan(-1);
+    expect(before.lastIndexOf('if (text.trim() === "/clear") {', saves[1])).toBeGreaterThan(
+      saves[0],
+    );
+    expect(before.slice(0, saves[1]).endsWith("if (!keepDraft && !resendOf) ")).toBe(true);
   });
 });

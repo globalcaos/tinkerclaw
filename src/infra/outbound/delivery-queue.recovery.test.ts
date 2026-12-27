@@ -6,6 +6,7 @@ import {
   enqueueDelivery,
   failDelivery,
   loadPendingDeliveries,
+  markDeliveryPartsSent,
   MAX_RETRIES,
   recoverPendingDeliveries,
 } from "./delivery-queue.js";
@@ -64,6 +65,56 @@ describe("delivery-queue recovery", () => {
     });
 
     expect(await loadPendingDeliveries(tmpDir())).toHaveLength(0);
+  });
+
+  it("removes a recovered entry once its resend is confirmed, even if later work throws", async () => {
+    const id = await enqueueDelivery(
+      { channel: "demo-channel-a", to: "+1", payloads: [{ text: "a" }] },
+      tmpDir(),
+    );
+    let pendingAtConfirm = -1;
+    const deliver = vi.fn(async (params: { onSendsConfirmed?: () => Promise<void> }) => {
+      await params.onSendsConfirmed?.();
+      pendingAtConfirm = (await loadPendingDeliveries(tmpDir())).length;
+      throw new Error("pin denied");
+    });
+    await runRecovery({ deliver });
+
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(pendingAtConfirm).toBe(0);
+    expect(await loadPendingDeliveries(tmpDir())).toHaveLength(0);
+    expect(fs.existsSync(path.join(tmpDir(), "delivery-queue", "failed", `${id}.json`))).toBe(
+      false,
+    );
+  });
+
+  it("resends only the unsent parts and keeps the record when the resend fails again", async () => {
+    const id = await enqueueDelivery(
+      {
+        channel: "demo-channel-a",
+        to: "+1",
+        payloads: [{ text: "a" }, { text: "b" }, { text: "c" }],
+      },
+      tmpDir(),
+    );
+    await markDeliveryPartsSent(id, [0], tmpDir());
+    const deliver = vi.fn(
+      async (params: {
+        skipParts?: readonly number[];
+        onPartSent?: (partIndex: number, partCount: number) => Promise<void>;
+      }) => {
+        expect(params.skipParts).toEqual([0]);
+        await params.onPartSent?.(1, 3);
+        throw new Error("network down");
+      },
+    );
+    await runRecovery({ deliver });
+
+    expect(deliver).toHaveBeenCalledTimes(1);
+    const [entry] = await loadPendingDeliveries(tmpDir());
+    expect(entry?.id).toBe(id);
+    expect(entry?.sentParts).toEqual([0, 1]);
+    expect(entry?.retryCount).toBe(1);
   });
 
   it("moves entries that exceeded max retries to failed/", async () => {
@@ -187,6 +238,38 @@ describe("delivery-queue recovery", () => {
     await runRecovery({ deliver });
 
     expect(deliver).toHaveBeenCalledWith(expect.objectContaining({ skipQueue: true }));
+  });
+
+  // FORK 2026-12-22 (bug-log `phone-answer-lost-at-restart`): at a start the queue is tried before WhatsApp is connected.
+  it.each([
+    ["keeps a best-effort entry of which nothing was sent", [], 1],
+    [
+      "is done with one of which a part was sent",
+      [{ channel: "demo-channel-a", messageId: "m1" }],
+      0,
+    ],
+  ])("%s", async (_what, sent, left) => {
+    await enqueueDelivery(
+      {
+        channel: "demo-channel-a",
+        to: "+1",
+        payloads: [{ text: "a" }, { text: "b" }],
+        bestEffort: true,
+      },
+      tmpDir(),
+    );
+
+    const deliver = vi
+      .fn()
+      .mockImplementation(async (params: { onError?: (err: unknown) => void }) => {
+        params.onError?.(new Error("No active listener"));
+        return sent;
+      });
+    const { result } = await runRecovery({ deliver });
+
+    expect(result).toMatchObject({ recovered: 1 - left, failed: left });
+    const entries = await loadPendingDeliveries(tmpDir());
+    expect(entries.map((entry) => entry.lastError)).toEqual(left ? ["No active listener"] : []);
   });
 
   it("replays stored delivery options during recovery", async () => {

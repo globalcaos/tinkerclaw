@@ -104,14 +104,15 @@ describe("policy pick table", () => {
       candidates: [open(ASTRA), open(OPUS), open(SOL)],
       effort: MED,
     });
-    expect(p.model).toBe(OPUS);
+    // Its own pair's first open route, at the policy's effort: not the row's "high".
+    expect(p.model).toBe(ASTRA);
     expect(p.effort).toBe("medium");
   });
 
   it("worker keeps the call site's order inside the pair", () => {
     expect(
-      policyPick({ role: "worker", candidates: [open(SOL), open(OPUS)], effort: MED }).model,
-    ).toBe(SOL);
+      policyPick({ role: "worker", candidates: [open(OPUS), open(ASTRA)], effort: MED }).model,
+    ).toBe(OPUS);
   });
 
   it("executor runs on the slave pair", () => {
@@ -153,11 +154,11 @@ describe("policy pick table", () => {
 
   it("a spent seat is skipped for its peer, and nothing outside the pair is taken", () => {
     expect(
-      policyPick({ role: "worker", candidates: [shut(OPUS), open(SOL)], effort: MED }).model,
-    ).toBe(SOL);
+      policyPick({ role: "worker", candidates: [shut(OPUS), open(ASTRA)], effort: MED }).model,
+    ).toBe(ASTRA);
     const none = policyPick({
       role: "worker",
-      candidates: [shut(OPUS), shut(SOL), open(SONNET)],
+      candidates: [shut(OPUS), shut(ASTRA), open(SOL), open(SONNET)],
       effort: MED,
     });
     expect(none).toMatchObject({ model: null, reason: "worker pair: no capacity" });
@@ -177,7 +178,7 @@ describe("policy pick table", () => {
 
   it("snaps the wanted effort to a rung the route can run", () => {
     expect(
-      policyPick({ role: "executor", candidates: [open(TERRA, ["low", "high"])], effort: MED })
+      policyPick({ role: "executor", candidates: [open(ASTRA, ["low", "high"])], effort: MED })
         .effort,
     ).toBe("low");
   });

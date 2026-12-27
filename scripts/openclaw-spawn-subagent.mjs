@@ -21,6 +21,9 @@
  *     [--allow-tools Read,Grep,Glob] [--max-tokens 8000] [--max-tool-calls 40]
  *     [--idempotency-key <key>]
  *
+ * --task - reads the task from stdin (FORK 2026-12-22): one argument of a command line holds at most 128 KB, and a task
+ * with a long list in it is longer.
+ *
  * Exit codes: 0 spawned (or replayed), 1 failed (no child was created), 2 usage,
  * 4 OUTCOME UNKNOWN: the spawn request was sent but no answer came back, so the
  * child may exist. Do not retry blindly on 4; check the gateway first.
@@ -65,7 +68,10 @@ function boolFlag(name) {
   return argv.includes(`--${name}`);
 }
 
-const TASK = flag("task") ?? argv.find((a) => !a.startsWith("--"));
+const TASK =
+  flag("task") === "-"
+    ? fs.readFileSync(0, "utf-8")
+    : (flag("task") ?? argv.find((a) => !a.startsWith("--")));
 if (!TASK) {
   console.error("openclaw-spawn-subagent: --task is required");
   console.error(
@@ -351,12 +357,8 @@ setTimeout(() => {
 // --- resolveConfigRef: begin (keep identical in every copy) ---
 function resolveConfigRef(v) {
   const m = typeof v === "string" ? /^\$\{([A-Z_][A-Z0-9_]*)\}$/.exec(v) : null;
-  if (!m) {
-    return v;
-  }
-  if (process.env[m[1]]) {
-    return process.env[m[1]];
-  }
+  if (!m) return v;
+  if (process.env[m[1]]) return process.env[m[1]];
   try {
     const fs = process.getBuiltinModule("node:fs");
     const p = process
@@ -364,9 +366,7 @@ function resolveConfigRef(v) {
       .join(process.getBuiltinModule("node:os").homedir(), ".openclaw", ".env");
     for (const line of fs.readFileSync(p, "utf8").split("\n")) {
       const k = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
-      if (k && k[1] === m[1] && k[2]) {
-        return k[2].replace(/^(['"])(.*)\1$/, "$2");
-      }
+      if (k && k[1] === m[1] && k[2]) return k[2].replace(/^(['"])(.*)\1$/, "$2");
     }
   } catch {}
   return undefined;

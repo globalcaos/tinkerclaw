@@ -514,6 +514,38 @@ describe("msteams monitor handler authz", () => {
     );
   });
 
+  it("still answers a DM when the stored conversation cannot be read", async () => {
+    resetThreadMocks();
+    const { conversationStore, deps } = createDeps({
+      channels: {
+        msteams: {
+          dmPolicy: "allowlist",
+          allowFrom: ["sender-aad"],
+        },
+      },
+    } as OpenClawConfig);
+    conversationStore.get.mockRejectedValue(new Error("Failed to parse JSON file"));
+    // The Graph lookup that follows stops here instead of going to the network.
+    deps.tokenProvider.getAccessToken = vi.fn(async () => {
+      throw new Error("no token");
+    });
+
+    const handler = createMSTeamsMessageHandler(deps);
+    await handler(
+      createMessageActivity({
+        id: "msg-dm",
+        text: "hello",
+        from: { id: "sender-id", aadObjectId: "sender-aad", name: "Sender" },
+        conversation: { id: "a:personal-chat", conversationType: "personal" },
+      }),
+    );
+
+    expect(conversationStore.get).toHaveBeenCalledWith("a:personal-chat");
+    expect(runtimeApiMockState.dispatchReplyFromConfigWithSettledDispatcher).toHaveBeenCalledTimes(
+      1,
+    );
+  });
+
   it("logs an info drop reason when dmPolicy allowlist rejects a sender", async () => {
     const { deps } = createDeps({
       channels: {

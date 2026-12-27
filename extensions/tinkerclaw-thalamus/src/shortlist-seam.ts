@@ -82,7 +82,7 @@ const timeout = <T>(p: Promise<T>, ms: number): Promise<T | undefined> =>
 
 /**
  * A note the gateway, a skill or another agent put into the chat is not a task from the user, so it gets no list
- * (2026-10-02 18:20: the restart resume reached the agent behind this advice and the architect saw a prompt he never wrote).
+ * (2026-10-02 18:20: the restart resume reached the agent behind this advice and the owner saw a prompt he never wrote).
  * The markers are the ones tinker-ui's injected-prompt.ts names: `[System]`, `[System · who]`, `[injected: who]`,
  * another agent's `<cross-session-message>`, the loop's `⟦AGENT:label⟧` and the Overseer's `⟦OVERSEER⟧`, after an
  * optional delivery stamp.
@@ -127,6 +127,20 @@ export function createShortlistSeam(d: {
   /** The harness wake of a matching past chat. Absent: pointers only, exactly as before. */
   wake?: SessionWaker;
 }) {
+  /** Why this prompt gets nothing from a past chat or a note: it is not the owner's own, or its source is private. */
+  const barred = (input: PrepareInput, priv: boolean): string | undefined => {
+    const gate = recommendable({
+      text: input.text,
+      sessionKey: input.sessionKey,
+      trigger: input.trigger,
+      provenanceKind: input.provenanceKind,
+    });
+    if (!gate.ok) {
+      return gate.why;
+    }
+    return priv ? "private-source" : undefined;
+  };
+
   /**
    * The pointers for this prompt, or why there are none, and the prompt's own words when the match was made on them
    * (not on the previous turn's). Synchronous: the indexes are in memory.
@@ -135,17 +149,9 @@ export function createShortlistSeam(d: {
     input: PrepareInput,
     priv: boolean,
   ): { hits: PointerHit[]; skip?: string; own?: string } => {
-    const gate = recommendable({
-      text: input.text,
-      sessionKey: input.sessionKey,
-      trigger: input.trigger,
-      provenanceKind: input.provenanceKind,
-    });
-    if (!gate.ok) {
-      return { hits: [], skip: gate.why };
-    }
-    if (priv) {
-      return { hits: [], skip: "private-source" };
+    const why = barred(input, priv);
+    if (why) {
+      return { hits: [], skip: why };
     }
     const text = rankTextFor(input.text, input.previousUserText, () => false);
     if ("skip" in text) {
@@ -162,6 +168,16 @@ export function createShortlistSeam(d: {
       hits: [...found.notes, ...found.chats],
       ...(text.basis === "own" ? { own: text.text } : {}),
     };
+  };
+
+  /** The words the local list is made from when the shared ranking is late: the ones that ranking reads. */
+  const lateText = (input: PrepareInput, cards: readonly EnhancementCard[]): string => {
+    const namesCard = (cleaned: string): boolean => {
+      const t = cleaned.toLowerCase();
+      return cards.some((c) => c.name.length >= 4 && t.includes(c.name.toLowerCase()));
+    };
+    const read = rankTextFor(input.text, input.previousUserText, namesCard);
+    return "skip" in read ? input.text : read.text;
   };
 
   return {
@@ -208,32 +224,36 @@ export function createShortlistSeam(d: {
         if (shared) {
           shared.then(
             (r) => {
-              done(
-                r.ranked && r.result.jevMs !== undefined
-                  ? r.result.jevMs
-                  : Math.round(performance.now() - t0),
-              );
+              // Only a ranking that asked Jev carries a time.
+              if (r.ranked && r.result.jevMs !== undefined) done(r.result.jevMs);
             },
             () => undefined,
           );
-          const got = await timeout(shared, d.budgetMs());
-          if (got?.ranked) {
+          const got = await timeout(
+            shared.catch(() => "error" as const),
+            d.budgetMs(),
+          );
+          if (got === "error" || !got) {
+            list =
+              cards.length > 0 ? localShortlist(lateText(input, cards), cards) : notAsked("local");
+            skip = got ?? "timeout";
+          } else if (got.ranked) {
             list = shortlistFromResult(got.result);
             usedJev = got.result.source !== "local";
             skip = got.result.skip;
             skipDetail = got.result.skipDetail;
-          } else if (got) {
+          } else {
             // Not owed a list, or nothing to say: nothing is shown and the ledger says which.
             list = notAsked("local");
             skipDetail = got.why;
-          } else {
-            list = cards.length > 0 ? localShortlist(input.text, cards) : notAsked("local");
-            skip = "timeout";
           }
         } else {
           const reading = d.reader.readTask(input);
           reading.then(
-            () => done(Math.round(performance.now() - t0)),
+            (r) => {
+              // A read the privacy gate or a switch kept local never asked Jev: it has no Jev time.
+              if (r.usedJev || r.local === "jev-silent") done(Math.round(performance.now() - t0));
+            },
             () => undefined,
           );
           const read = await timeout(
@@ -258,12 +278,15 @@ export function createShortlistSeam(d: {
       }
 
       const priv = d.reader.isPrivate(input);
-      // Overnight lists, in enforce only (shadow shows the agent nothing), are now and then shown in a shuffled order so
-      // the loop can measure how much the agent follows position (paper 7.3). The list Jev made is kept for the ledger.
+      // ONLY `enforce` hands the agent anything; memory pointers also need `anticipate.mode` inject.
+      const inject = mode === "enforce" && (d.inject?.() ?? true);
+      // Overnight lists the agent is really shown are now and then put in a shuffled order so the loop can measure how
+      // much the agent follows position (paper 7.3); a list only recorded says nothing about that. The list Jev made is
+      // kept for the ledger.
       let shuffled = false;
       if (
         d.learning &&
-        mode === "enforce" &&
+        inject &&
         list.shown &&
         shouldShuffle({
           enabled: d.learning.shuffle(),
@@ -277,13 +300,13 @@ export function createShortlistSeam(d: {
         shuffled = true;
       }
 
-      // ONLY `enforce` hands the agent anything; memory pointers also need `anticipate.mode` inject.
-      const inject = mode === "enforce" && (d.inject?.() ?? true);
       const pointerMode = d.pointers?.mode() ?? "off";
       // A wake this chat started on an earlier prompt that finished unread: handed over once, before this turn's own.
+      // Not taken by a turn that shows the agent nothing: it would be lost.
+      // Collecting it uses it up, so only a turn that can hand it to the owner's own prompt collects it.
       let handover: string | undefined;
       try {
-        handover = d.wake?.collect(input.sessionKey);
+        handover = inject && !barred(input, priv) ? d.wake?.collect(input.sessionKey) : undefined;
       } catch {
         handover = undefined;
       }
@@ -357,7 +380,7 @@ export function createShortlistSeam(d: {
       if (note && wake.line) {
         note = beforeLastLine(note, wake.line);
       }
-      const parts = [inject ? handover : undefined, note].filter((p): p is string => Boolean(p));
+      const parts = [handover, note].filter((p): p is string => Boolean(p));
       const text = parts.length > 0 ? parts.join("\n\n") : undefined;
       // In shadow the list and the pointers are recorded and the context stays untouched.
       const injected = inject && text !== undefined;

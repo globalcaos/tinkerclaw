@@ -34,6 +34,7 @@ parallelism:
     - [4]
     - [5]
     - [6]
+    - [7]
 ---
 
 # Drive a Tinker UI control headless and LOOK at it

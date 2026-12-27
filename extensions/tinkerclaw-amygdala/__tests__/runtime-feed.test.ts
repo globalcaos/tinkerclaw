@@ -256,6 +256,47 @@ describe("feed helpers", () => {
     expect(rows.find((r) => r.id === "runs-or-quotes")?.right).toBeNull();
   });
 
+  it("rebuildEvents keeps a quiet tab's card however many newer ones the other tabs have", () => {
+    const store = new AmygdalaStore(":memory:");
+    const book = new QuestionBook({ seedDir: join(EXT, "questions") });
+    const situationIn = (sessionKey: string) => {
+      const sit = buildSituation(
+        {
+          seam: "pre-tool",
+          sessionKey,
+          turnId: "t",
+          now: 5,
+          tool: "Bash",
+          toolInput: { command: "rm -r ./x" },
+        },
+        { workspaceRoot: "/w", homeDir: "/h" },
+      );
+      store.saveSituation(sit);
+      return sit.id;
+    };
+    const hold = (situationId: string, id: string, ts: number) => {
+      store.saveDecision(
+        {
+          situationId,
+          response: { kind: "hold", ruleOrQuestion: "danger-level", releasable: "user-only" },
+          family: "safety",
+          reasonCode: "table-d3-low",
+          verdictIds: [],
+          mode: "enforce",
+          enforced: true,
+          degraded: false,
+        },
+        { id, seam: "pre-tool", ts },
+      );
+      store.openIntervention({ id: `iv-${id}`, decisionId: id, kind: "hold", state: "open", ts });
+    };
+    hold(situationIn(TAB), "mine", 5);
+    const busy = situationIn("another-tab");
+    for (let n = 0; n < 5000; n++) hold(busy, `other-${n}`, 6 + n);
+    const { interventions } = rebuildEvents(store, book, { since: 0, limit: 10, sessionKey: TAB });
+    expect(interventions.map((i) => i.id)).toEqual(["iv-mine"]);
+  });
+
   it("rebuildEvents skips a decision whose situation record is gone", () => {
     const store = new AmygdalaStore(":memory:");
     const book = new QuestionBook({ seedDir: join(EXT, "questions") });

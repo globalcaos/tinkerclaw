@@ -459,8 +459,12 @@ function resolveAuthStoreForTarget(params: {
     agentId,
   });
   const existing = params.authStoreByPath.get(authStorePath);
-  const loaded = existing ?? readJsonObjectIfExists(authStorePath).value;
-  const store = ensureMutableAuthStore(isRecord(loaded) ? loaded : undefined);
+  const { value, error } = existing ? { value: existing } : readJsonObjectIfExists(authStorePath);
+  if (error) {
+    // FORK 2026-12-22: starting from an empty store would write over every login in the damaged file.
+    throw new Error(`Cannot read ${authStorePath}, so nothing was changed: ${error}`);
+  }
+  const store = ensureMutableAuthStore(isRecord(value) ? value : undefined);
   params.authStoreByPath.set(authStorePath, store);
   return { path: authStorePath, store };
 }

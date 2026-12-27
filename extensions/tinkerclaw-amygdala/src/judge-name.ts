@@ -4,7 +4,7 @@
  * it without importing the stand-in's run code.
  */
 export function judgeName(model: string): string {
-  const m = /(sonnet|opus|haiku|fable)/i.exec(model);
+  const m = /(sonnet|opus|haiku|fable|luna|grok)/i.exec(model);
   return m ? m[1].charAt(0).toUpperCase() + m[1].slice(1).toLowerCase() : model;
 }
 

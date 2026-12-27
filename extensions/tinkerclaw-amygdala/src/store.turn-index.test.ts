@@ -232,10 +232,11 @@ describe("stop-seam turn indexes", () => {
     expect(start).not.toMatch(/\bSCAN\b/);
     // The tab feed reads decisions by time first, so its cost follows the window, not the tab's age.
     expect(planOf(db, q.tab.sql, q.tab.params)).toMatch(/^SEARCH d USING INDEX d_ts\b/);
-    // Control: as a plain JOIN, the same query starts from s_sess and walks the tab's whole history.
+    // Control: as a plain JOIN, the same query starts from the tab's situations (s_sess_id since 2026-12-24) and walks
+    // the tab's whole history.
     expect(q.tab.sql).toContain(" CROSS JOIN ");
     const plain = q.tab.sql.replace(" CROSS JOIN ", " JOIN ");
-    expect(planOf(db, plain, q.tab.params)).toMatch(/^SEARCH s USING INDEX s_sess\b/);
+    expect(planOf(db, plain, q.tab.params)).toMatch(/^SEARCH s USING COVERING INDEX s_sess_id\b/);
   });
 
   it("the turn queries return the same rows in the same order, with the indexes and without", () => {

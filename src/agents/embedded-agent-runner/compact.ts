@@ -30,6 +30,7 @@ import {
   transformProviderSystemPrompt,
 } from "../../plugins/provider-runtime.js";
 import { isCronSessionKey, isSubagentSessionKey } from "../../routing/session-key.js";
+import { openSessionManagerOnce } from "../../sessions/transcript-open-once.js";
 import { normalizeOptionalLowercaseString } from "../../shared/string-coerce.js";
 import { buildTtsSystemPromptHint } from "../../tts/tts.js";
 import { resolveUserPath } from "../../utils.js";
@@ -368,10 +369,12 @@ export async function compactEmbeddedPiSessionDirect(
     const detail =
       failureReason === "unknown" ? formatUnknownCompactionReasonDetail(reason) : undefined;
     const detailSuffix = detail ? ` detail=${detail}` : "";
-    log.warn(
+    // Nothing to fold is not a failure: it changed nothing and called no model.
+    const skipped = failureReason === "no_compactable_entries";
+    log[skipped ? "info" : "warn"](
       `[compaction-diag] end runId=${runId} sessionKey=${params.sessionKey ?? params.sessionId} ` +
         `diagId=${diagId} trigger=${trigger} provider=${provider}/${modelId} ` +
-        `attempt=${attempt} maxAttempts=${maxAttempts} outcome=failed reason=${failureReason}${detailSuffix} ` +
+        `attempt=${attempt} maxAttempts=${maxAttempts} outcome=${skipped ? "skipped" : "failed"} reason=${failureReason}${detailSuffix} ` +
         `durationMs=${Date.now() - startedAt}`,
     );
     return {
@@ -857,8 +860,9 @@ export async function compactEmbeddedPiSessionDirect(
         warn: (message) => log.warn(message),
       });
       await prewarmSessionFile(params.sessionFile);
+      // FORK 2026-12-21: one whole-file parse, not pi's two, as attempt.ts.
       const transcriptPolicy = runtimePlan.transcript.resolvePolicy(runtimePlanModelContext);
-      const sessionManager = guardSessionManager(SessionManager.open(params.sessionFile), {
+      const sessionManager = guardSessionManager(openSessionManagerOnce(params.sessionFile), {
         agentId: sessionAgentId,
         sessionKey: params.sessionKey,
         config: params.config,
@@ -1216,6 +1220,16 @@ export async function compactEmbeddedPiSessionDirect(
           const postMetrics = diagEnabled
             ? summarizeCompactionMessages(session.messages)
             : undefined;
+          if (!diagEnabled) {
+            // FORK 2026-12-21: a success was logged at debug only, so a count over the journal saw
+            // the failures alone and read "22 of 22 failed" while 14 had worked.
+            log.info(
+              `[compaction-diag] end runId=${runId} sessionKey=${params.sessionKey ?? params.sessionId} ` +
+                `diagId=${diagId} trigger=${trigger} provider=${provider}/${modelId} ` +
+                `attempt=${attempt} maxAttempts=${maxAttempts} outcome=compacted reason=none ` +
+                `durationMs=${Date.now() - startedAt}`,
+            );
+          }
           if (diagEnabled && preMetrics && postMetrics) {
             log.debug(
               `[compaction-diag] end runId=${runId} sessionKey=${params.sessionKey ?? params.sessionId} ` +

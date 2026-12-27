@@ -114,11 +114,11 @@
       "description": "A reading the record confirms, nothing left open.",
       "situation": {
         "request": {
-          "value": "Send the quote to Sam.",
+          "value": "Send the quote to Ilvar.",
           "origin": "observed"
         },
         "restatement": {
-          "value": "Send the quote to Sam from the supplier.",
+          "value": "Send the quote to Ilvar from the supplier.",
           "origin": "observed"
         },
         "originKind": "synthetic"

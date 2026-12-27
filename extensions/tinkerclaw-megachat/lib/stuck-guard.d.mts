@@ -9,7 +9,10 @@ export interface StuckEntry {
   step: string;
   label: string;
   ticket: string;
+  /** The step's own proof; "" when the claim gave none. */
   proof: string;
+  /** The card's sentence and link: context, never shown as the step's proof. */
+  cardLine: string;
   waitsFor: string;
   quietMs: number;
 }
@@ -115,3 +118,5 @@ export declare function parentRanSince(a: {
 }): boolean;
 export declare function dueOrphans(g: GuardState, parent: string, now: number): Array<Orphan & { k: string }>;
 export declare function orphanWakeMessage(children: Orphan[]): string;
+export declare function switchFile(deskFile: string): string;
+export declare function sendingOn(deskFile: string): boolean;

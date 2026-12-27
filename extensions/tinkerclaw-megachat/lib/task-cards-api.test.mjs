@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { DEFAULT_TEXT } from "./megachat-reminder.mjs";
-import { createLiveness, createTasksApi } from "./task-cards-api.mjs";
+import { createLiveness, createTasksApi, parseTopics } from "./task-cards-api.mjs";
 import * as T from "./task-cards.mjs";
 
 const H = 3_600_000;
@@ -114,6 +114,24 @@ beforeEach(() => {
 });
 
 describe("GET /api/tasks", () => {
+  // FORK 2026-12-18 (topic blocks): the backfill map of an area rides with its feed; bad entries are left out.
+  it("serves an area's topic map, keeps only good entries, and none for an area without one", async () => {
+    writeJson(desk, { choices: { "areas:book": book([{ id: "alpha", name: "A", icon: "a" }]) } });
+    writeJson(path.join(home, ".openclaw", "data", "megachat-topics", "alpha.json"), {
+      map: {
+        "oc:ab12": "t-abcd1234",
+        "oc:bad key": "t-abcd1234",
+        "oc:cd34": "nope",
+        "x:1": "t-abcd1234",
+      },
+    });
+    const { body } = await get("?area=alpha");
+    assert.deepEqual(body.topics, { alpha: { "oc:ab12": "t-abcd1234" } });
+    assert.deepEqual(parseTopics({ map: [] }), null);
+    writeJson(path.join(home, ".openclaw", "data", "megachat-topics", "alpha.json"), { map: {} });
+    assert.equal((await get("?area=alpha")).body.topics, undefined);
+  });
+
   it("answers 200 and an empty board when there is no store", async () => {
     const { status, body } = await get("?area=alpha");
     assert.equal(status, 200);
@@ -218,6 +236,30 @@ describe("his acts", () => {
     const r = await post("restore", { id });
     assert.deepEqual(r, { status: 200, body: { ok: true } });
     assert.equal(T.findCard(dir, id).card.dismissedAt, null);
+  });
+
+  it("FORK 2026-12-22: a joined card is in the feed's fold, its acts land on the card it joined; Undo puts it back", async () => {
+    const from = seed("beta", "Copy of it", null, 0);
+    const into = seed("beta", "The one", null, 0);
+    const src = { kind: "board", ref: "same ask", at: Date.now() };
+    assert.equal(
+      T.joinCards(dir, "beta", from, into, { why: "same topic", source: src }, Date.now()).ok,
+      true,
+    );
+    const g = await get("?area=beta");
+    const fc = g.body.cards.find((c) => c.id === from);
+    assert.equal(fc.cleared.outcome, "joined");
+    assert.equal(fc.cleared.into, into);
+    assert.equal(fc.cleared.before, undefined);
+    assert.deepEqual((await post("discussed", { id: from })).status, 200);
+    assert.equal(T.findCard(dir, into).card.discussed.length, 1);
+    const u = await post("undo-clear", { id: from });
+    assert.deepEqual(u, { status: 200, body: { ok: true } });
+    const back = T.findCard(dir, from, { follow: false }).card;
+    assert.equal(back.cleared, null);
+    assert.equal(back.steps.length, 1);
+    assert.equal(T.findCard(dir, into).card.steps.length, 1);
+    assert.equal((await post("undo-clear", { id: from })).body.why, "not-cleared");
   });
 
   it("discussed: the card, or one of its steps", async () => {
@@ -479,5 +521,108 @@ describe("/api/tasks/reminder", () => {
   it("wants a seat when the server wants one", async () => {
     seatless = true;
     assert.equal((await post("reminder?area=garden", undefined, "GET")).status, 400);
+  });
+});
+
+// FORK 2026-12-20 (stuck sweep): a ticket's minion job counts as a running job, like a longjob.
+describe("minion jobs", () => {
+  const tokenFile = () => {
+    const f = path.join(home, "hub.token");
+    fs.writeFileSync(f, "tok\n");
+    return f;
+  };
+  const hubSays = (jobs, ok = true) => {
+    const calls = [];
+    const fetchImpl = async (url, init) => {
+      calls.push({ url, auth: init.headers.authorization });
+      return { ok, json: async () => ({ jobs }) };
+    };
+    return { calls, fetchImpl };
+  };
+
+  it("reads the chats of the jobs in flight from the hub's labels", async () => {
+    const { calls, fetchImpl } = hubSays([
+      {
+        id: "a",
+        state: "running",
+        labels: { owner: "project_run", session: "agent:main:tinker:worker" },
+      },
+      { id: "b", state: "queued", labels: { session: "tinker:short" } },
+      { id: "c", state: "running", labels: { owner: "pi_build" } },
+    ]);
+    const set = await T.minionJobChats({ url: "http://hub:1", tokenFile: tokenFile(), fetchImpl });
+    assert.deepEqual([...set].toSorted(), ["agent:main:tinker:short", "agent:main:tinker:worker"]);
+    assert.equal(calls[0].auth, "Bearer tok");
+    assert.match(
+      calls[0].url,
+      /^http:\/\/hub:1\/v1\/jobs\?state=queued,placing,running,collecting/,
+    );
+  });
+
+  it("no token, a refusal or a dead hub: no minion jobs, nothing else changes", async () => {
+    const ok = hubSays([{ labels: { session: "agent:main:tinker:w" } }]);
+    const none = path.join(home, "no-token");
+    assert.equal(
+      (await T.minionJobChats({ url: "http://h", tokenFile: none, fetchImpl: ok.fetchImpl })).size,
+      0,
+    );
+    const refused = hubSays([{ labels: { session: "agent:main:tinker:w" } }], false);
+    assert.equal(
+      (
+        await T.minionJobChats({
+          url: "http://h",
+          tokenFile: tokenFile(),
+          fetchImpl: refused.fetchImpl,
+        })
+      ).size,
+      0,
+    );
+    const dead = async () => {
+      throw new Error("ECONNREFUSED");
+    };
+    assert.equal(
+      (await T.minionJobChats({ url: "http://h", tokenFile: tokenFile(), fetchImpl: dead })).size,
+      0,
+    );
+  });
+
+  it("liveness names a chat by its label without the key's four-letter tail (no bare key on a card)", () => {
+    const file = path.join(home, "label-sessions.json");
+    const K = "agent:main:tinker:mxx0sr12";
+    writeJson(file, {
+      [K]: { status: "done", updatedAt: 1000, label: "Gateway freezes slow every chat sr12" },
+    });
+    const lv = createLiveness({
+      sessionsFile: file,
+      longjobRoot,
+      minionJobs: async () => new Set(),
+    });
+    assert.equal(lv.at(Date.now())(K).label, "Gateway freezes slow every chat");
+  });
+
+  it("liveness counts a chat's minion job as its job once refreshed, and asks the hub at most every 15 s", async () => {
+    const file = path.join(home, "minion-sessions.json");
+    const W = "agent:main:tinker:minion-worker";
+    writeJson(file, { [W]: { status: "done", updatedAt: 1000 } });
+    let asked = 0;
+    let set = new Set([W]);
+    const lv = createLiveness({
+      sessionsFile: file,
+      longjobRoot,
+      minionJobs: async () => {
+        asked += 1;
+        return set;
+      },
+    });
+    const t = Date.now();
+    await lv.refresh(t);
+    assert.deepEqual(lv.at(t)(W), { busy: false, lastAt: 1000, job: true, pin: "" });
+    assert.equal(lv.at(t)("agent:main:tinker:other").job, false);
+    set = new Set();
+    await lv.refresh(t + 5_000);
+    assert.equal(asked, 1, "inside 15 s the last answer stands");
+    await lv.refresh(t + 16_000);
+    assert.equal(asked, 2);
+    assert.equal(lv.at(t + 16_000)(W).job, false, "the job ended: idle again");
   });
 });

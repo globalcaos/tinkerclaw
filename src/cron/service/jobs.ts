@@ -699,7 +699,13 @@ function mergeCronPayload(existing: CronPayload, patch: CronPayloadPatch): CronP
       return buildPayloadFromPatch(patch);
     }
     const text = typeof patch.text === "string" ? patch.text : existing.text;
-    return { kind: "systemEvent", text };
+    const timeoutSeconds =
+      typeof patch.timeoutSeconds === "number" ? patch.timeoutSeconds : existing.timeoutSeconds;
+    return {
+      kind: "systemEvent",
+      text,
+      ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+    };
   }
 
   if (existing.kind !== "agentTurn") {
@@ -749,7 +755,11 @@ function buildPayloadFromPatch(patch: CronPayloadPatch): CronPayload {
     if (typeof patch.text !== "string" || patch.text.length === 0) {
       throw new Error('cron.update payload.kind="systemEvent" requires text');
     }
-    return { kind: "systemEvent", text: patch.text };
+    return {
+      kind: "systemEvent",
+      text: patch.text,
+      ...(patch.timeoutSeconds !== undefined ? { timeoutSeconds: patch.timeoutSeconds } : {}),
+    };
   }
 
   if (typeof patch.message !== "string" || patch.message.length === 0) {

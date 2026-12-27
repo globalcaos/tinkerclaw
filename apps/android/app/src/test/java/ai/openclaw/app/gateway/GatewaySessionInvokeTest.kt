@@ -633,7 +633,7 @@ class GatewaySessionInvokeTest {
       }
     }
 
-  // FORK 2026-10-19 (the architect: phone app) — the phone door needs the device token on the upgrade.
+  // FORK 2026-10-19 (the owner: phone app) — the phone door needs the device token on the upgrade.
   @Test
   fun connect_sendsExtraHeadersOnTheWebSocketUpgrade() =
     runBlocking {

@@ -231,6 +231,7 @@ describe("shouldSkipLocalCliCredentialEpoch", () => {
         runId: "run-test",
         messageChannel: "telegram",
         messageProvider: "acp",
+        inputProvenance: { kind: "inter_session" },
         config: {
           ...createCliBackendConfig(),
         },
@@ -273,6 +274,7 @@ describe("shouldSkipLocalCliCredentialEpoch", () => {
           messageProvider: "acp",
           trigger: "user",
           channelId: "telegram",
+          inputProvenanceKind: "inter_session",
         }),
       );
     } finally {

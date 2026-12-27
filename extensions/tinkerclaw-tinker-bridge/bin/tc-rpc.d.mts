@@ -15,6 +15,9 @@ export declare const EXIT: Readonly<{
 
 export type TcRpcResult = { code: number; out?: string; err?: string };
 
+/** An answer's JSON without the secrets, which are cut from its strings and names. */
+export declare function redactJson(json: string, ...secrets: string[]): string;
+
 export declare function callGateway(call: {
   url: string;
   origin: string;

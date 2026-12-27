@@ -7,7 +7,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-// FORK 2026-10-19 (the architect: phone app)
+// FORK 2026-10-19 (the owner: phone app)
 class JarvisPairingTest {
   @Test
   fun parsesTheLinkTheDoorPairPageBuilds() {

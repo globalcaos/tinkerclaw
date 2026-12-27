@@ -8,6 +8,7 @@
 //     stop the piece and go on from the word before.
 //   - speak() before the reader's first gesture on the page is refused or ignored: speechAllowed, onFirstGesture.
 
+import { voiceStarted, voiceStopped } from "./voice-level.js";
 import { voiceError } from "./voice-log.js";
 import { nextPiece, pieceChars } from "./voice-pick.js";
 
@@ -91,6 +92,8 @@ export function speakLine(
     lang: string;
     rate: () => number;
     volume: () => number;
+    canSpeak?: () => boolean;
+    onStart?: () => void;
   },
 ): SpeechLine {
   let at = 0; // where the next piece starts
@@ -99,6 +102,10 @@ export function speakLine(
   let over = false;
   let localOnly = false;
   let live: SpeechSynthesisUtterance | null = null; // also keeps it: Chrome drops the events of one nobody holds
+  // 2026-12-24: the figure's lips. The browser gives no sound to measure, so voice-level.ts's syllable rhythm runs
+  // from the first piece that really starts; between pieces and while paused the mouth is closed (-1).
+  let lips: object | null = null;
+  let sounding = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let finish: () => void = () => undefined;
   const done = new Promise<void>((resolve) => (finish = resolve));
@@ -106,11 +113,15 @@ export function speakLine(
   const end = () => {
     over = true;
     live = null;
+    sounding = false;
+    if (lips) voiceStopped(lips);
+    lips = null;
     clearTimeout(timer);
     finish();
   };
   const cancel = () => {
     clearTimeout(timer);
+    sounding = false;
     live = null; // its late end or error event belongs to nobody
     synth.cancel();
     cancelledAt = performance.now();
@@ -126,6 +137,10 @@ export function speakLine(
   };
   const say = () => {
     if (over || held) {
+      return;
+    }
+    if (opts.canSpeak?.() === false) {
+      end();
       return;
     }
     const from = at;
@@ -144,6 +159,7 @@ export function speakLine(
     u.rate = rate;
     u.volume = opts.volume();
     const said = () => {
+      sounding = false;
       at = word = from + piece.length;
       sayIn(0);
     };
@@ -166,6 +182,23 @@ export function speakLine(
     u.onstart = () => {
       if (live !== u) {
         return;
+      }
+      if (opts.canSpeak?.() === false) {
+        cancel();
+        end();
+        return;
+      }
+      opts.onStart?.();
+      if (live !== u) {
+        return; // onStart stopped the line
+      }
+      sounding = true;
+      if (!lips) {
+        const t0 = performance.now();
+        // Closed mouth at volume 0: a muted voice does not look like it speaks.
+        lips = voiceStarted(() =>
+          sounding && opts.volume() > 0 ? (performance.now() - t0) / 1000 : -1,
+        );
       }
       clearTimeout(timer);
       timer = setTimeout(

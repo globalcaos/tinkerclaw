@@ -14,7 +14,7 @@ import androidx.compose.ui.Modifier
 @Composable
 fun RootScreen(viewModel: MainViewModel) {
   val onboardingCompleted by viewModel.onboardingCompleted.collectAsState()
-  // FORK 2026-10-19 (the architect: phone app) — the Jarvis build pairs with a phone door first, then runs
+  // FORK 2026-10-19 (the owner: phone app) — the Jarvis build pairs with a phone door first, then runs
   // the stock permission steps once, then lives on the Tinker page.
   val jarvisPaired by viewModel.jarvisPaired.collectAsState()
   var classicSetup by rememberSaveable { mutableStateOf(false) }

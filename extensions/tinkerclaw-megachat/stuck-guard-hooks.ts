@@ -54,6 +54,8 @@ export type GuardDeps = {
   seatRoom?: () => Promise<boolean | null>;
   now?: () => number;
   schedule?: (fn: () => void, ms: number) => void;
+  /** FORK 2026-12-22 (docket clearing): asked once a ticket's turn ends; index.ts runs cli/docket-clear.mjs. */
+  clearArea?: (areaId: string) => void;
 };
 
 const defaultDesk = () => path.join(os.homedir(), ".openclaw", "data", "tinker-ui-state.json");
@@ -185,6 +187,21 @@ export async function afterTicketTurn(key: string, role: Role & {}, d: Required<
     }
     return "already-nudged";
   }
+  if (!G.sendingOn(d.deskFile)) {
+    G.changeGuard(
+      d.deskFile,
+      (g) => fresh.forEach((s) => void (g.nudged[G.nudgeKey(key, s.card, s.step)] = now)),
+      now,
+    );
+    G.addNote(
+      d.deskFile,
+      role.area.rootKey,
+      `${key} ended with ${fresh.map((s) => `${s.card} ${s.step}`).join(", ")} still going and nothing running; not woken: the guard's sending is off.`,
+      now,
+    );
+    d.log.info?.(`[stuck-guard] send off: not nudging ${key} steps=${fresh.length}`);
+    return "send-off";
+  }
   await d.callGateway({
     method: "sessions.send",
     params: {
@@ -227,7 +244,7 @@ export async function afterTicketFailure(
     return "busy";
   }
   const kind = G.errorKind(error);
-  const plan = G.resumePlan({
+  const planned = G.resumePlan({
     error,
     pinned: typeof l.pin === "string" ? l.pin : "",
     seatRoom: kind === "hydration" ? await d.seatRoom() : null,
@@ -235,6 +252,9 @@ export async function afterTicketFailure(
     now,
     sonnet: SONNET_PIN,
   });
+  const plan = G.sendingOn(d.deskFile)
+    ? planned
+    : { ...planned, act: "tell" as const, why: "the guard's sending is off" };
   if (plan.act === "pin-and-resend" && plan.pin) {
     await d.callGateway({
       method: "sessions.patch",
@@ -337,6 +357,11 @@ export async function checkOrphans(
     try {
       role = roleOf(parent, d.deskFile);
     } catch {}
+    if (!G.sendingOn(d.deskFile)) {
+      G.changeGuard(d.deskFile, (x) => left.forEach((o) => (x.orphans[o.k].wokenAt = now)), now);
+      d.log.info?.(`[stuck-guard] send off: not waking ${parent} children=${left.length}`);
+      continue;
+    }
     await d.callGateway({
       method: "sessions.send",
       params: {
@@ -390,6 +415,7 @@ export function registerStuckGuard(api: OpenClawPluginApi, deps: GuardDeps) {
     seatRoom: defaultSeatRoom,
     now: Date.now,
     schedule: (fn, ms) => void setTimeout(fn, ms).unref?.(),
+    clearArea: () => {},
     ...deps,
   };
   // Cause 6: each chat's last turn start, as this gateway saw it (lost on a restart; liveness lastAt is the fallback).
@@ -498,6 +524,8 @@ export function registerStuckGuard(api: OpenClawPluginApi, deps: GuardDeps) {
       return;
     }
     const r = role;
+    // The Docket's clearing pass for the ticket's area, after this guard's own checks (CHECKS_MS).
+    d.schedule(() => d.clearArea(r.area.id), 40_000);
     if (event?.success === false) {
       const error = String(event?.error ?? "unknown error");
       retryWhileBusy(d, `resume ${key}`, () => afterTicketFailure(key, error, r, d));

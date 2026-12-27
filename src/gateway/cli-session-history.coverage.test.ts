@@ -97,6 +97,27 @@ describe("dropImportCoveredLocalAssistants", () => {
     expect(out).toEqual([local[0], local[2]]);
   });
 
+  it("drops a joined copy behind the row of a restart when the import holds all its short pieces", () => {
+    // The turn ended while no gateway was there. The next one stored recovery's row, then the joined copy.
+    const said = (texts: string[]) =>
+      texts.map((text, i) => ({ t: T + i, message: asstText(text, T + i) }));
+    const local = [
+      userMsg("is the light on?", T - 1000),
+      userMsg("[System] The gateway restarted.", T + 9000),
+      asstText("Let me look.\n\nIt is on.", T + 10_000),
+    ];
+    const servedWith = (texts: string[]) =>
+      dropImportCoveredLocalAssistants(
+        local,
+        texts.map((_text, i) => T + i),
+        undefined,
+        said(texts),
+      );
+    expect(servedWith(["Good.", "Let me look.", "It is on."])).toEqual(local.slice(0, 2));
+    expect(servedWith(["Let me look."])).toEqual(local); // the import lacks the rest
+    expect(servedWith(["Let me look.", "It is off."])).toEqual(local);
+  });
+
   it("still drops a local coalesced blob when the import is the same turn", () => {
     const local = [
       userMsg("q", T),

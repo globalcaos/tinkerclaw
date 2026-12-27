@@ -33,10 +33,11 @@
  *
  * THE CLOSED SETS. A label's values come from its catalog row's own parenthetical — the rule
  * schema.ts's viewColumnName already documents, "a parenthetical lists a label's values" — so they
- * are never restated here, and a transition's `from` shares its label's set. Only what catalog.ts
- * does not enumerate is declared below; ingest.test.ts holds each set against its owner, and
- * ingestVocabularyGaps() reports any UI row whose set fails to resolve (such a row refuses every
- * record — fail closed, never open).
+ * are never restated here, and a transition's `from` is its label's set plus `none` (it did not
+ * exist before). Only what catalog.ts does not enumerate is declared below; ingest.test.ts holds each
+ * set against its owner, tinker-ui's event-ingest.test.ts sends every value the page can send through
+ * this gate, and ingestVocabularyGaps() reports any UI row whose set fails to resolve (such a row
+ * refuses every record — fail closed, never open).
  */
 
 import { type CatalogEvent, type CatalogFieldType, EVENT_CATALOG } from "./catalog.js";
@@ -118,18 +119,22 @@ export const UI_LABEL_VALUES: Readonly<Partial<Record<string, readonly string[]>
 
 /**
  * Closed sets for the `enum` fields catalog.ts types but does not enumerate. A transition's `from`
- * is never listed here: it shares its label's set.
- *  - ui.outbox.state `proof`: how the entry left the outbox — a keyed transcript row, the legacy
- *    text match, or the owner's Dismiss (prompt-queue.md PQ-9; outbox.ts reconcileWithHistory).
+ * is never listed here: it is its label's set plus `none`.
+ *  - ui.outbox.state `proof`: what retired the entry, in the words outbox.ts sends
+ *    (OUTBOX_RETIREMENT_PROOFS): a transcript row, the owner's Dismiss, the old half of a Resend, or
+ *    the cap / quota shed. Until 2026-12-24 this list said keyed, text, dismissed, so every `proven`
+ *    row was refused.
  *  - ui.prompt.state `reason`: WHICH of prompt-queue.md §1's six facts changed (text_safe,
  *    transport, disposition, progress, retry, proof), `owner` for Resend / Dismiss / Stop retrying,
  *    and `snapshot` for a state re-derived from the gateway snapshot after a reload (PQ-11).
+ *  - ui.view.shift `part`: what disagreed on screen (viewed, list) or that the area changed, and
+ *    `by`: whether the owner had just touched the page.
  *  - ui.context.action `result`: logging.md §4.7's (ok, error, noop).
  */
 export const UI_FIELD_VALUES: Readonly<
   Partial<Record<string, Readonly<Partial<Record<string, readonly string[]>>>>>
 > = {
-  "ui.outbox.state": { proof: ["keyed", "text", "dismissed"] },
+  "ui.outbox.state": { proof: ["transcript", "dismissed", "resent", "shed"] },
   "ui.prompt.state": {
     reason: [
       "text_safe",
@@ -142,6 +147,7 @@ export const UI_FIELD_VALUES: Readonly<
       "snapshot",
     ],
   },
+  "ui.view.shift": { part: ["viewed", "list", "area"], by: ["owner", "page"] },
   "ui.context.action": { result: ["ok", "error", "noop"] },
 };
 
@@ -178,13 +184,15 @@ export type IngestRules = ReadonlyMap<string, IngestRule>;
 function resolveRule(entry: CatalogEvent): IngestRule {
   const labelList =
     entry.label === null ? null : (UI_LABEL_VALUES[entry.name] ?? meaningValues(entry.label));
+  // `none`: what moved did not exist before this transition (an outbox entry's first row).
+  const fromList = labelList === null ? null : ["none", ...labelList];
   const declared = UI_FIELD_VALUES[entry.name] ?? {};
   const fieldValues = new Map<string, ReadonlySet<string>>();
   for (const [key, type] of Object.entries(entry.fields)) {
     if (type !== "enum") {
       continue;
     }
-    const list = key === "from" && entry.kind === "transition" ? labelList : declared[key];
+    const list = key === "from" && entry.kind === "transition" ? fromList : declared[key];
     if (list !== null && list !== undefined) {
       fieldValues.set(key, new Set(list));
     }

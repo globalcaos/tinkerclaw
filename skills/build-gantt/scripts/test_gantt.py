@@ -1,4 +1,4 @@
-"""Tests for gantt.py's worker-workflow discovery.
+"""Tests for gantt.py: its worker-workflow discovery, and when planned work starts.
 
 Run: python3 skills/build-gantt/scripts/test_gantt.py
 
@@ -14,6 +14,8 @@ import sys
 import tempfile
 import time
 import unittest
+
+import gantt
 
 GANTT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gantt.py")
 WORKER = "You are the WORKER, in a fresh session. Read the charter (`~/b/charter.md`) first."
@@ -121,6 +123,41 @@ class Discovery(unittest.TestCase):
         self.write_plan()
         out = self.run_gantt("live", self.plan_path, "--fragment")
         self.assertNotIn("wf_new", out)
+
+
+def phase(pid, *tasks, **more):
+    return {"id": pid, "label": pid, "kind": "build", "tasks": list(tasks), **more}
+
+
+class PlannedStart(unittest.TestCase):
+    """What a planned bar waits for can be over already. It then starts now, never in the past."""
+
+    def planned(self, *phases):
+        """{lane: (start, end)} of the planned bars, in hours from now."""
+        now = dt.datetime.now().astimezone()
+        rows, _, _ = gantt.build_rows({"phases": phases}, now)
+        hours = lambda t: (t - now).total_seconds() / 3600
+        return {r["label"]: (hours(s["s"]), hours(s["e"])) for ph in rows for r in ph["rows"] for s in r["segs"]
+                if s["status"] == "planned"}
+
+    def test_a_phase_beside_one_that_is_running(self):
+        bars = self.planned(
+            phase("A", {"label": "A1", "segments": [[iso(300), None]]}),
+            phase("B", {"label": "B1", "est_hours": 3}, status="planned", **{"with": "A"}),
+            phase("C", {"label": "C1", "est_hours": 2}, status="planned"))
+        self.assertEqual(bars, {"B1": (0, 3), "C1": (3, 5)})
+
+    def test_a_lane_after_one_that_is_done_and_a_phase_after_that(self):
+        bars = self.planned(
+            phase("A", {"label": "A1", "segments": [[iso(300), iso(120)]]}, {"label": "A2", "est_hours": 1, "after": "A1"}),
+            phase("B", {"label": "B1", "est_hours": 1, "after_phase": "A"}, status="planned"))
+        self.assertEqual(bars, {"A2": (0, 1), "B1": (1, 2)})
+
+    def test_two_planned_phases_side_by_side(self):
+        bars = self.planned(
+            phase("A", {"label": "A1", "est_hours": 4}, status="planned"),
+            phase("B", {"label": "B1", "est_hours": 3}, status="planned", **{"with": "A"}))
+        self.assertEqual(bars, {"A1": (0, 4), "B1": (0, 3)})
 
 
 if __name__ == "__main__":

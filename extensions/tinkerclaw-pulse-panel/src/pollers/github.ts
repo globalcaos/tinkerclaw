@@ -48,8 +48,8 @@ async function fetchRepo(owner: string, repo: string): Promise<RepoFields> {
 }
 
 function parseOwnerRepo(args: string): { owner: string; repo: string } {
-  const [owner, repo] = args.split("/");
-  if (!owner || !repo) {
+  const [owner, repo, ...more] = args.split("/");
+  if (!owner || !repo || more.length > 0) {
     throw new Error(`github poller: expected "owner/repo", got "${args}"`);
   }
   return { owner, repo };
@@ -90,6 +90,12 @@ export type StargazerTimeline = { createdAtMs: number; starredAtMs: number[] };
 export async function fetchStargazerTimeline(args: string): Promise<StargazerTimeline> {
   const { owner, repo } = parseOwnerRepo(args);
   const repoData = (await fetchRepo(owner, repo)) as RepoFields & { created_at?: string };
+  const MAX_PAGES = 20; // 2000 stars — far beyond current scale, a safety cap.
+  if (repoData.stargazers_count > MAX_PAGES * 100) {
+    throw new Error(
+      `github stargazers ${owner}/${repo}: ${repoData.stargazers_count} stars, the exact curve reads at most ${MAX_PAGES * 100}`,
+    );
+  }
   // fetchRepo caches the plucked fields but not created_at; fetch it explicitly.
   const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",
@@ -106,7 +112,6 @@ export async function fetchStargazerTimeline(args: string): Promise<StargazerTim
 
   const starHeaders = { ...headers, Accept: "application/vnd.github.star+json" };
   const starredAtMs: number[] = [];
-  const MAX_PAGES = 20; // 2000 stars — far beyond current scale, a safety cap.
   for (let page = 1; page <= MAX_PAGES; page++) {
     const res = await fetch(
       `https://api.github.com/repos/${owner}/${repo}/stargazers?per_page=100&page=${page}`,

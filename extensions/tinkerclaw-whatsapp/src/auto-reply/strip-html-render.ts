@@ -23,7 +23,10 @@
  * the text inside survives.
  */
 
-const HTML_RENDER_FENCE = /```[ \t]*html-render[ \t]*\r?\n([\s\S]*?)\r?\n?```/gi;
+// The block runs to a fence that starts or ends a line, or to the end of the text when the reply was
+// cut short. Words after the tag are fence info; backticks inside a line of the card do not end it.
+const HTML_RENDER_FENCE =
+  /```[ \t]*html-render\b([^\r\n`]*)\r?\n?([\s\S]*?)(?:\r?\n[ \t]*```(?![\w`])|```[ \t]*(?=\r?\n|$)|$)/gi;
 
 const ENTITIES: Array<[RegExp, string]> = [
   [/&nbsp;/gi, " "],
@@ -71,10 +74,10 @@ export function stripHtmlRenderBlocks(text: string): string {
   if (!text || !/```[ \t]*html-render/i.test(text)) {
     return text;
   }
-  const out = text.replace(HTML_RENDER_FENCE, (_match, inner: string) => {
-    const plain = htmlFragmentToText(String(inner ?? ""));
-    return plain ? plain : "";
-  });
+  const out = text.replace(HTML_RENDER_FENCE, (_match, info: string, inner: string) =>
+    // A card written on the fence line itself is content, not fence info.
+    htmlFragmentToText(info.includes("<") ? `${info}\n${inner}` : inner),
+  );
   // Collapse the blank space a removed block can leave behind.
   return out.replace(/\n{3,}/g, "\n\n").trim();
 }

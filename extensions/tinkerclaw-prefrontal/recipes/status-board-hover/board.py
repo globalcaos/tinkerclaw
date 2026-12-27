@@ -41,7 +41,7 @@ def cell(c, col, accent):
         color = c.get("color") or col.get("color") or accent
         ext = f'<i class="hatch" style="width:{x}%"></i>' if x else ""
         tail = f' {e(col.get("unit",""))} <span>+{x}% {e(col.get("extraLabel","beta"))}</span>' if "extraLabel" in col else ""
-        return f'<td class="bars"><div class="track"><i style="width:{v}%;background:{color}"></i>{ext}</div><div class="lbl"><b>{c.get("text", str(v)+"%")}</b>{tail}</div></td>'
+        return f'<td class="bars"><div class="track"><i style="width:{v}%;background:{color}"></i>{ext}</div><div class="lbl"><b>{e(str(c.get("text", f"{v}%")))}</b>{tail}</div></td>'
     if t == "stack":
         tot = sum(n for n, _ in c["parts"]) or 1
         seg = "".join(f'<i style="width:{100*n/tot:.1f}%;background:{TONE.get(k,k)}"></i>' for n, k in c["parts"])

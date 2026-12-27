@@ -1002,6 +1002,28 @@ describe("reportKeyOf and reportsOf", () => {
     ];
   };
 
+  // 2026-12-17 (mega-chat subjects): the page keys an answer without its subject line; the butler's keys must match.
+  it("keys a report without its subject line, as the page does; a marker mid-text or from him stays", () => {
+    const plain = "Done: the page is live.\n\n```points\nPage live\n```";
+    const keyOf = (text) =>
+      reportsOf([
+        { role: "user", content: "Make it live", timestamp: 1 },
+        { role: "assistant", content: [{ type: "text", text }], timestamp: 2 },
+      ])[0];
+    const base = keyOf(plain);
+    for (const marked of [
+      `${plain}\n⟦subject:t-mxs0zpqzf8aw⟧`,
+      `${plain}\n⟦subject:t-mxs0zpqzf8aw final⟧\n\n`,
+      `${plain}\n  ⟦subject:t-mxs0zpqzf8aw final⟧  `,
+    ]) {
+      const r = keyOf(marked);
+      assert.equal(r.key, base.key, JSON.stringify(marked));
+      assert.equal(r.title, base.title);
+    }
+    assert.notEqual(keyOf(`⟦subject:t-mxs0zpqzf8aw⟧\n${plain}`).key, base.key);
+    assert.notEqual(keyOf(`${plain}\n⟦subject:nope⟧`).key, base.key);
+  });
+
   it("finds the reports as the page groups them: narration folded, rows joined, two wakes as one", () => {
     const rows = chat();
     const reports = reportsOf(rows);
@@ -1720,7 +1742,12 @@ describe("createPendingApi", () => {
     const desk = path.join(home, "data", "tinker-ui-state.json");
     pdir = pendingDirFor(desk);
     api = createPendingApi({
-      deskFileForSeat: (seat) => (seat === "hive-none" ? null : desk),
+      deskFileForSeat: (seat) =>
+        seat === "hive-none"
+          ? null
+          : seat === "other"
+            ? path.join(home, "other", "desk.json")
+            : desk,
       seatOf: (req) => req.headers["x-tinker-seat"] ?? null,
       log: (l) => logs.push(l),
     });
@@ -2130,6 +2157,7 @@ describe("createPendingApi", () => {
       "dismissed",
       "hidden",
       "receipts",
+      "topicDismissals",
     ]);
     assert.deepEqual(got.marks[S], ev2.marks[S]);
     // a title that is not a string is left out; the mark is still set
@@ -2148,6 +2176,58 @@ describe("createPendingApi", () => {
       by: "owner",
     });
     page.close();
+  });
+
+  it("shares topic changes between pages without changing decisions or report receipts", async () => {
+    const a = sse();
+    const b = sse();
+    const original = await a.next();
+    await b.next();
+    const area = "area-chat";
+    const topic = "t-hello";
+    const post = (body) =>
+      request("POST", "/api/pending/dismiss", JSON.stringify({ area, ...body }));
+    try {
+      const start = Date.now();
+      const fold = await post({ topic, dismissed: true });
+      assert.equal(fold.status, 200);
+      const closed = fold.body.topicDismissals;
+      assert.ok(closed.areas[area][topic] >= start);
+      assert.deepEqual(await a.next(), { ...original, topicDismissals: closed });
+      assert.deepEqual((await b.next()).topicDismissals, closed);
+      const other = await request("GET", "/api/pending", undefined, { "x-tinker-seat": "other" });
+      assert.deepEqual(other.body.topicDismissals, { rev: 0, areas: {} });
+      await post({ area: "another", topic, dismissed: true });
+      await a.next();
+      await b.next();
+      const open = (await post({ topic, dismissed: false })).body.topicDismissals;
+      assert.equal(open.areas[area][topic], 0);
+      assert.ok(open.rev > closed.rev);
+      assert.ok(open.areas.another[topic] > 0);
+      assert.deepEqual((await b.next()).topicDismissals, open);
+      assert.deepEqual((await a.next()).topicDismissals, open);
+      const imported = (await post({ importTopics: { [topic]: 100, "t-unsorted": 500 } })).body
+        .topicDismissals;
+      assert.deepEqual(imported.areas[area], { [topic]: 0, "t-unsorted": 500 });
+      assert.deepEqual((await request("GET", "/api/pending")).body.topicDismissals, imported);
+      const latest = (await post({ topic: "t-unsorted", dismissed: true })).body.topicDismissals;
+      assert.ok(latest.areas[area]["t-unsorted"] >= start);
+      for (const bad of [
+        { topic, id: "n-one", dismissed: true },
+        { topic, guard: "g", dismissed: false },
+        { topic, dismissed: "false" },
+        { topic: "../abc", dismissed: true },
+        { area: "_read", topic, dismissed: false },
+        { importTopics: { [topic]: -1 } },
+        { importTopics: { [topic]: 1 }, topic, dismissed: true },
+      ]) {
+        assert.equal((await post(bad)).status, 400);
+      }
+      assert.deepEqual((await request("GET", "/api/pending")).body.topicDismissals, latest);
+    } finally {
+      a.close();
+      b.close();
+    }
   });
 
   // FORK 2026-12-06 (need dismiss, C8): Dismiss on a card of the panel, and its undo, over HTTP.
@@ -2345,7 +2425,7 @@ describe("createPendingApi", () => {
     assert.equal(chunks.length, 1);
     assert.match(
       chunks[0],
-      /^event: pending\ndata: \{"areas":\{\},"read":\{\},"marks":\{\},"dismissed":\{\},"hidden":\{\},"receipts":\{\}\}\n\n$/,
+      /^event: pending\ndata: \{"areas":\{\},"read":\{\},"marks":\{\},"dismissed":\{\},"hidden":\{\},"receipts":\{\},"topicDismissals":\{"rev":0,"areas":\{\}\}\}\n\n$/,
     );
     addItem(d2, input(), Date.now());
     const t0 = Date.now();

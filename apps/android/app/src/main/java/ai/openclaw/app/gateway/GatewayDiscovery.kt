@@ -136,7 +136,7 @@ class GatewayDiscovery(
     }
   }
 
-  // Battery (the architect 2026-10-20): the multicast scan kept the Wi-Fi chip listening forever. With a
+  // Battery (2026-10-20): the multicast scan kept the Wi-Fi chip listening forever. With a
   // fixed gateway address (the Jarvis door over Tailscale) its results are never used, so it stops.
   private var localScanOn = true
 

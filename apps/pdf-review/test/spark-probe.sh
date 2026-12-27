@@ -2,12 +2,12 @@
 # One call to see the viewer in a REAL desktop Chrome without a browser on the Pi (no test bench on the Pi, 2026-11-27).
 # Chrome runs headless on the Spark; the Pi only drives it over CDP. The viewer is reached from the Spark at
 #   http://<spark tailnet ip>:18822/viewer/...   (an http, non-loopback origin like the Tinker door: no service worker,
-#   offline mode off, the same as the architect's desktop window). 127.0.0.1 would be a secure context and behave differently.
+#   offline mode off, the same as the owner's desktop window). 127.0.0.1 would be a secure context and behave differently.
 #
 #   bash test/spark-probe.sh <probe.mjs> [args…]
 #
 # The probe is a Playwright script; it gets CDP=http://127.0.0.1:9333 and VIEWER=http://<ip>:18822 in its env:
-#   import { chromium } from "/home/user/src/tinkerclaw/node_modules/playwright-core/index.mjs";
+#   import { chromium } from "<checkout>/node_modules/playwright-core/index.mjs";
 #   const b = await chromium.connectOverCDP(process.env.CDP); const ctx = await b.newContext();  // fresh storage
 #   const p = await ctx.newPage(); await p.goto(`${process.env.VIEWER}/viewer/web/viewer.html?file=…&recent`);
 # A fresh context has no localStorage: use it to see what a device that never opened the viewer sees.
@@ -40,4 +40,4 @@ cleanup() {
 }
 trap cleanup EXIT
 sleep 2
-CDP=http://127.0.0.1:9333 VIEWER="http://$IP:18822" timeout 120 node "$probe" "$@"
+CDP=http://127.0.0.1:9333 VIEWER="http://$IP:18822" timeout "${PROBE_TIMEOUT:-120}" node "$probe" "$@"

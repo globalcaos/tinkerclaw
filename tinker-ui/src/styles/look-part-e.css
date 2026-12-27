@@ -1,0 +1,247 @@
+/* Lane E of the look's parts (2026-12-22, from Zen's page): the paperclip and the line icons. Every rule sits under its
+   part's body class, so with the parts off nothing here touches the page. The drawings at the end are generated from
+   one table (keep/mia-ui-absorb-1222/out/e/gen-line-icons.mjs); their names are LINE_ICON_NAMES in
+   look-part-line-icons.ts. */
+
+/* ── paperclip (row 31): the microphone's own button look; the drawing follows the text colour ── */
+body.look-part-paperclip .chat-input button.look-paperclip svg {
+  stroke: currentColor;
+}
+
+/* ── line icons (rows 39, 40): one drawing, one colour (the theme's quiet text colour; the accent when active) ── */
+body.look-part-line-icons .look-line-icon {
+  display: inline-block;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  vertical-align: -3px;
+  background: var(--muted);
+  -webkit-mask: var(--look-line) center / contain no-repeat;
+  mask: var(--look-line) center / contain no-repeat;
+}
+/* Tabs: the glyph keeps its place and shows the drawing instead of the emoji (or a project's own sign). */
+body.look-part-line-icons .tab-icon-glyph[data-line-icon] {
+  font-size: 0;
+  filter: none;
+}
+body.look-part-line-icons .tab-icon-glyph[data-line-icon] > * {
+  display: none;
+}
+body.look-part-line-icons .tab-icon-glyph[data-line-icon]::before {
+  content: "";
+  display: inline-block;
+  width: 15px;
+  height: 15px;
+  background: var(--muted);
+  -webkit-mask: var(--look-line) center / contain no-repeat;
+  mask: var(--look-line) center / contain no-repeat;
+}
+body.look-part-line-icons .tab-active .tab-icon-glyph[data-line-icon]::before {
+  background: var(--accent);
+}
+/* Projects list: the drawing is inside the icon box; the box's own sign (emoji, or the theme's drawing) steps aside. */
+body.look-part-line-icons .project-icon:has(> .look-line-icon) {
+  font-size: 0;
+  filter: none;
+}
+body.look-part-line-icons .project-icon:has(> .look-line-icon)::before {
+  content: none;
+}
+body.look-part-line-icons .project-open:hover .look-line-icon,
+body.look-part-line-icons #look-assistants > button:hover > .look-line-icon {
+  background: var(--accent);
+}
+body.look-part-line-icons #look-assistants > button > .look-line-icon {
+  margin-right: 8px;
+}
+/* The ⚙ card (row 40): 360 px wide so no label is cut, one colour for its drawings. On a phone the card keeps its own
+   width (phone.css). The avatar's own section (#settings-butler) is not touched. */
+body.look-part-line-icons:not(.phone) #settings-menu {
+  width: 360px;
+  max-width: calc(100vw - 72px);
+}
+body.look-part-line-icons #settings-menu .settings-switch-label {
+  white-space: normal;
+}
+body.look-part-line-icons #settings-voice .settings-switch-icon {
+  --look-line: var(--ll-voice);
+}
+body.look-part-line-icons #settings-fractal .settings-switch-icon {
+  --look-line: var(--ll-repeat);
+}
+body.look-part-line-icons #settings-areas .settings-switch-icon {
+  --look-line: var(--ll-tabs);
+}
+body.look-part-line-icons :is(#settings-voice, #settings-fractal, #settings-areas) .settings-switch-icon {
+  width: 18px;
+  height: 18px;
+  font-size: 0;
+  background: var(--muted);
+  -webkit-mask: var(--look-line) center / contain no-repeat;
+  mask: var(--look-line) center / contain no-repeat;
+}
+
+/* generated: the drawings, one variable each, set only while the part is on */
+body.look-part-line-icons {
+  --ll-book: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M12%206c-2-2-5-2-9-2v14c4%200%207%200%209%202%202-2%205-2%209-2V4c-4%200-7%200-9%202zM12%206v14%27%2F%3E%3C%2Fsvg%3E");
+  --ll-house: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M3%2011l9-7%209%207M6%209v11h12V9M10%2020v-6h4v6%27%2F%3E%3C%2Fsvg%3E");
+  --ll-course: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M12%204L1.5%209.5%2012%2015l10.5-5.5zM6.5%2012.5V17c3.5%202.5%207.5%202.5%2011%200v-4.5M21%2011v5%27%2F%3E%3C%2Fsvg%3E");
+  --ll-chart: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M4%204v16h16M9%2016v-5M13%2016V7M17%2016v-7%27%2F%3E%3C%2Fsvg%3E");
+  --ll-globe: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Ccircle%20cx%3D%2712%27%20cy%3D%2712%27%20r%3D%279%27%2F%3E%3Cpath%20d%3D%27M3%2012h18M12%203c4%205%204%2013%200%2018M12%203c-4%205-4%2013%200%2018%27%2F%3E%3C%2Fsvg%3E");
+  --ll-moon: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M20%2014A8.5%208.5%200%201%201%2010%204a7%207%200%200%200%2010%2010z%27%2F%3E%3C%2Fsvg%3E");
+  --ll-star: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M12%203l2.8%205.9%206.4.8-4.7%204.5%201.2%206.4-5.7-3.1-5.7%203.1%201.2-6.4-4.7-4.5%206.4-.8z%27%2F%3E%3C%2Fsvg%3E");
+  --ll-lotus: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M12%205c3%203%204%208%200%2014-4-6-3-11%200-14zM12%2019c-5%200-9-3-10-8%204%200%208%202%2010%208zM12%2019c5%200%209-3%2010-8-4%200-8%202-10%208z%27%2F%3E%3C%2Fsvg%3E");
+  --ll-megaphone: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M4%2010v4l12%205V5zM16%209c4%200%204%206%200%206M7%2015v5h3v-4%27%2F%3E%3C%2Fsvg%3E");
+  --ll-factory: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M3%2020V9l6%204V9l6%204V4h5v16zM7%2017h2M14%2017h2%27%2F%3E%3C%2Fsvg%3E");
+  --ll-card: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Crect%20x%3D%273%27%20y%3D%276%27%20width%3D%2718%27%20height%3D%2713%27%20rx%3D%272%27%2F%3E%3Cpath%20d%3D%27M3%2010h18M7%2015h4%27%2F%3E%3C%2Fsvg%3E");
+  --ll-screen: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Crect%20x%3D%273%27%20y%3D%274%27%20width%3D%2718%27%20height%3D%2712%27%20rx%3D%272%27%2F%3E%3Cpath%20d%3D%27M12%2016v4M8%2020h8%27%2F%3E%3C%2Fsvg%3E");
+  --ll-bolt: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M13%203L5%2013h6l-1%208%208-10h-6z%27%2F%3E%3C%2Fsvg%3E");
+  --ll-briefcase: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Crect%20x%3D%273%27%20y%3D%277%27%20width%3D%2718%27%20height%3D%2713%27%20rx%3D%272%27%2F%3E%3Cpath%20d%3D%27M8%207V4h8v3M3%2012.5h7M14%2012.5h7M10%2011h4v3h-4z%27%2F%3E%3C%2Fsvg%3E");
+  --ll-bulb: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M9%2017c0-3-3-4-3-8a6%206%200%200%201%2012%200c0%204-3%205-3%208zM10%2021h4%27%2F%3E%3C%2Fsvg%3E");
+  --ll-people: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Ccircle%20cx%3D%279%27%20cy%3D%278%27%20r%3D%273.5%27%2F%3E%3Cpath%20d%3D%27M3%2020c0-8%2012-8%2012%200M16%205a3.5%203.5%200%200%201%200%206.5M17.5%2014.5c2.5.7%203.5%202.8%203.5%205.5%27%2F%3E%3C%2Fsvg%3E");
+  --ll-chat: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M4%205h16v11H10l-5%204v-4H4z%27%2F%3E%3C%2Fsvg%3E");
+  --ll-eclipse: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Ccircle%20cx%3D%2712%27%20cy%3D%2712%27%20r%3D%279.5%27%2F%3E%3Ccircle%20cx%3D%2713.6%27%20cy%3D%2711%27%20r%3D%276%27%20fill%3D%27black%27%2F%3E%3C%2Fsvg%3E");
+  --ll-mail: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Crect%20x%3D%273%27%20y%3D%275%27%20width%3D%2718%27%20height%3D%2714%27%20rx%3D%272%27%2F%3E%3Cpath%20d%3D%27M3%207l9%207%209-7%27%2F%3E%3C%2Fsvg%3E");
+  --ll-calendar: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Crect%20x%3D%273%27%20y%3D%275%27%20width%3D%2718%27%20height%3D%2716%27%20rx%3D%272%27%2F%3E%3Cpath%20d%3D%27M3%2010h18M8%203v4M16%203v4%27%2F%3E%3C%2Fsvg%3E");
+  --ll-pen: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M4%2020l1-5L16%204l4%204L9%2019z%27%2F%3E%3Cpath%20d%3D%27M13%207l4%204%27%2F%3E%3C%2Fsvg%3E");
+  --ll-heart: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M12%2020s-7-4.5-7-10a4%204%200%200%201%207-2.6A4%204%200%200%201%2019%2010c0%205.5-7%2010-7%2010z%27%2F%3E%3C%2Fsvg%3E");
+  --ll-eye: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M2%2012s4-7%2010-7%2010%207%2010%207-4%207-10%207S2%2012%202%2012z%27%2F%3E%3Ccircle%20cx%3D%2712%27%20cy%3D%2712%27%20r%3D%273%27%2F%3E%3C%2Fsvg%3E");
+  --ll-wrench: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M14.7%206.3a4%204%200%200%200-5.4%205.4L3%2018l3%203%206.3-6.3a4%204%200%200%200%205.4-5.4l-2.7%202.7-2.4-.6-.6-2.4z%27%2F%3E%3C%2Fsvg%3E");
+  --ll-video: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Crect%20x%3D%273%27%20y%3D%274%27%20width%3D%2718%27%20height%3D%2713%27%20rx%3D%272%27%2F%3E%3Cpath%20d%3D%27M10%208l5%202.5-5%202.5zM8%2021h8%27%2F%3E%3C%2Fsvg%3E");
+  --ll-film: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M3%209h18v11H3z%27%2F%3E%3Cpath%20d%3D%27M3%209l2-5h16l-2%205M8%204l-2%205M13%204l-2%205M18%204l-2%205%27%2F%3E%3C%2Fsvg%3E");
+  --ll-palette: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M12%203a9%209%200%201%200%200%2018c1.5%200%202-1%201.5-2s0-2%201.5-2H18a3%203%200%200%200%203-3c0-6-4-11-9-11z%27%2F%3E%3Ccircle%20cx%3D%277.5%27%20cy%3D%2711%27%20r%3D%271%27%2F%3E%3Ccircle%20cx%3D%2710%27%20cy%3D%277%27%20r%3D%271%27%2F%3E%3Ccircle%20cx%3D%2715%27%20cy%3D%277.5%27%20r%3D%271%27%2F%3E%3C%2Fsvg%3E");
+  --ll-search: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Ccircle%20cx%3D%2710.5%27%20cy%3D%2710.5%27%20r%3D%276.5%27%2F%3E%3Cpath%20d%3D%27M15.5%2015.5L21%2021%27%2F%3E%3C%2Fsvg%3E");
+  --ll-yinyang: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Ccircle%20cx%3D%2712%27%20cy%3D%2712%27%20r%3D%279%27%2F%3E%3Cpath%20d%3D%27M12%203a4.5%204.5%200%200%201%200%209%204.5%204.5%200%200%200%200%209%27%2F%3E%3Ccircle%20cx%3D%2712%27%20cy%3D%277.5%27%20r%3D%271%27%2F%3E%3Ccircle%20cx%3D%2712%27%20cy%3D%2716.5%27%20r%3D%271%27%2F%3E%3C%2Fsvg%3E");
+  --ll-mountain: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M3%2020h18M5%2020l7-13%207%2013%27%2F%3E%3Ccircle%20cx%3D%2712%27%20cy%3D%274%27%20r%3D%271.5%27%2F%3E%3C%2Fsvg%3E");
+  --ll-tree: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M12%203l5%206h-3l4%205h-3l4%205H5l4-5H6l4-5H7z%27%2F%3E%3Cpath%20d%3D%27M12%2019v3%27%2F%3E%3C%2Fsvg%3E");
+  --ll-gift: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Crect%20x%3D%273%27%20y%3D%278%27%20width%3D%2718%27%20height%3D%275%27%20rx%3D%271%27%2F%3E%3Cpath%20d%3D%27M5%2013v8h14v-8M12%208v13M12%208c-2-4-6-4-6-1.5S10%208%2012%208c2%200%206%201%206-1.5S14%204%2012%208%27%2F%3E%3C%2Fsvg%3E");
+  --ll-pendulum: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Ccircle%20cx%3D%2712%27%20cy%3D%273%27%20r%3D%271%27%2F%3E%3Cpath%20d%3D%27M12%204v6M12%2010l-3.5%204%203.5%207%203.5-7z%27%2F%3E%3C%2Fsvg%3E");
+  --ll-wheel: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Ccircle%20cx%3D%2712%27%20cy%3D%2712%27%20r%3D%278.5%27%2F%3E%3Ccircle%20cx%3D%2712%27%20cy%3D%2712%27%20r%3D%272%27%2F%3E%3Cpath%20d%3D%27M12%203.5V10M12%2014v6.5M3.5%2012H10M14%2012h6.5%27%2F%3E%3C%2Fsvg%3E");
+  --ll-sparkle: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M10%204c1%206%202.5%207.5%208%209-5.5%201.5-7%203-8%209-1-6-2.5-7.5-8-9%205.5-1.5%207-3%208-9z%27%2F%3E%3Cpath%20d%3D%27M19%202v4M17%204h4%27%2F%3E%3C%2Fsvg%3E");
+  --ll-person: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Ccircle%20cx%3D%2712%27%20cy%3D%278%27%20r%3D%274%27%2F%3E%3Cpath%20d%3D%27M4%2021c0-4.5%203.5-7%208-7s8%202.5%208%207%27%2F%3E%3C%2Fsvg%3E");
+  --ll-voice: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M11%205L6%209H3v6h3l5%204z%27%2F%3E%3Cpath%20d%3D%27M15.5%208.5a5%205%200%200%201%200%207M18.5%205.5a9%209%200%200%201%200%2013%27%2F%3E%3C%2Fsvg%3E");
+  --ll-repeat: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%27M21%2012a9%209%200%201%201-3-6.7%27%2F%3E%3Cpath%20d%3D%27M21%204v5h-5%27%2F%3E%3C%2Fsvg%3E");
+  --ll-tabs: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Crect%20x%3D%273%27%20y%3D%276%27%20width%3D%2718%27%20height%3D%2714%27%20rx%3D%272%27%2F%3E%3Cpath%20d%3D%27M3%2010h18M8%206V4h8v2%27%2F%3E%3C%2Fsvg%3E");
+  --ll-grid: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27black%27%20stroke-width%3D%272%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Crect%20x%3D%273%27%20y%3D%273%27%20width%3D%277%27%20height%3D%277%27%20rx%3D%271%27%2F%3E%3Crect%20x%3D%2714%27%20y%3D%273%27%20width%3D%277%27%20height%3D%277%27%20rx%3D%271%27%2F%3E%3Crect%20x%3D%273%27%20y%3D%2714%27%20width%3D%277%27%20height%3D%277%27%20rx%3D%271%27%2F%3E%3Crect%20x%3D%2714%27%20y%3D%2714%27%20width%3D%277%27%20height%3D%277%27%20rx%3D%271%27%2F%3E%3C%2Fsvg%3E");
+}
+body.look-part-line-icons [data-line-icon="book"] {
+  --look-line: var(--ll-book);
+}
+body.look-part-line-icons [data-line-icon="house"] {
+  --look-line: var(--ll-house);
+}
+body.look-part-line-icons [data-line-icon="course"] {
+  --look-line: var(--ll-course);
+}
+body.look-part-line-icons [data-line-icon="chart"] {
+  --look-line: var(--ll-chart);
+}
+body.look-part-line-icons [data-line-icon="globe"] {
+  --look-line: var(--ll-globe);
+}
+body.look-part-line-icons [data-line-icon="moon"] {
+  --look-line: var(--ll-moon);
+}
+body.look-part-line-icons [data-line-icon="star"] {
+  --look-line: var(--ll-star);
+}
+body.look-part-line-icons [data-line-icon="lotus"] {
+  --look-line: var(--ll-lotus);
+}
+body.look-part-line-icons [data-line-icon="megaphone"] {
+  --look-line: var(--ll-megaphone);
+}
+body.look-part-line-icons [data-line-icon="factory"] {
+  --look-line: var(--ll-factory);
+}
+body.look-part-line-icons [data-line-icon="card"] {
+  --look-line: var(--ll-card);
+}
+body.look-part-line-icons [data-line-icon="screen"] {
+  --look-line: var(--ll-screen);
+}
+body.look-part-line-icons [data-line-icon="bolt"] {
+  --look-line: var(--ll-bolt);
+}
+body.look-part-line-icons [data-line-icon="briefcase"] {
+  --look-line: var(--ll-briefcase);
+}
+body.look-part-line-icons [data-line-icon="bulb"] {
+  --look-line: var(--ll-bulb);
+}
+body.look-part-line-icons [data-line-icon="people"] {
+  --look-line: var(--ll-people);
+}
+body.look-part-line-icons [data-line-icon="chat"] {
+  --look-line: var(--ll-chat);
+}
+body.look-part-line-icons [data-line-icon="eclipse"] {
+  --look-line: var(--ll-eclipse);
+}
+body.look-part-line-icons [data-line-icon="mail"] {
+  --look-line: var(--ll-mail);
+}
+body.look-part-line-icons [data-line-icon="calendar"] {
+  --look-line: var(--ll-calendar);
+}
+body.look-part-line-icons [data-line-icon="pen"] {
+  --look-line: var(--ll-pen);
+}
+body.look-part-line-icons [data-line-icon="heart"] {
+  --look-line: var(--ll-heart);
+}
+body.look-part-line-icons [data-line-icon="eye"] {
+  --look-line: var(--ll-eye);
+}
+body.look-part-line-icons [data-line-icon="wrench"] {
+  --look-line: var(--ll-wrench);
+}
+body.look-part-line-icons [data-line-icon="video"] {
+  --look-line: var(--ll-video);
+}
+body.look-part-line-icons [data-line-icon="film"] {
+  --look-line: var(--ll-film);
+}
+body.look-part-line-icons [data-line-icon="palette"] {
+  --look-line: var(--ll-palette);
+}
+body.look-part-line-icons [data-line-icon="search"] {
+  --look-line: var(--ll-search);
+}
+body.look-part-line-icons [data-line-icon="yinyang"] {
+  --look-line: var(--ll-yinyang);
+}
+body.look-part-line-icons [data-line-icon="mountain"] {
+  --look-line: var(--ll-mountain);
+}
+body.look-part-line-icons [data-line-icon="tree"] {
+  --look-line: var(--ll-tree);
+}
+body.look-part-line-icons [data-line-icon="gift"] {
+  --look-line: var(--ll-gift);
+}
+body.look-part-line-icons [data-line-icon="pendulum"] {
+  --look-line: var(--ll-pendulum);
+}
+body.look-part-line-icons [data-line-icon="wheel"] {
+  --look-line: var(--ll-wheel);
+}
+body.look-part-line-icons [data-line-icon="sparkle"] {
+  --look-line: var(--ll-sparkle);
+}
+body.look-part-line-icons [data-line-icon="person"] {
+  --look-line: var(--ll-person);
+}
+body.look-part-line-icons [data-line-icon="voice"] {
+  --look-line: var(--ll-voice);
+}
+body.look-part-line-icons [data-line-icon="repeat"] {
+  --look-line: var(--ll-repeat);
+}
+body.look-part-line-icons [data-line-icon="tabs"] {
+  --look-line: var(--ll-tabs);
+}
+body.look-part-line-icons [data-line-icon="grid"] {
+  --look-line: var(--ll-grid);
+}
+/* end generated */

@@ -11,6 +11,8 @@ export type SeatEvidence = {
   error?: boolean;
   limitReached?: boolean;
   overageDisabled: boolean;
+  /** Owner-approved Claude CLI extra usage, attested by the credential adapter. */
+  extraUsage?: "available" | "exhausted";
 };
 
 export function billingRoute(provider: string, model?: string): BillingKind {
@@ -73,6 +75,12 @@ export function classifyAccountRoute(
 
 export type SeatAvailability = "available" | "exhausted" | "unverified";
 
+/**
+ * With paid extra usage switched on, a window that fills does not stop: the next turn is billed. So such a seat has
+ * subscription room only up to this mark, the same one the LLM vault moves a seat at (FULL in llmvaultd.py).
+ */
+export const PAID_OVERFLOW_FULL_PERCENT = 97;
+
 export function seatAvailability(
   evidence: SeatEvidence | undefined,
   nowMs: number,
@@ -81,12 +89,21 @@ export function seatAvailability(
   if (
     !evidence ||
     evidence.error ||
-    !evidence.overageDisabled ||
+    // Overage off, or on by the owner's grant for this account (extraUsage). On without a grant is never room.
+    (!evidence.overageDisabled && evidence.extraUsage !== "available") ||
     !Number.isFinite(evidence.fetchedAtMs) ||
     evidence.fetchedAtMs > nowMs ||
     nowMs - evidence.fetchedAtMs > maxAgeMs
   )
     return "unverified";
+  // Not "exhausted": the seat can still run, on paid credit, and only the caller may decide to spend that.
+  if (
+    !evidence.overageDisabled &&
+    (evidence.limitReached ||
+      evidence.windows.some((w) => w.usedPercent >= PAID_OVERFLOW_FULL_PERCENT))
+  ) {
+    return "unverified";
+  }
   if (
     evidence.limitReached ||
     evidence.windows.some(

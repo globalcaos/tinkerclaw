@@ -108,7 +108,7 @@ export type RouteCallParams = {
   /** The user picked this model: nothing else is considered. */
   handPicked: boolean;
   /** A cron run on `auto` whose model Thalamus already picked by pace: kept like a hand pick, with this reason. */
-  autoPicked?: { reason: string; kind?: "cron-auto" | "pace-auto" };
+  autoPicked?: { reason: string; kind?: "cron-auto" | "pace-auto" | "code-opus" | "quota-share" };
 
   dialIdx: number;
   /** The dial's intelligence bar in AA points, from v2's anchored dial (`thalamusRoute().target`). */

@@ -45,7 +45,7 @@ import {
 } from "../../../plugins/provider-runtime.js";
 import { getPluginToolMeta } from "../../../plugins/tools.js";
 import { isAcpSessionKey, isSubagentSessionKey } from "../../../routing/session-key.js";
-import { openSessionManagerOnce } from "../../../sessions/transcript-open-once.js";
+import { openSessionManagerForRun } from "../../../sessions/transcript-open-incremental.js";
 import { normalizeOptionalLowercaseString } from "../../../shared/string-coerce.js";
 import { normalizeOptionalString } from "../../../shared/string-coerce.js";
 import {
@@ -196,6 +196,17 @@ import {
 } from "../extra-params.js";
 import { prepareGooglePromptCacheStreamFn } from "../google-prompt-cache.js";
 import { getDmHistoryLimitFromSessionKey, limitHistoryTurns } from "../history.js";
+import { wrapStreamFnMarkOtherModelTurns } from "../local-model-history-marks.js";
+import {
+  isScaffoldedLocalModel,
+  leanContextFiles,
+  leanReasoningMode,
+  leanHistoryTurns,
+  withLeanAnswerContract,
+  leanSkillsPrompt,
+  usesLeanContext,
+} from "../local-model-scaffold.js";
+import { wrapStreamFnLocalToolLabels } from "../local-model-tool-labels.js";
 import { log } from "../logger.js";
 import { buildEmbeddedMessageActionDiscoveryInput } from "../message-action-discovery-input.js";
 import {
@@ -913,9 +924,14 @@ export async function runEmbeddedAttempt(
       sourceWorkspaceDir: resolvedWorkspace,
       targetWorkspaceDir: effectiveWorkspace,
     });
-    const contextFiles = shouldStripBootstrapFromContext
+    // FORK 2026-12-20: a small local model gets an answer scaffold and a lean context, one switch each
+    // (local-model-scaffold.ts).
+    const scaffoldedLocal = isScaffoldedLocalModel(params.model);
+    const leanContext = usesLeanContext(params.model);
+    const fullContextFiles = shouldStripBootstrapFromContext
       ? withoutBootstrapContextFile(remappedContextFiles)
       : remappedContextFiles;
+    const contextFiles = leanContext ? leanContextFiles(fullContextFiles) : fullContextFiles;
     const bootstrapFilesForInjectionStats = shouldStripBootstrapFromContext
       ? hookAdjustedBootstrapFiles.filter((file) => file.name !== DEFAULT_BOOTSTRAP_FILENAME)
       : hookAdjustedBootstrapFiles;
@@ -1242,7 +1258,11 @@ export async function runEmbeddedAttempt(
 
     // When toolsAllow is set, use minimal prompt and strip skills catalog
     const effectivePromptMode = params.toolsAllow?.length ? ("minimal" as const) : promptMode;
-    const effectiveSkillsPrompt = params.toolsAllow?.length ? undefined : skillsPrompt;
+    const effectiveSkillsPrompt = params.toolsAllow?.length
+      ? undefined
+      : leanContext
+        ? leanSkillsPrompt(skillsPrompt)
+        : skillsPrompt;
     const openClawReferences = await resolveOpenClawReferencePaths({
       workspaceDir: effectiveWorkspace,
       argv1: process.argv[1],
@@ -1302,7 +1322,9 @@ export async function runEmbeddedAttempt(
           }),
           defaultThinkLevel: params.thinkLevel,
           reasoningLevel: params.reasoningLevel ?? "off",
-          extraSystemPrompt: params.extraSystemPrompt,
+          extraSystemPrompt: scaffoldedLocal
+            ? withLeanAnswerContract(params.extraSystemPrompt)
+            : params.extraSystemPrompt,
           ownerNumbers: params.ownerNumbers,
           ownerDisplay: ownerDisplay.ownerDisplay,
           ownerDisplaySecret: ownerDisplay.ownerDisplaySecret,
@@ -1334,6 +1356,7 @@ export async function runEmbeddedAttempt(
           includeMemorySection: !activeContextEngine || activeContextEngine.info.id === "legacy",
           memoryCitationsMode: params.config?.memory?.citations,
           promptContribution,
+          narrateToolCalls: scaffoldedLocal,
         }),
     );
     const appendPrompt = isRawModelRun
@@ -1429,11 +1452,12 @@ export async function runEmbeddedAttempt(
       });
 
       await turnSpan(params.runId, "session-prewarm", () => prewarmSessionFile(params.sessionFile));
-      // SYNC and on the loop: measured at 99ms on a quiet turn, and it grows with the
-      // transcript. Spanned with the sync variant so it cannot hide inside its neighbours.
-      // FORK 2026-12-09 (gateway RAM, megachat root lane): one whole-file parse, not pi's two.
-      const openedSessionManager = turnSpanSync(params.runId, "session-open", () =>
-        openSessionManagerOnce(params.sessionFile),
+      // FORK 2026-12-25 (s20): a big transcript is parsed in short slices that yield to the
+      // loop, from a private cache that parses only the bytes appended since the last run. A
+      // 264 MB mega-chat froze the loop 3.5-8.2 s here on every run with the old synchronous
+      // open. Small files keep the old open (one whole-file parse, FORK 2026-12-09).
+      const openedSessionManager = await turnSpan(params.runId, "session-open", () =>
+        openSessionManagerForRun(params.sessionFile),
       );
       sessionManager = guardSessionManager(openedSessionManager, {
         agentId: sessionAgentId,
@@ -1603,25 +1627,30 @@ export async function runEmbeddedAttempt(
         collectRegisteredToolNames(allCustomTools),
       );
 
-      const createdSession = await createEmbeddedAgentSessionWithResourceLoader<
-        Awaited<ReturnType<typeof createAgentSession>>
-      >({
-        createAgentSession: async (options) =>
-          await createAgentSession(options as unknown as Parameters<typeof createAgentSession>[0]),
-        options: {
-          cwd: resolvedWorkspace,
-          agentDir,
-          authStorage: params.authStorage,
-          modelRegistry: params.modelRegistry,
-          model: params.model,
-          thinkingLevel: mapThinkingLevel(params.thinkLevel),
-          tools: sessionToolAllowlist,
-          customTools: allCustomTools,
-          sessionManager,
-          settingsManager,
-          resourceLoader,
-        },
-      });
+      // FORK 2026-12-25 (s20): every stage after session-open is spanned, so a stall in it is named.
+      const createdSession = await turnSpan(params.runId, "agent-session-create", () =>
+        createEmbeddedAgentSessionWithResourceLoader<
+          Awaited<ReturnType<typeof createAgentSession>>
+        >({
+          createAgentSession: async (options) =>
+            await createAgentSession(
+              options as unknown as Parameters<typeof createAgentSession>[0],
+            ),
+          options: {
+            cwd: resolvedWorkspace,
+            agentDir,
+            authStorage: params.authStorage,
+            modelRegistry: params.modelRegistry,
+            model: params.model,
+            thinkingLevel: mapThinkingLevel(params.thinkLevel),
+            tools: sessionToolAllowlist,
+            customTools: allCustomTools,
+            sessionManager,
+            settingsManager,
+            resourceLoader,
+          },
+        }),
+      );
       session = createdSession.session;
       applySystemPromptOverrideToSession(session, systemPromptText);
       if (!session) {
@@ -2037,6 +2066,14 @@ export async function runEmbeddedAttempt(
         );
       }
 
+      // After the argument repairs above: the label is made from the call's final arguments.
+      if (scaffoldedLocal) {
+        activeSession.agent.streamFn = wrapStreamFnLocalToolLabels(activeSession.agent.streamFn);
+        activeSession.agent.streamFn = wrapStreamFnMarkOtherModelTurns(
+          activeSession.agent.streamFn,
+        );
+      }
+
       if (anthropicPayloadLogger) {
         activeSession.agent.streamFn = anthropicPayloadLogger.wrapStreamFn(
           activeSession.agent.streamFn,
@@ -2193,55 +2230,67 @@ export async function runEmbeddedAttempt(
             system: systemPromptText,
           });
         } else {
-          const prior = await sanitizeSessionHistory({
-            messages: activeSession.messages,
-            modelApi: params.model.api,
-            modelId: params.modelId,
-            provider: params.provider,
-            allowedToolNames,
-            config: params.config,
-            workspaceDir: effectiveWorkspace,
-            env: process.env,
-            model: params.model,
-            sessionManager,
-            sessionId: params.sessionId,
-            policy: transcriptPolicy,
-          });
+          // A const: the closure below would lose the narrowing of the `let`.
+          const historySessionManager = sessionManager;
+          const prior = await turnSpan(params.runId, "history-sanitize", () =>
+            sanitizeSessionHistory({
+              messages: activeSession.messages,
+              modelApi: params.model.api,
+              modelId: params.modelId,
+              provider: params.provider,
+              allowedToolNames,
+              config: params.config,
+              workspaceDir: effectiveWorkspace,
+              env: process.env,
+              model: params.model,
+              sessionManager: historySessionManager,
+              sessionId: params.sessionId,
+              policy: transcriptPolicy,
+            }),
+          );
           cacheTrace?.recordStage("session:sanitized", { messages: prior });
-          const validated = await validateReplayTurns({
-            messages: prior,
-            modelApi: params.model.api,
-            modelId: params.modelId,
-            provider: params.provider,
-            config: params.config,
-            workspaceDir: effectiveWorkspace,
-            env: process.env,
-            model: params.model,
-            sessionId: params.sessionId,
-            policy: transcriptPolicy,
-          });
+          const validated = await turnSpan(params.runId, "history-validate", () =>
+            validateReplayTurns({
+              messages: prior,
+              modelApi: params.model.api,
+              modelId: params.modelId,
+              provider: params.provider,
+              config: params.config,
+              workspaceDir: effectiveWorkspace,
+              env: process.env,
+              model: params.model,
+              sessionId: params.sessionId,
+              policy: transcriptPolicy,
+            }),
+          );
           const heartbeatSummary =
             params.config && sessionAgentId
               ? resolveHeartbeatSummaryForAgent(params.config, sessionAgentId)
               : undefined;
-          const heartbeatFiltered = filterHeartbeatPairs(
-            validated,
-            heartbeatSummary?.ackMaxChars,
-            heartbeatSummary?.prompt,
-          );
-          const truncated = limitHistoryTurns(
-            heartbeatFiltered,
-            getDmHistoryLimitFromSessionKey(params.sessionKey, params.config),
-          );
-          // Re-run tool_use/tool_result pairing repair after truncation, since
-          // limitHistoryTurns can orphan tool_result blocks by removing the
-          // assistant message that contained the matching tool_use.
-          const limited = transcriptPolicy.repairToolUseResultPairing
-            ? sanitizeToolUseResultPairing(truncated, {
-                erroredAssistantResultPolicy: "drop",
-                ...(isOpenAIResponsesApi ? { missingToolResultText: "aborted" } : {}),
-              })
-            : truncated;
+          const limited = turnSpanSync(params.runId, "history-limit", () => {
+            const heartbeatFiltered = filterHeartbeatPairs(
+              validated,
+              heartbeatSummary?.ackMaxChars,
+              heartbeatSummary?.prompt,
+            );
+            const truncated = limitHistoryTurns(
+              heartbeatFiltered,
+              leanContext
+                ? leanHistoryTurns(
+                    getDmHistoryLimitFromSessionKey(params.sessionKey, params.config),
+                  )
+                : getDmHistoryLimitFromSessionKey(params.sessionKey, params.config),
+            );
+            // Re-run tool_use/tool_result pairing repair after truncation, since
+            // limitHistoryTurns can orphan tool_result blocks by removing the
+            // assistant message that contained the matching tool_use.
+            return transcriptPolicy.repairToolUseResultPairing
+              ? sanitizeToolUseResultPairing(truncated, {
+                  erroredAssistantResultPolicy: "drop",
+                  ...(isOpenAIResponsesApi ? { missingToolResultText: "aborted" } : {}),
+                })
+              : truncated;
+          });
           cacheTrace?.recordStage("session:limited", { messages: limited });
           if (limited.length > 0) {
             activeSession.agent.state.messages = limited;
@@ -2251,17 +2300,19 @@ export async function runEmbeddedAttempt(
         if (activeContextEngine) {
           try {
             unwindowedContextEngineMessagesForPrecheck = activeSession.messages.slice();
-            const assembled = await assembleAttemptContextEngine({
-              contextEngine: activeContextEngine,
-              sessionId: params.sessionId,
-              sessionKey: params.sessionKey,
-              messages: activeSession.messages,
-              tokenBudget: params.contextTokenBudget,
-              availableTools: new Set(effectiveTools.map((tool) => tool.name)),
-              citationsMode: params.config?.memory?.citations,
-              modelId: params.modelId,
-              ...(params.prompt !== undefined ? { prompt: params.prompt } : {}),
-            });
+            const assembled = await turnSpan(params.runId, "context-assemble", () =>
+              assembleAttemptContextEngine({
+                contextEngine: activeContextEngine,
+                sessionId: params.sessionId,
+                sessionKey: params.sessionKey,
+                messages: activeSession.messages,
+                tokenBudget: params.contextTokenBudget,
+                availableTools: new Set(effectiveTools.map((tool) => tool.name)),
+                citationsMode: params.config?.memory?.citations,
+                modelId: params.modelId,
+                ...(params.prompt !== undefined ? { prompt: params.prompt } : {}),
+              }),
+            );
             if (!assembled) {
               throw new Error("context engine assemble returned no result");
             }
@@ -2380,7 +2431,7 @@ export async function runEmbeddedAttempt(
           modelProvider: params.model.provider,
           hookRunner: getGlobalHookRunner() ?? undefined,
           verboseLevel: params.verboseLevel,
-          reasoningMode: params.reasoningLevel ?? "off",
+          reasoningMode: leanReasoningMode(params.model, params.reasoningLevel),
           thinkingLevel: params.thinkLevel,
           toolResultFormat: params.toolResultFormat,
           shouldEmitToolResult: params.shouldEmitToolResult,
@@ -2712,6 +2763,7 @@ export async function runEmbeddedAttempt(
           messageProvider: params.messageProvider ?? undefined,
           trigger: params.trigger,
           channelId: params.messageChannel ?? params.messageProvider ?? undefined,
+          inputProvenanceKind: params.inputProvenance?.kind,
         };
         const promptBuildMessages =
           pruneProcessedHistoryImages(activeSession.messages) ?? activeSession.messages;
@@ -2722,14 +2774,16 @@ export async function runEmbeddedAttempt(
         const skipPromptBuildHooks = isRawModelRun || abortedBeforePromptBuild;
         const hookResult = skipPromptBuildHooks
           ? undefined
-          : await resolvePromptBuildHookResult({
-              config: params.config ?? getRuntimeConfig(),
-              prompt: params.prompt,
-              messages: promptBuildMessages,
-              hookCtx,
-              hookRunner,
-              legacyBeforeAgentStartResult: params.legacyBeforeAgentStartResult,
-            });
+          : await turnSpan(params.runId, "prompt-build-hooks", () =>
+              resolvePromptBuildHookResult({
+                config: params.config ?? getRuntimeConfig(),
+                prompt: params.prompt,
+                messages: promptBuildMessages,
+                hookCtx,
+                hookRunner,
+                legacyBeforeAgentStartResult: params.legacyBeforeAgentStartResult,
+              }),
+            );
         {
           if (hookResult?.prependContext) {
             effectivePrompt = `${hookResult.prependContext}\n\n${effectivePrompt}`;
@@ -2910,37 +2964,41 @@ export async function runEmbeddedAttempt(
 
           // Detect and load images referenced in the visible prompt for vision-capable models.
           // Images are prompt-local only (pi-like behavior).
-          const imageResult = await detectAndLoadPromptImages({
-            prompt: promptSubmission.prompt,
-            workspaceDir: effectiveWorkspace,
-            model: params.model,
-            existingImages: params.images,
-            imageOrder: params.imageOrder,
-            maxBytes: MAX_IMAGE_BYTES,
-            maxDimensionPx: resolveImageSanitizationLimits(params.config).maxDimensionPx,
-            workspaceOnly: effectiveFsWorkspaceOnly,
-            // Enforce sandbox path restrictions when sandbox is enabled
-            sandbox:
-              sandbox?.enabled && sandbox?.fsBridge
-                ? { root: sandbox.workspaceDir, bridge: sandbox.fsBridge }
-                : undefined,
-          });
+          const imageResult = await turnSpan(params.runId, "prompt-images", () =>
+            detectAndLoadPromptImages({
+              prompt: promptSubmission.prompt,
+              workspaceDir: effectiveWorkspace,
+              model: params.model,
+              existingImages: params.images,
+              imageOrder: params.imageOrder,
+              maxBytes: MAX_IMAGE_BYTES,
+              maxDimensionPx: resolveImageSanitizationLimits(params.config).maxDimensionPx,
+              workspaceOnly: effectiveFsWorkspaceOnly,
+              // Enforce sandbox path restrictions when sandbox is enabled
+              sandbox:
+                sandbox?.enabled && sandbox?.fsBridge
+                  ? { root: sandbox.workspaceDir, bridge: sandbox.fsBridge }
+                  : undefined,
+            }),
+          );
 
           cacheTrace?.recordStage("prompt:images", {
             prompt: promptSubmission.prompt,
             messages: activeSession.messages,
             note: `images: prompt=${imageResult.images.length}`,
           });
-          trajectoryRecorder?.recordEvent("context.compiled", {
-            systemPrompt: systemPromptText,
-            prompt: promptSubmission.prompt,
-            messages: activeSession.messages,
-            tools: toTrajectoryToolDefinitions(effectiveTools),
-            imagesCount: imageResult.images.length,
-            streamStrategy,
-            transport: effectiveAgentTransport,
-            transcriptLeafId,
-          });
+          turnSpanSync(params.runId, "trajectory-context-compiled", () =>
+            trajectoryRecorder?.recordEvent("context.compiled", {
+              systemPrompt: systemPromptText,
+              prompt: promptSubmission.prompt,
+              messages: activeSession.messages,
+              tools: toTrajectoryToolDefinitions(effectiveTools),
+              imagesCount: imageResult.images.length,
+              streamStrategy,
+              transport: effectiveAgentTransport,
+              transcriptLeafId,
+            }),
+          );
 
           if (
             !skipPromptSubmission &&
@@ -3127,12 +3185,14 @@ export async function runEmbeddedAttempt(
               activeSession.agent.state.messages = normalizedReplayMessages;
             }
             finalPromptText = promptSubmission.prompt;
-            trajectoryRecorder?.recordEvent("prompt.submitted", {
-              prompt: promptSubmission.prompt,
-              systemPrompt: systemPromptText,
-              messages: activeSession.messages,
-              imagesCount: imageResult.images.length,
-            });
+            turnSpanSync(params.runId, "trajectory-prompt-submitted", () =>
+              trajectoryRecorder?.recordEvent("prompt.submitted", {
+                prompt: promptSubmission.prompt,
+                systemPrompt: systemPromptText,
+                messages: activeSession.messages,
+                imagesCount: imageResult.images.length,
+              }),
+            );
             const btwSnapshotMessages = normalizedReplayMessages.slice(-MAX_BTW_SNAPSHOT_MESSAGES);
             updateActiveEmbeddedRunSnapshot(params.sessionId, {
               transcriptLeafId,
@@ -3184,12 +3244,13 @@ export async function runEmbeddedAttempt(
             // prepareSessionManagerForRun resets a pre-created transcript with no assistant row to
             // its header, dropping anything appended before it, and a marker leaf ahead of the
             // orphaned-user repair above would hide that repair. On a cold session pi's first
-            // flush lands the marker right before the user row. A key already in the session
-            // (chat.send's, or an earlier attempt's that flushed) gets no second marker. A
+            // flush lands the marker right before the user row. A key whose marker is the last one
+            // (chat.send's), or whose row an earlier attempt wrote, gets no second marker. A
             // continued turn persists no user row, so it gets none.
             if (!continuation?.ok) {
               const promptKeyMarkers = appendMissingPromptKeyMarkers(sessionManager, {
                 promptKeys: params.promptKeys,
+                runId: params.runId,
                 sessionKey: params.sessionKey ?? params.sessionId,
                 ts: Date.now(),
               });
@@ -3959,6 +4020,7 @@ export async function runEmbeddedAttempt(
         systemPromptReport,
         finalPromptText,
         messagesSnapshot,
+        currentAttemptMessageStart: prePromptMessageCount,
         assistantTexts,
         toolMetas: toolMetasNormalized,
         lastAssistant,

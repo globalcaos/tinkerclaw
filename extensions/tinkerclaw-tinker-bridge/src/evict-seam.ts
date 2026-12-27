@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { type CliEvictResult, forkEvictedTranscript } from "./cli-evict.js";
+import { adoptionMayBring, WORKERS_COMING_BACK } from "./restart-reattach.js";
 import {
   getLatestResumeSessionIdByOpenclawSessionId,
   rebindResumeSessionId,
@@ -68,6 +69,9 @@ export function createEvictSeam(
       const from = lookup(openclawSessionId);
       if (!from) {
         return { ok: false, reason: "the bridge has no Claude Code session bound to this chat" };
+      }
+      if (adoptionMayBring(from)) {
+        return { ok: false, reason: WORKERS_COMING_BACK };
       }
       if (pool().isBusyOnSession(from)) {
         return { ok: false, reason: BUSY };

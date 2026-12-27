@@ -233,7 +233,7 @@ export function isFractalSessionKey(sessionKey: unknown): boolean {
   // Runtime wraps plugin-minted keys as `agent:<id>:<pluginKey>`. Nested
   // fractal:triage keys also embed the prefix mid-string. startsWith alone
   // missed `agent:main:fractal-reflection:…` and spawned recursively
-  // (Goku 2026-09-09, 71 attempts / 44 switches).
+  // (one install, 2026-09-09: 71 attempts / 44 switches).
   return (
     sessionKey.startsWith(FRACTAL_SESSION_PREFIX) ||
     sessionKey.includes(`:${FRACTAL_SESSION_PREFIX}`)

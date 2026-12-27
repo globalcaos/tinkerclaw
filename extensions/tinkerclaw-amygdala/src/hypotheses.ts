@@ -13,6 +13,9 @@
  * the 00:14 sentence, because that turn did look (a grep of ~/.ssh/config for a laptop Host, an ssh try); the claim went
  * beyond what the grep showed. So this file only picks and digests, and fact-check.ts asks a Claude model.
  */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { ownProse, splitSentences } from "./claims.js";
 
 export type StatedFactKind = "absence" | "cause";
@@ -49,7 +52,7 @@ const OWN_INABILITY_RE =
 /** Existence, possession, access or ability denied. Plain negation ("not merged", "nothing changed") is not enough. */
 const ABSENCE_RE = new RegExp(
   [
-    String.raw`\bthere\s+(?:is|are|['’]s)\s+no\b`,
+    String.raw`\bthere(?:\s+(?:is|are)|['’]s)\s+no\b`,
     String.raw`\bno\s+(?:such|way|access|keys?|route|permission|copy|copies|record|trace|token|login|account|password|backup|path|door)\b`,
     String.raw`\b(?:has|have|had)\s+no\b`,
     String.raw`\b(?:does|do)(?:n['’]t|\s+not)\s+(?:exist|have)\b`,
@@ -70,11 +73,27 @@ const LABEL_RE = /^\s*\*\*[^*\n]{1,60}?:\*\*\s*/u;
 /** Lines that are not the writer's claims: the spoken line, headings, table rows. */
 const NOT_PROSE_LINE = /^\s*(?:\*\*Jarvis:\*\*|#{1,6}\s|\|)/;
 
+/** The owner's id on this host: env TINKERCLAW_OWNER_ID, else the first line of ~/.config/tinkerclaw/owner-id, else "". */
+function ownerId(): string {
+  const ok = (s: string) => (/^[A-Za-z0-9._-]{1,80}$/.test(s) ? s : "");
+  const env = ok(process.env.TINKERCLAW_OWNER_ID?.trim() ?? "");
+  if (env) return env;
+  try {
+    return ok(
+      fs
+        .readFileSync(path.join(os.homedir(), ".config", "tinkerclaw", "owner-id"), "utf8")
+        .split("\n")[0]
+        .trim(),
+    );
+  } catch {
+    return "";
+  }
+}
 /** Names so common in this setting that finding them proves nothing. */
 const UBIQUITOUS = new Set(
-  "pi oscar jarvis jarvispi tinker tinkerclaw claude opus sonnet fable haiku grok jev amygdala gateway".split(
-    " ",
-  ),
+  "pi jarvis jarvispi tinker tinkerclaw claude opus sonnet fable haiku grok jev amygdala gateway"
+    .split(" ")
+    .concat(ownerId().toLowerCase() || []),
 );
 /** Words that carry no subject: function words, the absence words themselves, and filler. */
 const STOP = new Set(
@@ -199,6 +218,15 @@ export function evidenceDigest(
     const low = line.toLowerCase();
     return rare.some((k) => low.includes(k));
   };
+  // A line longer than DIGEST_LINE_MAX keeps its start, or the part around a candidate's word that sits further in.
+  const clip = (line: string): string => {
+    const low = line.toLowerCase();
+    const hits = rare.map((k) => ({ at: low.indexOf(k), size: k.length })).filter((h) => h.at >= 0);
+    if (hits.length === 0 || hits.some((h) => h.at + h.size <= DIGEST_LINE_MAX))
+      return line.slice(0, DIGEST_LINE_MAX);
+    const from = Math.min(...hits.map((h) => h.at)) - DIGEST_LINE_MAX / 2;
+    return line.slice(from, from + DIGEST_LINE_MAX);
+  };
   const blocks: string[] = calls.map((c, i) => {
     const lines = c.output.split(/\r?\n/);
     const pick = new Set<number>();
@@ -212,7 +240,7 @@ export function evidenceDigest(
     }
     const keep = [...pick]
       .sort((a, b) => a - b)
-      .map((j) => (lines[j] as string).slice(0, DIGEST_LINE_MAX))
+      .map((j) => clip(lines[j] as string))
       .filter((l) => l.trim() !== "");
     const empty = keep.length === 0 ? " (no output)" : "";
     return (
@@ -273,8 +301,10 @@ export function parseJudgeVerdicts(answer: string, count: number): Map<number, J
   }
   if (!Array.isArray(rows)) return out;
   for (const r of rows) {
-    const n = Number((r as { n?: unknown })?.n);
-    const label = String((r as { label?: unknown })?.label ?? "").toLowerCase() as JudgeLabel;
+    const row = (r ?? {}) as { n?: unknown; label?: unknown };
+    // A number, or one in quotes. Anything else that converts to one (`true` is 1) names no statement.
+    const n = typeof row.n === "number" || typeof row.n === "string" ? Number(row.n) : Number.NaN;
+    const label = (typeof row.label === "string" ? row.label.toLowerCase() : "") as JudgeLabel;
     if (Number.isInteger(n) && n >= 1 && n <= count && LABELS.includes(label)) out.set(n, label);
   }
   return out;

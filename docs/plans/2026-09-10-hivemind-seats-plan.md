@@ -88,7 +88,7 @@ Paths relative to the tinkerclaw repo unless marked host-local.
 export type SeatId = string;
 
 /** Human in the chair. Displayed. Known to the agent this turn. */
-export type OperatorId = "oscar" | "alice" | "bob" | string;
+export type OperatorId = "alex" | "alice" | "bob" | string;
 
 export type Seat = {
   seatId: SeatId;

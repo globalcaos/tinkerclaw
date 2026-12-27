@@ -123,7 +123,7 @@ class ConnectionManagerTest {
     assertEquals(false, params?.allowTOFU)
   }
 
-  // FORK 2026-10-19 (the architect: phone app)
+  // FORK 2026-10-19 (the owner: phone app)
   @Test
   fun resolveTlsParamsForEndpoint_pairedJarvisDoorOnTailnetAllowsCleartext() {
     val endpoint = GatewayEndpoint.manual(host = "100.64.0.20", port = 18794)

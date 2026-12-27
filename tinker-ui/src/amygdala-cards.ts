@@ -234,11 +234,10 @@ export function renderRefusalStrip(
   /** Why Rewind is greyed out (an older exchange); omitted = no button at all. */
   rewindBlocked?: string,
   /**
-   * Thalamus's pick for a retry (full deploy, 2026-10-02): the model from another vendor that would take the prompt. The
-   * second button names it, with the model's vendor logo, the mark the models panel draws (`chipHtml` is that trusted markup).
-   * Absent or null: only Rewind, because nothing may be offered that Thalamus has no pick for.
+   * FORK 2026-12-20: offer ⏪ Rewind and rerun (it replaced "Rewind and retry with ‹another vendor's model›"). The local
+   * Spark model writes a clearer wording and one worker on the model that refused tries it once.
    */
-  retry?: { label: string; chipHtml: string; reason?: string } | null,
+  rerun = false,
   /**
    * FORK 2026-10-22: the exchange (the owner's prompt row and what answered it) this strip sits under. A click is refused
    * when that exchange is no longer the newest one on the page, so a strip that went stale cannot rewind a newer turn.
@@ -271,9 +270,10 @@ export function renderRefusalStrip(
       ? `<button class="amy-btn amy-small" disabled title="${esc(rewindBlocked)}">⟲ Rewind</button>`
       : "";
   const retryBtn =
-    canRewind && retry && !many
-      ? `<button class="amy-btn amy-small amy-retry" data-amy-act="rewind-retry" data-turn="${t}"${ex}${retry.reason ? ` title="${esc(retry.reason)}"` : ""}>` +
-        `⟲ Rewind and retry with ${retry.chipHtml}<span class="amy-retry-name">${esc(retry.label)}</span></button>`
+    canRewind && rerun && !many
+      ? `<button class="amy-btn amy-small amy-retry" data-amy-act="refusal-rerun" data-turn="${t}"${ex}` +
+        ` title="Takes this exchange out, has the local Spark model (Qwen 4) write a clearer wording, and lets one worker on the same model try it once. You see both wordings.">` +
+        `⏪ Rewind and rerun</button>`
       : "";
   return (
     // FORK 2026-11-03: the strip rides in its bubble, whose line already says what Jev saw: buttons only.
@@ -281,6 +281,73 @@ export function renderRefusalStrip(
     rewind +
     retryBtn +
     `<button class="amy-btn amy-small" data-amy-act="refusal-keep" data-turn="${t}">Keep</button></div>`
+  );
+}
+
+const RERUN_STATUS: Record<string, string> = {
+  diagnosing: "reading the refusal",
+  rerunning: "worker running",
+  answered: "answered",
+  "declined-again": "declined again",
+  substantive: "not rerun",
+  failed: "not rerun",
+  interrupted: "interrupted",
+  "qwen-busy": "Qwen busy",
+};
+
+/**
+ * FORK 2026-12-20: one ⏪ rerun (thalamus `refusal-rerun.ts`): where it is, the local model's diagnosis, the original
+ * wording beside the clearer one that was sent, and the worker's answer. Every field is escaped.
+ */
+export function renderRerunCard(r: {
+  id: string;
+  status: string;
+  step: string;
+  model: string;
+  original: string;
+  diagnosis?: string;
+  clarified?: string;
+  answer?: string;
+  answeredBy?: string;
+  childSessionKey?: string;
+  error?: string;
+  endedAt?: number;
+}): string {
+  const done = r.endedAt !== undefined;
+  const state = RERUN_STATUS[r.status] ?? r.status;
+  const bad = r.status === "declined-again" || r.status === "failed" || r.status === "interrupted";
+  const wordings =
+    `<div class="amy-rr-pair">` +
+    `<div class="amy-rr-col"><div class="amy-mt">Original wording</div><div class="amy-rr-text">${esc(r.original)}</div></div>` +
+    `<div class="amy-rr-col"><div class="amy-mt">Clearer wording${r.clarified ? " (sent)" : ""}</div><div class="amy-rr-text">${r.clarified ? esc(r.clarified) : "<i>not written yet</i>"}</div></div>` +
+    `</div>`;
+  const answer = r.answer
+    ? `<details class="amy-rr-answer"${r.status === "answered" ? " open" : ""}><summary>${esc(
+        r.status === "answered" ? "Answer" : "What the worker said",
+      )}${r.answeredBy ? ` · ${esc(r.answeredBy)}` : ""}</summary><div class="amy-rr-text">${esc(r.answer)}</div></details>`
+    : "";
+  return (
+    `<div class="amy-card amy-rerun amy-rr-${esc(r.status)}${bad ? " amy-rr-bad" : ""}" data-rerun="${esc(r.id)}">` +
+    `<h3>⏪ Rerun on ${esc(r.model)} · ${esc(state)}</h3>` +
+    `<div class="amy-plain">${esc(r.step)}</div>` +
+    (r.diagnosis
+      ? `<div class="amy-rr-diag"><span class="amy-mt">Diagnosis (Qwen 4 on the Spark)</span> ${esc(r.diagnosis)}</div>`
+      : "") +
+    wordings +
+    answer +
+    (r.error && r.status !== "declined-again"
+      ? `<div class="amy-foot">${esc(r.error)}</div>`
+      : "") +
+    (r.childSessionKey ? `<div class="amy-foot">Worker: ${esc(r.childSessionKey)}</div>` : "") +
+    (done
+      ? `<div class="amy-btns">` +
+        // FORK 2026-12-20: Qwen busy does not spend the rerun; the card offers it again.
+        (r.status === "qwen-busy"
+          ? `<button class="amy-btn amy-small amy-retry" data-amy-act="rerun-retry" data-rerun="${esc(r.id)}" title="Qwen on the Spark was busy. Try the same rerun again; it was not spent.">⏪ Try again</button>`
+          : "") +
+        `<button class="amy-btn amy-small" data-amy-act="rerun-dismiss" data-rerun="${esc(r.id)}">Hide</button></div>`
+      : "") +
+    `</div>`
   );
 }
 

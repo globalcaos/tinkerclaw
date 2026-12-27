@@ -1,6 +1,6 @@
 ---
 name: backlink-audit
-description: Discover all inbound links (backlinks) to a domain, subdomain, or GitHub repo, then classify each as "ours" (we created/control the source) vs "organic" (someone else). Use when the user asks to find/audit backlinks or inbound links to a site, check who links to thetinkerzone.com / sprintpaper.com / a tinkerclaw repo, separate self-made links from organic ones, or refresh the Inbound-links pulse graph. Wraps three sources (GitHub repo referrers, the backlinks.sh Common-Crawl API, and a Google Search Console CSV export) behind one classify-and-report CLI.
+description: Discover all inbound links (backlinks) to a domain, subdomain, or GitHub repo, then classify each as "ours" (we created/control the source) vs "organic" (someone else). Use when the user asks to find/audit backlinks or inbound links to a site, check who links to thetinkerzone.com / sprintpaper.com / a tinkerclaw repo, separate self-made links from organic ones, or refresh the Inbound-links pulse graph. Wraps four sources (GitHub repo referrers, the backlinks.sh Common-Crawl API, a Google Search Console CSV export, and a list of links you found yourself) behind one classify-and-report CLI.
 ---
 
 # Backlink Audit
@@ -21,7 +21,8 @@ node "$S" globalcaos/tinkerclaw --source github
 # term yourself, collect referring URLs, classify them — best source at small scale
 node "$S" globalcaos/tinkerclaw --source urls --urls "https://a.com/x,https://b.com/y"
 
-# Any owned domain via backlinks.sh (needs BACKLINKS_SH_API_KEY; 3 free calls)
+# Any owned domain via backlinks.sh (needs a key, 3 free calls: this variable, or
+# "api_key" in ~/.config/backlinks-sh/credentials.json)
 BACKLINKS_SH_API_KEY=… node "$S" thetinkerzone.com --source backlinks --json
 
 # Owned site, authoritative + free: export GSC Links→Top linking sites to CSV, then
@@ -37,14 +38,14 @@ node "$S" globalcaos/tinkerclaw --source github --write-state --target-key tinke
 | --------------------------- | ----------- | ------------------------------- | ---------------------------------------------------------------------------------------- |
 | GitHub repo                 | `github`    | none (gh)                       | referrers/traffic proxy, repo-scoped                                                     |
 | Anything                    | `urls`      | none                            | classify a list of links you found (e.g. via web search); works now, best at small scale |
-| Owned domain, one-shot      | `backlinks` | `BACKLINKS_SH_API_KEY` (3 free) | Common-Crawl backlink list                                                               |
+| Owned domain, one-shot      | `backlinks` | a backlinks.sh API key (3 free) | Common-Crawl backlink list                                                               |
 | Owned domain, authoritative | `gsc-csv`   | a CSV export (no OAuth)         | Google's own link report                                                                 |
 
 Read `references/sources.md` before picking — it has the auth setup, the backlinks.sh signup/limits, how to export the GSC CSV, and the per-source caveats.
 
 ## Classify: ours vs organic
 
-Edit `assets/ours-allowlist.json`. A link is **ours** if its source host (+ optional `path_prefix`) matches a rule; hosts listed in `ambiguous_domains` with no resolving path-rule are reported **ambiguous** (e.g. a github.com link could be our authored comment or a stranger's — resolve from `engagement-state.json#github.known_comments`); everything else is **organic**. Keep the allowlist current as new owned surfaces appear.
+Edit `assets/ours-allowlist.json`. A link is **ours** if its URL is listed in `ours_urls`, or its source host (+ optional `path_prefix`) matches a rule; hosts listed in `ambiguous_domains` with no resolving path-rule are reported **ambiguous** (e.g. a github.com link could be our authored comment or a stranger's — the script can't tell, so check `engagement-state.json#github.known_comments` yourself and add ours to `ours_urls`); everything else is **organic**. Keep the allowlist current as new owned surfaces appear.
 
 ## Feed the pulse graph
 
@@ -63,10 +64,12 @@ At our scale, crawl indexes (backlinks.sh/Common Crawl) return ~0 for new sites,
 
 `scripts/build-history.mjs` writes **dated cumulative `ours` observations** so the graph shows real growth, not just today. Its dataset is _derived_ (not invented) from:
 
-- **Authored GitHub comments**: `gh api repos/<r>/issues/<n>/comments`, filter `user.login=globalcaos`, body contains our URL → dated by each thread's first backlink-bearing comment (one thread = one linking page).
+- **GitHub threads we wrote in**: `gh search issues` with `author:globalcaos OR commenter:globalcaos` finds them; then `gh api repos/<r>/issues/<n>/comments`, filter `user.login=globalcaos`, body contains our URL → dated by each thread's first backlink-bearing comment (one thread = one linking page).
+- **Moltbook**: the posts our agent commented on (`/agents/jarvis_owner/comments`), one linking page per post.
+- **ClawHub**: our skill pages whose README links the repo, dated by when each skill was created there.
 - **`git log -S "<domain>"`** in the linking repo → when an outbound link to our site (e.g. README→thetinkerzone.com) first went live.
 
-Re-derive by re-running those two mines, update `EVENTS` in the script, re-run. (Built 2026-06-05: tinkerclaw.ours 1@2026-02-11 → 6@2026-03-17; thetinkerzone.ours 1@2026-02-14.)
+Re-derive by re-running those mines, update `SERIES` in the script, re-run. (Re-derived 2026-06-10: tinkerclaw.ours 1@2026-02-06 → 66@2026-06-06, from 19 GitHub threads, 28 Moltbook posts and 19 ClawHub pages; thetinkerzone.ours 1@2026-02-14 → 9@2026-04-29 → 8@2026-06-10.)
 
 ## Honest limits
 

@@ -1,4 +1,9 @@
 import {
+  buildErrorEnvelope,
+  outcomeFromEnvelope,
+  plainErrorText,
+} from "openclaw/plugin-sdk/fork-error-envelope";
+import {
   isAgentPrompt,
   ownerWords,
   withoutLeadingPromptBlocks,
@@ -18,8 +23,8 @@ import {
 
 const SENDER =
   'Sender (untrusted metadata):\n```json\n{\n  "label": "Tinker UI (webchat-ui)",\n  "id": "webchat-ui"\n}\n```\n\n';
-const CONTRACT =
-  "\n\n<!-- TINKERCLAW chat-row contract -->\nBefore EVERY tool call, say what it serves.";
+const MARKER = "<!-- TINKERCLAW chat-row contract -->";
+const CONTRACT = `\n\n${MARKER}\nBefore EVERY tool call, say what it serves.`;
 const OVERSIZED: FreshStartWhy = {
   reason: "oversized",
   transcriptPath: "/home/u/.claude/projects/-w/9d05.jsonl",
@@ -42,6 +47,7 @@ const R1 = "The map is now an aerial picture with five views.";
 const P2 = "[Fri 2026-11-13 16:54 GMT+1] ⟦AGENT:⏳ Longjob · the plan⟧ The plan job ended.";
 const R2 = "The looks are rewritten as edit steps. Fourteen sheets are being drawn.";
 const NOW = "[Fri 2026-11-13 17:20 GMT+1] Draw the next character";
+const CARD = buildErrorEnvelope({ raw: "fetch failed: ECONNRESET" });
 const HISTORY = [user(`${SENDER}${P1}`), assistant(R1), user(P2), assistant(R2), user(NOW)];
 
 describe("renderFreshStartRecap", () => {
@@ -130,6 +136,7 @@ describe("renderFreshStartRecap", () => {
       [
         user(P1),
         assistant('__ERR_ENV__:{"kind":"error","headline":"Provider error"}'),
+        { ...assistant(plainErrorText(CARD)), outcome: outcomeFromEnvelope(CARD) }, // the same on a channel
         assistant("NO_REPLY"),
         assistant(R1),
         user(NOW),
@@ -138,6 +145,7 @@ describe("renderFreshStartRecap", () => {
       { currentUserText: NOW },
     ) as string;
     expect(b).not.toContain("__ERR_ENV__");
+    expect(b).not.toContain(CARD.headline);
     expect(b).not.toContain("NO_REPLY");
     expect(b).toContain("The last 2 prompts and replies");
   });
@@ -183,5 +191,127 @@ describe("renderFreshStartRecap", () => {
     expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(b)).toBe(
       false,
     );
+  });
+});
+
+// FORK 2026-12-22: the request inside a stored prompt, as the block quotes it.
+describe("a prompt the block quotes", () => {
+  const quoted = (prompt: string) => {
+    const b = renderFreshStartRecap([user(prompt), assistant(R1), user(NOW)], OVERSIZED, {
+      currentUserText: NOW,
+    }) as string;
+    return b.slice(b.indexOf("PROMPT:\n") + "PROMPT:\n".length, b.indexOf("\n\nREPLY:"));
+  };
+  const CHANNEL =
+    'Conversation info (untrusted metadata):\n```json\n{\n  "chat_id": "c1"\n}\n```\n\nReplied message (untrusted, for context):\n```json\n{\n  "body": "see [2026-11-12 08:00]"\n}\n```\n\n';
+
+  it.each([
+    ["inside a sentence", "", "Compare the failures before [2026-12-01 09:00] with the later ones"],
+    ["on a line of its own", "", "What is this?\n[Mon 2026-10-19 08:00 GMT+2] the disk is full"],
+    ["behind a channel's header", CHANNEL, "please check [2026-11-13 16:16] in the logs"],
+    ["at its start", "", "[2026-12-01 09:00] is when it failed, why?"],
+  ])("keeps every word of a request that names a time %s", (_where, header, request) => {
+    expect(quoted(header + request)).toBe(request.replace("[", "(").replace("]", ")"));
+  });
+
+  it.each([
+    ["the web chat's sender", SENDER, "[Fri 2026-11-13 16:16 GMT+1]"],
+    ["a channel's header", CHANNEL, "[WhatsApp +15550100 Fri 2026-11-13 16:16 GMT+1]"],
+    [
+      "a system event",
+      "System: [2026-11-13 16:15:02 GMT+1] Node connected\n\n",
+      "[Fri 2026-11-13 16:16 GMT+1]",
+    ],
+    [
+      "the note after a Stop",
+      "Note: The previous agent run was aborted by the user. Resume carefully.\n\n",
+      "[Fri 2026-11-13 16:16 GMT+1]",
+    ],
+    [
+      "the turn's context",
+      "<turn_context>\nnow: [2026-11-13 16:15]\n</turn_context>\n\n",
+      "[Fri 2026-11-13 16:16 GMT+1]",
+    ],
+  ])("loses %s and keeps the time it was sent", (_what, header, stamp) => {
+    expect(quoted(`${header}${stamp} Draw [2026-12-01 09:00] in red`)).toBe(
+      `(${stamp.slice(1, -1)}) Draw (2026-12-01 09:00) in red`,
+    );
+  });
+
+  it.each([
+    ["another comment", "Remove the comment <!-- TINKERCLAW example --> from the archive only"],
+    ["its marker inside a line", "Why is <!-- TINKERCLAW chat-row contract --> in my prompts?"],
+    ["all of it, with words behind", `Is this needed?${CONTRACT}\n\nIf not, take it out.`],
+  ])("keeps every word of a request that quotes the bridge's contract: %s", (_what, request) => {
+    expect(quoted(request)).toBe(request.replace(MARKER, "(!-- TINKERCLAW chat-row contract --)"));
+  });
+
+  // The gateway cuts the CLI's copy of a prompt at the first marker that opens a line, before it takes this block off
+  // (cli-session-history.ts withoutChatRowContract): with a quote in the block nothing of the prompt was left.
+  it("carries no contract marker, also when a reply quotes it", () => {
+    const history = [user(P1), assistant(`It is this one:${CONTRACT}`), user(NOW)];
+    const b = renderFreshStartRecap(history, OVERSIZED, { currentUserText: NOW }) as string;
+    expect(b).toContain("Before EVERY tool call, say what it serves.");
+    expect(b).not.toContain(MARKER);
+  });
+
+  it("loses the contract the bridge itself put behind it", () => {
+    expect(quoted(`Draw it in red${CONTRACT}`)).toBe("Draw it in red");
+  });
+
+  // FORK 2026-12-22 (bug id `plugin-block-for-request`): a turn of the gateway's `agent` call is stored with what the
+  // plugins put in front of it, an empty line, and the stamped words.
+  it.each([
+    ["a tag", '<effort_note level="complex">\nThink it through.\n</effort_note>'],
+    ["a heading", "## Notes\n\n[Mon 2026-10-19 08:00 GMT+2] an old request\n\nSay it."],
+    ["a label", "\n[Nudge] Keep it short.\n"],
+    ["a note on what follows", "Untrusted context (metadata):\n<notes>\nred lamp\n</notes>"],
+    ["a tag, behind it a known block", "<gap>none</gap>\n\n## Humor: the purple line only\nNo."],
+  ])("loses a plugin's block that opens with %s", (_what, block) => {
+    expect(quoted(`${block}\n\n${P1}`)).toBe(P1.replace("[", "(").replace("]", ")"));
+  });
+
+  it("loses the block of a turn that a cron job started", () => {
+    const mark = "[cron:0f8fad5b-d9cb-469f-a165-70867728950e lamps]";
+    expect(quoted(`<gap>none</gap>\n\n${mark} Count the lamps`)).toBe(`${mark} Count the lamps`);
+  });
+
+  it.each([
+    ["a heading", "## Plan\n\nMove the lamp\n\n[2026-12-01 09:00] is when it failed"],
+    ["a tag", "<table> has no border.\n[Mon 2026-10-19 08:00 GMT+2] it still had one"],
+  ])("keeps every word of a request that opens with %s", (_what, request) => {
+    expect(quoted(request)).toBe(request.replace("[", "(").replace("]", ")"));
+    const pasted = `${request}\n\n[Mon 2026-10-19 08:00 GMT+2] the disk is full`;
+    expect(quoted(`[Fri 2026-11-13 16:16 GMT+1] ${pasted}`)).toContain(request.slice(0, 20));
+  });
+});
+
+describe("the newest stored prompt", () => {
+  const block = (last: { role: string; content: unknown }, currentUserText: string) =>
+    renderFreshStartRecap([user(P1), assistant(R1), last], OVERSIZED, {
+      currentUserText,
+    }) as string;
+
+  it("stays when the turn sends a few of its words", () => {
+    const interrupted = "[Fri 2026-11-13 17:20 GMT+1] Please resume the stalled import from step 4";
+    expect(block(user(interrupted), "resume")).toContain("the stalled import from step 4");
+  });
+
+  it("stays when the resume notice happens to contain it", () => {
+    const notice = "[System] The gateway restarted. Resume it, and go on where the turn was cut.";
+    expect(block(user("go on"), notice)).toContain("PROMPT:\ngo on\n");
+  });
+
+  it("is left out when it is the one being sent, also behind a plugin's block", () => {
+    const b = block(user(NOW), `<effort_note>Think it through.</effort_note>\n\n${NOW}`);
+    expect(b).not.toContain("Draw the next character");
+  });
+
+  it("is left out when it is the one being sent, however its parts were joined", () => {
+    const parts = ["[Fri 2026-11-13 17:20 GMT+1] Draw the", "next character"];
+    const last = { role: "user", content: parts.map((text) => ({ type: "text", text })) };
+    const b = block(last, parts.join("")); // as stream.ts reads the prompt it sends
+    expect(b).not.toContain("next character");
+    expect(b).toContain("The last 2 prompts and replies");
   });
 });

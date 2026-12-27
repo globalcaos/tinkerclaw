@@ -134,7 +134,7 @@ export function isSinglePictographicGrapheme(text: string): boolean {
  *   2. (Future) any UI that wants to render "the icon, by itself".
  *
  * Returns the leading grapheme cluster IF it's a pictographic emoji (covers
- * skin-tone modifiers + ZWJ sequences). If the prefix is text-only ("Jarvis:"),
+ * skin-tone modifiers, ZWJ sequences and flags). If the prefix is text-only ("Jarvis:"),
  * returns `DEFAULT_OUTBOUND_PREFIX` as a sane fallback so the heartbeat
  * doesn't accidentally try to react with a word.
  */
@@ -143,7 +143,7 @@ export function extractPersonaIcon(prefix: string | undefined): string {
     return DEFAULT_OUTBOUND_PREFIX;
   }
   const match = prefix.match(
-    /^\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*/u,
+    /^(?:\p{Regional_Indicator}{2}|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier}|\u200D\p{Extended_Pictographic})*)/u,
   );
   return match?.[0] ?? DEFAULT_OUTBOUND_PREFIX;
 }

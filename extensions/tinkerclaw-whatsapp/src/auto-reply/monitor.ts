@@ -362,6 +362,10 @@ export async function monitorWebChannel(
           },
         });
       } catch (error) {
+        if (stopRequested()) {
+          await controller.shutdown();
+          break;
+        }
         if (!isRetryableAuthUnstableError(error)) {
           throw error;
         }

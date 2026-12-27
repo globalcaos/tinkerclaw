@@ -7,8 +7,10 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import type { AuthProfileStore } from "openclaw/plugin-sdk/agent-runtime";
 import { clearAuthProfileCooldown } from "openclaw/plugin-sdk/agent-runtime";
+import { resolveGatewayPort } from "openclaw/plugin-sdk/core";
 import {
   resolveCredentialFilePath,
   writeCredentialFile,
@@ -25,7 +27,6 @@ const AUTHORIZE_URL = "https://claude.ai/oauth/authorize";
 const TOKEN_URL = "https://console.anthropic.com/v1/oauth/token";
 const SCOPES = "org:create_api_key user:profile user:inference";
 const FALLBACK_REDIRECT_URI = "https://console.anthropic.com/oauth/code/callback";
-const GATEWAY_PORT = 18789;
 
 const MAX_SESSIONS = 5;
 const SESSION_TTL_MS = 5 * 60 * 1000;
@@ -38,6 +39,8 @@ export type PKCESession = {
   fallbackRedirectUri: string;
   createdAt: number;
   timer: ReturnType<typeof setTimeout>;
+  /** A code for this login is being exchanged. */
+  finishing?: boolean;
 };
 
 const sessions = new Map<string, PKCESession>();
@@ -109,7 +112,7 @@ export function startReauth(profileId: string): {
 
   const { verifier, challenge } = generatePKCE();
   const sessionId = randomBytes(16).toString("hex");
-  const primaryRedirectUri = `http://localhost:${GATEWAY_PORT}/auth/oauth/callback`;
+  const primaryRedirectUri = `http://localhost:${resolveGatewayPort(loadConfig())}/auth/oauth/callback`;
 
   evictOldest();
 
@@ -151,16 +154,42 @@ export function startReauth(profileId: string): {
   };
 }
 
-export async function exchangeCodeForTokens(params: {
+/**
+ * Exchange one code and save the login it gives. FORK 2026-12-22: one code at a time. The login page can be open
+ * twice, and with two codes under way the slower one decided which account the profile got.
+ */
+export async function finishReauth(
+  session: PKCESession,
+  answer: { code: string; state?: string; redirectUri: string },
+): Promise<{ profileId: string; expiresAt: number }> {
+  if (session.finishing) {
+    throw new Error("Another code for this login is being exchanged already");
+  }
+  session.finishing = true;
+  try {
+    const tokenData = await exchangeCodeForTokens({ ...answer, verifier: session.verifier });
+    const result = await completeTokenExchange(session, tokenData);
+    deleteSession(session.sessionId);
+    return result;
+  } finally {
+    session.finishing = false;
+  }
+}
+
+type TokenAnswer = {
+  accessToken: string;
+  refreshToken: string;
+  expiresIn: number;
+  /** The account that logged in, when the answer names it. */
+  email?: string;
+};
+
+async function exchangeCodeForTokens(params: {
   code: string;
   state?: string;
   redirectUri: string;
   verifier: string;
-}): Promise<{
-  accessToken: string;
-  refreshToken: string;
-  expiresIn: number;
-}> {
+}): Promise<TokenAnswer> {
   const body = new URLSearchParams({
     grant_type: "authorization_code",
     client_id: CLIENT_ID,
@@ -199,42 +228,63 @@ export async function exchangeCodeForTokens(params: {
     throw new Error(`Unexpected token response format: ${Object.keys(data).join(", ")}`);
   }
 
-  return { accessToken, refreshToken, expiresIn };
+  const email = (data.account as { email_address?: unknown } | undefined)?.email_address;
+  return {
+    accessToken,
+    refreshToken,
+    expiresIn,
+    ...(typeof email === "string" && email ? { email } : {}),
+  };
 }
 
-export async function completeTokenExchange(
+async function completeTokenExchange(
   session: PKCESession,
-  tokenData: { accessToken: string; refreshToken: string; expiresIn: number },
+  tokenData: TokenAnswer,
 ): Promise<{ profileId: string; expiresAt: number }> {
   const { profileId } = session;
   const expiresAt = Date.now() + tokenData.expiresIn * 1000 - 5 * 60 * 1000;
+  const login = {
+    access: tokenData.accessToken,
+    refresh: tokenData.refreshToken,
+    expires: expiresAt,
+  };
+  const credFilePath = resolveCredentialFilePath(profileId, loadConfig());
 
+  // FORK 2026-12-22: both places or none, and a login that was not saved is an error the page shows.
+  let problem = "the login store could not be written";
+  let saved = false;
   const updatedStore = await updateAuthProfileStoreWithLock({
     updater: (store: AuthProfileStore) => {
+      const profile = store.profiles[profileId];
+      if (profile?.provider !== "anthropic" || profile.type !== "oauth") {
+        problem = "the profile was deleted or changed in the meantime";
+        return false;
+      }
+      // The file first: a program that reads it must not go on with the old login after the page said it was replaced.
+      // Without such a file the store alone is enough; writeCredentialFile has logged why none could be made.
+      if (
+        credFilePath &&
+        !writeCredentialFile(credFilePath, "anthropic", login) &&
+        existsSync(credFilePath)
+      ) {
+        problem = `${credFilePath} could not be written`;
+        return false;
+      }
+      // The login page takes whatever account the browser is signed in to, so the name in the answer counts. Without one
+      // the old name stays: an agent with a copy of the login before takes a login without a name for somebody else's.
       store.profiles[profileId] = {
-        type: "oauth",
-        provider: "anthropic",
-        access: tokenData.accessToken,
-        refresh: tokenData.refreshToken,
-        expires: expiresAt,
+        ...profile,
+        ...login,
+        ...(tokenData.email ? { email: tokenData.email, accountId: undefined } : {}),
       };
+      saved = true;
       return true;
     },
   });
-
-  const cfg = loadConfig();
-  const credFilePath = resolveCredentialFilePath(profileId, cfg);
-  if (credFilePath) {
-    writeCredentialFile(credFilePath, "anthropic", {
-      access: tokenData.accessToken,
-      refresh: tokenData.refreshToken,
-      expires: expiresAt,
-    });
+  if (!updatedStore || !saved) {
+    throw new Error(`The new login of ${profileId} was not saved: ${problem}. Log in again.`);
   }
-
-  if (updatedStore) {
-    await clearAuthProfileCooldown({ store: updatedStore, profileId });
-  }
+  await clearAuthProfileCooldown({ store: updatedStore, profileId });
 
   const broadcast = getBroadcast();
   broadcast?.("auth.profiles.updated", { source: "oauth-reauth", profileId });

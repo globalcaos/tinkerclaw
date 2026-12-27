@@ -76,7 +76,12 @@ export function anticipateReport(rows: readonly UseRow[], sinceTs: number): Anti
     if (r.pointerSkip) {
       skips[r.pointerSkip] = (skips[r.pointerSkip] ?? 0) + 1;
     }
-    const ps = r.pointers ?? [];
+    // Nobody looked (a scheduled job, another agent's message, a private source, the legs off): not a task without a
+    // pointer, and its rounds say nothing about one.
+    if (!r.pointers || r.pointerSkip) {
+      continue;
+    }
+    const ps = r.pointers;
     for (const p of ps) {
       found[p.kind] += 1;
     }

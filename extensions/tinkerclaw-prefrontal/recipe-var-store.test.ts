@@ -34,6 +34,14 @@ describe("recipe-var-store: VarStore", () => {
     expect(store.readScope("owner/slug")).toEqual({ target: "thetinkerzone.com" });
   });
 
+  it("a new value for a secret stays secret when the caller does not say", () => {
+    const store = createVarStore(baseDir);
+    store.set("owner/slug", "api_token", "sample-1", true);
+    store.set("owner/slug", "api_token", "sample-2");
+    expect(store.read("owner/slug", "api_token")).toBe("sample-2");
+    expect(store.isSecret("owner/slug", "api_token")).toBe(true);
+  });
+
   it("persists across instances (file-backed)", () => {
     createVarStore(baseDir).set("global", "k", "v");
     const reopened = createVarStore(baseDir);
@@ -66,8 +74,8 @@ describe("recipe-var-store: VarStore", () => {
     // a non-secret in the same scope is not flagged
     store.set("owner/slug", "target", "x");
     expect(store.isSecret("owner/slug", "target")).toBe(false);
-    // re-setting without secret clears the flag
-    store.set("owner/slug", "api_key", "sk-live-456");
+    // only an explicit "not secret" clears the flag
+    store.set("owner/slug", "api_key", "sk-live-456", false);
     expect(store.isSecret("owner/slug", "api_key")).toBe(false);
   });
 
@@ -165,6 +173,18 @@ describe("recipe-var-store: mergePrecedence (one assertion per tier)", () => {
     const { resolvedParams, provenance } = mergePrecedence(noDefault, {}, store, "owner/slug", {});
     expect(resolvedParams.v).toBeUndefined();
     expect(provenance.v).toBe("unresolved");
+  });
+
+  it("a parameter named like an Object member resolves like any other name", () => {
+    const store = createVarStore(baseDir);
+    store.set("owner/slug", "target", "x"); // the scope exists, the name does not
+    const named: Record<string, RecipeParamSpec> = {
+      constructor: { type: "boolean" as const },
+    };
+    const { resolvedParams, provenance } = mergePrecedence(named, {}, store, "owner/slug", {});
+    expect(Object.keys(resolvedParams)).toEqual([]);
+    expect(provenance.constructor).toBe("unresolved");
+    expect(store.read("owner/slug", "constructor")).toBeUndefined();
   });
 
   it("undeclared params pass call-site values through unchanged", () => {

@@ -133,6 +133,18 @@ describe("collectPriorArtifacts + withPriorArtifacts", () => {
     expect(prior[0].artifact).toBe("found 3 call sites");
     expect(prior[1].artifact).toBe("no explicit artifact, derive from note");
   });
+  it("hands on an artifact that somebody saved beside the report", () => {
+    const [prior] = collectPriorArtifacts(
+      {
+        ...plan,
+        steps: [
+          { title: "Plan", status: "done", note: "It is written.", artifact: "plans/export.md" },
+        ],
+      },
+      1,
+    );
+    expect(prior.artifact).toBe("It is written.\nplans/export.md");
+  });
   it("excludes steps at/after the cutoff", () => {
     expect(collectPriorArtifacts(plan, 1).map((p) => p.stepIndex)).toEqual([0]);
     expect(collectPriorArtifacts(plan, 0)).toEqual([]);

@@ -44,7 +44,7 @@ The rules are advisory at first — they're enforceable later by a CODEOWNERS ov
 
 ## When agents disagree
 
-The bible's `single_owner: yes` claim per file is the disagreement-resolution mechanism. If two files claim authority over the same fact, one of them is wrong and must redirect to the other. The meta-verify in `test-invariants.mjs` (see `unit-tests.md`) catches this automatically.
+The bible's `single_owner: yes` claim per file is the disagreement-resolution mechanism. If two files claim authority over the same fact, one of them is wrong and must redirect to the other. No gate catches this: the meta-verify in `scripts/test-invariants.mjs` (see `unit-tests.md`) checks only that at least 10 files make the claim, so two files claiming one fact is for the reader who notices it to fix.
 
 For code, the disagreement-resolution rule is simpler: **whichever agent merged to `main` most recently wins on a conflict**, and the loser rebases. `develop` is the messy branch; collisions there are expected and resolved per the standard rebase/conflict workflow described in `branch-policy.md`.
 

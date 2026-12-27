@@ -20,6 +20,7 @@ import {
 } from "../../config/sessions.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { logVerbose } from "../../globals.js";
+import { stopBridgeHeldTurn } from "../../infra/bridge-reattach.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 import { parseAgentSessionKey } from "../../routing/session-key.js";
 import {
@@ -29,7 +30,7 @@ import {
 import { resolveCommandAuthorization } from "../command-auth.js";
 import type { FinalizedMsgContext } from "../templating.js";
 import {
-  applyAbortCutoffToSessionEntry,
+  markSessionStopped,
   resolveAbortCutoffFromContext,
   shouldPersistAbortCutoff,
 } from "./abort-cutoff.js";
@@ -292,6 +293,7 @@ export async function tryFastAbortFromMessage(params: {
     const aborted =
       replyRunRegistry.abort(resolvedTargetKey) ||
       (sessionId ? abortDeps.abortEmbeddedPiRun(sessionId) : false);
+    stopBridgeHeldTurn(resolvedTargetKey);
     const cleared = clearSessionQueues([resolvedTargetKey, sessionId]);
     if (cleared.followupCleared > 0 || cleared.laneCleared > 0) {
       logVerbose(
@@ -305,9 +307,7 @@ export async function tryFastAbortFromMessage(params: {
       ? resolveAbortCutoffFromContext(ctx)
       : undefined;
     if (entry && key) {
-      entry.abortedLastRun = true;
-      applyAbortCutoffToSessionEntry(entry, abortCutoff);
-      entry.updatedAt = Date.now();
+      markSessionStopped(entry, abortCutoff);
       store[key] = entry;
       for (const legacyKey of legacyKeys ?? []) {
         if (legacyKey !== key) {
@@ -319,9 +319,7 @@ export async function tryFastAbortFromMessage(params: {
         if (!nextEntry) {
           return;
         }
-        nextEntry.abortedLastRun = true;
-        applyAbortCutoffToSessionEntry(nextEntry, abortCutoff);
-        nextEntry.updatedAt = Date.now();
+        markSessionStopped(nextEntry, abortCutoff);
         nextStore[key] = nextEntry;
         for (const legacyKey of legacyKeys ?? []) {
           if (legacyKey !== key) {

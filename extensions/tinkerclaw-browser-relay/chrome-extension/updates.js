@@ -192,6 +192,13 @@ export function startUpdates({
       }
       await patchState({ tried: update.version });
       await applyUpdate({ dir, store, files, version: update.version });
+      if (mustWait()) {
+        // The agent took a tab while the files were written. They are in place, so the retry writes
+        // nothing and only reloads; without `tried` cleared it would wait for a click instead.
+        await patchState({ installing: false, tried: null });
+        await wait();
+        return false;
+      }
     } catch (err) {
       console.warn("[tinkerclaw-update] not installed:", err);
       await patchState({ installing: false, installError: codeOf(err, "write") });

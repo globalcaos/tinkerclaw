@@ -123,6 +123,59 @@ describe("use observation", () => {
     expect(row.cardVersions).toEqual({ "skill:a": 1, "skill:b": 1 });
   });
 
+  it("keeps the version a card had when it was listed or used, not the one live at the end", () => {
+    const store = new ThalamusStore(":memory:");
+    let live = byId;
+    const t = createUseTracker({
+      store: () => store,
+      cards: () => live,
+      attribute,
+      now: () => 1,
+      mode: () => "shadow",
+    });
+    t.noteShown("r", shown());
+    t.onToolStart("r", { name: "Read", args: { path: "/skills/a/SKILL.md" } });
+    live = new Map([...byId].map(([id, c]) => [id, { ...c, version: 2 }]));
+    expect(t.finish("r", "done")!.cardVersions).toEqual({ "skill:a": 1, "skill:b": 1 });
+  });
+
+  it("a run that fails and tries again keeps what its first try used", () => {
+    const { store, t } = setup();
+    t.noteShown("r", shown());
+    t.onToolStart("r", { name: "Skill", args: { skill: "a" } });
+    t.finish("r", "retried");
+    t.noteShown("r", shown());
+    t.onToolStart("r", { name: "browser", args: {} });
+    expect(t.finish("r", "done")!.used.map((u) => u.cardId)).toEqual(["skill:a", "plugin:browser"]);
+    expect(store.getUse("r")).toMatchObject({ outcome: "done", session: "s" });
+  });
+
+  it("a tool that starts after the end still reaches the run's row", () => {
+    const { store, t } = setup();
+    t.noteShown("r", shown());
+    t.finish("r", "done");
+    t.onToolStart("r", { name: "Skill", args: { skill: "a" } });
+    expect(store.getUse("r")!.used.map((u) => u.cardId)).toEqual(["skill:a"]);
+    expect(t.open()).toBe(0);
+  });
+
+  it("a note counts as opened by its own path, not by another file of the same name", () => {
+    const note = (id: string) =>
+      ({ kind: "note", id, cover: 1, terms: 4, injected: true }) as const;
+    const opened = (command: string): string[] => {
+      const { t } = setup();
+      const pointers = [note("/mem/project-a/plan.md"), note("/mem/report.md")];
+      t.noteShown("r", { ...shown(), pointers });
+      t.onToolStart("r", { name: "Bash", args: { command } });
+      const row = t.finish("r", "done")!;
+      return row.pointers!.filter((p) => p.usedRound).map((p) => p.id);
+    };
+    expect(opened("cat /mem/project-b/plan.md final-report.md")).toEqual([]);
+    expect(opened("cat '/mem/project-a/plan.md'")).toEqual(["/mem/project-a/plan.md"]);
+    expect(opened("cd /mem && cat project-a/plan.md ./report.md")).toHaveLength(2);
+    expect(opened("cat ~/project-a/plan.md")).toHaveLength(1);
+  });
+
   it("records a task that ended in error as retried", () => {
     const { t } = setup();
     t.noteShown("r", shown());
@@ -161,6 +214,27 @@ describe("use observation", () => {
     const { t } = setup();
     for (let i = 0; i < 500; i++) t.noteShown(`r${i}`, shown());
     expect(t.open()).toBeLessThanOrEqual(256);
+  });
+
+  it("keeps a run that is still at work while hundreds of newer ones never report their end", () => {
+    const { store, t } = setup();
+    t.noteShown("long", shown());
+    for (let i = 0; i < 400; i++) {
+      t.noteShown(`quiet-${i}`, shown());
+      if (i % 100 === 0) {
+        t.onCall("long", { phase: "end" });
+      } else if (i % 100 === 50) {
+        t.onToolStart("long", { name: "Bash", args: { command: "ls" } });
+      }
+    }
+    t.onToolStart("long", { name: "Skill", args: { skill: "a" } });
+    t.finish("long", "done");
+    expect(store.getUse("long")).toMatchObject({
+      session: "s",
+      listReason: "shown",
+      rounds: 4,
+      used: [{ cardId: "skill:a", onList: true, rank: 1 }],
+    });
   });
 
   it("calls the attribution with the id and the arguments of the tool call", () => {

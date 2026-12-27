@@ -1,6 +1,6 @@
 import type { proto } from "@whiskeysockets/baileys";
 import { describe, expect, it } from "vitest";
-import { extractIsForwarded, extractMentionedJids } from "./extract.js";
+import { extractIsForwarded, extractMentionedJids, extractText } from "./extract.js";
 
 describe("extractMentionedJids", () => {
   const botJid = "5511999999999@s.whatsapp.net";
@@ -71,6 +71,17 @@ describe("extractMentionedJids", () => {
     expect(extractMentionedJids(message)).toEqual([botJid]);
   });
 
+  it.each([
+    ["templateButtonReplyMessage", { selectedDisplayText: "Yes" }],
+    ["interactiveResponseMessage", { body: { text: "Booked" } }],
+    ["locationMessage", { degreesLatitude: 1, degreesLongitude: 2 }],
+  ])("returns mentions carried by a %s", (type, content) => {
+    const message = {
+      [type]: { ...content, contextInfo: { mentionedJid: [botJid] } },
+    } as proto.IMessage;
+    expect(extractMentionedJids(message)).toEqual([botJid]);
+  });
+
   it("returns undefined for messages with no mentions", () => {
     const message: proto.IMessage = {
       extendedTextMessage: {
@@ -99,6 +110,38 @@ describe("extractMentionedJids", () => {
       },
     };
     expect(extractMentionedJids(message)).toEqual([botJid]);
+  });
+});
+
+describe("extractText on interactive messages", () => {
+  it.each<[string, proto.IMessage, string]>([
+    [
+      "a tapped button",
+      { buttonsResponseMessage: { selectedButtonId: "b1", selectedDisplayText: "Confirm" } },
+      "Confirm",
+    ],
+    ["a button without a label", { buttonsResponseMessage: { selectedButtonId: "b1" } }, "b1"],
+    [
+      "a template button",
+      { templateButtonReplyMessage: { selectedId: "t1", selectedDisplayText: "Track order" } },
+      "Track order",
+    ],
+    [
+      "a picked list row",
+      {
+        listResponseMessage: { title: "Tuesday 10:00", singleSelectReply: { selectedRowId: "2" } },
+      },
+      "Tuesday 10:00",
+    ],
+    [
+      "a filled form",
+      { interactiveResponseMessage: { nativeFlowResponseMessage: { paramsJson: '{"seats":2}' } } },
+      '{"seats":2}',
+    ],
+    ["a button offer", { buttonsMessage: { contentText: "Shall we go?" } }, "Shall we go?"],
+    ["a list offer", { listMessage: { title: "Menu", description: "Pick a time" } }, "Pick a time"],
+  ])("reads %s", (_label, message, expected) => {
+    expect(extractText(message)).toBe(expected);
   });
 });
 

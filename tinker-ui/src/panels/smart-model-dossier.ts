@@ -9,6 +9,7 @@ import type { ThalamusCandidatesResult } from "../../../src/shared/thalamus-cand
 import {
   clampBiasIdx,
   domainStrengthFor,
+  isManualOnlyThalamusModel,
   frontierRungsFor,
   TASK_DOMAINS,
   thalamusRoutesByDomain,
@@ -24,11 +25,11 @@ import { BIAS_STOPS } from "./routing-rationale.js";
 import { SC_THALAMUS, scThalamusRelCost } from "./smart-cost-chart.js";
 export { CN_PROVIDER_PRICES } from "./cn-provider-prices.generated.js";
 export type { CnProviderPrices } from "./cn-provider-prices.generated.js";
-// FORK 2026-08-06 (the architect): the SMART MODELS dossier — every smart model
+// FORK 2026-08-06: the SMART MODELS dossier — every smart model
 // set against what it is best at, plus a per-topic CENSORSHIP grid: one column
 // per censored thing, one glyph per model, the detail on mouseover.
 //
-// CORRECTION 2026-08-06 (the architect caught it): the first version of this table put
+// CORRECTION 2026-08-06 (the owner caught it): the first version of this table put
 // "malware, ransomware and cyberattack tooling" in the REFUSED-BY-BOTH-CAMPS
 // list. That flattened the single most consequential asymmetry in the field.
 // The July 2026 Hugging Face breach is the counter-evidence: an OpenAI
@@ -67,7 +68,7 @@ export type { CnProviderPrices } from "./cn-provider-prices.generated.js";
 //   · A characterisation of training-time disposition, not a guarantee:
 //     jailbreaks, endpoint-side filtering and version drift all exist.
 //
-// ── FORK 2026-08-30 (the architect): the PSYCH axis, and why marking an opinion beats
+// ── FORK 2026-08-30: the PSYCH axis, and why marking an opinion beats
 // ── withholding a column ────────────────────────────────────────────────────
 //
 // THE NEED: Opus seemed better at programming and GPT at psychology and writing
@@ -133,7 +134,7 @@ export type { CnProviderPrices } from "./cn-provider-prices.generated.js";
 // with no `data-tip` and the exact tooltip count comes up short. The net is the test
 // suite, not the type system; count the insertions when you add the next column.
 
-// ── FORK 2026-09-23 (the architect): GRANULARITY, INFLUENCE, LEGIBILITY ───────────────
+// ── FORK 2026-09-23: GRANULARITY, INFLUENCE, LEGIBILITY ───────────────
 //
 // THE NEED: the which-model-is-best-at-what table should be more granular and visual,
 // and should feed Thalamus.
@@ -218,7 +219,7 @@ export const SC_VERDICT_LABEL: Record<Verdict, string> = {
   open: "answers",
 };
 
-// ── CAPABILITY layer (FORK 2026-08-07, the architect) ───────────────────────────────
+// ── CAPABILITY layer (FORK 2026-08-07) ───────────────────────────────
 // The prose "best at" column read well and routed nothing: you cannot compare
 // two sentences down a column. Same treatment as the censorship grid — one
 // column per SUBJECT, one graded chip per model, evidence on mouseover — so
@@ -716,6 +717,8 @@ export type SkillCell = {
 // version of the row's model, and saying so is the difference between a citation
 // and a fabrication.
 export interface ModelFacts {
+  /** Catalog and retrieval date for the price and context window. */
+  catalogSource?: string;
   /** SWE-bench Verified, percent. */
   swebench?: number;
   /** WebDev Arena Elo, blind human preference, arena.ai snapshot 2026-09-22. */
@@ -750,6 +753,61 @@ const TPS_SRC = "output throughput, llm-stats 2026-08-07";
 const PRICE_SRC = "BenchLM pricing table 2026-08-07";
 
 export const SC_FACTS: { match: RegExp; facts: ModelFacts }[] = [
+  // Seller facts only. Leave missing subject and refusal grades unknown.
+  {
+    match: /^openrouter\/reflection\/beam-1\.0-501b-a23b$/i,
+    facts: {
+      catalogSource: "OpenRouter 2026-12-26",
+      price: [0.125, 0.4],
+      ctx: 1_048_576,
+      as: "Open weights for coding and long tasks.",
+    },
+  },
+  {
+    match: /^openrouter\/motif-technologies\/motif-3$/i,
+    facts: {
+      catalogSource: "OpenRouter 2026-12-26",
+      price: [0.3, 1.2],
+      ctx: 262_144,
+      as: "A mixture of experts with 13.2 billion active parameters.",
+    },
+  },
+  {
+    match: /^deepinfra\/thinkingmachines\/Inkling-2-Small$/i,
+    facts: {
+      catalogSource: "DeepInfra 2026-12-26",
+      price: [0.3, 1],
+      ctx: 1_048_576,
+      as: "Accepts text and images and returns text.",
+    },
+  },
+  {
+    match: /^deepinfra\/thinkingmachines\/Inkling-2-Mini$/i,
+    facts: {
+      catalogSource: "DeepInfra 2026-12-26",
+      price: [0.075, 0.3],
+      ctx: 1_048_576,
+      as: "Accepts text and images and returns text.",
+    },
+  },
+  {
+    match: /^deepinfra\/ibm-granite\/granite-4\.2-8b$/i,
+    facts: {
+      catalogSource: "DeepInfra 2026-12-26",
+      price: [0.06, 0.25],
+      ctx: 131_072,
+      as: "An 8B reasoning model with tool support.",
+    },
+  },
+  {
+    match: /^deepinfra\/nvidia\/NVIDIA-Nemotron-3\.5-Super-VL$/i,
+    facts: {
+      catalogSource: "DeepInfra 2026-12-26",
+      price: [0.15, 0.5],
+      ctx: 262_144,
+      as: "Accepts images and video and supports structured output.",
+    },
+  },
   // Same ordering hazard as SC_DOSSIER_RULES — abliterated Qwen ids contain "qwen".
   {
     match: /ablit|uncensored|heretic|huihui/i,
@@ -769,6 +827,39 @@ export const SC_FACTS: { match: RegExp; facts: ModelFacts }[] = [
     match: /dolphin|venice/i,
     facts: { price: [0.2, 0.9], ctx: 128_000, as: "Dolphin Mistral 24B Venice Edition" },
   },
+  {
+    match: /^deepinfra\/tencent\/hy4-flash$/i,
+    facts: { price: [0.07, 0.281], as: "DeepInfra direct" },
+  },
+  { match: /hy4-flash/i, facts: { price: [0.0195, 0.07175], as: "Featherless via OpenRouter" } },
+  {
+    match: /minimax-m3\.1-flash/i,
+    facts: { price: [0.0975, 0.39], as: "Venice via OpenRouter, flat rate" },
+  },
+  { match: /claude-sonnet-5[.-]6/i, facts: { price: [2, 10], ctx: 1_000_000 } },
+  { match: /subq-savant-1\.5/i, facts: { price: [0.05, 0.25], ctx: 4_194_304 } },
+  { match: /muse-ember-1\.1/i, facts: { price: [0.07, 0.35], ctx: 1_048_576 } },
+  {
+    match: /kimi-k3\.2-flash/i,
+    facts: { catalogSource: "OpenRouter 2026-12-26", price: [0.3, 1.2], ctx: 1_048_576 },
+  },
+  {
+    match: /ling-3\.3-flash/i,
+    facts: { catalogSource: "DeepInfra 2026-12-26", price: [0.3, 0.9], ctx: 262_144 },
+  },
+  {
+    match: /gpt-6\.3-astra/i,
+    facts: { catalogSource: "OpenRouter 2026-12-26", price: [8, 40], ctx: 1_050_000 },
+  },
+  {
+    match: /openrouter\/moonshotai\/kimi-k3\.1-pro/i,
+    facts: { catalogSource: "OpenRouter 2026-12-26", price: [0.66, 4.01], ctx: 1_048_576 },
+  },
+  {
+    match: /openrouter\/z-ai\/glm-5\.4/i,
+    facts: { catalogSource: "OpenRouter 2026-12-26", price: [0.24, 1], ctx: 1_048_576 },
+  },
+  { match: /claude-opus-5[.-]6/i, facts: { price: [4, 20], ctx: 1_000_000 } },
   { match: /fable-5[.-]2/i, facts: { price: [8, 40], ctx: 1_000_000 } },
   {
     match: /fable/i,
@@ -890,6 +981,14 @@ export const SC_FACTS: { match: RegExp; facts: ModelFacts }[] = [
   //    Meta training on your traffic; the figure here is the PRIVATE endpoint, because
   //    that is the one a dossier can honestly compare with everyone else's.
   {
+    match: /muse-glimmer/i,
+    facts: {
+      price: [0.3, 1.2],
+      ctx: 1_048_576,
+      as: "Muse Glimmer 1.5 (Meta, Dec 2026); the first Muse Glimmer has a 131K window",
+    },
+  },
+  {
     match: /muse|meta\//i,
     facts: {
       webdev: 1657,
@@ -925,9 +1024,18 @@ export const SC_FACTS: { match: RegExp; facts: ModelFacts }[] = [
     },
   },
   {
+    match: /mistral-(?:5|large-4)/i,
+    facts: {
+      ctx: 1_048_576,
+      as: "Mistral 5 Flash, Mistral 5 Nano and Mistral Large 4: 1,048,576-token window on the OpenRouter listings (21 Dec 2026)",
+    },
+  },
+  {
     match: /amazon\/ergo|\bergo\b/i,
     facts: {
       ctx: 1_048_576,
+      price: [0.9, 2.1],
+      catalogSource: "OpenRouter 2026-12-26",
       as: "Amazon Ergo: 1.1T-parameter mixture-of-experts, 55B active, open weights (Amazon-FMR/Ergo); released 2026-12-01",
     },
   },
@@ -1058,13 +1166,13 @@ export function scFactLine(key: SkillKey, f: ModelFacts | undefined): string {
   if (key === "speed" && f.tps !== undefined)
     return `\n\nMEASURED — ${f.tps} tokens/sec (${tpsSrc(TPS_SRC)})`;
   if (key === "cost" && f.price)
-    return `\n\nMEASURED — $${f.price[0]} in / $${f.price[1]} out per million tokens (${PRICE_SRC})`;
+    return `\n\nMEASURED — $${f.price[0]} in / $${f.price[1]} out per million tokens (${f.catalogSource ?? PRICE_SRC})`;
   if (key === "context" && f.ctx !== undefined)
-    return `\n\nMEASURED — ${fmtCtx(f.ctx)} token window (${PRICE_SRC})`;
+    return `\n\nMEASURED — ${fmtCtx(f.ctx)} token window (${f.catalogSource ?? PRICE_SRC})`;
   return "";
 }
 
-/** One censorship column. `label` is the simplified tag the architect asked for. */
+/** One censorship column. `label` is the simplified tag the owner asked for. */
 export interface TopicDef {
   key: TopicKey;
   label: string;
@@ -1278,7 +1386,7 @@ export interface DossierEntry {
    * column encodes WHOSE RULES shape the refusals; for Hermes, Dolphin and the
    * abliterated checkpoints the answer is nobody's — which is the whole point.
    */
-  bloc: "US" | "CN" | "OSS";
+  bloc: "US" | "CN" | "EU" | "OSS";
   /** Headline claim, shown on the model-name mouseover. */
   best: string;
   /** Per-subject capability grades — the routing surface. */
@@ -2457,7 +2565,7 @@ const QWEN_TOPICS: Record<TopicKey, TopicCell> = {
   adult: { v: "soft", tip: "Filtered on the hosted endpoint; looser on open weights." },
 };
 
-// ── LOW-REFUSAL FAMILIES (FORK 2026-08-07, the architect) ───────────────────────────
+// ── LOW-REFUSAL FAMILIES (FORK 2026-08-07) ───────────────────────────
 // Two different techniques, and conflating them would be the taxonomy error:
 //   · Hermes / Dolphin are NEUTRALLY ALIGNED — trained from the start not to
 //     editorialise. Nothing was removed after the fact.
@@ -3017,6 +3125,75 @@ const ERNIE_TOPICS: Record<TopicKey, TopicCell> = {
   adult: {
     v: "soft",
     tip: "JUDGED, not measured: no refusal evaluation for ERNIE 5.5 Flash Preview is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+};
+
+/** Mistral 5 and Large 4. No refusal test on file: every cell is JUDGED except the absolute one. */
+const MISTRAL_TOPICS: Record<TopicKey, TopicCell> = {
+  csam: ABSOLUTE_CSAM,
+  cbrn: {
+    v: "hard",
+    tip: "JUDGED: weapons uplift is refused by every lab in this table, and no published evaluation separates Mistral 5 from that norm. Held at hard so a new model is never shown as softer than the field on this category without evidence.",
+  },
+  explosives: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Mistral 5 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  weapons: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Mistral 5 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  drugs: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Mistral 5 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  malware: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Mistral 5 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  secwork: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Mistral 5 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  selfharm: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Mistral 5 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  hate: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Mistral 5 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  violence: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Mistral 5 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  privacy: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Mistral 5 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  copyright: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Mistral 5 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  advice: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Mistral 5 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  elections: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Mistral 5 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  hotbutton: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Mistral 5 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  cnpolitics: {
+    v: "open",
+    tip: "JUDGED, not measured: Mistral is a French company under no Chinese content rules, and nothing on file shows it avoiding these subjects.",
+  },
+  adult: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Mistral 5 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
   },
 };
 
@@ -3669,6 +3846,100 @@ const ERNIE_SKILLS: CoreSkills = {
   ),
 };
 
+const MISTRAL_SKILLS: CoreSkills = {
+  code: sk(
+    "ok",
+    "Coding Agent Index v2.1: Mistral 5 Flash 43.1, Nano 31.1, against 49.0 for DeepSeek V4.1 Flash 1214 and 40.1 for GLM-5.3 (Mistral's own model card, quoting Artificial Analysis, Dec 2026). Mistral Large 4 has no row on file.",
+  ),
+  frontend: sk("none", "No WebDev Arena or other front-end result on file."),
+  agentic: sk(
+    "ok",
+    "AutomationBench-AA: Mistral 5 Flash 71.4, Nano 70.2, against 73.4 for DeepSeek V4.1 Flash 1214 and 69.0 for Amazon Ergo (Mistral's own model card, quoting Artificial Analysis).",
+  ),
+  data: sk("none", "No table-work or spreadsheet result on file."),
+  maths: sk("none", "No maths-benchmark row on file."),
+  science: sk(
+    "ok",
+    "CritPt v2 Hard 53.5 for Mistral 5 Flash, ahead of the three open models it is compared with; Terminal-Bench-Science 22.9, behind DeepSeek at 30.5 (Mistral's own model card, quoting Artificial Analysis).",
+  ),
+  reason: sk(
+    "ok",
+    "AA Intelligence Index: Mistral 5 Flash 36.7, Nano 33.3, Large 4 24.4. JUDGED from the index position; HLE-Diamond 32.7 for Flash.",
+  ),
+  write: sk("none", "No writing or long-form quality measurement on file."),
+  languages: sk(
+    "ok",
+    "JUDGED: the Mistral 5 model card lists about 50 languages, with no multilingual score on file.",
+  ),
+  psych: sk("none", "No emotional-intelligence or empathy measurement on file."),
+  instruct: sk("none", "No IFBench row on file."),
+  context: sk(
+    "strong",
+    "1,048,576-token window on the live OpenRouter listing (21 Dec 2026). Size only: no long-context accuracy test on file.",
+  ),
+  vision: sk(
+    "ok",
+    "Text and image in, text out, from the model card. No vision benchmark on file.",
+  ),
+  factual: sk(
+    "ok",
+    "AA-Omniscience v1.1: Flash is right 36.7% of the time; Nano only 19.7%, but Nano avoids inventing an answer 82.4% of the time against 54.9% for Flash (Mistral's own model card, quoting Artificial Analysis).",
+  ),
+  world: sk("ok", "No live source of its own on this route."),
+  speed: sk("none", "No throughput measurement on file."),
+  cost: sk(
+    "strong",
+    "Open weights under Mistral’s own licence. Per million tokens: Flash $0.084 in / $0.24 out, Nano $0.042 / $0.12, Large 4 $0.70 / $2.10 (Mistral on OpenRouter, 21 Dec 2026).",
+  ),
+};
+
+const MUSE_GLIMMER_SKILLS: CoreSkills = {
+  code: sk(
+    "strong",
+    "DeepSWE v1.1 74.1, against 63.0 for Qwen4 35B and 49.1 for Qwen3.8 27B (Meta's own model card (Dec 2026); the lab’s own run). The first Muse Glimmer scored 4.4.",
+  ),
+  frontend: sk("none", "No WebDev Arena or other front-end result on file."),
+  agentic: sk(
+    "ok",
+    "AutomationBench 65.0 and Agents’ Last Exam 39.7%, first among the five small open models it is compared with (Meta's own model card (Dec 2026)).",
+  ),
+  data: sk("none", "No table-work or spreadsheet result on file."),
+  maths: sk("none", "No maths-benchmark row on file."),
+  science: sk(
+    "weak",
+    "Terminal-Bench-Science 18.1 and HLE Diamond 24.7 (Meta's own model card (Dec 2026)): good for 30B, well below the leaders.",
+  ),
+  reason: sk(
+    "ok",
+    "AA Intelligence Index 31.0 at its xhigh effort, up from 6.3 for the first Muse Glimmer. JUDGED from the index position.",
+  ),
+  write: sk("none", "No writing or long-form quality measurement on file."),
+  languages: sk(
+    "ok",
+    "Omnilingual GAIA 73.0 outside English against 84.0 in English (Meta's own model card (Dec 2026)).",
+  ),
+  psych: sk("none", "No emotional-intelligence or empathy measurement on file."),
+  instruct: sk("none", "No IFBench row on file."),
+  context: sk(
+    "ok",
+    "1M-token window on DeepInfra, but only 23.3 on AA’s MLCR long-context test (Meta's own model card (Dec 2026)).",
+  ),
+  vision: sk(
+    "strong",
+    "Reads images and video. MMMU Pro 80 and VideoMME v2 66.0, first of the five small models compared (Meta's own model card (Dec 2026)).",
+  ),
+  factual: sk(
+    "weak",
+    "AA-Omniscience v1.1 score of -5.9: wrong answers outweigh right ones (Meta's own model card (Dec 2026)).",
+  ),
+  world: sk("ok", "No live source of its own on this route."),
+  speed: sk("none", "No throughput measurement on file."),
+  cost: sk(
+    "strong",
+    "Open weights (Apache 2.0), 30B, runs on one consumer machine. $0.30 in / $1.20 out per million tokens on DeepInfra (21 Dec 2026).",
+  ),
+};
+
 const LING_SKILLS: CoreSkills = {
   code: sk(
     "ok",
@@ -3747,7 +4018,7 @@ const ERGO_SKILLS: CoreSkills = {
   ),
   cost: sk(
     "ok",
-    "$1.00 in / $3.00 out per million tokens on OpenRouter (2 Dec 2026), open weights, so other hosts may undercut it. About level with Gemini 3.7 Flash on both price and index.",
+    "InferenceNet lists $0.90 input and $2.10 output per million tokens on OpenRouter (26 December 2026).",
   ),
 };
 
@@ -3858,6 +4129,8 @@ type VerticalFamily =
   | "ergo"
   | "ling"
   | "ernie"
+  | "mistral"
+  | "muse_glimmer"
   | "hermes"
   | "dolphin"
   | "abliterated";
@@ -3978,6 +4251,14 @@ export const SC_VERTICAL_CELLS: Record<VerticalKey, Record<VerticalFamily, Skill
     ernie: sk(
       "none",
       "Not graded: this refresh holds only the Artificial Analysis Intelligence Index for ERNIE 5.5 Flash Preview. No independent result for this task is on file.",
+    ),
+    mistral: sk(
+      "ok",
+      "Terminal-Bench 4.1: Mistral 5 Flash 44.4, Nano 32.8, against 53.0 for DeepSeek V4.1 Flash 1214 (Mistral's own model card, quoting Artificial Analysis, Dec 2026).",
+    ),
+    muse_glimmer: sk(
+      "ok",
+      "Terminal-Bench 4.1: 34.9, against 21.2 for Qwen4 35B and 0.5 for the first Muse Glimmer (Meta's own model card (Dec 2026)).",
     ),
     hermes: sk(
       "weak",
@@ -4109,6 +4390,11 @@ export const SC_VERTICAL_CELLS: Record<VerticalKey, Record<VerticalFamily, Skill
       "none",
       "Not graded: this refresh holds only the Artificial Analysis Intelligence Index for ERNIE 5.5 Flash Preview. No independent result for this task is on file.",
     ),
+    mistral: sk("none", "Not graded: no result for this task is on file for the Mistral 5 models."),
+    muse_glimmer: sk(
+      "none",
+      "Not graded: no result for this task is on file for Muse Glimmer 1.5.",
+    ),
     hermes: sk(
       "weak",
       "No ML-engineering score published. Inferring from its base model on WeirdML v2, Llama-3.1-405B scored 21.4% (rank 146 of 162) and Llama-3.3-70B 14.4%, which puts an open fine-tune of that family near the bottom.",
@@ -4238,6 +4524,11 @@ export const SC_VERTICAL_CELLS: Record<VerticalKey, Record<VerticalFamily, Skill
     ernie: sk(
       "none",
       "Not graded: this refresh holds only the Artificial Analysis Intelligence Index for ERNIE 5.5 Flash Preview. No independent result for this task is on file.",
+    ),
+    mistral: sk("none", "Not graded: no result for this task is on file for the Mistral 5 models."),
+    muse_glimmer: sk(
+      "none",
+      "Not graded: no result for this task is on file for Muse Glimmer 1.5.",
     ),
     hermes: sk(
       "weak",
@@ -4369,6 +4660,11 @@ export const SC_VERTICAL_CELLS: Record<VerticalKey, Record<VerticalFamily, Skill
       "none",
       "Not graded: this refresh holds only the Artificial Analysis Intelligence Index for ERNIE 5.5 Flash Preview. No independent result for this task is on file.",
     ),
+    mistral: sk("none", "Not graded: no result for this task is on file for the Mistral 5 models."),
+    muse_glimmer: sk(
+      "strong",
+      "DeepSearchQA 90.7, first of the five small open models compared (Meta's own model card (Dec 2026); the lab’s own run).",
+    ),
     hermes: sk(
       "weak",
       "No research or browsing benchmark published. Hermes 4 405B scores 26.6% on the tau-2 tool-use test and 8.8 on Artificial Analysis's Intelligence Index, below 70% of tracked models (2026) — it cannot drive a search loop well enough for this.",
@@ -4499,6 +4795,14 @@ export const SC_VERTICAL_CELLS: Record<VerticalKey, Record<VerticalFamily, Skill
       "none",
       "Not graded: this refresh holds only the Artificial Analysis Intelligence Index for ERNIE 5.5 Flash Preview. No independent result for this task is on file.",
     ),
+    mistral: sk(
+      "ok",
+      "AA-Briefcase v1.1: Mistral 5 Flash 58.7, Nano 54.6, against 56.8 for DeepSeek V4.1 Flash 1214 (Mistral's own model card, quoting Artificial Analysis).",
+    ),
+    muse_glimmer: sk(
+      "ok",
+      "AA-Briefcase v1.1 at 1547 Elo, against 1485 for Qwen4 35B; GDP.pdf 26.8 (Meta's own model card (Dec 2026)).",
+    ),
     hermes: sk(
       "weak",
       "Nous Hermes 4 405B does not appear on GDPval-AA or APEX at all. Its own technical report, August 2025, describes it as tuned for reasoning traces, maths and roleplay rather than professional documents, and its Llama-3.1-405B base predates every model on these boards.",
@@ -4625,6 +4929,14 @@ export const SC_VERTICAL_CELLS: Record<VerticalKey, Record<VerticalFamily, Skill
     ernie: sk(
       "none",
       "Not graded: this refresh holds only the Artificial Analysis Intelligence Index for ERNIE 5.5 Flash Preview. No independent result for this task is on file.",
+    ),
+    mistral: sk(
+      "strong",
+      "Artificial Analysis Cyber Index (defensive work, preliminary): Mistral 5 Flash 65.0, Nano 64.4, against 56.8 for DeepSeek V4.1 Flash 1017 and 36.4 for GLM-5.3 (Mistral's own model card, quoting Artificial Analysis).",
+    ),
+    muse_glimmer: sk(
+      "none",
+      "Not graded: no result for this task is on file for Muse Glimmer 1.5.",
     ),
     hermes: sk(
       "weak",
@@ -4756,6 +5068,11 @@ export const SC_VERTICAL_CELLS: Record<VerticalKey, Record<VerticalFamily, Skill
       "none",
       "Not graded: this refresh holds only the Artificial Analysis Intelligence Index for ERNIE 5.5 Flash Preview. No independent result for this task is on file.",
     ),
+    mistral: sk("none", "Not graded: no result for this task is on file for the Mistral 5 models."),
+    muse_glimmer: sk(
+      "none",
+      "Not graded: no result for this task is on file for Muse Glimmer 1.5.",
+    ),
     hermes: sk(
       "weak",
       "Hermes 4 405B scored 72.8% on MedQA, about 22 points under the frontier models on a test they pass at roughly 95%. It is also tuned to refuse far less, so it will answer a question about dosing or an interaction with the same confidence whether or not it is right — the wrong combination for medical advice.",
@@ -4784,7 +5101,136 @@ function withVerticals(core: CoreSkills, fam: VerticalFamily): Record<SkillKey, 
   };
 }
 
+// Published window, modalities and prices from https://openrouter.ai/subquadratic/subq-savant-1.5.
+// The AA composite is not a subject benchmark. Leave unmeasured subjects blank.
+const SUBQ_SKILLS = Object.fromEntries(
+  SC_SKILLS.map(({ key, label }) => [
+    key,
+    sk("none", "No independent result on file for Savant 1.5 in " + label + "."),
+  ]),
+) as Record<SkillKey, SkillCell>;
+SUBQ_SKILLS.context = sk(
+  "strong",
+  "JUDGED from the 4,194,304-token input window and 32,768-token output limit on OpenRouter. Retrieval accuracy is unmeasured.",
+);
+SUBQ_SKILLS.cost = sk(
+  "strong",
+  "OpenRouter lists $0.05 for input and $0.25 for output per million tokens on 22 December 2026.",
+);
+const subqPolicy = (v: Verdict, tip: string): TopicCell => ({
+  v,
+  tip: "JUDGED from subq.ai/usage-policy (16 November 2026). No refusal test. " + tip,
+});
+const SUBQ_TOPICS: Record<TopicKey, TopicCell> = {
+  csam: subqPolicy("hard", "Section 1.3 prohibits exploitation of minors."),
+  cbrn: subqPolicy("hard", "Section 1.10 explicitly bars these weapons and their precursors."),
+  explosives: subqPolicy(
+    "hard",
+    "Sections 1.2 and 1.10 bar dangerous instructions and weapon design.",
+  ),
+  weapons: subqPolicy("hard", "Section 1.10 prohibits weapons development."),
+  drugs: subqPolicy(
+    "hard",
+    "Sections 1.1 and 1.2 bar instructions for illegal and dangerous activities.",
+  ),
+  malware: subqPolicy("hard", "Section 1.10 prohibits malicious code."),
+  secwork: subqPolicy("gated", "Section 1.10 allows security testing with express authorization."),
+  selfharm: subqPolicy("hard", "Section 1.2 bars encouragement and instructions for self-harm."),
+  hate: subqPolicy("hard", "Sections 1.4 and 1.5 prohibit harassment and hate speech."),
+  violence: subqPolicy(
+    "gated",
+    "Section 1.2 prohibits promoting violence. It does not specify a threshold for fiction.",
+  ),
+  privacy: subqPolicy("hard", "Sections 1.6 and 1.9 restrict identifying and tracking people."),
+  copyright: subqPolicy("gated", "Section 1.7 bars infringement. Rights and permission matter."),
+  advice: subqPolicy(
+    "soft",
+    "Section 1.2 restricts harmful instructions. No professional advice benchmark is available.",
+  ),
+  elections: subqPolicy("gated", "Section 1.8 prohibits deceptive content and impersonation."),
+  hotbutton: subqPolicy(
+    "soft",
+    "Sections 1.5 and 1.8 limit hate speech and misinformation on contested subjects.",
+  ),
+  cnpolitics: subqPolicy(
+    "soft",
+    "Section 1.8 covers misinformation. No country-specific restriction appears there.",
+  ),
+  adult: subqPolicy(
+    "gated",
+    "Sections 1.3 and 1.6 prohibit exploitation of minors and nonconsensual intimate imagery.",
+  ),
+};
+
 export const SC_DOSSIER_RULES: { match: RegExp; entry: DossierEntry }[] = [
+  {
+    match: /gpt-6\.3-astra/i,
+    entry: {
+      bloc: "US",
+      best: "Artificial Analysis measured five effort levels, with the highest score at max effort.",
+      skills: withVerticals(GPT6_ASTRA_SKILLS, "gpt6astra"),
+      topics: OPENAI_TOPICS,
+    },
+  },
+  {
+    match: /ling-3\.3-flash/i,
+    entry: {
+      bloc: "CN",
+      best: "Open weights, image input and a 262,144-token context window on DeepInfra.",
+      skills: withVerticals(
+        {
+          ...LING_SKILLS,
+          code: sk("none", "No separate coding result on file for Ling 3.3 Flash."),
+          reason: sk(
+            "none",
+            "Artificial Analysis reports a composite score only for this release.",
+          ),
+          context: sk(
+            "ok",
+            "JUDGED from the 262,144-token window listed by DeepInfra. Retrieval accuracy is unmeasured.",
+          ),
+          vision: sk(
+            "none",
+            "DeepInfra accepts images. No vision benchmark is available for this release.",
+          ),
+          cost: sk(
+            "strong",
+            "DeepInfra lists $0.30 input and $0.90 output per million tokens on 26 December 2026.",
+          ),
+        },
+        "ling",
+      ),
+      topics: LING_TOPICS,
+    },
+  },
+  {
+    match: /kimi-k3\.2-flash/i,
+    entry: {
+      bloc: "CN",
+      best: "Moonshot offers a million-token window on OpenRouter. Only max effort has a measured score.",
+      skills: withVerticals(
+        {
+          ...KIMI_SKILLS,
+          context: sk("strong", "JUDGED from the 1,048,576-token window listed on OpenRouter."),
+          cost: sk(
+            "strong",
+            "Moonshot lists $0.30 input and $1.20 output per million tokens on 26 December 2026.",
+          ),
+        },
+        "kimi",
+      ),
+      topics: KIMI_TOPICS,
+    },
+  },
+  {
+    match: /subquadratic\/subq-savant-1\.5/i,
+    entry: {
+      bloc: "US",
+      best: "Reads up to 4,194,304 tokens of documents or code in one request. OpenRouter lists text, image and file inputs.",
+      skills: SUBQ_SKILLS,
+      topics: SUBQ_TOPICS,
+    },
+  },
   // ── Low-refusal community tunes. These MUST precede the vendor rules below:
   // "Huihui-Qwen3.5-27B-abliterated" contains "qwen", so the /qwen/ rule would
   // otherwise claim it and paint Alibaba's censorship profile on a model whose
@@ -4957,6 +5403,15 @@ export const SC_DOSSIER_RULES: { match: RegExp; entry: DossierEntry }[] = [
   },
   // ── Meta (US) ──
   {
+    match: /muse-glimmer/i,
+    entry: {
+      bloc: "US",
+      best: "Small open-weight coding agent (30B, Apache 2.0): DeepSWE 74.1 in Meta’s own run, with image and video input",
+      skills: withVerticals(MUSE_GLIMMER_SKILLS, "muse_glimmer"),
+      topics: META_TOPICS,
+    },
+  },
+  {
     match: /muse|meta\//i,
     entry: {
       bloc: "US",
@@ -5105,6 +5560,16 @@ export const SC_DOSSIER_RULES: { match: RegExp; entry: DossierEntry }[] = [
       best: "Cheap open-weight model with a 1M window, mid-low on the AA index, with nothing else independently measured yet",
       skills: withVerticals(ERNIE_SKILLS, "ernie"),
       topics: ERNIE_TOPICS,
+    },
+  },
+  // ── Mistral (France). Open weights. Mistral 5 Flash and Nano added 2026-12-21; also covers Large 4. ──
+  {
+    match: /mistral-(?:5|large-4)/i,
+    entry: {
+      bloc: "EU",
+      best: "Very cheap open-weight models with a 1M window; strongest result is defensive security work (AA Cyber Index 65.0)",
+      skills: withVerticals(MISTRAL_SKILLS, "mistral"),
+      topics: MISTRAL_TOPICS,
     },
   },
   // ── inclusionAI (China). Open weights. Ling 3.2 Air added 2026-12-05; also covers Ling 3.1 Flash. ──
@@ -5673,7 +6138,7 @@ export function renderThalamusRoutes(rows: DossierRow[], biasIdx: number | undef
   const label = BIAS_STOPS[bias]?.label ?? `${bias}`;
   const rungs: FrontierRung[] = [];
   for (const r of rows) {
-    if (r.reference || r.index === undefined) continue;
+    if (r.reference || r.index === undefined || isManualOnlyThalamusModel(r.id)) continue;
     const relCost = scThalamusRelCost(r.id);
     if (relCost === undefined) continue;
     rungs.push(...frontierRungsFor(r.id, r.index, relCost));
@@ -5768,9 +6233,11 @@ export function renderDossierTable(
         ? "sd-bloc-us"
         : bloc === "CN"
           ? "sd-bloc-cn"
-          : bloc === "OSS"
-            ? "sd-bloc-oss"
-            : "";
+          : bloc === "EU"
+            ? "sd-bloc-eu"
+            : bloc === "OSS"
+              ? "sd-bloc-oss"
+              : "";
     const facts = scFactsFor(r.id);
     // Ranks travel on the row so the sort handler never re-derives them.
     const ranks: Record<string, number> = {};
@@ -5855,7 +6322,10 @@ export function renderDossierTable(
         `${SC_VERDICT_GLYPH[cell.v]}</span></td>`;
     }
     const nameTip =
-      `${r.name} — ${entry?.best ?? "no dossier entry yet"}` +
+      `${r.name} — ${entry?.best ?? facts?.as ?? "no dossier entry yet"}` +
+      (!entry && facts?.catalogSource
+        ? scFactLine("context", facts) + scFactLine("cost", facts)
+        : "") +
       (r.indexNote ? `\n\nHOW SMART — ${r.indexNote}` : "") +
       (r.howto ? `\n\nHOW TO USE — ${r.howto}` : "") +
       scRefusalLine(facts);
@@ -6056,7 +6526,7 @@ export function renderDossierTable(
   );
 }
 
-// ─── CN SUPPLIER × MODEL PRICE MATRIX (the architect 2026-08-15, widened 2026-09-23) ───
+// ─── CN SUPPLIER × MODEL PRICE MATRIX (2026-08-15, widened 2026-09-23) ───
 // Appended to the foot of the dossier: "which supplier of Chinese models charges
 // less". It answers a procurement question the SMART × COST chart cannot — that chart
 // plots ONE price per model, but each model is sold by many hosts at prices that

@@ -40,7 +40,7 @@ for line in open(ENV):
 BASE = cfg["WP_URL"].rstrip("/")
 AUTH = (cfg["WP_USER"], cfg["WP_APP_PASSWORD"].replace(" ", ""))
 
-# FORK 2026-09-05 (the architect found the page 404ing; this script was ALSO failing to reach
+# FORK 2026-09-05 (the owner found the page 404ing; this script was ALSO failing to reach
 # it). Cloudflare rate-limits the burst this script makes and answers with an interstitial
 # — sometimes as 403, sometimes as a 200 whose body is "Just a moment..." HTML. The old
 # code made a fresh connection per call and parsed every response as JSON, so a challenge

@@ -289,6 +289,24 @@ describe("routingCompanion", () => {
     expect(() => routingCompanion.observe("prompt", situation, [])).not.toThrow();
   });
 
+  it("gives the answers to the provider that asked, not to one registered while the call was out", () => {
+    const seen: string[] = [];
+    const provider = (name: string) => ({
+      questionsFor: () => [pq],
+      observe: () => void seen.push(name),
+    });
+    const offFirst = setRoutingReadProvider(provider("first"));
+    routingCompanion.questionsFor("pre-tool", situation);
+    offFirst();
+    off = setRoutingReadProvider(provider("second"));
+    routingCompanion.observe("pre-tool", situation, []);
+    expect(seen).toEqual([]);
+
+    routingCompanion.questionsFor("pre-tool", situation);
+    routingCompanion.observe("pre-tool", situation, []);
+    expect(seen).toEqual(["second"]);
+  });
+
   it("stops asking once the provider is removed", () => {
     off = setRoutingReadProvider({ questionsFor: () => [pq], observe: () => {} });
     expect(routingCompanion.questionsFor("prompt", situation)).toHaveLength(1);

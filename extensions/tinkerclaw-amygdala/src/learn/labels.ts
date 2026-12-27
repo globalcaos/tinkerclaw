@@ -49,11 +49,16 @@ export class LabelService {
       weight: WEIGHT[source],
       ts: this.now(),
     };
+    // One decision counts once each way, however often it is labelled.
+    const counted = this.store
+      .labelsFor(i.targetId)
+      .some((x) => (x.kind === "judge" || x.kind === "useful") && x.value === i.value);
     this.store.addLabel(l);
     if (
       i.targetKind === "decision" &&
       (i.kind === "judge" || i.kind === "useful") &&
-      i.value !== 0
+      i.value !== 0 &&
+      !counted
     ) {
       const { situation, questionIds } = this.driversOf(i.targetId);
       if (situation) {

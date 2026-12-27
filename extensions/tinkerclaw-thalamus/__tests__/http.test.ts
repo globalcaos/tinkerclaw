@@ -2,7 +2,9 @@ import { EventEmitter } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { describe, expect, it, vi } from "vitest";
 import {
+  createDigestHandler,
   createShortlistHandler,
+  DIGEST_PATH,
   MAX_BODY_BYTES,
   newToken,
   SHORTLIST_PATH,
@@ -147,6 +149,36 @@ describe("the Claude Code short-list route", () => {
     await h(req({ token: TOKEN, body: "{not json" }), r);
     expect(out.status).toBe(400);
   });
+
+  it("refuses JSON that is not an object, on the digest route too", async () => {
+    const prepare = vi.fn(async () => prepared());
+    const digest = vi.fn(async () => "d");
+    const routes = [
+      [SHORTLIST_PATH, createShortlistHandler({ prepare, sourceOf: () => "tinker" }, () => TOKEN)],
+      [DIGEST_PATH, createDigestHandler({ digest }, () => TOKEN)],
+    ] as const;
+    for (const [url, h] of routes) {
+      for (const b of ["null", "[]", "42", '"text"']) {
+        const { r, out } = res();
+        expect(await h(req({ url, token: TOKEN, body: b }), r)).toBe(true);
+        expect(out, `${url} ${b}`).toEqual({ status: 400, body: '{"error":"json"}' });
+      }
+    }
+    expect(prepare).not.toHaveBeenCalled();
+    expect(digest).not.toHaveBeenCalled();
+  });
+
+  it.each(["null", "true", "1", '"a prompt"', "[]"])(
+    "answers 400 to a JSON body that is not an object: %s",
+    async (raw) => {
+      const prepare = vi.fn(async () => prepared());
+      const h = createShortlistHandler({ prepare, sourceOf: () => "tinker" }, () => TOKEN);
+      const { r, out } = res();
+      expect(await h(req({ token: TOKEN, body: raw }), r)).toBe(true);
+      expect(out).toEqual({ status: 400, body: JSON.stringify({ error: "json" }) });
+      expect(prepare).not.toHaveBeenCalled();
+    },
+  );
 
   it("refuses a body over the limit", async () => {
     const h = createShortlistHandler(

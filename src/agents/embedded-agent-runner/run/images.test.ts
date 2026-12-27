@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { parseMessageWithAttachments } from "../../../gateway/chat-attachments.js";
 import { createHostSandboxFsBridge } from "../../test-helpers/host-sandbox-fs-bridge.js";
 import { createUnsafeMountedSandbox } from "../../test-helpers/unsafe-mounted-sandbox.js";
 import {
@@ -401,4 +402,42 @@ describe("detectAndLoadPromptImages", () => {
       await fs.rm(stateDir, { recursive: true, force: true });
     }
   });
+
+  // 2026-12-23: the gateway keeps an image over 2 MB in the media store and leaves media://inbound/<id> in the prompt.
+  // The loader looked for that name in the workspace folder, so the model never got the image.
+  it.each([false, true])(
+    "loads an image the gateway offloaded to the media store (workspaceOnly %s)",
+    async (workspaceOnly) => {
+      const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-native-image-offloaded-"));
+      const workspaceDir = path.join(stateDir, "workspace-agent");
+      await fs.mkdir(workspaceDir, { recursive: true });
+      const pngB64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/woAAn8B9FD5fHAAAAAASUVORK5CYII=";
+      const photo = Buffer.concat([Buffer.from(pngB64, "base64"), Buffer.alloc(2_000_001)]);
+      vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
+
+      try {
+        const sent = await parseMessageWithAttachments("What is in this photo?", [
+          { mimeType: "image/png", fileName: "photo.png", content: photo.toString("base64") },
+        ]);
+        expect(sent.imageOrder).toEqual(["offloaded"]);
+
+        const result = await detectAndLoadPromptImages({
+          prompt: sent.message,
+          imageOrder: sent.imageOrder,
+          workspaceDir,
+          model: { input: ["text", "image"] },
+          workspaceOnly,
+        });
+
+        expect(result.detectedRefs).toHaveLength(1);
+        expect(result.loadedCount).toBe(1);
+        expect(result.skippedCount).toBe(0);
+        expect(result.images).toHaveLength(1);
+      } finally {
+        vi.unstubAllEnvs();
+        await fs.rm(stateDir, { recursive: true, force: true });
+      }
+    },
+  );
 });

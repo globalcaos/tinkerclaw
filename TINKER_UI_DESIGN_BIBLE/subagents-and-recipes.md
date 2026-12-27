@@ -24,7 +24,7 @@ verify:
   - name: recipe-state helper script is executable
     cmd: test -x ~/src/tinkerclaw/scripts/openclaw-recipe-state.mjs
   - name: every slug→file resolver goes through recipe-locate.ts, and triggers: are scored (FORK 2026-09-02)
-    cmd: python3 -c 'import os; r=lambda p: open(os.path.expanduser("~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/"+p)).read(); m=r("recipe-matcher.ts"); assert "collectRecipeTargets" in m and "parsed.triggers" in m and "st.mtimeMs" in m, "recipe-matcher.ts no longer scans via recipe-locate / folds triggers: / keys the cache on file mtimes — coding playbooks go back to confidence:low and edits inside category folders go stale"; assert "findRecipeFile" in r("recipe-runner.ts") and "findRecipeFile" in r("recipe-rpcs.ts"), "runner loadRecipeText or prefrontal.recipe.read stopped resolving through recipe-locate.ts — a uses: target in coding/ becomes unloadable again"; assert "SCAN_MAX_DEPTH" in r("recipe-locate.ts")'
+    cmd: python3 -c 'import os; r=lambda p: open(os.path.expanduser("~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/"+p)).read(); m=r("recipe-matcher.ts"); assert "collectRecipeTargets" in m and "parsed.triggers" in m and "st.mtimeMs" in m, "recipe-matcher.ts no longer scans via recipe-locate / folds triggers: / keys the cache on file mtimes — coding playbooks go back to confidence:low and edits inside category folders go stale"; assert "locateRecipe" in r("recipe-runner.ts") and "locateRecipe" in r("recipe-rpcs.ts"), "runner loadRecipeText or prefrontal.recipe.read stopped resolving through recipe-locate.ts — a uses: target in coding/ becomes unloadable again"; assert "SCAN_MAX_DEPTH" in r("recipe-locate.ts")'
   - name: the coding pipeline composes its seven sub-recipes by slug (FORK 2026-09-02)
     cmd: python3 -c 'import os,re; d=os.path.expanduser("~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipes/"); f=open(d+"coding/feature.md").read(); uses=re.findall(r"^uses: ([a-z-]+)$", f, re.M); assert uses==["brainstorm-gate","implementation-plan","parallel-build","test-hardening","verification-gate","code-review","finish-branch"], uses; [open(p) for p in [d+"brainstorm-gate/recipe.md", d+"implementation-plan/recipe.md", d+"coding/parallel-build.md", d+"coding/test-hardening.md", d+"verification-gate/recipe.md", d+"coding/code-review.md", d+"coding/finish-branch.md"]]'
   - name: recipe-runner emits recipe-state (onRecipeState sink) and recipe-rpcs forwards it to fork.prefrontal.setRecipe (18e618d241 — closes the dead RECIPES panel)
@@ -35,16 +35,16 @@ verify:
     cmd: bash -lc 'count=$(grep -l "^schema: \"kit/1.0\"" ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/kits/*/kit.md 2>/dev/null | wc -l); test "$count" -ge 10 || (echo "only $count kits found"; exit 1)'
   - name: every kit.md parses cleanly via yaml + carries slug/title/summary
     cmd: python3 -c 'import os,re,yaml,sys; r1=os.path.expanduser("~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/kits"); r2=os.path.expanduser("~/.openclaw/workspace/kits"); bad=[]; [bad.append(f+" (parse/field err)") if not all(yaml.safe_load(re.search(r"^---\n(.+?)\n---",open(f).read(),re.DOTALL).group(1)).get(k) for k in ["slug","title","summary"]) else None for root in [r1,r2] if os.path.isdir(root) for a in os.listdir(root) for f in ([os.path.join(root,a,"kit.md")] if os.path.isfile(os.path.join(root,a,"kit.md")) else [os.path.join(root,a,b,"kit.md") for b in os.listdir(os.path.join(root,a)) if os.path.isdir(os.path.join(root,a,b)) and os.path.isfile(os.path.join(root,a,b,"kit.md"))])]; sys.exit(1) if bad else print("ok "+str(len([f for root in [r1,r2] if os.path.isdir(root) for a in os.listdir(root) for f in ([os.path.join(root,a,"kit.md")] if os.path.isfile(os.path.join(root,a,"kit.md")) else [os.path.join(root,a,b,"kit.md") for b in os.listdir(os.path.join(root,a)) if os.path.isdir(os.path.join(root,a,b)) and os.path.isfile(os.path.join(root,a,b,"kit.md"))])]))+" kits")'
-  - name: every parallelism.groups in our kits is a valid step-index covering exit=2
+  - name: every parallelism.groups in our recipes holds each step exactly once exit=2
     cmd: |
       cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && python3 << 'PYEOF'
-      import os, glob, sys
+      import glob, re, sys
       try:
           import yaml
       except Exception:
           sys.exit(0)  # yaml not available; skip silently
       bad = []
-      for fp in glob.glob("extensions/tinkerclaw-prefrontal/kits/*/kit.md"):
+      for fp in glob.glob("extensions/tinkerclaw-prefrontal/recipes/**/*.md", recursive=True):
           text = open(fp).read()
           m = text.find("---\n")
           if m < 0: continue
@@ -60,7 +60,8 @@ verify:
           if not isinstance(groups, list):
               bad.append(f"{fp}: parallelism.groups missing or not a list"); continue
           body = text[e + 5:]
-          step_count = sum(1 for ln in body.split("\n") if ln.startswith("### ") and ln[4:5].isdigit())
+          step_count = len(re.findall(r"^#{1,6}\s+\d+\.\s+", body, re.M))
+          if step_count == 0: continue
           seen = set()
           for g in groups:
               if not isinstance(g, list):
@@ -72,6 +73,8 @@ verify:
                       bad.append(f"{fp}: step {idx} appears in multiple groups")
                   else:
                       seen.add(idx)
+          if len(seen) != step_count:
+              bad.append(f"{fp}: groups hold {len(seen)} of {step_count} steps")
       if bad:
           print("\n".join(bad)); sys.exit(1)
       PYEOF
@@ -83,10 +86,10 @@ verify:
     cmd: python3 -c 'import os; r=open(os.path.expanduser("~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-runner.ts")).read(); assert "resume?" in r and "onCheckpoint" in r and "collectPriorArtifacts" in r and "withPriorArtifacts" in r and "ARTIFACT_DIGEST_MAX" in r, "recipe-runner.ts lost a U5 checkpointing seam (resume / onCheckpoint / prior-artifact carry-forward)"; s=open(os.path.expanduser("~/src/tinkerclaw/src/gateway/protocol/schema/prefrontal-kit.ts")).read(); assert "resume:" in s, "prefrontal-kit.ts schema lost the resume field"; p=open(os.path.expanduser("~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-rpcs.ts")).read(); assert "resume: p.resume === true" in p, "recipe-rpcs.ts no longer gates auto-resume on explicit resume:true (silent re-attach is the architect-forbidden default)"'
   - name: U6 skill-library — extract/library/invocation modules present, fork.skill.* RPCs wired, library injected into the engram-consolidate cron
     cmd: python3 -c 'import os; b=os.path.expanduser("~/src/tinkerclaw/src/memory/engram"); lib=open(os.path.join(b,"skill-library.ts")).read(); assert "createSkillLibrary" in lib and "recordOutcome" in lib and "verifiedCode" in lib and "SKILL_DEDUP_JACCARD" in lib, "skill-library.ts lost a U6 invariant (never-delete + recordOutcome + verifiedCode opt-in + dedup)"; ex=open(os.path.join(b,"skill-extraction.ts")).read(); assert "isSkillWorthy" in ex and "extractSkill" in ex, "skill-extraction.ts lost the worthiness gate / extractor"; inv=open(os.path.join(b,"skill-invocation.ts")).read(); assert "invokeSkill" in inv and "recordSkillOutcome" in inv, "skill-invocation.ts lost invokeSkill/recordSkillOutcome"; rpc=open(os.path.expanduser("~/src/tinkerclaw/src/fork/skill-rpc.ts")).read(); assert "fork.skill.search" in rpc and "fork.skill.recordOutcome" in rpc, "skill-rpc.ts lost the fork.skill.* RPCs"; cron=open(os.path.expanduser("~/src/tinkerclaw/src/cron/jobs/engram-consolidate.ts")).read(); assert "createSkillLibrary" in cron, "engram-consolidate.ts no longer injects the SkillLibrary — skills are never extracted"'
-  - name: fork.skill.search is live on the running gateway (VERIFIED 2026-06-02 / 06f8647fdc — read-only, never runs a model)
-    cmd: python3 -c 'import subprocess; r=subprocess.run(["openclaw","gateway","call","fork.skill.search","--params","{\"query\":\"test\",\"k\":1}"],capture_output=True,text=True); assert "\"ok\"" in r.stdout, r.stdout[-400:]'
+  - name: fork.skill.search is live (U6, k=1, read-only search may use embeddings)
+    cmd: node ~/src/tinkerclaw/scripts/bible/skill-search-probe.mjs one
   - name: U11 external recipe acquisition — cc-skills-bridge transpiler present, recipe.search has a local fallback, recipe.install has a transitive dep resolver
-    cmd: python3 -c 'import os; b=open(os.path.expanduser("~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/cc-skills-bridge.ts")).read(); assert "skillMdToRecipeSpec" in b and "buildBridgedKitMd" in b and "BRIDGED_AUTHORED_BY" in b and "assertNoSymlink" in b, "cc-skills-bridge.ts lost the SKILL.md->RecipeSpec transpiler / symlink guard"; p=open(os.path.expanduser("~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-rpcs.ts")).read(); assert "installDeps" in p and "splitDepRef" in p and "source: \"local\" as const" in p, "recipe-rpcs.ts lost the U11 transitive dep resolver or the recipe.search local fallback"'
+    cmd: python3 -c 'import os; b=open(os.path.expanduser("~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/cc-skills-bridge.ts")).read(); assert "skillMdToRecipeSpec" in b and "buildBridgedKitMd" in b and "BRIDGED_AUTHORED_BY" in b and "assertNoSymlink" in b, "cc-skills-bridge.ts lost the SKILL.md->RecipeSpec transpiler / symlink guard"; p=open(os.path.expanduser("~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-rpcs.ts")).read(); assert "fetchDeps" in p and "splitDepRef" in p and "source: \"local\" as const" in p, "recipe-rpcs.ts lost the U11 transitive dep resolver or the recipe.search local fallback"'
   - name: U12 marketplace — versioning/immutability/resolution + clamped rating tie-break, composed AFTER U1 feedback (precedence base->feedback->rating)
     cmd: python3 -c 'import os; m=open(os.path.expanduser("~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-marketplace.ts")).read(); assert "bumpVersion" in m and "resolveVersion" in m and "hasVersion" in m and "getRatingBonusSync" in m and "makeRatingLookup" in m, "recipe-marketplace.ts lost a U12 semantics primitive"; km=open(os.path.expanduser("~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-matcher.ts")).read(); assert "ratingScoreDelta" in km and "fitnessFeedbackDelta" in km and "RATING_CLAMP" in km, "recipe-matcher.ts lost the rating/fitness deltas"; i=km.index("if (feedback)"); j=km.index("if (rating)"); assert 0 <= i < j, "scoreRecipe precedence regressed: rating must be folded in AFTER feedback (base -> feedback -> rating)"; p=open(os.path.expanduser("~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-rpcs.ts")).read(); assert "hasVersion" in p and "bumpVersion" in p, "recipe-rpcs.ts publish lost the version-bump / immutability gate"'
   - name: SS3 `invoke skill:` directive recognized by BOTH io-scanners (order-independence)
@@ -126,9 +129,9 @@ verify:
   - name: SS5a recovery-budget.ts exists, is PURE (no node:fs), and derives the retry bound (deriveRecoveryRetryBudget)
     cmd: test -f ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recovery-budget.ts && ! grep -q 'node:fs' ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recovery-budget.ts && grep -Fq 'export function deriveRecoveryRetryBudget' ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recovery-budget.ts
   - name: SS5a onError directive is recognized by the io-scanner (OTHER_DIRECTIVE_RE includes onError)
-    cmd: grep -Fq 'onError):|^invoke' ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-types.ts
-  - name: SS5a done-partial is a non-aborting settlement outcome in the runner
-    cmd: grep -Fq 'outcome: "done-partial"' ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-runner.ts
+    cmd: grep -Fq 'keep|onError|allow-tools' ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-types.ts
+  - name: SS5a a step that lost something (onError continue-partial) settles without ending the recipe
+    cmd: grep -Fq 'kind: "partial-completion"' ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-runner.ts
   - name: SS5a classified-error envelope present in recipe-types.ts (ClassifiedError + isRecoverableKind)
     cmd: grep -Fq 'export interface ClassifiedError' ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-types.ts && grep -Fq 'export function isRecoverableKind' ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-types.ts
   - name: SS5a plan-store.ts durably persists PlanStep.error (error64 base64 line, like artifact64/output64)
@@ -162,7 +165,7 @@ verify:
   - name: SS5b matcher keys recipe fitness by the exact owner/slug recipeId (not the bare slug)
     cmd: grep -Fq 'owner: string' ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-matcher.ts && grep -Fq 'feedback(kit.owner' ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-matcher.ts
   - name: Recipe edits SURVIVE git pull — ~/.openclaw/recipes overlay has read-precedence (runner + recipe.read RPC) + the save endpoint write-redirects to it
-    cmd: grep -Fq 'export function resolveRecipeOverlayDir' ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-runner.ts && grep -Fq 'resolveRecipeOverlayDir(), slug' ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-rpcs.ts && grep -Fq '.openclaw/recipes' ~/src/tinkerclaw/extensions/tinkerclaw-tinker/index.ts
+    cmd: grep -Fq 'export function resolveRecipeOverlayDir' ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-runner.ts && grep -Fq 'overlay: resolveRecipeOverlayDir()' ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-rpcs.ts && grep -Fq '.openclaw/recipes' ~/src/tinkerclaw/extensions/tinkerclaw-tinker/index.ts
   - name: Agent-freedom — default runRecipe path is live-dispatch (no confirm/dry-run stopper); contract test pins it
     cmd: test -f ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/__tests__/recipe-run-no-stopper.test.ts && grep -Fq 'dryRun' ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/__tests__/recipe-run-no-stopper.test.ts
   - name: Overseer DERIVES its loop bound EVERYWHERE (no frozen cap) — the per-turn engine (src/fork/overseer.ts) AND the recipe-runner loop both use deriveOverseerLoopBudget (canonical in src/fork, re-exported to the extension); right-side keep-going bubble via onKeepGoing
@@ -179,7 +182,7 @@ verify:
     cmd: grep -Fq 'export function createVarStore' ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-var-store.ts && grep -Fq 'recipe-vars.json' ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-var-store.ts && grep -Fq '0o600' ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-var-store.ts
   - name: P0 recipe-vars.json — tracked in the PRIVATE jarvis-brain repo (recoverable on crash), NEVER the public fork; non-credential config only
     cmd: grep -Fq '!recipe-vars.json' ~/.openclaw/.gitignore && ! git -C ~/src/tinkerclaw ls-files | grep -q 'recipe-vars.json'
-  - name: P0 missing-var clear-fail gate — missing-var ErrorKind + checkRequiredVars (no silent pass, no block-and-wait)
+  - name: P0 missing-var clear-fail gate — missing-var ErrorKind + checkRequiredVars (no silent pass; the run waits for a value only with askIfMissing)
     cmd: grep -Fq '"missing-var"' ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-types.ts && grep -Fq 'export function checkRequiredVars' ~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipe-runner.ts
   - name: P0 SS5b spawn-flag fix — the spawn CLI forwards allow-tools/max-tokens/max-tool-calls so enforcement reaches the recipe spawn path
     cmd: grep -Fq 'allow-tools' ~/src/tinkerclaw/scripts/openclaw-spawn-subagent.mjs && grep -Fq 'max-tool-calls' ~/src/tinkerclaw/scripts/openclaw-spawn-subagent.mjs
@@ -258,7 +261,7 @@ A subagent run records a `requesterSessionKey`; when the child settles, its comp
 A run also records `chatSessionKey`: the human chat it is SHOWN under. It is display only. The completion announcement still goes to `requesterSessionKey`, so the headless sink above keeps human tabs free of announce turns.
 
 - **Who sets it:** `fork.subagents.spawn` takes `chatSessionKey` from the caller and walks it to the top of the subagent → requester chain (`src/fork/chat-attribution.ts` `resolveChatSessionKey`): a subagent key is replaced by its run's stored chat, else by its requester, until a non-subagent key; the headless sink means "no chat". With no `chatSessionKey`, the requester's chain is walked. The CLIs send their worker's `$TC_SESSION_KEY` (`--chat` overrides; a detached orchestrate inner run uses its `--wake-session`); the orchestrate RPC forwards it to every unit spawn (`orchestration-deps.ts`).
-- **Who reads it:** `fork.subagents.children` (READ) lists every run with a chat that is running, or ended under 90 s ago, as kind `child` rows (`session` = the chat). The Tinker page polls it with the long-job census and draws them under the thinking indicator (longjob-rows.ts `childRow`): model icon, label, model name, elapsed; ✅ done / ❌ failed for the 90 s after. A click opens the child's work (see "Opening a child row" below). `fork.subagents.resolveChat` (READ) answers a session's root chat: `longjob run` asks it when its launcher is a subagent and stores `chat` in state.json; `/api/longjob/list` shows such a job under `chat` (`shownInChat`), while the wake stays on the launcher, which is the one waiting for the result.
+- **Who reads it:** `fork.subagents.children` (READ) lists every run with a chat that is running (for up to 12 hours; an older one with no end is a ghost and is left out), or ended under 90 s ago, as kind `child` rows (`session` = the chat). The Tinker page polls it with the long-job census and draws them under the thinking indicator (longjob-rows.ts `childRow`): model icon, label, model name, elapsed; ✅ done / ❌ failed for the 90 s after. A click opens the child's work (see "Opening a child row" below). `fork.subagents.resolveChat` (READ) answers a session's root chat: `longjob run` asks it when its launcher is a subagent and stores `chat` in state.json; `/api/longjob/list` shows such a job under `chat` (`shownInChat`), while the wake stays on the launcher, which is the one waiting for the result.
 - **Why in code, not in the prompt:** until this change the agent had to start a longjob watch row by hand for any child that outlived the turn. It forgot on 2026-11-25 and a 16-minute builder ran with no row. The prompts (subagent-helper.md wait contract item 5, orchestration-disposition.md detached fan-out) now say the row is automatic.
 - **Opening a child row (2026-11-25, owner: a click must show the child's detail as if it ran in the foreground):** a child row that names `childSessionKey` is openable (▸ / ▾) while it runs and during its ✅ / ❌ window. The click opens a trail under the same renderer and placement as a long job's (`job-trail.ts`: the feed's `.msg.assistant`, `.msg-thinking`, `.tool-row` that opens to its arguments and result through `expandedTools`), read-only, no composer. Its data is the child session's own `chat.history`, not tinker-prod-ui: a second `createJobTrailUi` (`childTrailUi`, its own storage key `tinker.childTrails.open`) with the fetcher from `child-trail.ts`. A Claude Code child's history has no seq cursor and folds a tool's result into its call's row, so the fetcher reads the whole history once (1000 rows), then a 20-row tail every 2.5 s while the child runs, matches rows by `__openclaw.externalId` (else seq), and hands the trail every entry with `reset` only when a row changed. A tail that reaches back to no known row triggers a whole re-read. The trail stays open after the row leaves the census (the child's session key is kept with the trail, across a reload too); it is then placed by its end time, or by its last row's time after a reload. Long-job rows keep their own trail. Opening a child after its 90 s window without having opened it before is not offered.
 - **Compatibility:** a gateway older than this change refuses the new orchestrate field (strict schema); the orchestrate CLI then asks again without it. An old gateway answers `fork.subagents.*` reads with "unknown method": the page draws no child rows and longjob keeps the row on its launcher.
@@ -269,7 +272,7 @@ A run also records `chatSessionKey`: the human chat it is SHOWN under. It is dis
 
 The kit/1.0 format is documented at https://www.journeykits.ai/api/docs/kit-md. Each kit is a markdown file (`kit.md`) with:
 
-- YAML frontmatter: `schema: "kit/1.0"`, `name`, `description`, `triggers[]`, `steps[]` (optional inline), `constraints[]`, `safety_notes[]`
+- YAML frontmatter: `schema: "kit/1.0"`, `slug`, `title`, `summary`, `tags[]` (a recipe/1.0 file says `triggers[]`), `steps[]` (optional inline), `constraints[]`, `safety_notes[]`
 - Markdown body: numbered Steps, each with a title + optional tool list + success criteria
 
 ### Kit RPCs
@@ -291,7 +294,7 @@ Eight RPCs in `prefrontal.kit.*` (was five; `run` added 2026-05-16, `author` + `
 
 ### Kit storage layout
 
-- **Source tree (bundled):** `extensions/tinkerclaw-prefrontal/kits/<slug>/kit.md`
+- **Source tree (bundled):** `extensions/tinkerclaw-prefrontal/recipes/`, as `<slug>/recipe.md` or `<category>/<name>.md` (the old home `kits/` is read only when `recipes/` is missing)
 - **Downloaded at install:** `~/.openclaw/workspace/kits/<owner>/<slug>/` (contains `kit.md` + any installed files)
 
 ### Sandbox enforcement
@@ -305,10 +308,12 @@ Every file path written by kit-install goes through `resolveSandboxPath`:
 
 ## Canonical kit translation contract
 
-There is exactly ONE kit data shape in this codebase. It is the kit.md frontmatter
-as defined by the kit/1.0 spec (https://www.journeykits.ai/api/docs/kit-md). The
-RPC `prefrontal.kit.list` parses every kit.md (both ours and downloaded) via
-`yaml.parse` and returns a normalized array:
+Playbooks on disk come in two frontmatter shapes: kit/1.0
+(https://www.journeykits.ai/api/docs/kit-md), with its matchable phrases in `tags`, and
+recipe/1.0, with them in `triggers`. The matcher folds both lists into one scored index
+(`recipe-matcher.ts`). The RPC `prefrontal.kit.list` parses every recipe file, ours and downloaded
+(`recipe.md`, the older `kit.md`, or a bare `<name>.md` in a category folder of ours), via `yaml.parse`
+and returns a normalized array:
 
 | Field      | Source                                                                                                     |
 | ---------- | ---------------------------------------------------------------------------------------------------------- |
@@ -319,38 +324,39 @@ RPC `prefrontal.kit.list` parses every kit.md (both ours and downloaded) via
 | `summary`  | frontmatter `summary` (block scalars folded by `yaml.parse`)                                               |
 | `tags`     | frontmatter `tags`                                                                                         |
 | `category` | derived: explicit `category` field → tag match → pattern fallback (parser-internal `inferCategory`)        |
-| `source`   | `"ours"` for `extensions/tinkerclaw-prefrontal/kits/*` / `"downloaded"` for `~/.openclaw/workspace/kits/*` |
-| `path`     | absolute path to kit.md                                                                                    |
+| `source`   | `"ours"` for `extensions/tinkerclaw-prefrontal/recipes/`, `"downloaded"` for `~/.openclaw/workspace/kits/` |
+| `path`     | absolute path to the recipe file                                                                           |
 
 **There is no `RECIPE_CATALOG` or any hand-coded kit list in the UI.** Adding a
-kit means dropping a kit.md on disk — the gateway picks it up and the UI shows
-it on next render. Deleting a kit means deleting the file.
+kit means dropping a `<slug>/recipe.md` (or `<category>/<name>.md`) into `recipes/` — the
+gateway picks it up and the UI shows it on next render. Deleting a kit means deleting the file.
 
 **Adding a new field to kit/1.0:** add it to `RecipeFrontmatter` type in
 `recipe-rpcs.ts`, surface it in the RPC response, consume it in the UI. Update the
 table above. The merge gate (verify block in this file's frontmatter) catches
-kit.md parse failures.
+parse failures of a `kit.md` in the old `kits/` and in the downloaded kits. No check
+reads all files of `recipes/`.
 
 ### Kit catalog
 
-Hand-written orchestration kits live at `~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/kits/`. Each subdirectory is a kit slug containing a `kit.md`.
+Hand-written orchestration kits live at `~/src/tinkerclaw/extensions/tinkerclaw-prefrontal/recipes/`: a directory `<slug>/` with a `recipe.md`, or a bare `<name>.md` in a category folder.
 
-Catalog entries (per `kits/CATALOG.md`):
+Some entries (paths under `recipes/`). `recipes/CATALOG.md` is kept by hand and lacks some; the full list is `<state dir>/prefrontal/recipe-index.json`, which the gateway publishes (see below). To improve a paper, the default is `writing/papers/adversarial-review-loop.md`; `revise-paper.md` is the pass of one model alone.
 
-| Kit                                   | Triggers (informal)            | Purpose                                                                            |
-| ------------------------------------- | ------------------------------ | ---------------------------------------------------------------------------------- |
-| `writing/revise-paper/kit.md`         | revise / improve a paper draft | structure audit → evidence check → prose tightening → fresh additions → final pass |
-| `writing/write-paper/kit.md`          | new paper from scratch         | sketch → outline → draft → review                                                  |
-| `writing/brainstorm/kit.md`           | open-ended ideation            | divergent generation → cluster → prioritize                                        |
-| `writing/write-plan/kit.md`           | implementation plan            | spec → step decomposition → invariants                                             |
-| `coding/code-review/kit.md`           | review code                    | systematic pass with checklist                                                     |
-| `coding/debug/kit.md`                 | debug issue                    | hypothesis → probe → confirm → fix                                                 |
-| `coding/feature/kit.md`               | implement feature              | scope → design → implement → verify                                                |
-| `coding/refactor/kit.md`              | refactor existing code         | tests-first → behavior-preserving change                                           |
-| `coding/plan/kit.md`                  | plan a coding task             | step decomposition + risk identification                                           |
-| `coding/verify/kit.md`                | verify completion              | checklist + probe runs                                                             |
-| `analysis/investigate/kit.md`         | investigate unknown            | data gathering → pattern recognition → conclusions                                 |
-| `analysis/dependency-analysis/kit.md` | dependency mapping             | static + dynamic analysis                                                          |
+| Kit                               | Triggers (informal)            | Purpose                                                                            |
+| --------------------------------- | ------------------------------ | ---------------------------------------------------------------------------------- |
+| `writing/papers/revise-paper.md`  | solo revision, not the default | structure audit → evidence check → prose tightening → fresh additions → final pass |
+| `writing/papers/write-paper.md`   | new paper from scratch         | sketch → outline → draft → review                                                  |
+| `writing/planning/brainstorm.md`  | open-ended ideation            | divergent generation → cluster → prioritize                                        |
+| `writing/planning/write-plan.md`  | implementation plan            | spec → step decomposition → invariants                                             |
+| `coding/code-review.md`           | review code                    | systematic pass with checklist                                                     |
+| `coding/debug.md`                 | debug issue                    | hypothesis → probe → confirm → fix                                                 |
+| `coding/feature.md`               | implement feature              | scope → design → implement → verify                                                |
+| `coding/refactor.md`              | refactor existing code         | tests-first → behavior-preserving change                                           |
+| `implementation-plan/recipe.md`   | plan a coding task             | step decomposition + risk identification                                           |
+| `verification-gate/recipe.md`     | verify completion              | checklist + probe runs                                                             |
+| `analysis/investigate.md`         | investigate unknown            | data gathering → pattern recognition → conclusions                                 |
+| `analysis/dependency-analysis.md` | outdated / vulnerable packages | inventory → audit → risk → upgrade plan                                            |
 
 Usage discipline: when the user's task matches a kit's `triggers`, READ the kit FIRST, use its Steps as the skeleton of the plan, and reference the kit id in orchestration narration. Kits are PLAYBOOKS, not executable code. Combine them with the spawn helper: dispatch each Step in a kit to its own subagent when independent and parallelisable.
 
@@ -363,24 +369,24 @@ Plans are the runtime counterpart of kits. A kit is a template; a plan is an ins
 `~/.openclaw/workspace/state/prefrontal/plans/<sessionKey-slug>.md`
 
 Active plans live here. On `plan.close`, the file is archived to:
-`~/.openclaw/workspace/state/prefrontal/plans/archive/<YYYY-MM-DD>/<sessionKey-slug>.md`
+`~/.openclaw/workspace/state/prefrontal/plans/archive/<YYYY-MM-DD>/<sessionKey-slug>-<runId-slug>.md`
 
 ### Plan RPCs
 
 Four RPCs in `prefrontal.plan.*`:
 
-| RPC                     | Params                                                                                         | Returns                          |
-| ----------------------- | ---------------------------------------------------------------------------------------------- | -------------------------------- |
-| `prefrontal.plan.set`   | `{ sessionKey, intent, runId, steps?: [{title,note?}], kitRef?: string, status?: PlanStatus }` | `{ ok, planPath }`               |
-| `prefrontal.plan.step`  | `{ sessionKey, stepIndex, status: StepStatus, note?: string }`                                 | `{ ok }`                         |
-| `prefrontal.plan.get`   | `{ sessionKey }`                                                                               | `{ plan: PlanDocument \| null }` |
-| `prefrontal.plan.close` | `{ sessionKey, status: "done" \| "aborted" }`                                                  | `{ ok, archivedPath }`           |
+| RPC                     | Params                                                                               | Returns                          |
+| ----------------------- | ------------------------------------------------------------------------------------ | -------------------------------- |
+| `prefrontal.plan.set`   | `{ sessionKey, intent, steps: [{title}], runId?, recipe?, kitRef? }`, no other field | `{ planId, path }`               |
+| `prefrontal.plan.step`  | `{ sessionKey, stepIndex, status: StepStatus, note?: string }`                       | `{ ok }`                         |
+| `prefrontal.plan.get`   | `{ sessionKey }`                                                                     | `{ plan: PlanDocument \| null }` |
+| `prefrontal.plan.close` | `{ sessionKey, status: "done" \| "aborted" }`                                        | `{ ok, archivedTo }`             |
 
 ### Plan frontmatter shape
 
 ```yaml
 ---
-schema: plan/1.0
+schema: prefrontal-plan/1.0
 sessionKey: agent:main:main
 runId: abc123
 intent: "implement the feature branch"
@@ -390,7 +396,7 @@ currentStep: 1 # 0-indexed, index of the active step
 ---
 ```
 
-Steps follow as a numbered markdown list in the body. Each step has `status` tracked in frontmatter or inline metadata.
+Steps follow in the body, one line each: `- [ ] **0. <title>**`. The mark is the status: `[ ]` pending, `[▶]` in progress, `[x]` done, `[!]` error. The times stand in a comment under the line.
 
 ### Plan step statuses
 
@@ -402,14 +408,14 @@ Steps follow as a numbered markdown list in the body. Each step has `status` tra
 
 ### Plans-as-instances vs kits-as-templates
 
-When `plan.set` is called with `kitRef: "globalcaos/feature"`:
+When `plan.set` is called with a `kitRef` and an empty list (`kitRef: "<owner>/<slug>", steps: []`):
 
-1. recipe-rpcs fetches the kit from the Journey registry (or local source tree)
-2. The kit's `steps[]` body is used as the seed for the plan's step list
+1. `plan-rpcs.ts` reads the recipe the way the runner does: home folder, then shipped library, then installed
+2. The recipe's step headings become the plan's step list
 3. `kitRef` is recorded in the plan frontmatter so the origin is traceable
 4. Subsequent `plan.step` mutations track execution of those steps
 
-Without `kitRef`, steps are provided inline in the `plan.set` call.
+Otherwise the steps are provided inline in the `plan.set` call, at least one and at most 50.
 
 ### The recipe-matcher — auto-seed at turn start (FORK 2026-05-16)
 
@@ -419,10 +425,10 @@ Flow:
 
 1. Registered as a second `before_prompt_build` hook in `index.ts` (priority 20, separate concern from the anti-goldplating hook at 40). The hook event carries `{ prompt, messages }`; ctx carries `{ sessionKey, trigger, runId }`.
 2. Gate: only `sessionKey` ending `:main` (not `:subagent:`), and `trigger` not `heartbeat`/`cron`. Every other user turn is scored — there is **no complexity heuristic**; "no match" frequency is itself the signal (see below).
-3. `loadRecipeIndex(ownRecipesDir)` scans the local catalog's frontmatter (slug/title/summary/tags), cached by the kits-dir mtime. No Journey network call on the hot path.
+3. `loadRecipeIndex(ownRecipesDir)` scans the local catalog's frontmatter (slug/title/summary/tags), cached by every recipe file's path, mtime and size (`recipe-matcher.ts:363-386`). No Journey network call on the hot path.
 4. `matchRecipes` scores each kit: exact phrase tag in prompt = 5, single-word tag hit = 3, title word = 2, summary word = 1. Threshold 3, top 3 kits.
 5. `buildMergedPlan` concatenates matched kits' steps (parsed via the exported `parseKitStepsAndParallelism`), deduped by normalized title, highest-scored kit's phrasing wins. This is the user's "merge into one plan" decision (2026-05-14).
-6. `planStore.set` seeds the plan — UNLESS an `in_progress` plan already exists (explicit/prior-turn plans win; never clobbered).
+6. `planStore.set` seeds the plan — UNLESS an active plan already exists, `in_progress` or waiting for an answer (explicit/prior-turn plans win; never clobbered: checked at the start and again under the lock of the write).
 7. No match → a `WARN [recipe-matcher] NO-MATCH … prompt="…" (catalog=N kits)` line. **This is the recipe-gap signal**: if it fires often for a class of prompts, the catalog is too thin, or the work has drifted into new territory, or we need on-the-fly kit authoring. Mining this WARN is how the catalog grows. The implicit 2-step panel (content-rich, see `tinker-ui.md` / `prefrontal-tree.ts` `humanizeRootStatus`) is the acceptable recovery UX for genuinely trivial no-match turns.
 
 Recovery contract: because the matcher seeds a plan for substantially every non-trivial turn, **restart-continue almost always has an `in_progress` plan to resume** — that is the "working recovery system against restart." Trivial no-match turns are short enough that a restart just means the user re-asks; no plan-replay machinery is needed (deliberately not built — minimal blast radius).
@@ -461,10 +467,15 @@ The matcher's catalog lived only inside the gateway, so a plain Claude Code sess
 
 The matcher's fuzzy scorer (`matchRecipesDetailed`, stem + prefix + edit-distance-1, with a `none|low|high` confidence) feeds three capabilities that close most of the gap vs Claude Code's dynamic workflows:
 
-- **Composition — recipes built from recipes.** A kit's frontmatter `composes: [slug, ...]` expands those kits' steps into the merged plan ahead of its own (cycle-guarded). A step body whose **leading directive** is `uses: <owner/slug>` (or a bare own-slug) makes `recipe-runner` recurse into that sub-kit at runtime on a derived `sessionKey` (`…::uses::<idx>`), depth-capped (`MAX_USES_DEPTH=3`) + cycle-guarded by the `_usesChain`. A `uses:` buried in prose or a code fence does NOT fire — only the **consecutive leading directive lines** are parsed (`leadingDirectives`), a 2026-05-29 review fix.
-- **Loops — the structural gap, now closed.** A leading `loop:` directive repeats a step (spawn or sub-kit) until a condition or a hard cap: `loop: count <N>`, `loop: until-dry [max <M>]` (stops when the subagent's done-note reads "dry" per `isDryNote`), or `loop: until <MARKER> [max <M>]`. Bounded by `DEFAULT_LOOP_MAX=5`, hard-capped at `HARD_LOOP_MAX=25` — a recipe can never spin forever. `uses:` and `loop:` coexist on the leading lines (loop a whole sub-recipe until dry).
-- **Typed values + ports (SS1, 2026-06-04).** Two more **leading step-body directives** make data flow typed (gradual — untyped steps are byte-for-byte unchanged): `out: <JSON-Schema>` declares a step's structured output; `in: [{name, from}]` declares named input ports bound from a prior step's typed output via a `steps.<n>.out[.<path>]` reference (1-based step number). A typed step's subagent is told to emit one ```json fenced block; `recipe-runner`extracts + Ajv-validates it (shared`stepAjv`), persists the full validated object as `PlanStep.output` (`outputKind:"json"`) alongside the ≤500-char prose `artifact` digest, and on schema mismatch re-dispatches a **budget-derived** number of times (`deriveRedispatchBudget`— J16: never a frozen`MAX_SCHEMA_RETRIES`), emitting a `schema-mismatch`trail on each and a recorded step error on exhaustion (never a silent pass). Downstream`{{steps.<n>.out.<path>}}` refs are resolved from the live plan (`resolveStepRefs`); a seed-time `checkPortWiring`fails fast if any`in:`port references a non-existent/later step or a field the producer's`out:`schema doesn't declare. The value-flow helpers live in`recipe-types.ts`(single owner of the wire format). Like`uses:`/`loop:`, `out:`/`in:`are parsed only from the **consecutive leading directive lines**; the runner strips them before the subagent sees the body. SS3 adds a third leading-directive sibling,`invoke skill:`, which reuses this exact validate→budget-redispatch→persist output path — see §SS3.
-- **On-the-fly authoring.** On NO-MATCH for a non-trivial turn, the `before_prompt_build` hook injects a `<recipe_gap>` directive telling Jarvis to call `prefrontal.kit.author` ({slug,title,summary,tags,steps,parallelismGroups}). `recipe-author.ts` validates (traversal-safe slug, parallelism coverage, no phantom `### N.` headings), assembles `kit.md`, and writes it to the own-kits dir (curated kits are never overwritten — only `authoredBy: jarvis-*` kits, and only with `overwrite:true`). The new kit is matchable next turn. `prefrontal.kit.match` is the LLM-free lookup Jarvis can call to inspect candidates first. SS3 inserts `prefrontal.recipe.compose` (search the skill stdlib, assemble `invoke skill:` steps) AHEAD of this from-scratch author, riding the same `authoredBy: jarvis-*` overwrite guard — see §SS3.
+- **Composition — recipes built from recipes.** A kit's frontmatter `composes: [slug, ...]` expands those kits' steps into the merged plan ahead of its own (cycle-guarded). A step body whose **leading directive** is `uses: <owner/slug>` (or a bare own-slug) makes `recipe-runner` recurse into that sub-kit at runtime on a derived `sessionKey` (`…::uses::<idx>`), depth-capped (`MAX_USES_DEPTH=3`) + cycle-guarded by the `_usesChain`. The task of every worker names the request that the first run was started with (`intent`). The sub-kit gets what a worker of the step would get (`subKitInput`): the parent's parameters, the step's `in:` ports as parameters of the same names, and what the earlier steps gave. A parameter that it declares itself and that nothing of this fills gets the value saved for it (`savedValues`), or else its default; `invoke skill:` works in it as in the parent. The last report of the sub-kit goes on the parent's row, and so does its value (`returnValue`): what the step at a `return:` gave, or the typed value of its last step. When the step declares `out:` and nothing in there fits, one worker of the step ends it, from the reports of the sub-kit, which does not run again. Without an `out:` nobody gets the text of a `uses:` step: there it only describes. An element of a `map:`/`filter:` gets the parameters and the ports only, and what came of each element stands in the note of the step. A `uses:` buried in prose or a code fence does NOT fire — only the **consecutive leading directive lines** are parsed (`leadingDirectives`), a 2026-05-29 review fix.
+- **Loops — the structural gap, now closed.** A leading `loop:` directive repeats a step (spawn or sub-kit) until a condition or a hard cap: `loop: count <N>`, `loop: until-dry [max <M>]` (stops when the subagent's done-note reads "dry" per `isDryNote`: it says that there is nothing new, or nothing but "done"), or `loop: until <MARKER> [max <M>]` (stops when the report has that word; of a list, when the value of every element has it somewhere, and when an element is a `map:` itself, that of every element in there). Bounded by `DEFAULT_LOOP_MAX=5`, hard-capped at `HARD_LOOP_MAX=25` — a recipe can never spin forever. `uses:` and `loop:` coexist on the leading lines (loop a whole sub-recipe until dry). A typed step (`out:`) in a loop saves the value of the last round that fits its schema. `until-dry` has rules of its own, because each round is asked for what is new:
+  - **Whose word counts.** Of a sub-kit its last report, of a list every element (its note then says "nothing new" behind the numbers); a loop in there found something when it went round more than once. Only the words beside the value count, never a find in it, and "Done." beside a find or another block ends nothing. The worker whose word counts is told to say "nothing new" when it has nothing, and each round what the ones before it found. The note of the step has what its rounds found, then what they said beside "nothing new", as much as there is room for and at least the last 500 characters (no more than these at the end of a recipe that another step runs: its report stands beside others). In all it has at most the last 4,000: declare an `out:` for finds that a later step needs.
+  - **The value** is what all rounds gave (`together`): a list grows by what it does not have yet, also one in an object, and of anything else the last round counts. Over a `map:` it is one flat list of what its items gave; what two of them give word for word alike in different rounds counts once, so let a find name its item. A later round, or an element of a `map:`, that says "nothing new" adds nothing, whatever value it gives. Only when it says more than that and gives a list with items ("nothing new on the menu, but the map has a dead link"), these count; without such a list its words are in the note only. So finds belong into a list, and what is still open belongs into `until <MARKER>`.
+  - **One worker is asked for the whole**, from the reports, when a round found something and gave no value, when all of it together does not fit the step's `out:`, and when the round that ends the loop did not say "nothing new" and changes something that is no list: is that one more find or none? It counts when nobody answers, and in a step without an `out:`, which has nobody to ask.
+- **Guards.** `when: <expression>` decides whether a step runs, and `keep: <expression>` which elements of its list a `filter:` keeps; without a `uses:` the runner filters alone. Both compare `{{parameters}}` as what they are declared to be, `{{item}}`/`{{index}}` of a list, and JSON literals, and `when:` also `steps.<n>.out[.<path>]`, bare or in braces, with quotes around them or without: in quotes such a value is compared with a text as a text, and in an order (`<`, `>=`) as a number when both are one. What a step did not give is null, also when its own guard left it out. A guard that cannot be read, a name in it that nothing gives a value, a `map:`/`filter:` that names no output of a step before it (`steps.<n>.out`, bare or in braces), an `onError:` that is none of the three, and a `loop:` or a limit that cannot be read stop the run before its first step (`checkDirectives`, `checkCombinatorRefs`). The message shows the line as it is written, never a value: that can be a secret. With a capital letter ("Loop: until all links work, …") such a line is a sentence for the worker, but never a guard: that decides whether the step may run at all. A `map:` in a step that names no recipe is read by its worker. An element that `keep:` cannot judge has failed.
+- **When a step fails.** A leading `onError:` directive says what then: `retry <N>` tries again (at most the derived budget, which also counts when a parameter gives no number, and never after a hard limit), `fallback kit:<slug>` lets another recipe do the step, `continue-partial` goes on with what is left of it. It covers every failure of the step: its worker, the form of its reply, a round of its loop, an element of its list, a sub-kit. A new try of a list goes on at the element that failed. A new try of a `uses:` step runs the sub-kit again, unless it had come to its end: then only the worker behind it is asked again. The value for a whole `until-dry` loop is asked for again as well, without a further round. Without the directive the recipe ends there, and its `errorMessage` names each step that failed and why. Every new try, stand-in, correction and loss is in the trail, also of a sub-kit, under the name of its own step; the note of the step that ran it counts what was lost ("2 sub-steps, 1 not whole"; of a list "over 4 → 3 (dropped 1, 2 not whole)").
+- **Typed values + ports (SS1, 2026-06-04).** Two more **leading step-body directives** make data flow typed (gradual — untyped steps are byte-for-byte unchanged): `out: <JSON-Schema>` declares a step's structured output; `in: [{name, from}]` declares named input ports bound from a prior step's typed output via a `steps.<n>.out[.<path>]` reference (1-based step number). A typed step's subagent is told to emit one ```json fenced block; `recipe-runner`extracts + Ajv-validates it (all schemas are compiled before the first step; one that is no schema stops the run there), persists the full validated object as`PlanStep.output` (`outputKind:"json"`) alongside the ≤500-char prose `artifact` digest, and on schema mismatch asks a worker, a **budget-derived** number of times, to put the reply into the right form (`correctionTask`: it gets the reply and not the task, so nothing is done twice, and the note keeps the reply in front of the corrected one; `deriveRedispatchBudget`— J16: never a frozen`MAX_SCHEMA_RETRIES`), emitting a `schema-mismatch`trail on each and a recorded step error on exhaustion (never a silent pass). Downstream`{{steps.<n>.out.<path>}}` refs are resolved from the live plan (`resolveStepRefs`); a seed-time `checkPortWiring`fails fast if any`in:`port references a non-existent/later step or a field the producer's`out:`schema doesn't declare, and `checkScheduleRefs` does if a step reads from a step of its own parallel group. The value-flow helpers live in`recipe-types.ts`(single owner of the wire format). Like`uses:`/`loop:`, `out:`/`in:`are parsed only from the **consecutive leading directive lines**; the runner strips them before the subagent sees the body. SS3 adds a third leading-directive sibling,`invoke skill:`, which reuses this exact validate→budget-redispatch→persist output path — see §SS3.
+- **On-the-fly authoring.** On NO-MATCH for a non-trivial turn, the `before_prompt_build` hook injects a `<recipe_gap>` directive telling Jarvis to call `prefrontal.kit.author` ({slug,title,summary,tags,steps,parallelismGroups}). `recipe-author.ts` validates (traversal-safe slug, parallelism coverage, no phantom `### N.` heading in any field, title, `tools` and `doneWhen` on one line each), assembles `kit.md`, and writes it to the own-kits dir (curated kits are never overwritten — only `authoredBy: jarvis-*` kits, and only with `overwrite:true`). The new kit is matchable next turn. `prefrontal.kit.match` is the LLM-free lookup Jarvis can call to inspect candidates first. SS3 inserts `prefrontal.recipe.compose` (search the skill stdlib, assemble `invoke skill:` steps) AHEAD of this from-scratch author, riding the same `authoredBy: jarvis-*` overwrite guard — see §SS3.
 
 ```mermaid
 stateDiagram-v2
@@ -482,7 +493,7 @@ stateDiagram-v2
   Composing --> Running: sub-plan settles
   Running --> [*]: all groups done → plan closed
   NoMatch --> Authoring: non-trivial → <recipe_gap> directive
-  Authoring --> [*]: kit.author writes kit.md (matchable next turn)
+  Authoring --> [*]: kit.author writes recipe.md (matchable next turn)
   NoMatch --> Idle: trivial → implicit 2-step panel
   Idle --> [*]
 ```
@@ -491,13 +502,13 @@ Every transition emits a provenance trail verb (`searched`/`matched`/`merged`/`c
 
 ## Authoring recipes — the parameterized, shareable pattern (FORK 2026-06-11)
 
-A recipe is authored two ways: the `prefrontal.recipe.author` RPC (validates a RecipeSpec → `buildRecipeMd` → sandboxed write) or by dropping a canonical `recipe.md` on disk (the matcher scans `ownRecipesDir`; same effect). Both land at `extensions/tinkerclaw-prefrontal/recipes/<slug>/recipe.md`.
+A recipe is authored two ways: the `prefrontal.recipe.author` RPC (validates a RecipeSpec → `buildRecipeMd` → sandboxed write) or by dropping a canonical `recipe.md` on disk (the matcher scans `ownRecipesDir`; same effect). Both land at `extensions/tinkerclaw-prefrontal/recipes/<slug>/recipe.md`. In the text of a step the RPC takes a directive only as it is documented, in small letters: a text that begins with `Return:` or `When: …` stays text for the worker (`newStepText` makes that word bold). The import of a skill takes no directive from the skill's text at all: a step that begins with one, in either case, gets "Do the following." in front (`asProse` in cc-skills-bridge.ts), so a `uses:` or `model:` line in a skill is text for the worker too.
 
 **GOTCHA — `params` is NOT in the author RPC schema.** `PrefrontalKitAuthorParamsSchema` (prefrontal-kit.ts) is `additionalProperties:false` and has no `params` field, so a `prefrontal.recipe.author` call carrying `params` is rejected (`(root) must NOT have additional properties`). SS-params added `params` to recipe-author.ts's `RecipeSpec` + `buildRecipeMd` + `recipe-parse.ts`, but never to the RPC param schema. → To author a PARAMETERIZED recipe, **write the canonical `recipe.md` directly** (replicate `buildRecipeMd`'s frontmatter incl. the `params:` inline-flow block); the runner + matcher read it fine. (Fix-forward: add `params` to `PrefrontalKitAuthorParamsSchema`.)
 
 **The shareable/private pattern (architect rule, 2026-06-11).** Make every recipe a bare-bones, shareable template: abstract product/business specifics into typed `params` declared in frontmatter and referenced as `{{name}}` in step bodies — the `.md` then contains NO private specifics, so it is reusable by anyone and safe to publish. The real values live ONLY in the PRIVATE VarStore (`~/.openclaw/recipe-vars.json` — committed to the private jarvis-brain repo, chmod 600) under the **`"global"`** scope (checked for every recipe in the resolution precedence: call-site → recipe-scope → **global** → env → default → context → memory → ask). Mark genuinely-sensitive vars `secret:true` (default stripped from the `.md`, masked in trails, never auto-resolved from context/memory). Bonus: parameterizing forces the abstraction that makes a recipe generalize beyond our use (e.g. `create-sales-offer` lifted from a real product offer at the owner's company; the `marketing-*` campaign suite). Verified live: the seeded `global` scope resolves `{{owned_site}}` etc. for any recipe declaring them.
 
-Discipline: every `{{param}}` in prose MUST be declared (`checkParamRefs`); names can't be reserved (`item`/`index`/`steps.*`); `required` + `default` are mutually exclusive. Bundle/orchestrator recipes compose others: each step body leads with `uses: <owner/slug>` (runtime recursion, depth ≤ `MAX_USES_DEPTH=3`) — sub-recipes stay standalone-runnable. Because a parameterized `.md` leaks nothing, it is safe to commit/share; `recipe-vars.json` is committed to the PRIVATE jarvis-brain repo (recoverable), never the public fork.
+Discipline: every `{{param}}` in prose MUST be declared (`checkParamRefs`); names can't be reserved (`item`/`index`/`steps.*`); `required` + `default` are mutually exclusive. A type is `string`, `number`, `integer`, `boolean`, `enum` or `list<string>`; `min` and `max` bound a number or an integer, and a value the declaration forbids stops the run before its first step. An empty value counts as not given. A parameter that has neither a value nor a default stands in the task as `(not given: name)`. Bundle/orchestrator recipes compose others: each step body leads with `uses: <owner/slug>` (runtime recursion, depth ≤ `MAX_USES_DEPTH=3`) — sub-recipes stay standalone-runnable. Because a parameterized `.md` leaks nothing, it is safe to commit/share; `recipe-vars.json` is committed to the PRIVATE jarvis-brain repo (recoverable), never the public fork.
 
 **Public-vs-private repo split (architect rule, 2026-06-11) — the WHOLE POINT of the skeleton+variables divide.** The generic skeleton `.md` BELONGS IN the public `tinkerclaw` fork — it's shareable AND crash-recoverable via the public git, and it's matchable (the matcher scans the fork's source tree). The private VALUES belong ONLY in the gitignored `recipe-vars.json`. So **never commit a recipe carrying private data** (client names, IBANs, host paths, internal strategy) to the fork — parameterize it into a skeleton first. Worked example: a private Spanish-language offer recipe carried an IBAN + a real client name, so it was scrubbed into the generic `create-sales-offer` (public skeleton) + private vars, then deleted. **If private data DID reach the public fork:** `git rm` it from HEAD **and scrub it from history** (filter-repo/BFG) **before any push** — the pre-push PII grep scans the working tree, not history, so a historical commit (e.g. a parallel session's `add crear-oferta` commit) still leaks on push. **Recovery divide:** skeletons recover from the public fork git; `recipe-vars.json` is committed to the PRIVATE jarvis-brain repo (whitelisted in `~/.openclaw/.gitignore`, recoverable on crash) and holds NON-CREDENTIAL config only. HARD RULE: now that recipe-vars.json is tracked, a real credential (token/key/password/IBAN) must NEVER be added to it — keep those in a separate untracked store, or the never-track-secrets guarantee is lost. **Why no overlay needed:** because skeletons go to the public source tree (matched + recovered there) and only VALUES are private, there are no private recipe _files_ — so the `~/.openclaw/recipes` overlay (which the matcher does NOT scan) isn't needed for our recipes.
 
@@ -509,7 +520,7 @@ Any BROCA task (recipe run/compose/author) that changes tinkerclaw design / stru
 
 Twelve OSS-harness upgrades landed together on `develop` (`06f8647fdc` on top of `70ad58e45d`); the five that change how **recipes/kits/plans/skills behave** are owned here (U1, U5, U6, U11, U12). The Cerebellum-side STORES they read/write — `recipe-archive/`, `skill-library/`, `failure-state.json` — are owned by `memory-layout.md`; the gateway RPC SURFACE (`fork.skill.*`, `fork.prefrontal.*`) is owned by `probes.md`. This optic owns the BEHAVIOR.
 
-The recurring fork-wide pattern across all five: **a SYNC producer-side reader memoized once per turn**, threaded into `scoreRecipe`/`seedPlanFromPrompt` as an injected lookup, with **graceful degradation to neutral** when the store/network is absent (an offline or fitness-less deploy keeps pure-lexical scoring byte-identical). The matcher never blocks on disk or network on the hot path.
+The recurring fork-wide pattern across all five: **a SYNC producer-side reader memoized once per turn**, threaded into `scoreRecipe`/`seedPlanFromPrompt` as an injected lookup, with **graceful degradation to neutral** when the store/network is absent (an offline or fitness-less deploy keeps pure-lexical scoring byte-identical). The scoring never waits for the network. Before it, the prompt-build hook waits at most 3 s for the turn's one ranking call (`RANK_WAIT_MS`, `recipe-advice.ts`), and scores without it when it is late. The matcher's disk reads are synchronous and small (per prompt: a listing of the recipe folders, one stat per recipe file, the fitness index once, and the latest variant of each recipe that has a record).
 
 ### U1 — the recipe-evolution loop (fitness-aware selection ↔ measurement)
 
@@ -527,19 +538,19 @@ The closed loop is: a kit RUNS → its outcome is ATTRIBUTED to the recipe → f
 
 A long `prefrontal.recipe.run` survives a gateway restart. `recipe-runner.runRecipe` gained three seams (all in `recipe-runner.ts`):
 
-- **`resume?: boolean`** — when `true`, an existing `in_progress` plan for this `sessionKey` whose `kitRef` AND step-count MATCH is resumed: dispatch starts at `plan.currentStep`, already-`done` rows are SKIPPED (idempotent — trust the durable row over re-running work), and a stale/unrelated plan is never hijacked. **Architect policy (2026-05-30): NO silent re-attach** — a bare run always force-restarts at step 0. `prefrontal.recipe.run` gates this on `resume: p.resume === true`, and `resume` is a field in `PrefrontalKitRunParamsSchema` (`src/gateway/protocol/schema/prefrontal-kit.ts`). A partially-written plan that fails to parse is quarantined (`store.get()` → null) → fresh run (Risk 4 lossy-recovery mitigation).
-- **Per-step artifact persistence** — each successful step persists a ≤500-char `artifact` digest (`summarizeOutput`, bounded by `ARTIFACT_DIGEST_MAX=500`, the plan schema's `artifact` field cap) alongside the full `note`. `collectPriorArtifacts` + `withPriorArtifacts` then prepend a `## Prior step outputs` block to each downstream step's task so a subagent reads upstream output. The live plan is re-read each dispatch, so artifacts produced earlier THIS run are included, not just the resume snapshot.
-- **`onCheckpoint`** — a heartbeat fired every `CHECKPOINT_INTERVAL_MS` (120s) while a step polls, so a long-polling step is observably alive (`prefrontal.recipe.run` forwards it to `fork.prefrontal.trailEvent` kind `checkpoint`). Lets the guardian distinguish a stalled poll from genuine long work.
+- **`resume?: boolean`** — when `true`, an existing plan for this `sessionKey` that is `in_progress` or was left waiting for an answer, and whose `kitRef` AND step-count MATCH, is resumed: settled steps are SKIPPED (idempotent — trust the durable row over re-running work), and a stale/unrelated plan is never hijacked. A step that had begun goes on from what it had come to: its row carries that in `progress` (`StepProgress`; one comment line of the plan file, like `output`) until the runner settles the step and takes it away. It holds the rounds of a loop that are over with the last reply and the last value that fits; how far a `map:` or `filter:` list is and what came of it; a reply whose form is still being put right; and a failure while a new try or a stand-in recipe is at work. So no reply that was saved is asked for twice. `done` alone does not settle a step, because somebody else can mark a row (`settledBefore`). A sub-recipe that was running goes on as well, unless its plan is older than the parent's; what it came to is saved in the parent's row before its own plan is closed. A step that had just failed gets a new try. A plan that cannot be read stops the resume, and also a run that is about to start a worker or to judge a guard, which would not know what the steps before it gave; such a run lets the steps beside that one end and leaves its plan open, and a later resume goes on with it. A resume takes over from a run that is still alive. **Architect policy (2026-05-30): NO silent re-attach** — a bare run always force-restarts at step 0. `prefrontal.recipe.run` gates this on `resume: p.resume === true`, and `resume` is a field in `PrefrontalKitRunParamsSchema` (`src/gateway/protocol/schema/prefrontal-kit.ts`). A partially-written plan that fails to parse is quarantined (`store.get()` → null) → fresh run (Risk 4 lossy-recovery mitigation).
+- **Per-step artifact persistence** — each successful step persists a ≤500-char `artifact` digest (`summarizeOutput`, bounded by `ARTIFACT_DIGEST_MAX=500`, the plan schema's `artifact` field cap) alongside the full `note`. `collectPriorArtifacts` + `withPriorArtifacts` then prepend a `## Prior step outputs` block to each downstream step's task so a subagent reads upstream output: the whole note (the last 4,000 characters of a report), because the result stands at its end and the digest keeps the beginning. The live plan is re-read each dispatch, so artifacts produced earlier THIS run are included, not just the resume snapshot.
+- **`onCheckpoint`** — a heartbeat fired every `CHECKPOINT_INTERVAL_MS` (120s) while a step waits for its worker or for room, so a long step is observably alive (`prefrontal.recipe.run` forwards it to `fork.prefrontal.trailEvent` kind `checkpoint`). Lets the guardian distinguish a stalled poll from genuine long work.
 
 ### U6 — the Voyager skill library (extract on consolidation → retrieve by embedding → invoke + record)
 
 Distinct from recipes (markdown playbooks): a **Skill** is a first-class, addressable, structured PROCEDURE (named `steps[]` + `prerequisites[]` + `testCases[]` + `successMetrics`, with an OPTIONAL `verifiedCode` — the true-Voyager skill-as-code opt-in). Three Cerebellum modules, the same own-fitness / Prefrontal-executes split as U1:
 
-- **Extract** (`skill-extraction.ts`): `extractSkill` runs at consolidation on a COMPLETED, skill-worthy episode. `isSkillWorthy` is a STRICT gate (completed AND used a tool AND recorded ≥1 key decision) — the primary defense against library bloat / retrieval pollution. The procedure body comes from an injected LLM callback (deterministic stub in tests); a malformed/declined body yields null (no spurious skills). One skill per worthy episode; higher-order clustering is deferred.
+- **Extract** (`skill-extraction.ts`): `extractSkill` runs at consolidation on a COMPLETED, skill-worthy episode. `isSkillWorthy` is a STRICT gate (completed AND used a tool AND recorded ≥1 key decision) — the primary defense against library bloat / retrieval pollution. The procedure body comes from an injected extractor (production: `defaultSkillExtractor` in `engram-consolidate.ts`, no LLM, the episode's tool calls as steps); a malformed/declined body yields null (no spurious skills). One skill per worthy episode; higher-order clustering is deferred.
 - **Library** (`skill-library.ts`): a versioned, **never-delete** registry (`<baseDir>/skill-library/library.json` + `skill-<id>/v<n>.json`, atomic tmp+rename writes). `put` versions a same-named OR Jaccard>0.8 near-identical skill instead of duplicating (merges provenance, never resets metrics). `search` reuses the recall-tool embedding path — one BATCH embed of `[query, ...skillTexts]` (no N+1), cosine-ranked — and a keyword (Jaccard) fallback when no `EmbedFn` is wired. `rank` is by `successRate` (Laplace), recency tie-break. `recordOutcome` updates the monotonic counters so a skill encoding an obsolete API SINKS and becomes deprecation-reachable.
 - **Invoke** (`skill-invocation.ts`): `invokeSkill` gates on prerequisites + validates inputs against `testCases`, runs via an INJECTED runner (the Prefrontal recipe-runner in production), and records the outcome back into the library — but only when the skill actually RAN (a prerequisite/validation refusal records nothing, so a never-run skill is not penalized). `recordSkillOutcome` is the externally-observed-outcome callback the Wire phase hands the runner.
 
-RPC surface: `fork.skill.search(query, k)` + `fork.skill.recordOutcome(skillId, success)` (`src/fork/skill-rpc.ts`, schema owned by `probes.md`). The library is INJECTED into the `engram-consolidate` cron (`src/cron/jobs/engram-consolidate.ts` via `sleep-consolidation.ts` `createSkillLibrary`) — the same library the `fork.skill.*` RPCs read.
+RPC surface: `fork.skill.search(query, k)` + `fork.skill.recordOutcome(skillId, success)` (`src/fork/skill-rpc.ts`, schema owned by `probes.md`). The `engram-consolidate` cron (`src/cron/jobs/engram-consolidate.ts`) builds the library with `createSkillLibrary` (`skill-library.ts`) and injects it into `sleep-consolidation.ts` — the same library the `fork.skill.*` RPCs read.
 
 ## SS3 — skill-stdlib + `invoke skill:` + compose-from-library (FORK 24237e0cd22, 2026-06-04)
 
@@ -559,7 +570,7 @@ The U6 `Skill` shape gains two ADDITIVE optional facets (`src/memory/storage/typ
 
 `invoke skill:<id>` is a leading step-body directive that calls a stdlib skill primitive inline, parsed by `parseInvokeSkillDirective()` in `recipe-runner.ts`. The two-word form is recognized by BOTH io-scanners — `recipe-types.ts` `OTHER_DIRECTIVE_RE` (`/^(?:uses|loop):|^invoke\s+skill:/i`) and `recipe-runner.ts` `leadingDirectives` — so it can sit in any order among the leading directive lines (the exact order-dependence bug a single-scanner addition would reintroduce). `StepDispatch` carries `skillId?`; `RecipeRunOptions` gains `skillLibrary?`/`onSkillOutcome?`.
 
-EXECUTE half (`executeOnce`): injects the skill's procedure into the task (plus its `verifiedCode` hint; `inputSchema` surfaced as guidance), ADOPTS the skill's `outputSchema` (a step `out:` still NARROWS it), and reuses the SS1 typed-output path verbatim — validate → budget-bounded redispatch (`deriveRedispatchBudget`, never a frozen N) → `persistTypedArtifact` → `schema-mismatch` trail, never a silent pass. It fires `onSkillOutcome(skillId, ok)` → `fork.skill.recordOutcome` (the fitness loopback) — but NOT on the resume-skip path, so a skipped durable step never re-records fitness. A missing/deprecated skill fails CLOSED (`invoke skill: <id> not found or deprecated`, a recorded step error). `compileSteps` EAGERLY lifts the skill's `outputSchema` so the seed-time `checkPortWiring` validates downstream `in:` ports against it. `recipe-rpcs.ts` `prefrontal.recipe.run` constructs the engram skill library (`createSkillLibrary`) and wires `onSkillOutcome` → `fork.skill.recordOutcome`. DEFERRED: a hard structured-input gate vs `inputSchema` is left to SS2's structured-call model — this path binds inputs as prompt TEXT (there is no structured input object to reject without false-failures); OUTPUT is always strictly validated.
+EXECUTE half (`executeOnce`): injects the skill's procedure into the task (plus its `verifiedCode` hint; `inputSchema` surfaced as guidance), ADOPTS the skill's `outputSchema` (a step `out:` still NARROWS it), and reuses the SS1 typed-output path verbatim — validate → budget-bounded corrections of the form (`deriveRedispatchBudget`, never a frozen N) → the value on the row → `schema-mismatch` trail, never a silent pass. It fires `onSkillOutcome(skillId, ok)` → `fork.skill.recordOutcome` (the fitness loopback) — but NOT on the resume-skip path, so a skipped durable step never re-records fitness. A missing/deprecated skill fails CLOSED (`invoke skill: <id> not found or deprecated`, a recorded step error). `compileSteps` EAGERLY lifts the skill's `outputSchema` so the seed-time `checkPortWiring` validates downstream `in:` ports against it. `recipe-rpcs.ts` `prefrontal.recipe.run` constructs the engram skill library (`createSkillLibrary`) and wires `onSkillOutcome` → `fork.skill.recordOutcome`. DEFERRED: a hard structured-input gate vs `inputSchema` is left to SS2's structured-call model — this path binds inputs as prompt TEXT (there is no structured input object to reject without false-failures); OUTPUT is always strictly validated.
 
 ### `fork.skill.search` is now semantic (was keyword-only)
 
@@ -567,7 +578,7 @@ EXECUTE half (`executeOnce`): injects the skill's procedure into the task (plus 
 
 ### `prefrontal.recipe.compose` — mechanical compose-from-library
 
-`prefrontal.recipe.compose` (`extensions/tinkerclaw-prefrontal/recipe-rpcs.ts`; `PrefrontalKitComposeParamsSchema {sessionKey, query, k?, label?}` in `src/gateway/protocol/schema/prefrontal-kit.ts`) is MECHANICAL — deterministic, never runs a model: `fork.skill.search` → emit one `invoke skill:` step per hit in rank order → `validateRecipeSpec` → `persistKitSpec` (`buildRecipeMd` stamps `authoredBy: "jarvis-on-the-fly"` so the authorship guard allows it; a curated kit is never clobbered) → `snapshotKit` with lineage. `recipe-author.ts` `RecipeStepSpec` gains `invokeSkill?` and `buildRecipeMd` emits the directive. Compose is the search-first sibling of `prefrontal.kit.author` (see "On-the-fly authoring" above).
+`prefrontal.recipe.compose` (`extensions/tinkerclaw-prefrontal/recipe-rpcs.ts`; `PrefrontalKitComposeParamsSchema {sessionKey, query, k?, label?}` in `src/gateway/protocol/schema/prefrontal-kit.ts`) is MECHANICAL — deterministic, never runs a model (a `query` of several lines becomes one line of title and summary): `fork.skill.search` → emit one `invoke skill:` step per hit in rank order → `validateRecipeSpec` → `persistKitSpec` (`buildRecipeMd` stamps `authoredBy: "jarvis-on-the-fly"` so the authorship guard allows it; a curated kit is never clobbered) → `snapshotKit` with lineage. `recipe-author.ts` `RecipeStepSpec` gains `invokeSkill?` and `buildRecipeMd` emits the directive. Compose is the search-first sibling of `prefrontal.kit.author` (see "On-the-fly authoring" above).
 
 ### `fork.skill.put` — the deposit RPC (the genuine flywheel gap)
 
@@ -585,9 +596,9 @@ VERIFIED 2026-06-04 / 24237e0cd22 end-to-end: `fork.skill.put` deposited 2 skill
 
 Three ways the catalog grows beyond hand-authoring + on-the-fly authoring:
 
-- **CC-skills bridge** (`cc-skills-bridge.ts`): imports a Claude-Code `SKILL.md` (frontmatter `name`/`description` + a documented procedure) as a recipe/1.0. `skillMdToRecipeSpec` infers an ordered step list from the body's `### N.` / `### Step N -` headings and transpiles to a `RecipeSpec`, then runs it through the EXISTING `recipe-author.ts` guards (`validateRecipeSpec` + `buildRecipeMd`) — the phantom-step + slug-traversal guards apply for free (no validator fork). Bridged recipes are stamped `authoredBy: "tinker-bridge"` (low-trust / filterable) and land under `<sandbox>/bridged-skills/<slug>/`, which the matcher scans (`loadRecipeIndex` extraDirs) so they're matchable next turn. Untrusted-content safety: `assertNoSymlink` vets every path segment with `lstat` before any read (`resolveSandboxPath` blocks `../` but NOT symlinks). Triggered via `prefrontal.recipe.install { skillMd }`.
-- **Local search fallback** (`recipe.search`): when Journey is unreachable the search degrades to the LOCAL catalog (own-kits + bridged imports) scored with the SAME fitness+rating signals as the turn-start seed (`source: "local"`, `fallbackReason` set) — same Risk-7 graceful-degradation posture as the marketplace, never hard-fails a search.
-- **Transitive dependency resolver** (`recipe.install`): after a kit is written, `installDeps` parses its frontmatter `composes: [...]` AND leading `uses: <ref>` step directives and installs each, recursively, cycle-guarded by a `seen` set. Each dep resolves with its OWN declared constraint (a trailing `@<constraint>`) or `latest` — **the root install's `p.ref` constraint is NEVER inherited by a transitive dep**. The risk-gate + sandbox write apply uniformly to root and deps.
+- **CC-skills bridge** (`cc-skills-bridge.ts`): imports a Claude-Code `SKILL.md` (frontmatter `name`/`description` + a documented procedure) as a recipe/1.0. `skillMdToRecipeSpec` infers an ordered step list from the body's `### N.` / `### Step N -` headings (none inside a code sample) and transpiles to a `RecipeSpec` (title: the first top heading that is no step, else the skill's name; summary: the description on one line), then runs it through the EXISTING `recipe-author.ts` guards (`validateRecipeSpec` + `buildRecipeMd`) — the phantom-step + slug-traversal guards apply for free (no validator fork). Bridged recipes are stamped `authoredBy: "tinker-bridge"` (low-trust / filterable) and land under `<sandbox>/bridged-skills/<slug>/`. The matcher scans everything installed there, downloads included (`collectInstalledTargetsSync`), so it is matchable next turn under the reference that runs it, `<owner>/<slug>` as the folder says (`bridged-skills/<slug>` for a skill). The `kitRef` of the import is kept as the skill's `source`: a different skill of the same name from another source is refused, a new version from the same source replaces the old one. An import from before this line existed counts as one from the same source, and gets the line. Untrusted-content safety: `assertNoSymlink` vets every path segment with `lstat` before any read (`resolveSandboxPath` blocks `../` but NOT symlinks). Triggered via `prefrontal.recipe.install { skillMd }`.
+- **Local search fallback** (`recipe.search`): when Journey is unreachable the search degrades to the LOCAL catalog (own-kits + installed recipes) scored with the SAME fitness+rating signals as the turn-start seed (`source: "local"`, `fallbackReason` set) — same Risk-7 graceful-degradation posture as the marketplace, never hard-fails a search.
+- **Transitive dependency resolver** (`recipe.install`): `fetchDeps` parses the fetched kit's frontmatter `composes: [...]` AND leading `uses: <ref>` step directives and fetches each, recursively, cycle-guarded by a `seen` set. A dependency the library already holds is not fetched. Only when every kit is fetched and judged are the files written, the root last: a refused dependency, or a file that would go through a link, leaves what is installed as it was. Each dep resolves with its OWN declared constraint (a trailing `@<constraint>`) or `latest` — **the root install's `p.ref` constraint is NEVER inherited by a transitive dep**. The risk-gate + sandbox checks apply uniformly to root and deps.
 
 ### U12 — the recipe marketplace (versioning / immutability / clamped rating tie-break)
 
@@ -595,9 +606,9 @@ Three ways the catalog grows beyond hand-authoring + on-the-fly authoring:
 
 - **Versioning + immutability** (`recipe.publish`): an OWNER check (frontmatter `owner:` must equal the publishing identity), then `bumpVersion` per `level` (default `patch`; a missing/garbage version starts the chain at `1.0.0`), then — if a marketplace is wired and the bumped version is already published (`hasVersion`) — REFUSE: **versions are immutable; a bad recipe is yanked + re-bumped, never overwritten in place**.
 - **Version resolution** (`recipe.get`/`recipe.install`): `resolveVersion(kitRef, constraint)` accepts `latest` | exact `1.2.3` | caret/tilde/`>=` ranges. `latest`/range skip `yanked` versions; an EXACT pin can still hit a yanked version (pinned consumers stay reproducible). Risk-7: on fetch failure it degrades to the (even stale) cache and NEVER throws — a marketplace outage degrades a match to local cache, never hard-fails a turn.
-- **Discovery tie-break** — `getRatingBonusSync(slug)` reads the WARMED in-memory cache only (no fetch — `scoreRecipe` is sync) and returns the recipe's `ratingBonus(meta)` (rating 0–5 dominant + a log-scaled download nudge, clamped to `[0, MAX_RATING_BONUS=2]`). `makeRatingLookup` wraps it into the matcher's `rating` lookup. In `scoreRecipe` it is folded in LAST via `ratingScoreDelta` — re-clamped to a tiny **±0.2** band centered on the 1.0 midpoint, so popularity only breaks ties between otherwise equally-relevant recipes and can NEVER rescue a lexical mismatch or override empirical fitness.
+- **Discovery tie-break** — `getRatingBonusSync(slug)` reads the WARMED in-memory cache only (no fetch — `scoreRecipe` is sync) and returns the recipe's `ratingBonus(meta)` (rating 0–5 dominant + a log-scaled download nudge, clamped to `[0, MAX_RATING_BONUS=2]`). `makeRatingLookup` wraps it into the matcher's `rating` lookup. In `scoreRecipe` it is folded in LAST via `ratingScoreDelta` — re-clamped to a tiny **±0.2** band centered on the 1.0 midpoint, so popularity only breaks ties between otherwise equally-relevant recipes and can NEVER rescue a lexical mismatch or override empirical fitness. The threshold and the confidence are decided before it, on `relevanceOf`, so a low rating drops no match either.
 
-**The composed precedence (the load-bearing ordering in `scoreRecipe`):** `base (lexical) → feedback (U1 empirical fitness, integer 0..3, floor-preserving) → rating (U12 popularity, ±0.2, tie-breaker only)`. The order is an invariant: `if (feedback)` MUST be applied before `if (rating)`. So a strong-fitness proven recipe dominates a merely-popular one, and a lexical mismatch is never rescued by popularity. Both lookups omitted ⇒ pure lexical scoring (historical behaviour, byte-identical).
+**The composed precedence (the load-bearing ordering in `scoreRecipe`):** `base (lexical) → feedback (U1 empirical fitness, integer 0..3, floor-preserving) → rating (U12 popularity, ±0.2, tie-breaker only)`. The order is an invariant: `if (feedback)` MUST be applied before `if (rating)`. So a strong-fitness proven recipe dominates a merely-popular one, and a lexical mismatch is never rescued by popularity, nor by a good history: the fitness counts only for a recipe the prompt has a word for. Both lookups omitted ⇒ pure lexical scoring (historical behaviour, byte-identical).
 
 ```mermaid
 flowchart LR
@@ -643,7 +654,7 @@ Rule of thumb: every spawn gets a paired `--trail dispatch` BEFORE the spawn, an
 
 ### runRecipe emits recipe-state in-process (FORK 18e618d241) — the dead-panel fix
 
-The CLI above is the OUT-OF-PROCESS path (Jarvis narrating a hand-driven kit). The IN-PROCESS path is `recipe-runner.ts` `runRecipe`, and until 18e618d241 it was **silent** — it never emitted `prefrontal-recipe-state`. That was the root cause of the dull RECIPES panel: the rich recipe header (render owned by `panels.md`) had no data source, so the panel always fell back to the synthetic 2-step "Thinking → Acting" plan (`prefrontal-tree.ts` `humanizeRootStatus`, see `tinker-ui.md`).
+The CLI above is the OUT-OF-PROCESS path (Jarvis narrating a hand-driven kit). The IN-PROCESS path is `recipe-runner.ts` `runRecipe`, and until 18e618d241 it was **silent** — it never emitted `prefrontal-recipe-state`. That was the root cause of the dull RECIPES panel: the rich recipe header (render owned by `panels.md`) had no data source, so the panel always fell back to the synthetic 2-step plan of `prefrontal-tree.ts` `renderPlanSection` ("Thinking", then "Acting — waiting on context" or a `humanizeRootStatus` label, see `tinker-ui.md`).
 
 Now `runRecipe` emits at THREE points: (1) kit start, (2) each parallel-group transition, and (3) through `uses:` composition (a sub-kit inherits the same sink, so the latest emit wins in the UI — the deepest active recipe is what shows).
 
@@ -724,35 +735,61 @@ subagent per step via `scripts/openclaw-spawn-subagent.mjs` and waits for ALL of
 them before advancing to the next group. The plan-row for each step is the per-step
 write barrier (status:`in_progress` → status:`done`).
 
+**A step ends with the last message of its subagent** (2026-12-22). The runner waits for the run
+that its spawn named (`agent.wait`), reads the final text of that child (`chat.history`) and saves
+it as the note of the row, at most the last 4000 characters. A child that failed, said nothing at
+its end, or needed more than ten minutes fails the step. The reply of an earlier run, or of an
+attempt that was given up, reaches no row. `prefrontal.plan.step` can still settle a row by hand; in a `loop:` that ends
+the round, not the step.
+
+**A step waits for room** (2026-12-23). The gateway lets `agents.defaults.subagents.maxChildrenPerAgent` subagents (5 by
+default) run at once for one requester, all recipes together, and refuses the next start. The refused steps wait in one
+line (`waits-for-room` in the trail), and so does every step that comes later. Only the first asks again, about every 15
+seconds. A step fails when it has waited for ten minutes and nobody got room in that time.
+
+**A subagent gets only the limits its step sets** (2026-12-22): `allow-tools:`, `max-tokens:` and `max-tool-calls:`
+at the top of the step. On a step that another recipe does they hold for every subagent of that recipe: its own limits
+can only be narrower, and a recipe that could use none of its tools is refused. They do not hold for the recipe that
+stands in for the step (`onError: fallback`), which can do what the step could not do within them, nor for the worker
+that puts its words into the form of the step. A number is written `8000`, `8,000`, `8k` or `{{parameter}}`; a recipe with any other value is
+refused before its first step. The token limit counts all that the model reads and writes in the whole run, its
+instructions too. A subagent that reaches a limit is cut off and its step fails. The embedded runner keeps the limits;
+the tinker bridge does not know them. `model:` and `thinking:` at the same place choose the model and the effort, as a
+word or as `{{parameter}}`; a parameter without a value leaves the choice to the gateway.
+
 **Step indices are 0-based**, matching the `### N. Title` heading sequence
 (heading "1." → index 0, "2." → index 1, etc.).
 
-Absent `parallelism:` block → fully sequential execution (one step per group).
+Absent `parallelism:` block, or one that does not hold every step exactly once → fully sequential
+execution (one step per group). The runner reports a block it cannot use as a `schedule-ignored`
+trail event.
 
 ### prefrontal.kit.run RPC
 
 ```
 prefrontal.kit.run { kitRef, sessionKey, intent, parameters?, dryRun? }
-→ { ok, planId, dryRunPlan?, errorMessage? }
+→ { ok, planId, dryRunPlan?, results?, returnValue?, errorMessage? }
 ```
 
 - `kitRef`: `"<owner>/<slug>"` e.g. `"globalcaos/code-review"`
 - `sessionKey`: plan session key (used as the plan row identifier)
-- `intent`: user-visible label for the plan
+- `intent`: what the run is for: the label of the plan, and every worker reads it
 - `parameters`: optional `Record<string, string>` for `{{key}}` substitution in step body text
-- `dryRun: true`: returns the dispatch plan (groups + step tasks) without spawning anything
+- `dryRun: true`: returns the dispatch plan (groups + step tasks) without spawning anything; a secret value shows as `••••`
 
-Live mode returns `planId` immediately; dispatch runs in the background. Watch the
-TUI plan board for live step progress.
+Live mode answers when the whole run has ended, with `results` (the note of every step) and the
+`returnValue`: what the `return:` step gave that ran, or else the typed value of the last step. Watch
+the TUI plan board for live step progress. A caller that gives up sooner (`openclaw gateway call`
+waits 10 s unless `--timeout <ms>` says more) does not stop the run.
 
 ### Implementation files
 
-| File                                                | Role                                                                                                                                                                                                                              |
-| --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `extensions/tinkerclaw-prefrontal/recipe-runner.ts` | Core runner — loads kit, resolves groups, fans out via spawn helper, polls plan-store for step completion; emits `prefrontal-recipe-state` via the optional `onRecipeState` sink (start / group-transition / `uses:` composition) |
-| `extensions/tinkerclaw-prefrontal/recipe-rpcs.ts`   | `prefrontal.kit.run` RPC wired here, delegates to recipe-runner; wires `onRecipeState` → `fork.prefrontal.setRecipe`, and `prefrontal.recipe.applyProposal` → `recipe-apply`/`recipe-reject` via `fork.prefrontal.trailEvent`     |
-| `src/gateway/protocol/schema/prefrontal-kit.ts`     | `PrefrontalKitRunParamsSchema` added (kitRef, sessionKey, intent, parameters, dryRun)                                                                                                                                             |
-| `scripts/openclaw-spawn-subagent.mjs`               | CLI helper invoked per-step for gateway subagent dispatch                                                                                                                                                                         |
+| File                                                | Role                                                                                                                                                                                                                                                                                         |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `extensions/tinkerclaw-prefrontal/recipe-runner.ts` | Core runner — loads kit, resolves groups, fans out via spawn helper, waits for each subagent's reply; emits `prefrontal-recipe-state` via the optional `onRecipeState` sink (start / group-transition / `uses:` composition)                                                                 |
+| `extensions/tinkerclaw-prefrontal/recipe-rpcs.ts`   | `prefrontal.kit.run` RPC wired here, delegates to recipe-runner; wires `onRecipeState` → `fork.prefrontal.setRecipe`, and `prefrontal.recipe.applyProposal` → `recipe-apply`/`recipe-reject` via `fork.prefrontal.trailEvent`                                                                |
+| `src/gateway/protocol/schema/prefrontal-kit.ts`     | `PrefrontalKitRunParamsSchema` added (kitRef, sessionKey, intent, parameters, dryRun)                                                                                                                                                                                                        |
+| `scripts/openclaw-spawn-subagent.mjs`               | CLI helper invoked per-step for gateway subagent dispatch, with the task on its stdin (`--task -`), because one argument of a command line holds at most 128 KB; the runner looks for it from its own folder upwards, because the build moves the runner into a chunk at the root of `dist/` |
 
 ### Parallelism decision rules (heuristics)
 
@@ -817,8 +854,8 @@ units:[{id,task,writes:[paths]}], wrapPath?, verifyHint?}`. Spec:
 
 - **The plan graph** (`src/shared/thalamus-graph.ts`, pure): inputs from declared outputs, same-write edges from declared changes only, cycles and self-waits refused; critical path and slack; the ready set re-checks declared changes at the moment of starting; provider caps; shared-start groups; hedge only on a critical unit, once, for at most a fifth of the units.
 - **The scheduler** (`extensions/tinkerclaw-thalamus/src/scheduler.ts`) prices each unit as a fresh point with `routeCall`, feeds slack back into the price, and runs one state machine under two drivers: `simulate` on a virtual clock (what shadow records and the preview returns) and `execute` on the real clock (enforce only). A provider at its cap is priced again without it.
-- **The consumer.** `model: "auto"` asks a registered resolver; with none it behaves exactly like an omitted model. The billing guard still forces `claude-code/*` on the answer, so "auto" mixes Haiku, Sonnet and Opus plus effort (never Fable since 2026-12-04: a helper builds what a dearer model designed, `auth-routing.md`) until `orchestrate.allowedLeafProviders` is widened. Since 2026-10-03 a unit with **no** model asks too (site `orchestrate-default`, under `enforce.ownModelChoices`), unless the caller set its own default leaf; so does a sub-agent spawned with no model (`auth-routing.md`, "Owned model choices").
-- **`thalamus.plan.preview`** returns a plan from outside (input clipped and checked, no task text back) and can record it as a shadow plan (`record: true`). `openclaw-orchestrate --dry-run` does not exist: a script's units are not known before it runs.
+- **The consumer.** `model: "auto"` asks a registered resolver; with none it behaves exactly like an omitted model. A unit asks as a `slave`, so the quota share answers: Astra or Opus for code, Sonnet or Astra for other work, never Fable (`auth-routing.md`, "What happens for a sub-agent"). `orchestrate.allowedLeafProviders` does not reach it. The billing guard behind it lets the flat seats through, `claude-code/*`, `openai-codex/*` and `codex/*` (`FLAT_SEAT_PREFIXES`); a model that is paid per token is refused, and any other becomes Sonnet. Since 2026-10-03 a unit with **no** model asks too (site `orchestrate-default`, under `enforce.ownModelChoices`), unless the caller set its own default leaf; so does a sub-agent spawned with no model (`auth-routing.md`, "Owned model choices").
+- **`thalamus.plan.preview`** returns a plan from outside (input checked and clipped, a `planId` over 64 characters refused so two plans are never recorded over each other, no task text back) and can record it as a shadow plan (`record: true`). `openclaw-orchestrate --dry-run` does not exist: a script's units are not known before it runs.
 - **Not built:** prefetch, pipeline and outline-then-fill; nothing calls the shadow scheduler live yet, so the UI's Plan group stays empty until something does.
 - **Don't regress:** a shared-start sibling is priced at what the cache makes it cost (the first on a model writes the start, later ones read it); a hedge copy cancels the loser; a failed unit cancels the rest.
 
@@ -827,7 +864,7 @@ units:[{id,task,writes:[paths]}], wrapPath?, verifyHint?}`. Spec:
 - The `--trail` verbs are a small fixed set: `dispatch`, `complete`, `note`, `transition`, `warn`. Adding a new verb requires coordinating with the Prefrontal renderer.
 - `runRecipe` MUST emit `prefrontal-recipe-state` (via `onRecipeState`) at kit start + every group transition + `uses:` recursion. A silent runner is exactly the bug 18e618d241 fixed: the RECIPES header loses its data source and the panel rots back to the synthetic 2-step plan. Keep every emit best-effort-wrapped — observability never throws into the dispatch loop.
 - **`triggers:` ARE scored (FORK 2026-09-02).** The line that used to sit here — "the kit catalog's `triggers` are documentation only" — was the reason every recipe/1.0 coding playbook matched at `confidence:"low"`: the scanner read `tags:` and ignored `triggers:`. Both lists fold into the scored tags now. The matching stays lexical + fuzzy; do not over-engineer it, but do not regress the fold.
-- **The library layout has ONE owner: `recipe-locate.ts`** (`collectRecipeTargets` / `findRecipeFile` / `SCAN_MAX_DEPTH=3`, a leaf module with no runner/matcher imports). The matcher's scanner, `recipe-runner.loadRecipeText` and `prefrontal.recipe.read` MUST all resolve a slug through it. Three layouts are legal — `<slug>/recipe.md`, `<category>/<name>.md`, `<category>/<subdivision>/<name>.md` — and on 2026-09-02 each resolver honoured a different subset, so the matcher could select a recipe the runner then could not load (`feature` → `uses: parallel-build` in `coding/`). A resolver that re-implements the probe inline is the bug returning. `loadRecipeIndex`'s cache is keyed on every recipe FILE's `(path, mtime, size)`, never on a directory mtime — an in-place rewrite inside `coding/` does not move the root's mtime, and the live gateway served stale scores for exactly that reason.
+- **The library layout has ONE owner: `recipe-locate.ts`** (`collectRecipeTargets` / `findRecipeFile` / `locateRecipe` / `SCAN_MAX_DEPTH=3`, a leaf module with no runner/matcher imports). `locateRecipe` turns a reference into a file: `globalcaos/<slug>` (or a bare slug) is the overlay's recipe, then the shipped one, then an installed one; `<other owner>/<slug>` is the one installed under that owner, or a library file whose `owner:` names it, and never a shipped recipe that only has the same name. The matcher's scanner, `recipe-runner.loadRecipeText` and `prefrontal.recipe.read` MUST all resolve a slug through it. Three layouts are legal — `<slug>/recipe.md`, `<category>/<name>.md`, `<category>/<subdivision>/<name>.md` — and on 2026-09-02 each resolver honoured a different subset, so the matcher could select a recipe the runner then could not load (`feature` → `uses: parallel-build` in `coding/`). A resolver that re-implements the probe inline is the bug returning. `loadRecipeIndex`'s cache is keyed on every recipe FILE's `(path, mtime, size)`, never on a directory mtime — an in-place rewrite inside `coding/` does not move the root's mtime, and the live gateway served stale scores for exactly that reason.
 - **The coding pipeline is a composed recipe (2026-09-02).** `coding/feature.md` v2 is `uses:` × 7 — `brainstorm-gate → implementation-plan → parallel-build → test-hardening → verification-gate → code-review → finish-branch` — then a code-free report. Each sub-recipe also runs standalone and exchanges the shared artifacts `{{plans_dir}}/YYYY-MM-DD-<feature>-{spec,plan}.md`, the edit-unit shape `{id, task, writes, reads, complexity, wave}` that ORCA consumes, and a `Ruling: <what> — <why> — <cost if wrong>` ledger. Questions are front-loaded into `brainstorm-gate`; after its approval gate every implementation choice is a logged ruling, and only four things stop a run (irreversible op, security-sensitive action, side effect outside the worktree, a plan where every path is a guess). Renaming a slug in that chain breaks `feature`; the CATALOG "Coding" row lists the set.
 - The split between Prefrontal panel and chat text is the single most important orchestration invariant. If it breaks, both panels become useless noise.
 - The `currentStep` invariant (at most one `in_progress` step per plan) is enforced by the plan-store. Never bypass it.

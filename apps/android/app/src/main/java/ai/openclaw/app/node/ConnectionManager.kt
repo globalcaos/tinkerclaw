@@ -40,7 +40,7 @@ class ConnectionManager(
 
       if (isManual) {
         if (!manualTlsEnabled && cleartextAllowedHost) return null
-        // FORK 2026-10-19 (the architect: phone app) — a paired Jarvis app reaches the gateway through the
+        // FORK 2026-10-19 (the owner: phone app) — a paired Jarvis app reaches the gateway through the
         // phone door over plain ws:// on the tailnet; WireGuard is the encryption there.
         if (!manualTlsEnabled && jarvisDoorPaired && isTailnetHost(endpoint.host)) return null
         if (!stored.isNullOrBlank()) {

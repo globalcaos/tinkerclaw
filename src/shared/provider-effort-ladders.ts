@@ -164,7 +164,7 @@ export function resolveProviderEffortLadder(provider: string, modelId: string): 
     // model, which is evidence for this id and not a licence to loosen the lookahead
     // for every future point release.
     if (
-      /(?:fable-5[.-]1|opus-5[.-]5|sonnet-5[.-]5|opus-5|fable-5|sonnet-5|opus-4[.-]8|opus-4[.-]7)(?![.\d])/.test(
+      /(?:fable-5[.-]1|opus-5[.-][56]|sonnet-5[.-][56]|opus-5|fable-5|sonnet-5|opus-4[.-]8|opus-4[.-]7)(?![.\d])/.test(
         id,
       )
     ) {

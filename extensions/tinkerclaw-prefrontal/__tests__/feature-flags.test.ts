@@ -16,6 +16,15 @@ describe("resolveFeatureFlags", () => {
   it("handles empty object", () => {
     expect(resolveFeatureFlags({})).toEqual(DEFAULT_FEATURE_FLAGS);
   });
+
+  it("keeps the default of a flag that is present but empty", () => {
+    const flags = resolveFeatureFlags({
+      permissionHooks: null,
+      explorationGate: undefined,
+    } as never);
+    expect(isEnabled(flags, "permissionHooks")).toBe(true);
+    expect(isEnabled(flags, "explorationGate")).toBe(true);
+  });
 });
 
 describe("isEnabled", () => {

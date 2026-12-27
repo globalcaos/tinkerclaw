@@ -39,10 +39,20 @@ of the same code had already found it.)
       file may come too, but none of them counts as the fix: they load for one task, the recipe
       loads for every run of it. "Fix the column" (below) means the procedure's column.
       **The step must sit in the first 20 lines the engine injects.** A recipe chip is those 20
-      lines, not the whole file. A rule that lives only in a later step is not loaded, and the next
-      turn will skip it. After the edit, print the first 20 lines and confirm the new rule is in
-      them. (2026-12-10: unpaid-seat was written into step 2; "is it fixed now?" ran `check`
-      because the chip stopped at the summary.)
+      lines, not the whole file. For a skill, the inject surface is the compact `description` in
+      the skills catalog plus any bootstrap pointer (TOOLS.md, named-surface catalog), not the
+      SKILL.md body: that body loads only after a Read, and a zero-tool turn never makes one. A
+      rule that lives only in a later step or in a skill body is not loaded, and the next turn
+      will skip it. After the edit, print the first 20 injected lines and confirm the new rule is
+      in them. (2026-12-10: unpaid-seat was written into step 2; "is it fixed now?" ran `check`
+      because the chip stopped at the summary.) (2026-12-17: the OpenSSH elevation stop was in
+      machine-migration SKILL.md line 20; the next turn answered with more local admin commands
+      and made no tool call.)
+- [ ] **Check the delivered prompt** when a saved rule keeps failing. Before adding words or
+      blaming the model, look for the rule in the affected turn or its injection log. If missing,
+      run the installed prompt builder for that role. A source test cannot prove delivery.
+      (2026-12-15: an earlier review edited the handoff rule. The bundled ticket path was empty,
+      so none of six area roots got the block that carried it.)
 - [ ] **Replay the changed step** on the artifact that escaped and watch it flag it: a fix that
       would pass the same artifact again is not a fix. (2026-10-03: the first figure fix fired only
       on a paper with no figure, and the paper that escaped had one D2 drawing. Running the step's
@@ -68,6 +78,11 @@ owner had to point that out.
 - [ ] An underdetermined correction ("that's wrong"): revise the narrowest thing that satisfies
       it. Demolishing a working frame over an instance-level correction is itself a recurring
       failure. If genuinely ambiguous, ask one sharp question.
+- [ ] **Did the correction add a task?** Compare the original request, the reply to the
+      proposed remedy and the next brief. If the owner disputes a premise, check whether
+      the brief assigns someone to prove it. Keep required checks, but flag an investigation
+      nobody requested. (2026-12-16: a reply disputing the need to sign in led to a report
+      on account records. The ticket had not tried the requested seat switch.)
 - [ ] A "fix X" ask targets X **at the layer it actually breaks**. Editing an adjacent or cosmetic
       surface and reporting motion is the failure: something else was touched while the thing asked
       for stayed broken.

@@ -235,6 +235,14 @@ function compactNotificationEventText(raw: string) {
 
 type LoadedSessionEntry = ReturnType<typeof loadSessionEntry>;
 
+function loadNodeAgentSession(sessionKey: string): LoadedSessionEntry {
+  const session = loadSessionEntry(sessionKey);
+  if (session.unreadError) {
+    throw session.unreadError;
+  }
+  return session;
+}
+
 async function touchSessionStore(params: {
   cfg: OpenClawConfig;
   sessionKey: string;
@@ -380,7 +388,7 @@ export const handleNodeEvent = async (
       const cfg = getRuntimeConfig();
       const rawMainKey = normalizeMainKey(cfg.session?.mainKey);
       const sessionKey = sessionKeyRaw.length > 0 ? sessionKeyRaw : rawMainKey;
-      const { storePath, entry, canonicalKey } = loadSessionEntry(sessionKey);
+      const { storePath, entry, canonicalKey } = loadNodeAgentSession(sessionKey);
       const now = Date.now();
       const fingerprint = resolveVoiceTranscriptFingerprint(obj, text);
       if (shouldDropDuplicateVoiceTranscript({ sessionKey: canonicalKey, fingerprint, now })) {
@@ -463,7 +471,6 @@ export const handleNodeEvent = async (
       const sessionKeyRaw = (link?.sessionKey ?? "").trim();
       const sessionKey = sessionKeyRaw.length > 0 ? sessionKeyRaw : `node-${nodeId}`;
       const cfg = getRuntimeConfig();
-      const { storePath, entry, canonicalKey } = loadSessionEntry(sessionKey);
 
       let message = (link?.message ?? "").trim();
       const normalizedAttachments = normalizeRpcAttachmentsToChatAttachments(
@@ -477,6 +484,7 @@ export const handleNodeEvent = async (
       if (message.length > 20_000) {
         return undefined;
       }
+      const { storePath, entry, canonicalKey } = loadNodeAgentSession(sessionKey);
       if (normalizedAttachments.length > 0) {
         const sessionAgentId = resolveSessionAgentId({ sessionKey, config: cfg });
         const modelRef = resolveSessionModelRef(cfg, entry, sessionAgentId);

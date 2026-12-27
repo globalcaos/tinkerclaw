@@ -71,6 +71,50 @@ test("the product page's own sentence gives the strength, without an LLM", async
   assert.equal(range.concentration_pct, null, "a range is not one strength");
 });
 
+test("the page's own sentence also counts when the title says too little", async (t) => {
+  // Neither the photo nor the LLM's reading of the page gives a strength here.
+  mockLlm(t, { extract_spec: { concentration_pct: null, package_size_kg: 25, confidence: 0.9 } });
+  const product = { title: "Producto para piscina", image_url: null };
+  const detailSpec = { combined_text: "Bullets:\n- Contiene ácido sulfúrico al 15 %" };
+  const readings = {
+    text: await researchProduct({ product, detailSpec }),
+    photo: await researchProduct({
+      product: { ...product, image_url: "https://m.media-amazon.com/images/I/x.jpg" },
+      detailSpec,
+      _readPhoto: async () => ({ package_size_kg: 25, form: "liquid", confidence: 0.9 }),
+    }),
+  };
+  for (const [how, r] of Object.entries(readings)) {
+    assert.equal(r.package_size_kg, 25, how);
+    assert.equal(r.concentration_pct, 15, how);
+    assert.equal(r.active_ingredient, "sulfuric acid", how);
+    assert.equal(r.spec_status, "ok", how);
+    assert.equal(r.spec_source, "page", how);
+  }
+});
+
+test("the page's own sentence counts with a poor title when the LLM is off or unsure", async (t) => {
+  const product = { title: "Producto para piscina", image_url: null };
+  const detailSpec = { combined_text: "Bullets:\n- Contiene ácido sulfúrico al 15 %" };
+  const readings = {};
+  {
+    process.env.AMAZON_SHOPPER_LLM_CMD = "none";
+    try {
+      readings.off = await researchProduct({ product, detailSpec });
+    } finally {
+      delete process.env.AMAZON_SHOPPER_LLM_CMD;
+    }
+  }
+  mockLlm(t, { extract_spec: { concentration_pct: null, confidence: 0.2 } });
+  readings.unsure = await researchProduct({ product, detailSpec });
+  for (const [how, r] of Object.entries(readings)) {
+    assert.equal(r.concentration_pct, 15, how);
+    assert.equal(r.active_ingredient, "sulfuric acid", how);
+    assert.equal(r.spec_status, "ok", how);
+    assert.equal(r.spec_source, "page", how);
+  }
+});
+
 test("an LLM answer outside the possible range is dropped", async (t) => {
   mockLlm(t, {
     extract_spec: { active_ingredient: "x", concentration_pct: 4000, confidence: 0.9 },

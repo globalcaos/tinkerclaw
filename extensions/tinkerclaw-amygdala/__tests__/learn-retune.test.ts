@@ -83,6 +83,8 @@ function history(
     }[];
     pruned?: boolean;
     ts?: number;
+    /** The model that answered in Jev's place. */
+    standIn?: string;
   },
 ): { decisionId: string; situation: Situation } {
   const n = ++seq;
@@ -110,6 +112,7 @@ function history(
     tokensOut: 0,
     costUsd: 0,
     ts,
+    ...(o.standIn ? { standIn: o.standIn } : {}),
   }));
   store.saveVerdicts(vs);
   store.saveDecision(
@@ -477,10 +480,16 @@ describe("the reviewers feed the retune", () => {
   /** A flag on `q` at `prob` that a reviewer judged; returns the situation. */
   function reviewed(
     s: ReturnType<typeof setup>,
-    o: { q?: string; prob?: number; verdict: string; confidence?: "low" | "medium" | "high" },
+    o: {
+      q?: string;
+      prob?: number;
+      verdict: string;
+      confidence?: "low" | "medium" | "high";
+      standIn?: string;
+    },
   ): Situation {
     const q = o.q ?? "novelty";
-    const h = history(s.store, { answers: [noul(q, o.prob ?? 0.8)] });
+    const h = history(s.store, { answers: [noul(q, o.prob ?? 0.8)], standIn: o.standIn });
     s.store.saveDecision(
       {
         situationId: h.situation.id,
@@ -491,6 +500,7 @@ describe("the reviewers feed the retune", () => {
         mode: "shadow",
         enforced: false,
         degraded: false,
+        ...(o.standIn ? { standIn: o.standIn } : {}),
       },
       { id: `flag-${h.decisionId}`, seam: "post-tool", ts: T0 - DAY },
     );
@@ -536,6 +546,13 @@ describe("the reviewers feed the retune", () => {
       by: "code",
       ownerOnly: true,
     });
+  });
+
+  it("the false alarms of a stand-in do not loosen Jev's cut-off", async () => {
+    const s = setup();
+    reviewed(s, { verdict: "noise", prob: 0.72 });
+    for (let i = 0; i < 9; i++) reviewed(s, { verdict: "noise", standIn: "xai/grok-4.7" });
+    expect(await loosenFromFalseAlarms(s.deps)).toHaveLength(0);
   });
 
   it("one useful review blocks it; a low-confidence false alarm does not count; harmless lowers the ratio", async () => {

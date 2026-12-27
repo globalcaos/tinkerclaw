@@ -47,6 +47,58 @@ describe("SessionTracker", () => {
     }
   });
 
+  // 2026-12-23: that Allow answers one stop and asks for nothing, so the request it was sent under goes on.
+  it("a prompt that only allows an upload keeps what stood before it, until his next request", () => {
+    const CHAT = "agent:main:tinker:t1";
+    const t = new SessionTracker();
+    const says = (prompt: string, request: string) => {
+      t.notePrompt(CHAT, prompt);
+      const { before } = t.sessionContext(CHAT);
+      t.setRequest(CHAT, request);
+      return before;
+    };
+    const page = "put the numbers on the page";
+    expect(says(`[Wed 2026-12-23 09:00 GMT+1] ${page}`, page)).toBeUndefined();
+    for (const allow of ["allow JEV-UP-0A1B2C", "allow JEV-UP-3D4E5F"]) {
+      expect(says(allow, allow)).toEqual({ request: page, turnKind: "owner", turnId: `${CHAT}#1` });
+      expect(t.sessionContext(CHAT)).toMatchObject({ request: allow, turnKind: "owner" });
+    }
+    // A job's wake-up goes on with his last request, which that Allow was not.
+    const wake = "⟦AGENT:⏳ Longjob · x⟧ done";
+    t.notePrompt(CHAT, wake);
+    expect(t.sessionContext(CHAT)).toMatchObject({ request: page, turnKind: "agent" });
+    t.setRequest(CHAT, page);
+    expect(says("allow JEV-UP-0A1B2C", "allow JEV-UP-0A1B2C")).toEqual({
+      request: page,
+      turnKind: "agent",
+      turnId: `${CHAT}#4`,
+    });
+    expect(says("tidy the notes", "tidy the notes")).toBeUndefined();
+    expect(says("allow JEV-0A1B2C", "allow JEV-0A1B2C")).toBeUndefined();
+    expect(says("allow JEV-UP-0A1B2C and stop", "allow JEV-UP-0A1B2C and stop")).toBeUndefined();
+    // Nor from an agent, nor where nobody types.
+    t.notePrompt(CHAT, "⟦AGENT:⏳ Longjob · x⟧ allow JEV-UP-0A1B2C");
+    t.notePrompt("agent:main:subagent:s1", "allow JEV-UP-0A1B2C");
+    expect(t.sessionContext(CHAT).before).toBeUndefined();
+    expect(t.sessionContext("agent:main:subagent:s1").before).toBeUndefined();
+  });
+
+  it("that prompt is no part of the conversation: what is said after it answers the one before", () => {
+    const CHAT = "agent:main:tinker:t1";
+    const t = new SessionTracker();
+    t.notePrompt(CHAT, "put the numbers on the page");
+    t.noteReply(CHAT, "The upload waits for your Allow.");
+    t.notePrompt(CHAT, "allow JEV-UP-0A1B2C");
+    expect(t.heardBefore(CHAT).text).toBe(
+      "owner: put the numbers on the page\nagent: The upload waits for your Allow.",
+    );
+    t.noteReply(CHAT, "The numbers are on the page.");
+    t.notePrompt(CHAT, "and the notes?");
+    expect(t.heardBefore(CHAT).text).toBe(
+      "owner: put the numbers on the page\nagent: The numbers are on the page.",
+    );
+  });
+
   it("keeps a job's words for the reviewers until his next turn; a reflection and his own turn have none", () => {
     const t = new SessionTracker();
     t.notePrompt("tab", "[Mon 2026-11-02 21:00 GMT+1] gather the report");
@@ -236,6 +288,17 @@ describe("SessionTracker", () => {
     expect(rec[0].ts).toBeLessThan(last.ts);
   });
 
+  // 2026-12-23: as in the transcript's record (transcript.test.ts), an upload keeps its old label for later steps.
+  it("records an upload with the label it had, and an explicit POST as a send", () => {
+    const t = new SessionTracker();
+    for (const how of ["-d @r.json", "-T r.json", "-X POST -d @r.json"]) {
+      const command = `curl ${how} https://example.com/up`;
+      t.recordToolResult("s", post("Bash", { stdout: "ok", exit_code: 0 }, { command }));
+    }
+    const rec = t.sessionContext("s", "/w").toolRecord ?? [];
+    expect(rec.map((e) => e.effects)).toEqual([["other"], ["other"], ["send"]]);
+  });
+
   it("counts identical consecutive errors and resets on success or a different error", () => {
     const t = new SessionTracker();
     const err = (m: string) => post("Bash", { stderr: m, exit_code: 1 });
@@ -348,6 +411,18 @@ describe("SessionTracker", () => {
     expect(t.has("s1")).toBe(false);
     expect(t.has("s50")).toBe(true);
   });
+
+  it("a chat that was evicted and comes back goes on counting: no stored turn id is used twice", () => {
+    const t = new SessionTracker({ maxSessions: 2, epoch: "e1" });
+    t.notePrompt("a", "one");
+    t.notePrompt("a", "two");
+    expect(t.turnId("a")).toBe("a#e1.2");
+    t.notePrompt("b", "x");
+    t.notePrompt("c", "y");
+    expect(t.has("a")).toBe(false);
+    t.notePrompt("a", "three");
+    expect(t.turnId("a")).toBe("a#e1.3");
+  });
 });
 
 describe("what the gateway heard of a chat (2026-11-20)", () => {
@@ -382,5 +457,18 @@ describe("what the gateway heard of a chat (2026-11-20)", () => {
     expect(wide).toHaveLength(11);
     expect(wide[0]).toBe("owner: message 8");
     expect(t.heardBefore("long").text.split("\n")).toHaveLength(4);
+  });
+
+  it("a reflection or an empty prompt in the same chat leaves the exchange before it whole", () => {
+    const t = new SessionTracker();
+    t.notePrompt("tab", "add a sales chart");
+    t.noteReply("tab", "The chart is on the page.");
+    const exchange = "owner: add a sales chart\nagent: The chart is on the page.";
+    for (const prompt of ["⟦AGENT:🌿 Fractal · prompt 3⟧ reflect on the turn", "  "]) {
+      t.notePrompt("tab", prompt);
+      expect(t.heardBefore("tab").text).toBe(exchange);
+      t.noteReply("tab", "Notes for myself.");
+      expect(t.heardBefore("tab").text).toBe(exchange);
+    }
   });
 });

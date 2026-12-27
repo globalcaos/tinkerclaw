@@ -1,0 +1,10 @@
+# FORK 2026-12-22 (docket clearing): the nightly clearing pass of every area's Docket. Areas switched on
+# (task-cards/_clearing.json, `docket-clear.mjs mode <area> on`) write; the others only report (_clearing-last.json).
+# Install: cp docket-clear.{service,timer} ~/.config/systemd/user/ && systemctl --user enable --now docket-clear.timer
+[Unit]
+Description=TinkerClaw Docket clearing pass (every area)
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/usr/bin/env node %h/src/tinkerclaw/extensions/tinkerclaw-megachat/cli/docket-clear.mjs run --all

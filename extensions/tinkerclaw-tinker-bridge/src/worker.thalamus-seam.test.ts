@@ -67,6 +67,7 @@ vi.mock("./prompt-loader.js", async (importOriginal) => ({
 }));
 
 import { setSystemdUnitAnswerForTest } from "./systemd-run.js";
+import { SessionWorkerPool } from "./worker-pool.js";
 import { ClaudeCodeWorker } from "./worker.js";
 
 beforeEach(() => {
@@ -179,6 +180,35 @@ describe("the worker's spawn with a THALAMUS worker provider", () => {
     } finally {
       THALAMUS_ENV_ALLOWLIST.length = 0;
     }
+  });
+});
+
+// FORK 2026-12-22 (bug id thalamus-model-think-level): an older model has its thinking budget fixed at the start of its process. The
+// pool looked at the model the chat had asked for, so a changed level never reached a worker on the model Thalamus had put in its place.
+describe("a changed think level on a worker whose model THALAMUS chose", () => {
+  const poolOf = () => new SessionWorkerPool({ sweepIntervalMs: 0 });
+  const params = (thinkLevel: string, model = "claude-opus-5-5") => ({
+    sessionKey: "tinker-sp-fixture",
+    cwd: os.tmpdir(),
+    model,
+    thinkLevel,
+  });
+
+  it("starts a new process when that model has a fixed budget", async () => {
+    setProvider({ spawnExtras: () => ({ model: "claude-sonnet-4-6" }) });
+    const pool = poolOf();
+    const first = pool.getOrCreate(params("low"));
+    await first.start();
+    expect(pool.getOrCreate(params("low"))).toBe(first);
+    expect(pool.getOrCreate(params("high"))).not.toBe(first);
+  });
+
+  it("keeps the process when that model takes the level while it runs", async () => {
+    setProvider({ spawnExtras: () => ({ model: "claude-opus-5-5" }) });
+    const pool = poolOf();
+    const first = pool.getOrCreate(params("low", "claude-sonnet-4-6"));
+    await first.start();
+    expect(pool.getOrCreate(params("high", "claude-sonnet-4-6"))).toBe(first);
   });
 });
 

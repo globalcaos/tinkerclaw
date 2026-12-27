@@ -632,3 +632,42 @@ describe("projects.css", () => {
     expect(html.indexOf("styles/projects.css")).toBeGreaterThan(html.indexOf("styles/look.css"));
   });
 });
+
+describe("Projects first (look detail, 2026-12-15)", () => {
+  const all = (sel: string) => [...document.querySelectorAll<HTMLElement>(sel)];
+  async function startWith(extra: Record<string, unknown>) {
+    const page = { openChat: vi.fn(), saveTabs: vi.fn(), renderTabs: vi.fn(), showChat: vi.fn() };
+    const projects = startProjects(readProjectsSetting({})!, {
+      text: (s) => s,
+      headers: () => ({}),
+      ...page,
+      ...extra,
+    });
+    projects.mount(page.showChat);
+    await vi.waitFor(() => expect(all(".project-name").length).toBe(2));
+    return { projects, page };
+  }
+  const names = () => all(".project-name").map((el) => el.textContent);
+
+  it("lists the projects in alphabetical order only while it is on, and redraws when it changes", async () => {
+    let on = false;
+    const { projects } = await startWith({ alphabetical: () => on });
+    expect(names()).toEqual(["Garden", "Choir"]);
+    on = true;
+    projects.redraw();
+    expect(names()).toEqual(["Choir", "Garden"]);
+  });
+
+  it("opens the project's tab when it has one, and a new chat only when it has none", async () => {
+    let hasTab = true;
+    const reopen = vi.fn(() => hasTab);
+    const { page } = await startWith({ reopen });
+    all(".project-open")[0].click();
+    expect(reopen).toHaveBeenCalledWith(expect.objectContaining({ name: "Garden" }));
+    expect(page.openChat).not.toHaveBeenCalled();
+    expect(page.showChat).toHaveBeenCalled();
+    hasTab = false;
+    all(".project-open")[0].click();
+    expect(page.openChat).toHaveBeenCalledTimes(1);
+  });
+});

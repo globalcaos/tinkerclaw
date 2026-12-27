@@ -146,6 +146,37 @@ describe("gateway broadcaster", () => {
     expect(read.frames).toEqual([]);
   });
 
+  // The tests of the login window hand the event to its listeners themselves, those of the plugin pass a stand-in for the
+  // broadcaster: neither saw that no page ever got it.
+  it("tells an admin page that a login came back, and no other client", () => {
+    const admin = makeRecordingSocket();
+    const read = makeRecordingSocket();
+    const node = makeRecordingSocket();
+    const { broadcast } = createGatewayBroadcaster({
+      clients: new Set<GatewayWsClient>([
+        {
+          ...makeReadClient("c-admin", admin),
+          connect: { role: "operator", scopes: ["operator.admin"] } as GatewayWsClient["connect"],
+        },
+        makeReadClient("c-read", read),
+        {
+          ...makeReadClient("c-node", node),
+          connect: { role: "node", scopes: [] } as unknown as GatewayWsClient["connect"],
+        },
+      ]),
+    });
+
+    broadcast("auth.profiles.updated", { source: "oauth-reauth", profileId: "anthropic:work" });
+    broadcast("auth.profiles.updated", { source: "file-watcher", clearAll: true });
+
+    expect(admin.frames.map((f) => f.event)).toEqual([
+      "auth.profiles.updated",
+      "auth.profiles.updated",
+    ]);
+    expect(read.frames).toEqual([]);
+    expect(node.frames).toEqual([]);
+  });
+
   // FORK 2026-08-26 (chat-deliver): the broadcaster used to return nothing and
   // swallow send failures, so "this chat final reached zero sockets" looked
   // exactly like a healthy delivery. These pin the counters that replaced it.

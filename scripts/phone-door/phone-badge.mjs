@@ -23,7 +23,7 @@
 // 2026-11-21: the wake is the buzz ALONE. Jarvis speaks only on the focused page with the
 // answering chat open; the line waits there until he opens that chat.
 // 2026-12-01 to 2026-12-13: the phone's "speak new answers while I am away" switch added the answer's line after
-// the buzz. 2026-12-13 (the architect: an automatic line starts only when he is active on Tinker): a locked phone has nobody
+// the buzz. 2026-12-13 (the owner: an automatic line starts only when he is active on Tinker): a locked phone has nobody
 // active on the page, so the wake is the buzz alone whatever that switch says (tinker-ui voice-presence.ts).
 //
 //   node scripts/phone-door/phone-badge.mjs          (unit phone-badge.service)

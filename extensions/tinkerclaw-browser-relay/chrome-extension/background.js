@@ -15,6 +15,7 @@
  * Extension sends forwardCDPEvent messages for debugger events back to relay.
  */
 import { pageText } from "./messages.js";
+import { guardSites } from "./site-guard.js";
 import { startUpdates, watchDriving } from "./updates.js";
 
 const DEFAULT_PORT = 18792;
@@ -81,10 +82,12 @@ function flushExtLog() {
 /** @type {Promise<void>|null} */
 let relayConnectPromise = null;
 
-let debuggerListenersInstalled = false;
 let nextSession = 1;
 
-/** @type {Map<number, {state:'connecting'|'connected', sessionId?:string, targetId?:string, attachOrder?:number}>} */
+/**
+ * `home` is the first page of the share, kept while the debugger is off for a moment.
+ * @type {Map<number, {state:'connecting'|'connected', sessionId?:string, targetId?:string, attachOrder?:number, home?:string}>}
+ */
 const tabs = new Map();
 /** @type {Map<string, number>} */
 const tabBySession = new Map();
@@ -113,9 +116,11 @@ function isLoopbackHostName(host) {
   return h === "localhost" || h === "::1" || h === "::ffff:127.0.0.1" || /^127\./.test(h);
 }
 
+// The host as it goes into a URL, where an IPv6 address needs brackets. The options page writes them,
+// but a host saved by an older version may lack them.
 function relayHostOf(stored) {
-  const raw = String(stored.relayHost || "").trim();
-  return raw || DEFAULT_HOST;
+  const host = String(stored.relayHost || "").trim() || DEFAULT_HOST;
+  return host.split(":").length > 2 && !host.startsWith("[") ? `[${host}]` : host;
 }
 
 function relayPortOf(stored) {
@@ -293,30 +298,6 @@ async function restoreSharedTabs() {
 }
 
 // ---------------------------------------------------------------------------
-// Relay port discovery
-// ---------------------------------------------------------------------------
-
-async function findRelayPort(host, basePort) {
-  const candidates = [basePort, basePort + 1, basePort - 1];
-  for (const port of candidates) {
-    if (port <= 0 || port > 65535) {
-      continue;
-    }
-    try {
-      const res = await fetch(`http://${host}:${port}/extension/status`, {
-        signal: AbortSignal.timeout(800),
-      });
-      if (res.ok) {
-        return port;
-      }
-    } catch {
-      continue;
-    }
-  }
-  return basePort;
-}
-
-// ---------------------------------------------------------------------------
 // WebSocket relay connection
 // ---------------------------------------------------------------------------
 
@@ -326,7 +307,9 @@ async function resolveRelay() {
   // other relay's token, and the token would go to the wrong host.
   const stored = await chrome.storage.local.get(["relayHost", "relayPort", "relayToken"]);
   const host = relayHostOf(stored);
-  const port = await findRelayPort(host, relayPortOf(stored));
+  // The configured port only, even when nothing answers there: trying the ports next to it would send
+  // the token to whatever program answers.
+  const port = relayPortOf(stored);
   // The relay waives the token only for a chrome-extension:// origin arriving over loopback.
   const token = String(stored.relayToken || "");
   if (!token && !isLoopbackHostName(host)) {
@@ -407,12 +390,6 @@ async function ensureRelayConnection() {
     });
     flushExtLog();
     ws.addEventListener("error", () => onRelayClosed("error"));
-
-    if (!debuggerListenersInstalled) {
-      debuggerListenersInstalled = true;
-      chrome.debugger.onEvent.addListener(onDebuggerEvent);
-      chrome.debugger.onDetach.addListener(onDebuggerDetach);
-    }
 
     // FORK 2026-04-30 (Bible §5.81f): on reconnect, re-announce every shared
     // tab to the new relay server. The gateway-side relay's connectedTargets
@@ -595,6 +572,9 @@ function getTabByTargetId(targetId) {
 // Attach / detach tabs
 // ---------------------------------------------------------------------------
 
+/** Tabs an attachTab() is working on right now. @type {Set<number>} */
+const attaching = new Set();
+
 async function attachTab(tabId, opts = {}) {
   // FORK 2026-04-29 (Bible §5.81): tab may have been closed between caller's
   // tab-pick and this attach. Translate the stale-tab race into a clean
@@ -603,12 +583,28 @@ async function attachTab(tabId, opts = {}) {
   if (!exists) {
     throw new Error(`Tab ${tabId} no longer exists (closed before attach)`);
   }
+  // Two restores can run at once. The second one must not take the debugger from the first.
+  if (attaching.has(tabId) || tabs.get(tabId)?.state === "connected") {
+    throw new Error(`Tab ${tabId} is already attached`);
+  }
+  attaching.add(tabId);
+  try {
+    return await attachDebugger(tabId, opts);
+  } finally {
+    attaching.delete(tabId);
+  }
+}
+
+async function attachDebugger(tabId, opts) {
   const debuggee = { tabId };
+  // A worker that Chrome restarted has forgotten its shares, but the debugger is still on their tabs,
+  // and Chrome refuses to attach a second one.
+  await chrome.debugger.detach(debuggee).catch(() => {});
   await chrome.debugger.attach(debuggee, "1.3");
   let targetInfo;
   let targetId;
   try {
-    await chrome.debugger.sendCommand(debuggee, "Page.enable").catch(() => {});
+    await guard.start(tabId, tabs.get(tabId)?.home);
     const info = /** @type {any} */ (
       await chrome.debugger.sendCommand(debuggee, "Target.getTargetInfo")
     );
@@ -619,6 +615,7 @@ async function attachTab(tabId, opts = {}) {
     }
   } catch (err) {
     // Do not leave the debugger on a tab the extension no longer tracks.
+    guard.stop(tabId);
     await chrome.debugger.detach(debuggee).catch(() => {});
     throw err;
   }
@@ -653,6 +650,24 @@ async function attachTab(tabId, opts = {}) {
   return { sessionId, targetId };
 }
 
+/** Tells the relay that the session under which it knows a tab is over. */
+function tellDetached(tab, reason) {
+  if (!tab?.sessionId) {
+    return;
+  }
+  try {
+    sendToRelay({
+      method: "forwardCDPEvent",
+      params: {
+        method: "Target.detachedFromTarget",
+        params: { sessionId: tab.sessionId, targetId: tab.targetId, reason },
+      },
+    });
+  } catch {
+    // ignore
+  }
+}
+
 async function detachTab(tabId, reason) {
   // FORK 2026-06-20: cancel any pending auto-re-attach for this tab — an
   // intentional unshare/close must win over a transient-detach retry.
@@ -662,24 +677,12 @@ async function detachTab(tabId, reason) {
     reattachTimers.delete(tabId);
   }
   const tab = tabs.get(tabId);
-  if (tab?.sessionId && tab?.targetId) {
-    try {
-      sendToRelay({
-        method: "forwardCDPEvent",
-        params: {
-          method: "Target.detachedFromTarget",
-          params: { sessionId: tab.sessionId, targetId: tab.targetId, reason },
-        },
-      });
-    } catch {
-      // ignore
-    }
-  }
-
+  tellDetached(tab, reason);
   if (tab?.sessionId) {
     tabBySession.delete(tab.sessionId);
   }
   tabs.delete(tabId);
+  guard.stop(tabId);
 
   for (const [childSessionId, parentTabId] of childSessionToTab.entries()) {
     if (parentTabId === tabId) {
@@ -731,11 +734,22 @@ function isBlankOrPrivilegedUrl(url) {
   return false;
 }
 
+// "www." goes only when a domain with a dot remains: www.com is a site of its own, not all of .com.
+function siteHost(url) {
+  return new URL(url).hostname.toLowerCase().replace(/^www\.(?=[^.]+\.[^.])/, "");
+}
+
+// A parent is a domain with a dot inside it. "com", or "com." with its closing dot, is the parent of
+// every .com site, so sharing it makes nothing the same site.
+function isSubdomainOf(host, parent) {
+  return /\.[^.]/.test(parent) && host.endsWith("." + parent);
+}
+
 function isSameSiteUrl(currentUrl, targetUrl) {
   let curHost, tarHost;
   try {
-    curHost = new URL(currentUrl).hostname.toLowerCase().replace(/^www\./, "");
-    tarHost = new URL(targetUrl).hostname.toLowerCase().replace(/^www\./, "");
+    curHost = siteHost(currentUrl);
+    tarHost = siteHost(targetUrl);
   } catch {
     return false;
   }
@@ -744,10 +758,77 @@ function isSameSiteUrl(currentUrl, targetUrl) {
   // Subdomain navigation (e.g. wallapop.com → es.wallapop.com) is allowed.
   // Both directions of suffix match cover any combination of bare-host and
   // subdomain pairs without needing a public suffix list.
-  if (curHost.endsWith("." + tarHost)) return true;
-  if (tarHost.endsWith("." + curHost)) return true;
-  return false;
+  return isSubdomainOf(curHost, tarHost) || isSubdomainOf(tarHost, curHost);
 }
+
+/** The error for a move that leaves the site of the page, or null when it may go on. */
+function crossSiteError(currentUrl, targetUrl) {
+  // Allow when the tab has no real URL yet (about:blank, chrome://newtab/,
+  // etc.) — the user may share a blank tab expecting the first nav to
+  // establish context. After that, the static-content URL pins the site.
+  if (isBlankOrPrivilegedUrl(currentUrl) || isSameSiteUrl(currentUrl, targetUrl)) {
+    return null;
+  }
+  const curHost = safeHostname(currentUrl);
+  const tarHost = safeHostname(targetUrl);
+  return new Error(
+    `Tinkerclaw: cross-site navigation is disabled on shared tabs ` +
+      `(current=${curHost}, requested=${tarHost}). Click a link within the page ` +
+      `or have the user share a different tab.`,
+  );
+}
+
+/**
+ * Tabs on the way out of a warning page: where each one goes, and what to call once the debugger is off.
+ * @type {Map<number, { url: string, isOff: () => void }>}
+ */
+const leavingWarning = new Map();
+
+/**
+ * Goes on with a page load in a tab that shows a warning of Chrome. The debugger may do nothing in such
+ * a tab, not even leave it, so a load it holds is stuck. But Chrome takes the debugger off by itself
+ * when a tab goes to one of Chrome's own pages. Right then the tab is sent on. That page may show for a
+ * moment, and it stays in the history of the tab. An empty page would not do: opened from here it counts
+ * as a page of this extension, with all its rights, and the relay could run scripts in it.
+ */
+async function leaveWarning(tabId, url) {
+  const before = leavingWarning.get(tabId);
+  if (before) {
+    before.url = url; // the last address counts
+    return;
+  }
+  const leaving = { url, isOff: () => {} };
+  const isOff = new Promise((resolve) => {
+    leaving.isOff = resolve;
+  });
+  leavingWarning.set(tabId, leaving);
+  try {
+    await chrome.tabs.update(tabId, { url: "chrome://version/" });
+    // Should it stay on, that page is there by then, which ends the warning as well.
+    await Promise.race([isOff, new Promise((r) => setTimeout(r, 1000))]);
+  } catch {
+    return; // the tab is closed
+  } finally {
+    leavingWarning.delete(tabId); // a load that is stuck after this starts all over
+  }
+  await chrome.tabs.update(tabId, { url: leaving.url }).catch(() => {});
+}
+
+const guard = guardSites({
+  send: (tabId, method, params) => chrome.debugger.sendCommand({ tabId }, method, params),
+  crossSiteError,
+  onWarning: (tabId, url) => void leaveWarning(tabId, url),
+  onEscape: (tabId) =>
+    void (async () => {
+      console.warn(
+        `[tinkerclaw-relay] tab ${tabId} got to another site: it is not shared any more`,
+      );
+      await removeTabFromGroup(tabId);
+      await detachTab(tabId, "left_site");
+      await saveSharedTabs();
+      updateGlobalBadge();
+    })(),
+});
 
 async function handleForwardCdpCommand(msg) {
   const method = String(msg?.params?.method || "").trim();
@@ -779,13 +860,15 @@ async function handleForwardCdpCommand(msg) {
 
   // Runtime.enable: disable first to avoid stale contexts
   if (method === "Runtime.enable") {
+    const send = (name, more) =>
+      guard.command(tabId, name, more, () => chrome.debugger.sendCommand(debuggee, name, more));
     try {
-      await chrome.debugger.sendCommand(debuggee, "Runtime.disable");
+      await send("Runtime.disable");
       await new Promise((r) => setTimeout(r, 50));
     } catch {
       // ignore
     }
-    return await chrome.debugger.sendCommand(debuggee, "Runtime.enable", params);
+    return await send("Runtime.enable", params);
   }
 
   // FORK: Block new tab/window creation — only user-shared tabs are accessible
@@ -808,22 +891,11 @@ async function handleForwardCdpCommand(msg) {
       throw new Error("Tinkerclaw: Page.navigate requires a url parameter.");
     }
     const tab = await chrome.tabs.get(tabId).catch(() => null);
-    const currentUrl = tab?.url || "";
-    // Allow when the tab has no real URL yet (about:blank, chrome://newtab/,
-    // etc.) — the user may share a blank tab expecting the first nav to
-    // establish context. After that, the static-content URL pins the site.
-    if (
-      currentUrl &&
-      !isBlankOrPrivilegedUrl(currentUrl) &&
-      !isSameSiteUrl(currentUrl, targetUrl)
-    ) {
-      const curHost = safeHostname(currentUrl);
-      const tarHost = safeHostname(targetUrl);
-      throw new Error(
-        `Tinkerclaw: cross-site navigation is disabled on shared tabs ` +
-          `(current=${curHost}, requested=${tarHost}). Click a link within the page ` +
-          `or have the user share a different tab.`,
-      );
+    // A script can empty the tab first. Then the page before that one counts.
+    const currentUrl = isBlankOrPrivilegedUrl(tab?.url) ? guard.lastPage(tabId) : tab.url;
+    const refusal = crossSiteError(currentUrl, targetUrl);
+    if (refusal) {
+      throw refusal;
     }
   }
 
@@ -875,7 +947,10 @@ async function handleForwardCdpCommand(msg) {
       ? { ...debuggee, sessionId }
       : debuggee;
 
-  return await chrome.debugger.sendCommand(debuggerSession, method, params);
+  const forward = () => chrome.debugger.sendCommand(debuggerSession, method, params);
+  return debuggerSession === debuggee
+    ? await guard.command(tabId, method, params, forward)
+    : await forward();
 }
 
 // ---------------------------------------------------------------------------
@@ -914,6 +989,9 @@ function shouldForwardDebuggerEvent(source, method, params, tab) {
 function onDebuggerEvent(source, method, params) {
   const tabId = source.tabId;
   if (!tabId) {
+    return;
+  }
+  if (!source.sessionId && !guard.event(tabId, method, params)) {
     return;
   }
   const tab = tabs.get(tabId);
@@ -979,8 +1057,6 @@ function reattachTabWithBackoff(tabId, backoffMs = 1000) {
     }
     try {
       await ensureRelayConnection();
-      // Clear any lingering attachment before a clean re-attach.
-      await chrome.debugger.detach({ tabId }).catch(() => {});
       await attachTab(tabId); // sets state→connected, re-announces, badge→ON
       await addTabToGroup(tabId);
       await saveSharedTabs();
@@ -1010,12 +1086,19 @@ function onDebuggerDetach(source, reason) {
   if (!tabId) {
     return;
   }
-  if (!tabs.has(tabId)) {
+  const leaving = leavingWarning.get(tabId);
+  leaving?.isOff();
+  const shared = tabs.get(tabId);
+  if (!shared) {
     return; // not a shared tab, or our own intentional detach (tabs entry already removed)
   }
+  // No command may run until attachTab has started the guard again. It is told where the share began.
+  shared.home = guard.stop(tabId);
   void (async () => {
     const stillExists = await chrome.tabs.get(tabId).catch(() => null);
-    if (!stillExists || PERMANENT_DETACH_REASONS.has(reason)) {
+    // "target_closed" is also what Chrome says when it takes the debugger off for leaveWarning.
+    const isOurs = leaving !== undefined && reason === "target_closed";
+    if (!stillExists || (PERMANENT_DETACH_REASONS.has(reason) && !isOurs)) {
       // Tab really closed → legitimate, permanent unshare.
       await removeTabFromGroup(tabId);
       await detachTab(tabId, reason);
@@ -1032,6 +1115,7 @@ function onDebuggerDetach(source, reason) {
     );
     const tab = tabs.get(tabId);
     if (tab) {
+      tellDetached(tab, reason); // the tab gets a new session, and the relay would keep both
       tab.state = "connecting";
     }
     setBadge(tabId, "connecting");
@@ -1039,6 +1123,11 @@ function onDebuggerDetach(source, reason) {
     reattachTabWithBackoff(tabId);
   })();
 }
+
+// From the start, not from the first relay connection on: a page load waits for the answer of the
+// guard, also in a tab whose debugger an earlier worker left behind.
+chrome.debugger.onEvent.addListener(onDebuggerEvent);
+chrome.debugger.onDetach.addListener(onDebuggerDetach);
 
 // ---------------------------------------------------------------------------
 // Action click — toggle sharing for the active tab
@@ -1097,7 +1186,8 @@ async function toggleTab(clicked) {
     if (claim.cancelled) {
       return; // unshared meanwhile; detachTab already cleaned up
     }
-    tabs.delete(tabId);
+    // The debugger may be on the tab by now. Left there, it makes every later share of this tab fail.
+    await detachTab(tabId, "attach-failed");
     setBadge(tabId, "error");
     void chrome.action
       .setTitle({
@@ -1107,6 +1197,9 @@ async function toggleTab(clicked) {
       .catch(() => {});
     const message = err instanceof Error ? err.message : String(err);
     console.warn("Tinkerclaw attach failed:", message);
+    // A restore that ran meanwhile has saved this tab too; the next one would share it by itself.
+    await saveSharedTabs();
+    updateGlobalBadge();
   }
 }
 

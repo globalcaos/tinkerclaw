@@ -211,9 +211,9 @@ describe("loadSessionCostSummary identity memo", () => {
       endMs: Date.UTC(2026, 0, 2) - 1,
     });
 
-    // Two windows, two entries, two reads — a shared entry would have served August's totals
-    // for January's window.
-    expect(readsOf(sessionFile)).toBe(2);
+    // Two windows, two sums — a shared one would have served August's totals for January's window.
+    // FORK 2026-12-23 (bug-log `sessions-usage-window-reread`): from one read of the transcript.
+    expect(readsOf(sessionFile)).toBe(1);
     expect(inWindow?.output).toBe(50);
     expect(outOfWindow?.output).toBe(0);
   });

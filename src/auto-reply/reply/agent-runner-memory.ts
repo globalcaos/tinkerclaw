@@ -21,7 +21,10 @@ import {
   updateSessionStoreEntry,
 } from "../../config/sessions.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import { readSessionMessages } from "../../gateway/session-utils.fs.js";
+import {
+  prewarmSessionTranscriptRead,
+  readSessionContextMessages,
+} from "../../gateway/session-utils.fs.js";
 import { logVerbose } from "../../globals.js";
 import { registerAgentRunContext } from "../../infra/agent-events.js";
 import { isRestartDrainActive } from "../../infra/restart-drain.js";
@@ -345,17 +348,21 @@ async function readLastNonzeroUsageFromSessionLog(logPath: string) {
   }
 }
 
-function estimatePromptTokensFromSessionTranscript(params: {
+// FORK 2026-12-21 (bug compaction-gate-counts-everything): the context of the next turn, not the whole
+// transcript. The whole one never gets smaller, so a long chat was compacted again before every
+// turn whose stored total was stale (48 times in 23 h, about 19 s each).
+async function estimatePromptTokensFromSessionTranscript(params: {
   sessionId?: string;
   storePath?: string;
   sessionFile?: string;
-}): number | undefined {
+}): Promise<number | undefined> {
   const sessionId = normalizeOptionalString(params.sessionId);
   if (!sessionId) {
     return undefined;
   }
   try {
-    const messages = readSessionMessages(
+    await prewarmSessionTranscriptRead(sessionId, params.storePath, params.sessionFile);
+    const messages = readSessionContextMessages(
       sessionId,
       params.storePath,
       params.sessionFile,
@@ -465,7 +472,7 @@ export async function runPreflightCompactionIfNeeded(params: {
   const transcriptPromptTokens =
     typeof freshPersistedTokens === "number"
       ? undefined
-      : estimatePromptTokensFromSessionTranscript({
+      : await estimatePromptTokensFromSessionTranscript({
           sessionId: entry.sessionId,
           storePath: params.storePath,
           sessionFile: entry.sessionFile ?? params.followupRun.run.sessionFile,
@@ -501,6 +508,7 @@ export async function runPreflightCompactionIfNeeded(params: {
     contextWindowTokens,
     reserveTokensFloor,
     softThresholdTokens,
+    sessionKey: params.sessionKey,
   });
   const shouldCompact = shouldCompactByTokens || shouldCompactByTranscriptBytes;
   if (!shouldCompact) {
@@ -788,6 +796,7 @@ export async function runMemoryFlushIfNeeded(params: {
         contextWindowTokens,
         reserveTokensFloor: memoryFlushPlan.reserveTokensFloor,
         softThresholdTokens: memoryFlushPlan.softThresholdTokens,
+        sessionKey: params.sessionKey,
       })) ||
     (shouldForceFlushByTranscriptSize &&
       entry != null &&

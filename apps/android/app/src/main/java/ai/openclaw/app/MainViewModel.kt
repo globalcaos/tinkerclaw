@@ -145,7 +145,7 @@ class MainViewModel(
     }
   }
 
-  // FORK 2026-10-19 (the architect: phone app) — Jarvis door pairing and the Tinker home screen.
+  // FORK 2026-10-19 (the owner: phone app) — Jarvis door pairing and the Tinker home screen.
   val jarvisPaired: StateFlow<Boolean> = prefs.jarvisPaired
   val jarvisDoorCandidates: StateFlow<List<String>> = prefs.jarvisDoorCandidates
   val jarvisDoorOrigin: StateFlow<String?> = JarvisDoor.origin
@@ -163,6 +163,10 @@ class MainViewModel(
   }
 
   fun jarvisDeviceToken(): String? = prefs.loadJarvisDeviceToken()
+
+  fun needsChatCacheReset(): Boolean = prefs.needsChatCacheReset()
+
+  fun chatCacheResetComplete() = prefs.chatCacheResetComplete()
 
   /** Parses a pair link with this phone's own door list as the "known doors". */
   fun parseJarvisPairLinkHere(raw: String?) = parseJarvisPairLink(raw, knownDoors = prefs.jarvisDoorCandidates.value + defaultJarvisDoorCandidates)

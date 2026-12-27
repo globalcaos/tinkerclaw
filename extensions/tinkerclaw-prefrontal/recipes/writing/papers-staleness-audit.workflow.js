@@ -35,7 +35,8 @@ const SCHEMA = {
           hasPdf: { type: "boolean" },
           pendingNotes: {
             type: "boolean",
-            description: "improvement_notes.md newer than latest version / not yet incorporated",
+            description:
+              "improvement_notes.md holds an entry that is not in the latest version yet",
           },
           postId: { type: "integer", description: "live post id, 0 if none" },
           postStatus: { type: "string" },
@@ -55,7 +56,7 @@ const SCHEMA = {
 const PROMPT = `Audit J-series papers vs their live thetinkerzone.com posts. READ-ONLY — do NOT write files, do NOT touch WordPress. Return the triage only.
 
 == STEP 1 — latest version per paper folder ==
-List every folder \`${BASE}/J*_*\`. For each, find the GENUINELY-latest version (NOT just the highest-dated filename — an undated \`<topic>.md\` can carry a higher \`vX.Y\` header than a dated file; compare version headers in the YAML/title across dated + undated candidates, ignoring \`*-review-*\`, \`*-critique*\`, \`sota-*\`, \`*-references*\`, \`diagram-*\`, \`improvement_notes*\`). Record: folder, paperVersion (e.g. v3.0), paperDate (from the filename date prefix), hasPdf (is there a built .pdf at that same version?), pendingNotes (is \`improvement_notes.md\` mtime NEWER than the latest version file, i.e. notes not yet incorporated — distinct from an \`improvement_notes.incorporated-*.md\`).
+List every folder \`${BASE}/J*_*\`. For each, find the GENUINELY-latest version (NOT just the highest-dated filename — an undated \`<topic>.md\` can carry a higher \`vX.Y\` header than a dated file; compare version headers in the YAML/title across dated + undated candidates, ignoring \`*-review-*\`, \`*-critique*\`, \`sota-*\`, \`*-references*\`, \`diagram-*\`, \`improvement_notes*\`). Record: folder, paperVersion (e.g. v3.0), paperDate (from the filename date prefix), hasPdf (is there a built .pdf at that same version?), pendingNotes (does \`improvement_notes.md\` still hold an entry that is not in the paper yet, such as a \`## Pending\` section or a \`###\` item? Read the file; its date says nothing, because a build leaves a fresh header-only stub, "Incorporated into vX.Y …", and that is NOT pending. An \`improvement_notes.incorporated-*.md\` never counts).
 
 == STEP 2 — live Building Jarvis posts ==
   PW=\$(grep '^WP_APP_PASSWORD=' ~/.openclaw/workspace/skills/wordpress-ultimate/.env | cut -d= -f2-)

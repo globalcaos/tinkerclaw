@@ -25,7 +25,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
-// FORK 2026-10-19 (the architect: phone app) — window.JarvisNative, the page's way into the app.
+// FORK 2026-10-19 (the owner: phone app) — window.JarvisNative, the page's way into the app.
 // addJavascriptInterface would put the object into EVERY frame, including the sandboxed srcdoc
 // iframes Tinker renders model-written HTML in. So the app exposes only a message port
 // (WebViewCompat.addWebMessageListener, allowed for the door origin, checked per frame) and the

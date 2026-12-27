@@ -14,7 +14,8 @@ import {
 
 const { tokenize, withinEdit1 } = __testing;
 
-// ── oracle: the scoring as it was before 2026-11-29 ──
+// ── oracle: the scoring as it was before 2026-11-29, but for one rule added on 2026-12-22: the history counts only
+// for a recipe the prompt has a word for ──
 function oStem(t: string): string {
   return t
     .replace(/(ization|isation)$/, "ize")
@@ -87,7 +88,7 @@ function oScore(
       score -= 3;
     }
   }
-  if (feedback) {
+  if (feedback && score > 0) {
     score += fitnessFeedbackDelta(feedback(kit.owner + "/" + kit.slug));
   }
   if (rating) {

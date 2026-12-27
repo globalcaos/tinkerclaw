@@ -150,7 +150,7 @@ function validateCaseFile(c) {
   return p;
 }
 
-// The page layout of src/question-book.ts readSeedFile (the architect 2026-10-01): # title, idea, examples, then the question,
+// The page layout of src/question-book.ts readSeedFile (2026-10-01): # title, idea, examples, then the question,
 // its answers and a yaml block under ## Settings.
 function sections(text) {
   const out = new Map([["", []]]);

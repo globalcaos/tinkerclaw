@@ -108,7 +108,7 @@ they were found, and each one now opens with its status and the commit that chan
   of the spans drawn, and the meta line badges `· pre-call` / `· post-turn` from the row the
   composition came from), **THIS CALL** — headed **THIS TURN (aggregate)** when the billed figure is
   larger than the window (the cue that it is a turn sum; P5, and F7 for the sums it misses) —
-  (numbers: moral code / cached / written / new / unitemised / evicted / output),
+  (numbers: the output in its heading, then moral code / cached / written / new / unitemised / evicted),
   **THIS SESSION** (numbers: turns / calls / compactions / evictions / dropped / saved, joined by
   `sessionCounters` in `tinker-ui/src/panels/context-counters.ts`), and the **CALL TIMELINE** canvas
   in `#cache-timeline` (§5; `panels/call-timeline.ts` + `panels/call-timeline-canvas.ts`).
@@ -172,7 +172,7 @@ flowchart LR
 | turn output total          | `stream:"effort"` final `output_tokens` (`src/infra/effort-telemetry.ts`; the bridge)                                                                                          | both                                                                                           | end of turn                                 | exact (cc-bridge: aggregate)                | live                                                                                                                                                                |
 | compaction start / end     | `stream:"compaction"`, built ONLY by `compaction-telemetry.ts` (A1) for every executor (P7's trigger map)                                                                      | both: pi-auto, runner, EVICT (embedded / mirror); CLI (cc-bridge)                              | start + end                                 | src/ producers "estimated", the CLI "exact" | live. pi's own decider is still off in engram mode by design (F3c); the runner, EVICT and the CLI are heard                                                         |
 | CLI-internal compaction    | stdout `system/status` `compacting`, then `system/compact_boundary` with snake_case `compact_metadata` (§6.0 b), read by the bridge (A3)                                       | cc-bridge                                                                                      | start + end                                 | exact                                       | live (A3, d904a1e1e1f): one `start` (latched), one `end` per boundary; a `compact_result:"failed"` status ends it incomplete                                        |
-| manual compaction result   | `sessions.compact` reply (the eviction branch in `src/gateway/session-eviction.ts`)                                                                                            | both                                                                                           | end of RPC                                  | evict: chars/3.5; compact: engram chars/4   | reply to the clicking tab; the executor's A1 `end` reaches every tab and the ledger                                                                                 |
+| manual compaction result   | `sessions.compact` reply: EVICT (`src/gateway/session-eviction.ts`), COMPACT (`src/gateway/server-methods/sessions.ts`)                                                        | EVICT: both (A11: the bridge's fork); COMPACT: embedded; on `claude-code` a `/compact` turn    | end of RPC                                  | evict: chars/3.5; compact: engram chars/4   | reply to the clicking tab; the executor's A1 `end` reaches every tab and the ledger                                                                                 |
 | durable compaction count   | the compaction ledger (A4), on the `sessions.list` row with `SessionEntry.compactionCount` (A7)                                                                                | every executor (the ledger); gateway-side only (`compactionCount`)                             | once the ledger is seeded                   | exact counts                                | live; ABSENT (not 0) on the first listing after a gateway start, until the seed answers                                                                             |
 
 **cc-bridge signals still dropped:** the CLI's effective window, `result.modelUsage[model].contextWindow`
@@ -253,7 +253,8 @@ controls.
   `{ok:false, compacted:false, reason}`. The UI disables EVICT on claude-code with that reason (B4);
   another CLI backend's press still reaches the gateway, is refused there, and the refusal shows as
   an error toast. On an embedded lane the reply now carries `tokensBefore` / `tokensAfter` next to
-  `evictedTokens`, all ceil(chars/3.5) over message CONTENT (the old figure measured the whole JSON
+  `evictedTokens`, all ceil(chars/3.5) over message CONTENT, the eviction's own marker included in
+  `tokensAfter` (the old figure measured the whole JSON
   entry, 1.16× the content), and the UI writes `tokensAfter` over the conversation segment, so the bar
   moves. A busy session asks for a confirming second press within 4 s (non-blocking). Still open: U7,
   and that write double-counts Results (F5, last bullets). The evidence below is as found at
@@ -370,8 +371,8 @@ controls.
 
 - Producers: the manual RPC reply (`app.ts:2069-2081`) and pi-auto `end` (`app.ts:9271-9280`). Given
   F3a–F3c, on this deployment only the clicking tab's own manual presses can ever move them.
-- Units disagree: eviction estimates with ceil(chars/3.5) (`sessions.ts:357-361`), the engram executor
-  with ceil(chars/4) (`compaction-engram.ts:69-72`), and the panel adds both into one total.
+- Units disagree: eviction estimates with ceil(chars/3.5) (`estimateTokens` in
+  `src/gateway/session-eviction.ts`), the engram executor with ceil(chars/4) (`compaction-engram.ts:72-74`), and the panel adds both into one total.
 - `saved` = `evictedTokens × turns` (`context-cache.ts:442-444`) multiplies by ALL turns of the session,
   including turns before the eviction happened — it overstates by construction. It should integrate
   "tokens dropped × calls since that drop".
@@ -459,7 +460,7 @@ controls.
   (unknown) on a lane whose transcript it cannot read, or pass the bridge's published-pack size when the
   CLI transcript is known to carry the marker. Not in this change (docs only); owed as a code unit.
 - **Where the moral code actually goes (code-evident).** Non-Claude providers: the
-  `tinkerclaw-moral-code` plugin returns `{prependContext: pack}` at priority 1000 on the first turn and
+  `tinkerclaw-moral-code` plugin returns `{prependContext: pack.text}` at priority 1000 on the first turn and
   after each compaction (`extensions/tinkerclaw-moral-code/index.ts:61-82`) — it becomes the head of that
   turn's user prompt, which the post-turn snapshot files under **Conv** (F5). Claude (cc-bridge): the
   pack arrives via the Claude Code `SessionStart` hook or a one-time prefix
@@ -508,7 +509,7 @@ controls.
   CLI compacts on ITS window: measured `preTokens` ≈ 167k (consistent with a 200k window) on
   2026-08-25..08-30 and 971k–981k (≈ 1M) on 2026-09-16/21. When the two disagree the outline and the red
   excess blink point at the wrong limit. Cause of the historical difference (Step 0 d, measured): every
-  ≈167k record of 2026-08-25..08-30 was a **claude-sonnet-4-6** session (a 200k model); the ≈1M ones
+  ≈167k record of 2026-08-25..08-30 was a **claude-sonnet-4-6** session (the CLI held it to 200k, though our catalog lists it at 1M); the ≈1M ones
   were Opus-family. A model difference, not a window change. The window the CLI enforces is reported
   on every `result` line (`modelUsage[model].contextWindow`), which is P12's source on this lane.
 
@@ -530,7 +531,7 @@ controls.
 
 - Always enabled (`app.ts:22216`), whatever the lane (F1/F2), whether a run is live (F1 side effect),
   whether anything is evictable (`evictTranscriptTail` needs ≥ 4 message entries,
-  `sessions.ts:405-409`), or whether a session is attached.
+  `src/gateway/session-eviction.ts:141`), or whether a session is attached.
 - **Status: RESOLVED 2026-09-24 (B4, `77b2cf3372a`).** One pure `buttonState` in
   `panels/context-buttons.ts`, asked by the painter AND by the click handler at click time (§6.2,
   _B4 as landed_). "Nothing evictable" is not guessed from a message count the UI does not reliably
@@ -790,6 +791,9 @@ budget that is measured but not yet established (§5.6).
   a session's FIRST call, billed minus everything itemised is 31.1k–36.4k tokens on the Opus and
   Sonnet 5.x models and 9.7k–10.6k on Haiku 4.5 and Sonnet 4.6 (60 newest worker sessions,
   2026-10-02): the CLI's built-in tool definitions, never written to the transcript → `toolSchemas`.
+  The figure belongs to the model: a chat that changed its model, and a chat whose old turns were
+  evicted, take it from the sessions that began with that model (2026-12-22, bug-log
+  `call-split-in-the-wrong-place`).
   After that the remainder grows with the session (to 79k–109k at the last call of three replayed
   sessions): ceil(chars/3.5) undercounts the code and JSON in tool results and calls (billed growth ÷
   estimated growth 1.6–2.0) → apportioned over `conversation`, `toolResults` and `userMessage`, where
@@ -1356,11 +1360,14 @@ under a new session id, in the CLI's own compaction layout:
   marker written by code: the range, the path of the untouched original (the full record) and how to
   grep it, the owner's words from the evicted turns verbatim within J1 §5.5's budget, and the exact
   strings (paths, URLs, ids, hashes), most used first. No model call;
-- the newest SessionStart hook delivery from the evicted range (moral code, harness context): J1
-  never evicts always-loaded text, and the plugin's hooks do not fire on `resume`;
+- what the SessionStart hooks gave at the newest start that was not a resume (moral code, harness
+  context): J1 never evicts always-loaded text, and the plugin's hooks do not fire on `resume`. Until
+  2026-12-22 only one entry was copied (bug-log `evict-loses-hook-context`);
 - copies of the kept turns, the first re-linked onto that, cut only at a user prompt so no
   tool_result loses its tool_use. Which turns are kept: the newest whose message content fits
-  `keepFraction` (at least the last turn).
+  `keepFraction` (at least the last turn) and whose copy stays under the resume limit below. When the
+  last turn alone is over it, nothing is written and the page says why (2026-12-22, bug-log
+  `evict-fork-over-resume-limit`).
 
 A fork and not an append, because the bridge does not resume a transcript over
 RESUME_MAX_TRANSCRIPT_BYTES (8 MB) and the largest chat transcripts here are 49 MB. The gateway's

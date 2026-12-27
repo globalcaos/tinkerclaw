@@ -1,6 +1,6 @@
 /**
  * The amygdala UI's glue (design doc §9): one object that owns the client store and turns it into the things app.ts
- * hooks in — a pink Amygdala bubble next to each tool row the hook or Jev acted on (`inlineFor`, FORK 2026-10-15, the architect:
+ * hooks in — a pink Amygdala bubble next to each tool row the hook or Jev acted on (`inlineFor`, FORK 2026-10-15, the owner:
  * "all performed actions from Jev right where he does it, within its context"), what is left to draw after a reply
  * (`afterRun`: the actions no tool row can host, the markers), the timeline's brain marks (`marks`), the panel body and
  * the composer dot — plus the click handling for every `data-amy-act` the builders emit. The end-of-turn CHECKS and
@@ -21,6 +21,7 @@ import {
   renderHoldCard,
   renderMarker,
   renderRefusalStrip,
+  renderRerunCard,
   renderRewoundMarker,
 } from "./amygdala-cards.js";
 import { esc, type RuleRef } from "./amygdala-html.js";
@@ -81,7 +82,7 @@ export interface AmygdalaUiDeps {
    */
   sendPrompt?(text: string): Promise<unknown> | unknown;
   /**
-   * FORK 2026-10-22 (the architect: a Rewind next to a refusal removes the last response from context AND chat). All optional, so a
+   * FORK 2026-10-22 (the owner: a Rewind next to a refusal removes the last response from context AND chat). All optional, so a
    * page without them behaves as before. `exchangeKeyOf` names the exchange a run's prompt row opens (the strip carries it);
    * `newestExchange` is the exchange a Rewind would take, read from the page NOW (null while a reply runs or when the chat
    * holds no prompt); `hideExchange` / `showExchange` take it off the page and put it back.
@@ -127,11 +128,58 @@ export interface AmygdalaUiDeps {
   showExchange?(sessionKey: string, key: string): void;
 }
 
-/** What `thalamus.refusal` and `thalamus.retryPick` say a retry would use (src/shared/thalamus-retry-pick.ts). */
-export interface RetryPickView {
+/** A ⏪ rerun as the gateway records it (extensions/tinkerclaw-thalamus/src/refusal-rerun.ts `RerunRecord`). */
+export interface RerunView {
+  id: string;
+  sessionKey: string;
+  exchangeKey?: string;
+  status: string;
+  step: string;
   model: string;
-  effort: string;
-  reason: string;
+  original: string;
+  ts: number;
+  verdict?: string;
+  diagnosis?: string;
+  clarified?: string;
+  answer?: string;
+  answeredBy?: string;
+  childSessionKey?: string;
+  error?: string;
+  endedAt?: number;
+}
+
+export function asRerun(v: unknown): RerunView | null {
+  const r = v as Record<string, unknown> | null | undefined;
+  if (!r || typeof r.id !== "string" || typeof r.sessionKey !== "string") return null;
+  const s = (k: string): string | undefined =>
+    typeof r[k] === "string" ? (r[k] as string) : undefined;
+  const n = (k: string): number | undefined =>
+    typeof r[k] === "number" && Number.isFinite(r[k]) ? (r[k] as number) : undefined;
+  const out: RerunView = {
+    id: r.id,
+    sessionKey: r.sessionKey,
+    status: s("status") ?? "failed",
+    step: s("step") ?? "",
+    model: s("model") ?? "",
+    original: s("original") ?? "",
+    ts: n("ts") ?? 0,
+  };
+  for (const k of [
+    "exchangeKey",
+    "verdict",
+    "diagnosis",
+    "clarified",
+    "answer",
+    "answeredBy",
+    "childSessionKey",
+    "error",
+  ] as const) {
+    const x = s(k);
+    if (x !== undefined) out[k] = x;
+  }
+  const e = n("endedAt");
+  if (e !== undefined) out.endedAt = e;
+  return out;
 }
 
 export interface AmygdalaUi {
@@ -180,6 +228,11 @@ export interface AmygdalaUi {
   focused(): string | null;
   /** HTML at the very end of the transcript: the exceptional approval card. */
   tailHtml(): string;
+  /**
+   * FORK 2026-12-20: the ⏪ rerun cards for the exchange a "Rewound" line stands for (its key), drawn right under that
+   * line. "" when there is none.
+   */
+  rerunCardsFor(exchangeKey: string): string;
   /** The panel body, or "" when the v3.1 panel should stay. */
   panelBodyHtml(): string;
   dotHtml(): string;
@@ -270,9 +323,6 @@ export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
   const openAcc = new Set<string>();
   const expandedChanges = new Set<string>();
   const selectedOption = new Map<string, string>();
-  /** Thalamus's retry pick per refused turn; null = asked, nothing to offer. Filled by the event or by one question. */
-  const retryByTurn = new Map<string, RetryPickView | null>();
-  const retryAsked = new Set<string>();
   let canaryText = "";
   // FORK 2026-10-15 (each of Jev's actions shows where it happened): the hook's actions (AEGIS, v3.1) by id,
   // and the bubble a timeline brain focused. The hook needs no amygdala2, so these live outside `available()`.
@@ -363,6 +413,12 @@ export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
     exchangeAt?: number;
     /** `/rewind n`: no strip; the n-th exchange from the end of the page and every later one. */
     back?: number;
+    /**
+     * FORK 2026-12-20 (⏪ Rewind and rerun): the gateway is asked to start the rerun FIRST, while the refused exchange is
+     * still in the chat's history (it checks the request against it); only an accepted rerun rewinds. The prompt does
+     * not go back in the box: the rerun sends its clearer wording to a worker instead.
+     */
+    rerun?: boolean;
   }): Promise<void> {
     const tab = deps.tabKey();
     const command = o.back !== undefined;
@@ -392,9 +448,18 @@ export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
       deps.repaintChat();
       return;
     }
+    if (o.rerun) {
+      if (!ex) {
+        deps.notify?.("Rerun: wait for the reply to finish, then press ⏪ again");
+        return;
+      }
+      const started = await startRerun(tab, ex);
+      if (!started) return;
+    }
     // The command sits in the box while it runs: that is not a draft to ask about.
     if (
       !command &&
+      !o.rerun &&
       deps.composerDraft?.().trim() &&
       deps.confirmReplaceDraft &&
       !deps.confirmReplaceDraft()
@@ -464,7 +529,88 @@ export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
       );
       return;
     }
-    if (prompt) deps.setComposerText(prompt);
+    if (prompt && !o.rerun) deps.setComposerText(prompt);
+  }
+
+  /** The ⏪ reruns the gateway reported, by id (event `thalamus.refusalRerun`, method `thalamus.refusalReruns`). */
+  const reruns = new Map<string, RerunView>();
+  const rerunsAsked = new Set<string>();
+  /** Exchange keys whose "Rewound" line drew their rerun card in this render; the tail skips those. */
+  const rerunLines = new Set<string>();
+  let rerunStarting = false;
+  const RERUN_DISMISSED_KEY = "tinker-rerun-dismissed";
+  const dismissedReruns = new Set<string>(
+    (() => {
+      try {
+        const v = JSON.parse(
+          globalThis.localStorage?.getItem(RERUN_DISMISSED_KEY) ?? "[]",
+        ) as unknown;
+        return Array.isArray(v)
+          ? v.filter((x): x is string => typeof x === "string").slice(-100)
+          : [];
+      } catch {
+        return [];
+      }
+    })(),
+  );
+  function noteRerun(v: unknown): void {
+    const r = asRerun(v);
+    if (!r) return;
+    reruns.set(r.id, r);
+    if (reruns.size > 100) reruns.delete(reruns.keys().next().value as string);
+  }
+  function loadReruns(tab: string): void {
+    if (rerunsAsked.has(tab)) return;
+    rerunsAsked.add(tab);
+    void deps
+      .req<{ ok?: boolean; reruns?: unknown[] }>("thalamus.refusalReruns", { sessionKey: tab })
+      .then((r) => {
+        for (const x of r?.reruns ?? []) noteRerun(x);
+        if (r?.reruns?.length) deps.repaintChat();
+      })
+      .catch((err) => console.error("[amygdala-ui] thalamus.refusalReruns failed", err));
+  }
+  /** The tab's reruns for this exchange key, or every one of the tab's when no key is given. */
+  function rerunsOf(tab: string, exchangeKey?: string): RerunView[] {
+    loadReruns(tab);
+    return [...reruns.values()].filter(
+      (r) => r.sessionKey === tab && (exchangeKey === undefined || r.exchangeKey === exchangeKey),
+    );
+  }
+  async function startRerun(
+    tab: string,
+    ex: { key: string; prompt: string; at?: number },
+  ): Promise<boolean> {
+    if (rerunStarting) return false;
+    rerunStarting = true;
+    try {
+      const model = deps.pinnedModel?.();
+      const r = await deps.req<{ ok?: boolean; error?: unknown; record?: unknown }>(
+        "thalamus.refusalRerun",
+        {
+          sessionKey: tab,
+          prompt: ex.prompt,
+          exchangeKey: ex.key,
+          ...(ex.at !== undefined ? { exchangeAt: ex.at } : {}),
+          ...(model ? { model } : {}),
+        },
+      );
+      if (r?.ok !== true) {
+        deps.notify?.(`Rerun not started: ${String(r?.error ?? "no answer from the gateway")}`);
+        return false;
+      }
+      noteRerun(r.record);
+      deps.repaintChat();
+      return true;
+    } catch (err) {
+      console.error("[amygdala-ui] thalamus.refusalRerun failed", err);
+      deps.notify?.(
+        "Rerun not started: the gateway does not offer it yet (devtools console has the error)",
+      );
+      return false;
+    } finally {
+      rerunStarting = false;
+    }
   }
 
   /** `/rewind n` takes at most this many exchanges at once (the page keeps 20 rewound records per tab). */
@@ -487,39 +633,9 @@ export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
     return ex ? [ex.prompt, { at: ex.at, orLast: true }] : [undefined, undefined];
   }
 
-  const asRetry = (v: unknown): RetryPickView | null => {
-    const r = v as { model?: unknown; effort?: unknown; reason?: unknown } | null | undefined;
-    return r && typeof r.model === "string" && r.model
-      ? {
-          model: r.model,
-          effort: typeof r.effort === "string" ? r.effort : "",
-          reason: typeof r.reason === "string" ? r.reason : "",
-        }
-      : null;
-  };
-
   /** The gateway rewinds to any exchange, not only the last one (status `rewind` ≥ 3) and the page can count them. */
   function multiRewind(): boolean {
     return (store.state.status?.rewind ?? 0) >= 3 && deps.exchangeAt !== undefined;
-  }
-
-  /** One question per refused turn, answered from the gateway's decision (or from the model this tab is hand-picked on). */
-  function askRetry(turnId: string): void {
-    if (retryAsked.has(turnId) || !deps.sendOneTurn) return;
-    retryAsked.add(turnId);
-    const model = deps.pinnedModel?.();
-    void deps
-      .req<{ ok?: boolean; pick?: unknown }>("thalamus.retryPick", {
-        sessionKey: deps.tabKey(),
-        ...(model ? { model } : {}),
-      })
-      .then((r) => retryByTurn.set(turnId, r?.ok === true ? asRetry(r.pick) : null))
-      .catch((err) => {
-        // An older gateway, or the plugin off: Rewind alone is the honest strip.
-        console.error("[amygdala-ui] thalamus.retryPick failed", err);
-        retryByTurn.set(turnId, null);
-      })
-      .finally(() => deps.repaintChat());
   }
 
   /**
@@ -629,8 +745,14 @@ export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
     const count = at ? 1 + at.later : 1;
     const newest = at !== undefined ? at !== null : t.turnId === newestLiveTurnId();
     const last = newest && count === 1;
-    if (last && !retryByTurn.has(t.turnId)) askRetry(t.turnId);
-    const pick = last ? retryByTurn.get(t.turnId) : null;
+    // FORK 2026-12-20: ⏪ Rewind and rerun replaces "Rewind and retry with ‹another vendor's model›". One rerun per
+    // exchange: once the gateway holds one for it, the button is gone.
+    // The key is the run's own, or (on a page that cannot key its rows) the newest exchange the click would take.
+    const rerunKey = runExchangeKey ?? (last ? deps.newestExchange?.()?.key : undefined);
+    // A qwen-busy rerun was not spent (2026-12-20): the button stays.
+    const rerun =
+      last &&
+      !(rerunKey && rerunsOf(deps.tabKey(), rerunKey).some((r) => r.status !== "qwen-busy"));
     return renderRefusalStrip(
       t.turnId,
       iv,
@@ -640,13 +762,7 @@ export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
         : at === null
           ? "Wait for the reply to finish"
           : "Rewind the newer exchange first: Rewind always removes the last one",
-      pick
-        ? {
-            label: deps.modelLabel?.(pick.model) ?? pick.model,
-            chipHtml: deps.modelChip?.(pick.model) ?? "",
-            reason: pick.reason,
-          }
-        : null,
+      rerun,
       runExchangeKey,
       count,
       runExchangeAt,
@@ -946,16 +1062,14 @@ export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
     available,
 
     onEvent(name, payload) {
-      if (name === "thalamus.refusal") {
-        const p = payload as { turnId?: unknown; sessionKey?: unknown; retry?: unknown };
-        if (typeof p.turnId === "string" && p.sessionKey === deps.tabKey()) {
-          retryByTurn.set(p.turnId, asRetry(p.retry));
-          retryAsked.add(p.turnId);
-          if (retryByTurn.size > 200) retryByTurn.delete(retryByTurn.keys().next().value as string);
+      if (name === "thalamus.refusalRerun") {
+        noteRerun(payload);
+        if ((payload as { sessionKey?: unknown } | null)?.sessionKey === deps.tabKey())
           deps.repaintChat();
-        }
         return;
       }
+      // The other-vendor retry pick went with "Rewind and retry with" (2026-12-20); the strip needs nothing from it.
+      if (name === "thalamus.refusal") return;
       // The "not consulted" line went with the CHECKS window (2026-10-15); the note has nothing to draw now.
       if (name === "amygdala2.consult") return;
       if (name === "amygdala2.effect") {
@@ -1190,11 +1304,34 @@ export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
         )
         .filter(Boolean);
       drawnOpen.clear();
+      // ⏪ reruns whose "Rewound" line is not on this page (another device, an older reload): at the tail while they
+      // run and for 30 minutes after, until dismissed.
+      const tab = deps.tabKey();
+      const shownByLine = new Set(rerunLines);
+      rerunLines.clear();
+      const rerunCards = rerunsOf(tab)
+        .filter(
+          (r) =>
+            !dismissedReruns.has(r.id) &&
+            !(r.exchangeKey && shownByLine.has(r.exchangeKey)) &&
+            (r.endedAt === undefined ||
+              r.status === "qwen-busy" ||
+              now() - r.endedAt < 30 * 60_000),
+        )
+        .map((r) => renderRerunCard(r));
       const cards = [
+        ...rerunCards,
         ...waiting,
         ...store.pendingChanges().map((c) => renderExceptionalCard(c, expandedChanges.has(c.id))),
       ];
       return cards.length ? `<div class="amy-tail">${cards.join("")}</div>` : "";
+    },
+
+    rerunCardsFor(exchangeKey) {
+      if (!exchangeKey) return "";
+      const list = rerunsOf(deps.tabKey(), exchangeKey).filter((r) => !dismissedReruns.has(r.id));
+      if (list.length) rerunLines.add(exchangeKey);
+      return list.map((r) => renderRerunCard(r)).join("");
     },
 
     panelBodyHtml() {
@@ -1394,34 +1531,53 @@ export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
           }
           return true;
         }
-        case "rewind-retry": {
-          const turnId = d("data-turn");
-          const pick = retryByTurn.get(turnId);
-          if (!pick || !deps.sendOneTurn) return true;
-          const r = await rewindCall(turnId, false, ...namedNewest(el));
-          if (r && r.ok === true) {
-            const prompt = typeof r.restoredPrompt === "string" ? r.restoredPrompt : undefined;
-            store.markRewound(turnId, {
-              restoredPrompt: prompt,
-              forkSessionId: typeof r.forkSessionId === "string" ? r.forkSessionId : undefined,
-              ts: now(),
-            });
-            if (prompt) {
-              try {
-                await deps.sendOneTurn(prompt, pick.model);
-              } catch (err) {
-                console.error("[amygdala-ui] retry send failed", err);
-                deps.setComposerText(prompt);
-                deps.notify?.("Retry could not be sent; the prompt is back in the composer");
+        case "refusal-rerun": {
+          const sentAt = Number(el.getAttribute("data-exchange-at") ?? Number.NaN);
+          await rewindNewest({
+            turnId: d("data-turn"),
+            exchangeKey: el.getAttribute("data-exchange") ?? undefined,
+            ...(Number.isFinite(sentAt) ? { exchangeAt: sentAt } : {}),
+            rerun: true,
+          });
+          return true;
+        }
+        case "rerun-retry": {
+          const id = d("data-rerun");
+          void deps
+            .req<{ ok?: boolean; error?: unknown; record?: unknown }>("thalamus.refusalRerun", {
+              sessionKey: deps.tabKey(),
+              retryId: id,
+            })
+            .then((r) => {
+              if (r?.ok !== true) {
+                deps.notify?.(
+                  `Rerun not started: ${String(r?.error ?? "no answer from the gateway")}`,
+                );
+                return;
               }
-            } else {
-              deps.notify?.("Rewound, but the prompt was not returned, so nothing was retried");
-            }
-          } else if (r) {
-            deps.notify?.(
-              `Amygdala: rewind is not available here (${String(r.reason ?? r.capability ?? "unsupported")})`,
+              noteRerun(r.record);
+              deps.repaintChat();
+            })
+            .catch((err) => {
+              console.error("[amygdala-ui] thalamus.refusalRerun retry failed", err);
+              deps.notify?.(
+                "Rerun not started: the gateway did not answer (devtools console has the error)",
+              );
+            });
+          return true;
+        }
+        case "rerun-dismiss": {
+          const id = d("data-rerun");
+          dismissedReruns.add(id);
+          try {
+            globalThis.localStorage?.setItem(
+              RERUN_DISMISSED_KEY,
+              JSON.stringify([...dismissedReruns].slice(-100)),
             );
+          } catch {
+            /* the page keeps it for this visit */
           }
+          deps.repaintChat();
           return true;
         }
         case "rewind-undo": {

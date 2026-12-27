@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Measure list-$ value burned inside each seat's CURRENT weekly quota window.
 
-Usage: scripts/measure-seat-burn.py <claude_window_start_iso> <openai_window_start_iso>
+Usage: scripts/measure-seat-burn.py <claude_window_start_iso> <openai_window_start_iso> [meter_time_iso]
 Prints JSON: per seat, per model token sums and list-$ value.
 Same method for both seats: every turn priced at its model's API list rate,
-cache read = 0.1 x input, cache write = 1.25 x input (2 x for 1-hour TTL). Dedupe on
+cache read = 0.05 or 0.1 x input, cache write = 1.25 x input (2 x for 1-hour TTL). Dedupe on
 response/message id. Run it on EVERY host that shares the seat credentials (Goku) and
 add the totals; then divide by the weekly meter from `openclaw gateway call budget.usage`
 (claude.limits.seven_day / chatgpt.models.Weekly) and update SEAT_MEASURED in
@@ -17,17 +17,19 @@ def ts(s):
     return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
 
 C0, O0 = ts(sys.argv[1]), ts(sys.argv[2])
+END = ts(sys.argv[3]) if len(sys.argv) > 3 else float("inf")
 HOME = os.path.expanduser("~")
 
 # $/Mtok (input, output) — vendor list, standard/short context.
 PRICES = [
     (r"fable", (10, 50)),
-    (r"opus-5[.-]5", (4, 20)),
+    (r"opus-5[.-][56]", (4, 20)),
     (r"opus", (5, 25)),
     (r"sonnet-5(?![.\d])", (2, 10)),
     (r"sonnet", (3, 15)),
     (r"haiku", (1, 5)),
     # Dotted ids first: "gpt-6-sol" does not match "gpt-6.2-sol", so these priced at $0 until 2026-12-11.
+    (r"gpt-6\.3-astra", (8, 40)),
     (r"gpt-6\.2-astra", (8, 40)),
     (r"gpt-6\.2-sol", (2, 10)),
     (r"gpt-6\.1-sol", (2, 10)),
@@ -52,7 +54,8 @@ def add(acc, model, i, cr, cw, o):
     a = acc.setdefault(model, {"in": 0, "cacheRead": 0, "cacheWrite": 0, "out": 0, "turns": 0, "usd": 0.0, "priced": p is not None})
     a["in"] += i; a["cacheRead"] += cr; a["cacheWrite"] += cw; a["out"] += o; a["turns"] += 1
     if p:
-        a["usd"] += (i * p[0] + cr * p[0] * 0.1 + cw * p[0] * 1.25 + o * p[1]) / 1e6
+        read_mult = 0.05 if re.search(r"opus-5[.-]6|gpt-6\.(?:2-(?:sol|astra)|3-astra)", model, re.I) else 0.1
+        a["usd"] += (i * p[0] + cr * p[0] * read_mult + cw * p[0] * 1.25 + o * p[1]) / 1e6
 
 claude, openai = {}, {}
 seen = set()
@@ -72,7 +75,7 @@ for f in glob.glob(f"{HOME}/.claude/projects/**/*.jsonl", recursive=True):
             m = d.get("message") or {}
             u = m.get("usage") or {}
             t = d.get("timestamp")
-            if not u or not t or ts(t) < C0:
+            if not u or not t or not C0 <= ts(t) <= END:
                 continue
             key = ("c", m.get("id"), d.get("requestId"))
             if key in seen:
@@ -117,6 +120,8 @@ for f in glob.glob(f"{HOME}/.openclaw/agents/*/sessions/*.jsonl*"):
             if not u or not t:
                 continue
             t = t / 1000 if isinstance(t, (int, float)) else ts(t)
+            if t > END:
+                continue
             if prov == "openai-codex" and t >= O0:
                 key = ("o", m.get("responseId") or (t, u.get("totalTokens")))
                 if key in seen:
@@ -146,6 +151,8 @@ for f in glob.glob(f"{HOME}/.codex/sessions/**/*.jsonl", recursive=True):
             except Exception:
                 continue
             p = d.get("payload") or {}
+            if d.get("timestamp") and ts(d["timestamp"]) > END:
+                continue
             if first is None and d.get("timestamp"):
                 first = ts(d["timestamp"])
             if d.get("type") in ("turn_context", "session_meta") and p.get("model"):

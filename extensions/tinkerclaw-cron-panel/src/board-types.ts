@@ -39,7 +39,7 @@ export type BoardItemKind =
 
 /**
  * open      — live, shown on the card.
- * dismissed — the architect dismissed it WITH A REASON. Never auto-reopens; recurrence
+ * dismissed — the owner dismissed it WITH A REASON. Never auto-reopens; recurrence
  *             is still counted so "you dismissed this, it came back 3×" stays
  *             tellable. The reason is fed BACK to the cron (see boardDigest).
  * resolved  — stopped being reported for `RESOLVE_AFTER_MISSED_RUNS` runs, so
@@ -66,7 +66,7 @@ export type BoardItem = {
   status: BoardItemStatus;
   /** ISO. Set when status became "dismissed". */
   dismissedAt?: string;
-  /** the architect's words. The instruction channel back to the cron — NOT decoration. */
+  /** The owner's words. The instruction channel back to the cron — NOT decoration. */
   dismissReason?: string;
   /** Times the item recurred in a report AFTER being dismissed. */
   recurrencesSinceDismissal?: number;
@@ -90,6 +90,12 @@ export type CronBoard = {
   readAt: string | null;
   /** Newest report date already merged in. Makes ingest idempotent + resumable. */
   lastIngestedDate: string | null;
+  /** Hash of the bullets of that report: a job that writes its report in two goes is read again when it is done. */
+  lastIngestedHash?: string;
+  /** That day was not over yet: its report could still be written over, so what it leaves out is judged later. */
+  silenceWaits?: boolean;
+  /** Read from the folder, not stored: the newest copy of this board that was put aside because it was damaged. */
+  damagedCopy?: string;
   items: BoardItem[];
   /** Cleared items, kept so nothing is ever silently destroyed. */
   archived: BoardItem[];
@@ -138,14 +144,14 @@ function encodeDigits(digits: string): string {
  * is ONLY ever a hash input (see stableItemId) — it is never displayed, so it
  * does not need to be readable, only stable and collision-free.
  */
-export function volatilityStrippedText(text: string): string {
+export function volatilityStrippedText(text: string, dropped = /[^a-z0-9#-]+/g): string {
   return (
     text
       // markdown emphasis / code fences / links → their visible text
       .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
       .replace(/[*_`]+/g, "")
-      // protect identifiers before the number sweep, digit-free so it survives it
-      .replace(/#(\d+)/g, (_m, d: string) => ` idhash${encodeDigits(d)} `)
+      // protect identifiers before the number sweep, digit-free so it survives it ("# 49" is "#49")
+      .replace(/#\s*(\d+)/g, (_m, d: string) => ` idhash${encodeDigits(d)} `)
       .replace(/\bB(\d{3})\b/g, (_m, d: string) => ` idbug${encodeDigits(d)} `)
       .replace(
         /\bCVE-(\d{4})-(\d+)/gi,
@@ -161,8 +167,72 @@ export function volatilityStrippedText(text: string): string {
       .replace(/[\d.,]+\s*(gb|mb|kb|b|d|h|m|s|days?|hours?|runs?)\b/gi, " ")
       .replace(/[\d.,]+/g, " ")
       .toLowerCase()
-      .replace(/[^a-z0-9#-]+/g, " ")
+      .replace(dropped, " ")
       .trim()
+  );
+}
+
+/** The same with the letters of every alphabet. An id keeps only a to z, so all lines in Greek have the same one. */
+export function wordsOf(text: string): string {
+  return volatilityStrippedText(text, /[^\p{L}\p{M}\p{N}#-]+/gu);
+}
+
+/** A number of a bullet that can tell what it is about, with the words before and after it. */
+export type NamingNumber = { digits: string; before: string; after: string; isName: boolean };
+
+const NUMBER =
+  /(?<![\p{L}\p{M}])([\p{L}\p{M}]*)[^\p{L}\p{M}\d]{0,3}(\d[\d.,:-]*\d|\d)(?=([^\p{L}\p{M}\d]{0,3})([\p{L}\p{M}]*)(\s+(?:19|20)\d\d\b)?)/gu;
+
+/**
+ * The numbers of a bullet that can tell what it is about: an invoice, a port, a disk of 500 GB. Left out is what says
+ * when, how long or how much, because that moves while the matter stays the same. Only where nothing else is left a date
+ * or an amount of money can be the name: the night without a hotel, the payment that was refused.
+ *
+ * `isName`: it counts nothing for certain, by what follows it: "server 2 has", "server 2:", "letter 2 of 2026".
+ */
+export function namingNumbers(text: string): NamingNumber[] {
+  const dateOrAmount =
+    /(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)|[€$£]\s*\d([\d.,]*\d)?|\d([\d.,]*\d)?\s*([€$£]|(euros?|dollars?|eur|usd)\b)/g;
+  const visible = text.toLowerCase().replace(/\]\([^)]*\)/g, "]"); // not where a link leads
+  const rest = visible
+    .replace(dateOrAmount, " ")
+    .replace(/(?<![\d.:])\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?(?![\d:])/g, " ")
+    .replace(
+      /\d([\d.,]*\d)?\s*(%|(percent|ms|[smhd]|(sec(ond)?|min(ute)?|hour|day|night|week|month|year)s?)\b)/g,
+      " ",
+    )
+    .replace(/\b(no|nr|number)\b\.?\s*(?=\d)/g, ""); // "sensor no. 2" is "sensor 2"
+  const numbers = Array.from(
+    rest.matchAll(NUMBER),
+    ([, before = "", digits = "", between = "", after = "", year]) => ({
+      digits,
+      before,
+      after: STOPWORDS.has(after) ? "" : after,
+      isName:
+        (between.includes(":") ||
+          /^(is|was|has|does|gives|needs|fails)$/.test(after) ||
+          (after === "of" && year !== undefined)) &&
+        (before === "" ? digits.length > 2 : !STOPWORDS.has(before)),
+    }),
+  );
+  if (numbers.length > 0) {
+    return numbers;
+  }
+  return (visible.match(dateOrAmount) ?? []).map((digits) => ({
+    digits,
+    before: "",
+    after: "",
+    isName: false,
+  }));
+}
+
+/** A 2 alone says little: "server 2" is not "has 2". So a short number needs the same word on one of its sides too. */
+export function isSameNumber(a: NamingNumber, b: NamingNumber): boolean {
+  return (
+    a.digits === b.digits &&
+    (a.digits.length > 2 ||
+      (a.before !== "" && a.before === b.before) ||
+      (a.after !== "" && a.after === b.after))
   );
 }
 
@@ -172,7 +242,7 @@ export function volatilityStrippedText(text: string): string {
  * KIND IS PART OF IDENTITY. Without it the two tiers contradicted each other -
  * the fuzzy tier refuses to cross kinds, while the exact hash crossed them
  * freely, because the kind prefix is stripped out of `text` before hashing. A
- * FLAG asks the architect for something; a CHANGED tells him something. Same sentence,
+ * FLAG asks the owner for something; a CHANGED tells him something. Same sentence,
  * different claims, and letting them share an id also let two items claim one
  * key inside a single board.
  */
@@ -200,7 +270,7 @@ export function stableItemId(
  *
  * So identity is now two-tier: exact hash first (fast, unchanged), then a
  * content-word overlap fallback. Tuned deliberately conservative — a missed
- * merge shows as a duplicate, which the architect can see and dismiss; a wrong merge
+ * merge shows as a duplicate, which the owner can see and dismiss; a wrong merge
  * hides a real issue behind another one's text, which he cannot see at all.
  */
 
@@ -295,7 +365,14 @@ const STOPWORDS = new Set([
 /** Content words of a bullet, volatility already stripped. Order-insensitive. */
 export function contentTokens(text: string): Set<string> {
   const out = new Set<string>();
-  for (const tok of volatilityStrippedText(text).split(/\s+/)) {
+  for (const tok of wordsOf(text).split(/\s+/)) {
+    if (/[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}]/u.test(tok)) {
+      // No spaces between the words there: each pair of neighbors stands for one.
+      for (let i = 2; i <= tok.length; i++) {
+        out.add(tok.slice(i - 2, i));
+      }
+      continue;
+    }
     if (tok.length < 3) continue;
     if (STOPWORDS.has(tok)) continue;
     out.add(tok);
@@ -317,10 +394,10 @@ function identifierTokens(tokens: Set<string>): Set<string> {
 }
 
 /** Overlap coefficient, not Jaccard: a short bullet fully contained in a long
- *  one is the same issue told briefly, and Jaccard would punish it for brevity. */
-export function textSimilarity(a: string, b: string): number {
-  const ta = contentTokens(a);
-  const tb = contentTokens(b);
+ *  one is the same issue told briefly, and Jaccard would punish it for brevity.
+ *  Takes the `contentTokens` of both: a card compares each line with every item
+ *  it ever had, and taking the texts apart is nearly all of the work. */
+export function textSimilarity(ta: Set<string>, tb: Set<string>): number {
   if (ta.size === 0 || tb.size === 0) return 0;
 
   const ia = identifierTokens(ta);
@@ -355,7 +432,7 @@ export type CronBoardSummary = {
   unread: boolean;
   openCount: number;
   flagCount: number;
-  /** Open items the architect has ticked — they leave All and live in Acknowledged. */
+  /** Open items the owner has ticked — they leave All and live in Acknowledged. */
   ackedCount: number;
   /** Oldest firstSeen among open items — how stale the worst item is. */
   oldestOpenDate: string | null;

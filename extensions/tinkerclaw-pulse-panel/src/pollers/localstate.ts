@@ -15,7 +15,8 @@
  *
  * Throws (poll is logged + skipped, retried next tick) if the file or path is
  * missing or the value isn't a finite number — e.g. inbound-campaign-state.json
- * doesn't exist until the weekly Inbound-Marketing cron first writes it.
+ * doesn't exist until the weekly Inbound-Marketing cron first writes it. Throws
+ * too when the cron no longer writes the file (`WRITTEN_WITHIN_MS`).
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -37,6 +38,13 @@ export class MissingLocalStateKeyError extends Error {
 }
 
 const BASE = path.join(os.homedir(), ".openclaw", "workspace", "memory", "online-presence");
+
+/**
+ * FORK 2026-12-22: past this age a file is one whose cron has stopped. The slowest of them runs once a week. Read
+ * without a look at its age, the old number was a fresh point at every poll, and the graph never counted as stopped.
+ * The metric's own cadence comes on top: a number that is asked for once a month may be a month older.
+ */
+const WRITTEN_WITHIN_MS = 10 * 86_400_000;
 
 function isInside(base: string, candidate: string): boolean {
   const rel = path.relative(base, candidate);
@@ -65,7 +73,7 @@ export function resolveLocalStateFile(file: string, base: string = BASE): string
   return realFull;
 }
 
-export const localStateValue: PollerFn = async (args) => {
+export const localStateValue: PollerFn = async (args, cadenceSeconds = 0) => {
   const hash = args.indexOf("#");
   if (hash < 0) {
     throw new Error(`localstate poller: expected "file.json#a.b.c", got "${args}"`);
@@ -94,9 +102,16 @@ export const localStateValue: PollerFn = async (args) => {
     // Final optional key absent — quiet skip, not a real failure.
     throw new MissingLocalStateKeyError(`localstate: ${file}#${dotPath} — missing key`);
   }
-  const n = Number(cur);
+  // Only a number, or a text that holds one: Number() makes 0 of null, false and "".
+  const isText = typeof cur === "string" && cur.trim() !== "";
+  const n = typeof cur === "number" || isText ? Number(cur) : Number.NaN;
   if (!Number.isFinite(n)) {
     throw new Error(`localstate: ${file}#${dotPath} = ${String(cur)} (not a number)`);
+  }
+  const writtenAt = fs.statSync(full).mtimeMs;
+  if (Date.now() - writtenAt > WRITTEN_WITHIN_MS + cadenceSeconds * 1000) {
+    const day = new Date(writtenAt).toISOString().slice(0, 10);
+    throw new Error(`localstate: ${file} was last written on ${day}`);
   }
   return n;
 };

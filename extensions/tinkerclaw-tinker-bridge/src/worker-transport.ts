@@ -23,11 +23,13 @@
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { createSubsystemLogger } from "openclaw/plugin-sdk/runtime-env";
+import type { ClaudeAccount } from "./claude-seats.js";
+import { type CcStreamStdoutLine, parseStreamJsonLine } from "./protocol.js";
+import type { WorkerOwner } from "./worker-owner.js";
 
 const log = createSubsystemLogger("tinkerclaw-tinker-bridge");
 
@@ -61,11 +63,22 @@ export function getBridgeTransport(): BridgeTransport {
  */
 export const WORKER_SHELL =
   'trap "true" TERM INT HUP; ' +
-  'for f in "$TC_WORKER_DIR"/secret.*; do [ -f "$f" ] || continue; n=${f##*/secret.}; v=$(cat "$f") && export "$n=$v"; rm -f "$f"; done; unset f n v; ' +
+  takeSecrets("$TC_WORKER_DIR") +
   'exec 0<>"$TC_WORKER_DIR/in" 1>>"$TC_WORKER_DIR/out" 2>>"$TC_WORKER_DIR/err"; ' +
   '"$@"; code=$?; printf "%s" "$code" > "$TC_WORKER_DIR/exit.tmp"; mv -f "$TC_WORKER_DIR/exit.tmp" "$TC_WORKER_DIR/exit"; exit "$code"';
 
-/** Worker env variables that carry a credential: on the file transport they go by file (WORKER_SHELL). */
+/**
+ * FORK 2026-12-22: the same for a worker on pipes, whose first argument is the folder. Nothing else needs a shell there, so
+ * it takes the folder away and becomes claude.
+ */
+export const PIPE_WORKER_SHELL = `d=$1; shift; ${takeSecrets("$d")}rmdir "$d"; unset d; exec "$@"`;
+
+/** Export each `secret.<NAME>` of a folder and delete it. */
+function takeSecrets(dir: string): string {
+  return `for f in "${dir}"/secret.*; do [ -f "$f" ] || continue; n=\${f##*/secret.}; v=$(cat "$f") && export "$n=$v"; rm -f "$f"; done; unset f n v; `;
+}
+
+/** Worker env variables that carry a credential: a unit gets them by file, never on a command line. */
 export const WORKER_SECRET_ENV_KEYS = [
   "TC_MCP_TOKEN",
   "CLAUDE_CODE_OAUTH_TOKEN",
@@ -78,7 +91,8 @@ const SECRET_NAME = /^[A-Z_][A-Z0-9_]*$/;
 /**
  * Move each of `keys` that `env` carries into `<dir>/secret.<NAME>` (0600, in the worker's private
  * tmpfs dir) and out of `env`. Returns the names moved. A value that cannot be written (or holds a
- * newline, which `$(cat)` would cut) stays in `env`, so the worker still starts with it.
+ * newline, which `$(cat)` would cut) stays in `env` and is named in `failed`: the worker is then not started
+ * (worker.ts, FORK 2026-12-24), so it never goes on a command line instead.
  */
 export function writeWorkerSecretFiles(
   dir: string,
@@ -96,13 +110,15 @@ export function writeWorkerSecretFiles(
       failed.push(key);
       continue;
     }
+    const file = path.join(dir, `${SECRET_FILE_PREFIX}${key}`);
     try {
-      const file = path.join(dir, `${SECRET_FILE_PREFIX}${key}`);
       fs.writeFileSync(file, value, { mode: 0o600, flag: "w" });
       fs.chmodSync(file, 0o600);
       delete env[key];
       moved.push(key);
     } catch {
+      // What was written before it failed must not stay: the shell would export it over the whole value.
+      fs.rmSync(file, { force: true });
       failed.push(key);
     }
   }
@@ -120,6 +136,35 @@ export function workerDirFor(unit: string): string {
   return path.join(workersRoot(), unit);
 }
 
+/**
+ * FORK 2026-12-22: without XDG_RUNTIME_DIR the root has a known name in the shared temp folder, and whoever makes it first
+ * owns it: they could swap a worker's files, or name any unit of this user in a `meta.json`. Throws when others can write
+ * to the root and could have made it.
+ */
+export function assertPrivateRoot(root: string): void {
+  const uid = process.getuid?.();
+  const isPrivate = (dir: string) => {
+    const stat = fs.lstatSync(dir);
+    const ours = uid === undefined || (stat.uid === uid && (stat.mode & 0o022) === 0);
+    return stat.isDirectory() && ours;
+  };
+  if (!isPrivate(path.dirname(root)) && !isPrivate(root)) {
+    throw new Error(
+      `the folder of the Claude workers is not private to this user: ${root}. Remove it, or set XDG_RUNTIME_DIR`,
+    );
+  }
+}
+
+/** A worker's own folder. Throws when it cannot be private. */
+export function makeWorkerDir(unit: string): string {
+  const root = workersRoot();
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  assertPrivateRoot(root);
+  const dir = workerDirFor(unit);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return dir;
+}
+
 // ── meta ─────────────────────────────────────────────────────────────────────────────────────────
 
 export type WorkerTurnMeta = {
@@ -128,6 +173,9 @@ export type WorkerTurnMeta = {
   startedAt: number;
 };
 
+/** A turn the CLI started on its own: the id its wake carries, and where its output starts in `out`. */
+export type WorkerOwnTurnMeta = { id: string; startOffset: number; startedAt: number };
+
 export type WorkerMeta = {
   version: 1;
   unit: string;
@@ -135,12 +183,30 @@ export type WorkerMeta = {
   sessionKey: string;
   openclawSessionKey?: string;
   openclawSessionId?: string;
+  /** FORK 2026-12-22: the conversation the gateway itself put in its place (worker-pool.ts conversationGoesOn). */
+  nextConversation?: string;
   cliSessionId?: string;
   model?: string;
   thinkLevel?: string;
+  /** FORK 2026-12-22: the process that drives it now; absent when an older version started it. */
+  owner?: WorkerOwner;
+  /** FORK 2026-12-22 (bug id stop-lost-at-restart): its gateway has told it to end. No other one goes on with it. */
+  toldToGo?: true;
+  /** The Claude account the process was started on (FORK 2026-12-22); absent when an older version started it. */
+  claudeAccount?: ClaudeAccount;
+  /** FORK 2026-12-22: the gateway endpoint it was given for its tools (servedEndpointId); absent: none, or not known. */
+  toolsEndpoint?: string;
   cwd: string;
   systemPromptFile?: string | null;
   createdAt: number;
+  /** FORK 2026-12-22: the model it runs takes a think level while it runs. `model` is the one asked for, not always that one. */
+  adaptiveEffort?: boolean;
+  /** FORK 2026-12-22: turns the CLI started on its own that no run has taken yet, oldest first. */
+  ownTurns?: WorkerOwnTurnMeta[];
+  /** FORK 2026-12-22: where the last turn ended in `out`. An adopted worker is read from here on. */
+  idleFrom?: number;
+  /** FORK 2026-12-22: the CLI's live background jobs: id, description, first seen. */
+  backgroundTasks?: [string, { description: string; startedAt: number }][];
   /** The turn in flight, or null between turns. */
   turn: WorkerTurnMeta | null;
   /** Set while a restart holds the unit frozen. */
@@ -172,8 +238,7 @@ export function writeWorkerMeta(dir: string, meta: WorkerMeta): void {
 
 /** Make the worker's dir, FIFO and empty output files. Throws when the FIFO cannot be made. */
 export function prepareWorkerDir(unit: string): string {
-  const dir = workerDirFor(unit);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const dir = makeWorkerDir(unit);
   const fifo = path.join(dir, "in");
   const made = spawnSync("mkfifo", ["-m", "600", fifo], { stdio: "ignore" });
   if (made.status !== 0 || !fs.statSync(fifo).isFIFO()) {
@@ -216,10 +281,41 @@ export type UnitCommand = (args: string[]) => Promise<{ ok: boolean; stdout: str
 
 export const systemctlUser: UnitCommand = (args) =>
   new Promise((resolve) => {
-    execFile("systemctl", ["--user", ...args], { timeout: 15_000 }, (err, stdout) =>
-      resolve({ ok: !err, stdout: String(stdout ?? "") }),
-    );
+    try {
+      execFile("systemctl", ["--user", ...args], { timeout: 15_000 }, (err, stdout) =>
+        resolve({ ok: !err, stdout: String(stdout ?? "") }),
+      );
+    } catch {
+      // Node throws at once when the child cannot be started (no memory for it): that is no answer either.
+      resolve({ ok: false, stdout: "" });
+    }
   });
+
+/**
+ * End claude in the unit of a worker on pipes. FORK 2026-12-23 (bug-log `stop-does-not-reach-claude`): the gateway's child is
+ * `systemd-run` there, which passes no signal on. Told to go, it went alone, and claude did the rest of its turn, with every
+ * tool of it, unseen. So the unit gets the signal, and the client ends with it. `atOnce` (the gateway goes): it is not waited for.
+ */
+export async function signalPipeUnit(
+  unit: string,
+  client: { kill(signal: NodeJS.Signals): unknown; once(event: "exit", then: () => void): unknown },
+  signal: NodeJS.Signals,
+  opts: { atOnce?: boolean; run?: UnitCommand } = {},
+): Promise<void> {
+  const run = opts.run ?? systemctlUser;
+  const tell = () => run(["kill", `--signal=${signal}`, unit]);
+  const told = tell();
+  if (!opts.atOnce && (await told).ok) {
+    return;
+  }
+  // No such unit yet, or no answer: the client goes by itself, and a unit that systemd has started for it meanwhile goes after it.
+  client.once("exit", () => void tell());
+  try {
+    client.kill(signal);
+  } catch {
+    /* it has gone */
+  }
+}
 
 // ── the kernel's freezer ─────────────────────────────────────────────────────────────────────────
 //
@@ -310,12 +406,18 @@ export async function thawUnit(unit: string, run: UnitCommand = systemctlUser): 
   return ok;
 }
 
-export type UnitState = { active: boolean; frozen: boolean };
+/** `stopping`: on its way out but still there, so neither usable nor gone (FORK 2026-12-22). */
+export type UnitState = { active: boolean; frozen: boolean; stopping?: true };
 
+/**
+ * The state of one unit, or null when systemctl could not tell: the call failed or timed out, or its
+ * answer names no ActiveState. FORK 2026-12-22: null is "unknown", never "gone"; an empty answer
+ * used to read as inactive, and the adoption scan then deleted a live worker's files.
+ */
 export async function readUnitState(
   unit: string,
   run: UnitCommand = systemctlUser,
-): Promise<UnitState> {
+): Promise<UnitState | null> {
   const r = await run([
     "show",
     "-p",
@@ -326,7 +428,7 @@ export async function readUnitState(
     "ControlGroup",
     unit,
   ]);
-  return parseUnitState(r.stdout);
+  return r.ok && /^ActiveState=\S/m.test(r.stdout) ? parseUnitState(r.stdout) : null;
 }
 
 /**
@@ -377,6 +479,7 @@ function parseUnitState(stdout: string): UnitState {
   const asked = readCgroupFreeze(props.ControlGroup);
   return {
     active: activeState === "active" || activeState === "activating" || activeState === "reloading",
+    ...(activeState === "deactivating" ? { stopping: true as const } : {}),
     frozen: asked ?? (props.FreezerState === "frozen" || props.FreezerState === "freezing"),
   };
 }
@@ -450,6 +553,106 @@ export class FileTail {
   }
 }
 
+// ── stdin ────────────────────────────────────────────────────────────────────────────────────────
+
+const STDIN_RETRY_MS = 20;
+
+/**
+ * The worker's FIFO, written without ever blocking the gateway. FORK 2026-12-22: a pipe holds 64 KiB, so the end of a
+ * long prompt waits here while the worker is busy, frozen or still starting. A net.Socket dropped it when the gateway
+ * let go of the worker, whose CLI then had half a JSON line. What waits is also in the worker's folder (keepRest), and
+ * the next gateway sends it before anything else.
+ */
+class FifoStdin extends EventEmitter {
+  private readonly fd: number;
+  private readonly restFile: string;
+  private rest: Buffer;
+  /** The `rest` that `in.rest` holds; null when there is no such file. */
+  private onDisk: Buffer | null;
+  private keepFailed = false;
+  private retry: NodeJS.Timeout | null = null;
+  private closed = false;
+
+  constructor(dir: string) {
+    super();
+    this.restFile = path.join(dir, "in.rest");
+    this.onDisk = fs.existsSync(this.restFile) ? fs.readFileSync(this.restFile) : null;
+    this.rest = this.onDisk ?? Buffer.alloc(0);
+    // O_RDWR: never blocks on a FIFO and never sees EPIPE; the unit's exit is watched instead.
+    this.fd = fs.openSync(path.join(dir, "in"), fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+    this.flush();
+  }
+
+  write(text: string): void {
+    if (this.closed) {
+      throw new Error("the worker's stdin is closed");
+    }
+    this.rest = Buffer.concat([this.rest, Buffer.from(text)]);
+    this.flush();
+  }
+
+  /** Give the kernel what it takes now, and try again until it has everything. */
+  private flush(): void {
+    if (this.retry) {
+      clearTimeout(this.retry);
+      this.retry = null;
+    }
+    while (!this.closed && this.rest.length > 0) {
+      let taken: number;
+      try {
+        taken = fs.writeSync(this.fd, this.rest);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EAGAIN") {
+          this.keepRest(); // now, not only in detach(): a gateway that is killed never gets there
+          this.retry = setTimeout(() => this.flush(), STDIN_RETRY_MS);
+          this.retry.unref?.();
+        } else {
+          this.rest = Buffer.alloc(0);
+          process.nextTick(() => this.emit("error", err)); // as a stream does: never out of write()
+        }
+        return;
+      }
+      this.rest = this.rest.subarray(taken);
+      if (this.onDisk) {
+        this.onDisk = null; // the worker has a part of it now: sent again, it would be twice there
+        fs.rmSync(this.restFile, { force: true });
+      }
+    }
+  }
+
+  /** What the worker has not taken yet, on disk for the next gateway. */
+  private keepRest(): void {
+    if (this.rest === this.onDisk) {
+      return;
+    }
+    try {
+      fs.writeFileSync(`${this.restFile}.tmp`, this.rest, { mode: 0o600 });
+      fs.renameSync(`${this.restFile}.tmp`, this.restFile);
+      this.onDisk = this.rest;
+      this.keepFailed = false;
+    } catch (err) {
+      if (!this.keepFailed) {
+        this.keepFailed = true; // said once: it is tried again with every flush
+        log.warn(
+          `[transport] ${this.rest.length} bytes the worker has not read are lost at a restart: ${this.restFile}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  }
+
+  close(): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    if (this.retry) {
+      clearTimeout(this.retry);
+      this.retry = null;
+    }
+    fs.closeSync(this.fd);
+  }
+}
+
 // ── the channel ──────────────────────────────────────────────────────────────────────────────────
 
 const POLL_MS = 250;
@@ -460,7 +663,7 @@ const UNIT_CHECK_MS = 10_000;
  * `stdout`, `stderr`, `kill()`, and an `exit` event. The worker's line handling is the same for both.
  */
 export class FileChannel extends EventEmitter {
-  readonly stdin: net.Socket;
+  readonly stdin: FifoStdin;
   readonly stdout = new PassThrough();
   readonly stderr = new PassThrough();
   readonly pid: number | undefined = undefined;
@@ -471,23 +674,33 @@ export class FileChannel extends EventEmitter {
   private finished = false;
   private detached = false;
   frozen = false;
+  /** Set once the worker has ended; settles when its `exit` has been reported (FORK 2026-12-22). */
+  ending: Promise<void> | null = null;
+  /**
+   * FORK 2026-12-22: the worker has ended and the answer of its turn is in its files, which no run has read. The exit, which
+   * takes the files away, waits for that run or for a kill.
+   */
+  private heldExit: { status: number | null } | null = null;
+  /** FORK 2026-12-22 (bug id failed-stop-not-repeated): a signal systemd did not take; the unit check sends it again. */
+  private refused: NodeJS.Signals | null = null;
+  /** The last freeze asked for. Whoever thaws waits for it first, or it comes after the thaw (FORK 2026-12-22). */
+  freezing: Promise<unknown> | null = null;
 
   private constructor(
     readonly unit: string,
     readonly dir: string,
     stdoutFrom: number | null,
+    stderrFrom: number,
     private readonly run: UnitCommand,
+    /** Where the output of a turn starts that waits for its run; null when none does. */
+    private untakenFrom: number | null = null,
   ) {
     super();
-    // O_RDWR: never blocks on a FIFO and never sees EPIPE; the unit's exit is watched instead.
-    const fd = fs.openSync(path.join(dir, "in"), fs.constants.O_RDWR);
-    this.stdin = new net.Socket({ fd, readable: false, writable: true });
+    this.stdin = new FifoStdin(dir);
     this.outTail = new FileTail(path.join(dir, "out"), stdoutFrom ?? 0, (b) =>
       this.stdout.write(b),
     );
-    this.errTail = new FileTail(path.join(dir, "err"), fileSize(path.join(dir, "err")), (b) =>
-      this.stderr.write(b),
-    );
+    this.errTail = new FileTail(path.join(dir, "err"), stderrFrom, (b) => this.stderr.write(b));
     this.errTail.start();
     if (stdoutFrom !== null) {
       this.outTail.start();
@@ -562,7 +775,8 @@ export class FileChannel extends EventEmitter {
           : reject(new Error(`systemd-run exited ${code}: ${stderr.trim().slice(0, 500)}`)),
       );
     });
-    return new FileChannel(params.unit, params.dir, 0, params.run ?? systemctlUser);
+    // Both from their start: the unit already runs, and what it has printed so far may be its last words.
+    return new FileChannel(params.unit, params.dir, 0, 0, params.run ?? systemctlUser);
   }
 
   /**
@@ -574,8 +788,10 @@ export class FileChannel extends EventEmitter {
     dir: string,
     stdoutFrom: number | null,
     run: UnitCommand = systemctlUser,
+    untakenFrom: number | null = null,
   ): FileChannel {
-    return new FileChannel(unit, dir, stdoutFrom, run);
+    const stderrFrom = fileSize(path.join(dir, "err"));
+    return new FileChannel(unit, dir, stdoutFrom, stderrFrom, run, untakenFrom);
   }
 
   /** Current size of the output file: where a turn that starts now begins. */
@@ -583,32 +799,65 @@ export class FileChannel extends EventEmitter {
     return fileSize(path.join(this.dir, "out"));
   }
 
+  /** Read what the worker has written up to this moment, without waiting for the poll (FORK 2026-12-22). */
+  readNow(): void {
+    this.outTail.pump();
+  }
+
   /** Stream stdout from `offset` (the replay of an adopted turn). */
   startStdout(offset: number): void {
     if (this.outTail.started) {
       return;
     }
+    this.untakenFrom = null;
     this.outTail.offset = offset;
     this.outTail.start();
+    this.reportHeldExit();
+  }
+
+  private reportHeldExit(): boolean {
+    const held = this.heldExit;
+    this.heldExit = null;
+    this.untakenFrom = null;
+    if (held) {
+      this.finish(held.status);
+    }
+    return held !== null;
   }
 
   kill(signal: NodeJS.Signals = "SIGTERM"): boolean {
     if (this.finished || this.detached) {
       return false;
     }
-    void (async () => {
-      if (this.frozen) {
-        await this.thaw();
-      }
-      await this.run(["kill", `--signal=${signal}`, this.unit]);
-    })();
+    if (this.heldExit) {
+      return this.reportHeldExit();
+    }
+    this.untakenFrom = null; // nobody wants its answer any more, so its exit waits for no run
+    void this.sendKill(signal);
     return true;
   }
 
-  async freeze(): Promise<boolean> {
-    const ok = await freezeUnit(this.unit, this.run);
-    this.frozen = this.frozen || ok;
-    return ok;
+  private async sendKill(signal: NodeJS.Signals): Promise<void> {
+    await this.freezing;
+    // FORK 2026-12-22 (bug id stop-lost-at-restart): SIGKILL is the one signal a frozen cgroup does not hold back. Thawed for a
+    // softer end, the worker would go on until the signal is there, with the tool call that a Stop was meant to prevent.
+    const sent = this.frozen ? "SIGKILL" : signal;
+    const { ok } = await this.run(["kill", `--signal=${sent}`, this.unit]);
+    this.refused = ok ? null : signal;
+    if (ok && sent === "SIGKILL" && fs.existsSync(this.dir)) {
+      // FORK 2026-12-23 (bug id stop-blocks-the-chat): its shell went too and writes no `exit`. The next prompt waits for that.
+      noteUnitGone(this.dir);
+    }
+  }
+
+  freeze(): Promise<boolean> {
+    const done = (async () => {
+      const ok = await freezeUnit(this.unit, this.run);
+      this.frozen = this.frozen || ok;
+      return ok;
+    })();
+    this.freezing = done.catch(() => undefined);
+    return done;
   }
 
   async thaw(): Promise<boolean> {
@@ -626,7 +875,7 @@ export class FileChannel extends EventEmitter {
     }
     this.detached = true;
     this.stopWatching();
-    this.stdin.destroy();
+    this.stdin.close();
   }
 
   private tick(): void {
@@ -641,25 +890,38 @@ export class FileChannel extends EventEmitter {
     if (this.finished || this.detached) {
       return;
     }
+    if (this.refused && state.active) {
+      log.warn(`[transport] systemd did not take the stop of ${this.unit}; asking again`);
+      void this.sendKill(this.refused);
+    }
     // Two misses in a row: a unit killed whole (the OOM killer, a manual stop of the unit) leaves no
-    // exit file, and one miss can be a unit that is still starting.
-    this.inactiveChecks = state.active ? 0 : this.inactiveChecks + 1;
+    // exit file, and one miss can be a unit that is still starting. One still stopping is no miss.
+    this.inactiveChecks = state.active || state.stopping ? 0 : this.inactiveChecks + 1;
     if (this.inactiveChecks >= 2) {
       this.finish(null);
     }
   }
 
   private finish(status: number | null): void {
-    if (this.finished || this.detached) {
+    if (this.finished || this.detached || this.heldExit) {
+      return;
+    }
+    if (this.untakenFrom !== null && readTurnOutput(this.dir, this.untakenFrom)) {
+      this.heldExit = { status };
+      log.info(`[transport] ${this.unit} ended; the answer it wrote waits for its run`);
       return;
     }
     this.finished = true;
+    let exitReported = () => {};
+    this.ending = new Promise((resolve) => {
+      exitReported = resolve;
+    });
     // Everything the worker wrote reaches the line reader BEFORE the exit: a `result` line in the
     // file must settle its turn, not be beaten by the exit that follows it.
     this.outTail.pump();
     this.errTail.pump();
     this.stopWatching();
-    this.stdin.destroy();
+    this.stdin.close();
     const { code, signal } = exitStatusToCodeSignal(status);
     let pending = 2;
     let emitted = false;
@@ -670,6 +932,7 @@ export class FileChannel extends EventEmitter {
       emitted = true;
       removeWorkerDir(this.dir);
       this.emit("exit", code, signal);
+      exitReported();
     };
     const onEnd = () => {
       pending -= 1;
@@ -700,6 +963,35 @@ export class FileChannel extends EventEmitter {
   }
 }
 
+/**
+ * FORK 2026-12-22: the finished turn whose output starts at `from` in the worker's `out`: its lines up to its `result`, and
+ * where it ends. Null when that `result` is not there.
+ */
+export function readTurnOutput(
+  dir: string,
+  from: number,
+): { lines: CcStreamStdoutLine[]; end: number } | null {
+  let out: Buffer;
+  try {
+    out = fs.readFileSync(path.join(dir, "out"));
+  } catch {
+    return null;
+  }
+  const lines: CcStreamStdoutLine[] = [];
+  let at = from;
+  for (let end = out.indexOf(10, at); end >= 0; end = out.indexOf(10, at)) {
+    const line = parseStreamJsonLine(out.toString("utf8", at, end));
+    at = end + 1;
+    if (line) {
+      lines.push(line);
+    }
+    if (line?.type === "result") {
+      return { lines, end: at };
+    }
+  }
+  return null;
+}
+
 /** Bytes the worker in `dir` has written to stdout so far. */
 export function workerOutSize(dir: string): number {
   return fileSize(path.join(dir, "out"));
@@ -710,6 +1002,17 @@ function fileSize(file: string): number {
     return fs.statSync(file).size;
   } catch {
     return 0;
+  }
+}
+
+/**
+ * FORK 2026-12-22 (bug id finished-answer-erased-at-exit): systemd says that the unit is gone. One killed whole wrote no `exit`,
+ * and its channel would take it for running until the second unit check: a prompt sent in those 20 s was never read.
+ */
+export function noteUnitGone(dir: string): void {
+  const file = path.join(dir, "exit");
+  if (!fs.existsSync(file)) {
+    fs.writeFileSync(file, "", { mode: 0o600 }); // no status: readExitStatus gives null
   }
 }
 

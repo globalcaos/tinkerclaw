@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Night watch</title>
+<style>
+  body { margin: 0; overflow: hidden }
+  #stage { width: 1600px; height: 900px; transform-origin: top left; font: 48px system-ui }
+  .s { display: none; padding: 2em }
+  .s.on { display: block }
+</style></head>
+<body><main id="stage">
+  <section class="s on"><h1>Night watch</h1><p>Meet at the east gate.</p><p class="fragment" hidden>Bring a red lamp.</p></section>
+  <section class="s"><h2>Moon &amp; <em>tides</em></h2><p>The tide peaks at midnight.</p></section>
+</main>
+<script>
+  const slides = [...document.querySelectorAll("section.s")];
+  const fragment = document.querySelector(".fragment");
+  function fit() {
+    document.getElementById("stage").style.transform = "scale(" + Math.min(innerWidth / 1600, innerHeight / 900) + ")";
+  }
+  fit();
+  addEventListener("resize", fit);
+  function go(index) {
+    slides.forEach((s, i) => s.classList.toggle("on", index === i));
+    fragment.hidden = index === 0;
+    try { history.replaceState(null, "", "#" + (index + 1)); } catch {}
+  }
+  addEventListener("keydown", (e) => {
+    if (e.key === "Home") go(0);
+    if (e.key === "End") go(1);
+    if (["ArrowRight", "PageDown"].includes(e.key)) {
+      if (fragment.hidden) fragment.hidden = false;
+      else go(1);
+    }
+    if (["ArrowLeft", "PageUp"].includes(e.key)) {
+      if (slides[1].classList.contains("on")) { go(0); fragment.hidden = false; }
+      else fragment.hidden = true;
+    }
+  });
+</script></body></html>

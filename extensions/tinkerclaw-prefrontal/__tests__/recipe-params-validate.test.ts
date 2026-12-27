@@ -39,6 +39,21 @@ describe("validateParams (run-ingress)", () => {
     expect(r.errors.join(" ")).toMatch(/missing required parameter "target".*the repo to scan/);
   });
 
+  it("treats a parameter named like an Object member as any other name", () => {
+    const decls: Record<string, RecipeParamSpec> = {
+      constructor: { type: "boolean" as const, default: false },
+    };
+    expect(validateParams(decls, {})).toEqual({
+      ok: true,
+      values: { constructor: "false" },
+      errors: [],
+    });
+    // and a provided key that only exists on Object.prototype is still unknown
+    const r = validateParams({ name: { type: "string" } }, { toString: "x" } as never);
+    expect(r.ok).toBe(false);
+    expect(r.errors.join(" ")).toMatch(/unknown parameter "toString"/);
+  });
+
   it("fills a declared default when no value is provided", () => {
     const decls: Record<string, RecipeParamSpec> = {
       depth: { type: "number", default: 3 },
@@ -69,6 +84,37 @@ describe("validateParams (run-ingress)", () => {
     const sad = validateParams(decls, { n: "not-a-number" });
     expect(sad.ok).toBe(false);
     expect(sad.errors.join(" ")).toMatch(/finite number/);
+  });
+
+  describe("a whole number from 10 to 500", () => {
+    const decls: Record<string, RecipeParamSpec> = { n: { type: "integer", min: 10, max: 500 } };
+
+    it.each([
+      ["10", "10"],
+      ["500", "500"],
+      [" 42 ", "42"],
+    ])("takes %j", (given, value) => {
+      expect(validateParams(decls, { n: given })).toEqual({
+        ok: true,
+        values: { n: value },
+        errors: [],
+      });
+    });
+
+    it.each(["5000", "9", "12.5", "all", "", " "])("refuses %j", (given) => {
+      const { ok, errors } = validateParams(decls, { n: given });
+      expect(ok).toBe(false);
+      expect(errors).toEqual([
+        `parameter "n" must be a whole number, at least 10, at most 500 — got "${given}"`,
+      ]);
+    });
+  });
+
+  it("keeps a number within the limits of its declaration", () => {
+    const decls: Record<string, RecipeParamSpec> = { share: { type: "number", min: 0, max: 1 } };
+    expect(validateParams(decls, { share: "0.5" }).values).toEqual({ share: "0.5" });
+    expect(validateParams(decls, { share: "1.5" }).ok).toBe(false);
+    expect(validateParams(decls, { share: "-0.5" }).ok).toBe(false);
   });
 
   it("coerces boolean truthy/falsy literals (happy) and rejects garbage (sad)", () => {

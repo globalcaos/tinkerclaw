@@ -373,6 +373,8 @@ export async function navigateViaPlaywright(opts: {
       cdpUrl: opts.cdpUrl,
       targetId: opts.targetId,
       reason: "retry navigate after detached frame",
+      source: "pw.navigate-retry",
+      kind: "transport_closed",
     }).catch(() => {});
     page = await getPageForTargetId(opts);
     ensurePageState(page);

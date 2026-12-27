@@ -124,12 +124,13 @@ sequenceDiagram
 
 **Trigger:** LLM/provider failure that the agent runner classifies as `surface_error` (timeout, overload, auth, etc.).
 **Entry:** `src/agents/embedded-agent-runner/run/assistant-failover.ts`
-**Exit:** Channel-appropriate error envelope delivered.
+**Exit:** The error text, or an envelope where one was built, delivered to the channel.
 
 ```mermaid
 sequenceDiagram
   participant ATT as attempt.ts
   participant FAIL as assistant-failover.ts
+  participant RUN as agent-runner-execution.ts
   participant ENV as fork/error-envelope.ts
   participant DSP as ReplyDispatcher
   participant RTR as routeReplyToOriginating
@@ -138,9 +139,12 @@ sequenceDiagram
   participant TUI as Tinker UI (webchat)
 
   ATT->>FAIL: stream error / idle timeout / SIGTERM
-  FAIL->>ENV: classify(error) → category
-  ENV-->>FAIL: {kind, fatal, category, icon, headline, explanation}
-  FAIL->>DSP: sendFinalReply(payload with __ERR_ENV__:JSON)
+  FAIL-->>RUN: throws FailoverError (reason, status), after any model fallback
+  opt Control UI turn with a rate-limit retry armed
+    RUN->>ENV: buildErrorEnvelope(rate_limited, raw)
+    ENV-->>RUN: {kind, fatal, category, icon, headline, explanation}
+  end
+  RUN->>DSP: sendFinalReply(plain error text, or __ERR_ENV__:JSON when built)
   DSP->>DDM: deliver callback
   DDM->>RTR: routeReplyToOriginating(payload)
   alt route exists (WA, telegram, etc.)
@@ -158,6 +162,7 @@ sequenceDiagram
 
 **Invariants:**
 
+- `assistant-failover.ts` never builds an envelope or sends a reply: for an error that it has a class for it returns `action:"throw"`, and `run.ts` throws; an error without a class ends as the error text of a finished turn (`run/payloads.ts`). On the `claude-code` lane an error that the provider or the `claude` process reports is not thrown: the bridge builds the envelope itself (`extensions/tinkerclaw-tinker-bridge/src/stream.ts`) and it arrives as the text of a finished turn. A turn that the gateway cuts (idle timeout, run deadline, Stop) is thrown on every lane.
 - `routedFinalCount=0` for webchat is normal (it's a count of _originating-channel_ routes; webchat uses the dispatcher path).
 - The 2026-05-10 backstop in `chat.ts` `.then()` guarantees `broadcastChatFinal` fires even if the lifecycle path drops.
 
@@ -169,7 +174,7 @@ sequenceDiagram
 
 **Trigger:** gateway process exits (SIGUSR1 graceful, SIGTERM, or crash) and boots back up.
 **Entry:** `src/gateway/server-startup-post-attach.ts` → `src/agents/main-session-restart-recovery.ts`
-**Exit:** TUI sees orange `__ERR_ENV__` chip; agent run resumes on the existing session (tinker-bridge resumes claude-cli via session-map openclawSessionId fallback).
+**Exit:** TUI sees orange `__ERR_ENV__` chip; agent run resumes on the existing session (tinker-bridge resumes claude-cli via the session-map, by openclawSessionId first).
 
 ```mermaid
 sequenceDiagram
@@ -440,6 +445,7 @@ sequenceDiagram
 - Risk-gating is active: kits with `risk` containing `"Critical"` or `"High Risk"` require explicit `allowRisky: true`.
 - Preflight execution is **stubbed** — `preflightChecks` are returned as-is from the API response. Real execution in a sandbox is future work.
 - The install target is `~/.openclaw/workspace/kits/<owner>/<slug>/`. Source-tree kits (bundled at `extensions/tinkerclaw-prefrontal/kits/`) are never overwritten by install — they are separate.
+- Dependencies (`composes:`, `uses:`) are fetched and checked before the first file is written, and the requested kit is written last. A refusal leaves the installed kits as they were.
 - `nextSteps` is passed through verbatim from the Journey API response for the caller to display.
 
 **See also:** lifecycles.md L-KIT-INSTALL; subagents-and-recipes.md §Kits.
@@ -529,8 +535,8 @@ sequenceDiagram
       APP->>RA: applyMutationProposal(input, deps)
       RA->>RA: Rail 2 isJarvisAuthored? (curated → skip)
       RA->>KS: Rail 3 snapshot(recipeId) → .recipe-archive/ (rollback net)
-      RA->>RA: LLM rewrite → extractKitSpec → Rail 4 validateRecipeSpec
-      RA->>KS: authorKit(spec) (authorship-guarded write, slug preserved)
+      RA->>RA: LLM names ONE change → recipe-edit.ts puts it into the text → Rail 4 validateRecipeSpec
+      RA->>KS: write(path, next, was) — every other byte stays; refused when the file changed meanwhile
       RA->>CACHE: invalidateRecipeIndexCache() — ONLY on successful apply
     end
   else gate off (tests/clones)
@@ -545,7 +551,7 @@ sequenceDiagram
 - **Attribution is explicit, never inferred.** `recipe-fitness.attributeRecipe` matches ONLY the literal `recipe:<owner/slug>` tag stamped by `recipe-runner.ts` `onTag`. No tag → no fitness update → no false attribution (`sleep-consolidation.ts:322` `continue`).
 - **The archive never deletes.** `recipe-archive.putVariant` appends a versioned variant per consolidation pass; rollback is always possible. The apply path additionally snapshots the live body into `.recipe-archive/` (Rail 3) before any rewrite.
 - **`autoPromotable` is the only auto-apply gate inside the loop**, AND the whole self-apply block is gated by `RECIPE_AUTOAPPLY_ENABLED === "true"` (strict equality — OFF in tests/clones; live in prod, see memory `Jarvis full-autonomy flags`). Every proposal lands in the manifest regardless, so the audit trail exists even when the apply is gated off.
-- **`invalidateRecipeIndexCache()` fires only on a successful `authorKit`** (`recipe-apply.ts:208`) — a no-op/skip/reject never triggers a spurious catalog re-scan. Without this, an autonomous rewrite would only take effect after a process restart (or an unrelated dir-mtime bump).
+- **`invalidateRecipeIndexCache()` fires only on a successful write** (`recipe-apply.ts:applyMutationProposal`) — a no-op/skip/reject never triggers a spurious catalog re-scan. Without this, an autonomous rewrite would only take effect after a process restart (or an unrelated dir-mtime bump).
 - **Selection feedback closes the loop:** the matcher reads `makeFitnessLookup(engramBaseDir)` as the `feedback` arg into `matchRecipesDetailed` (`recipe-rpcs.ts:420`), so the just-updated `successRate` boosts the recipe's score on the next match. Precedence: base score → U1 fitness feedback → U12 rating tie-break (see config-shape.md scoreRecipe composition).
 - **The rewrite is authorship-guarded** (Rail 2): `applyMutationProposal` refuses any recipe that is not `isJarvisAuthored` — hand-curated kits are never auto-mutated.
 

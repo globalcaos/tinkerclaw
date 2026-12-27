@@ -89,7 +89,7 @@ const BOLD = (s) => colour(s, "1");
  *   { metadata: { ...scalars }, verify: [{name?, cmd}, ...] }
  * Supports only the subset we actually use in the bible files.
  */
-function parseFrontmatter(text) {
+export function parseFrontmatter(text) {
   if (!text.startsWith("---\n")) {
     return { metadata: {}, verify: [] };
   }

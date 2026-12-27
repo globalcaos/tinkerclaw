@@ -210,6 +210,30 @@ describe("a newer version on the relay", () => {
     await until(() => expect(pc.reloads).toBe(1));
   });
 
+  it("does not reload under a tab that is taken while the files are written, only once it is free", async () => {
+    const pc = computer();
+    pc.folder.beforeChange = (path) => {
+      pc.driven ||= path === "background.js";
+    };
+    const worker = pc.boot();
+    await worker.ask();
+    expect(pc.reloads).toBe(0);
+    expect(pc.state().installing).toBe(false);
+    expect(pc.waiting.at(-1), "nobody has to click, so no arrow on the icon").toBe(false);
+    expect([...pc.alarms.keys()]).toContain("tinkerclaw-update-retry");
+
+    worker.alarm("tinkerclaw-update-retry"); // still in use
+    await worker.ask();
+    expect(pc.reloads).toBe(0);
+
+    pc.driven = false;
+    pc.folder.beforeChange = () => {};
+    worker.alarm("tinkerclaw-update-retry");
+    await until(() => expect(pc.reloads).toBe(1));
+    expect(pc.folder.text()).toEqual(filesOf("1.4.0"));
+    expect(pc.state().installed).toMatchObject({ from: "1.3.0", to: "1.4.0" });
+  });
+
   it("counts a command as driving for five minutes, but not the question where a tab is", async () => {
     let now = 1_000_000_000;
     vi.spyOn(Date, "now").mockImplementation(() => now);

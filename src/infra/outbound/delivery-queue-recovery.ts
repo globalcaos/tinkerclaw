@@ -5,6 +5,7 @@ import {
   failDelivery,
   loadPendingDelivery,
   loadPendingDeliveries,
+  markDeliveryPartsSent,
   moveToFailed,
   type QueuedDelivery,
   type QueuedDeliveryPayload,
@@ -22,6 +23,14 @@ export type DeliverFn = (
     cfg: OpenClawConfig;
   } & QueuedDeliveryPayload & {
       skipQueue?: boolean;
+      /** Called once every channel send is confirmed, before post-send work (pins, hooks, transcript). */
+      onSendsConfirmed?: () => Promise<void>;
+      /** Parts an earlier attempt delivered; the resend skips them. */
+      skipParts?: readonly number[];
+      /** Called after each part the resend delivers, so a second failure keeps the record. */
+      onPartSent?: (partIndex: number, partCount: number) => Promise<void>;
+      /** Best effort does not throw: it tells here what it could not send. */
+      onError?: (err: unknown) => void;
     },
 ) => Promise<unknown>;
 
@@ -127,6 +136,7 @@ function buildRecoveryDeliverParams(entry: QueuedDelivery, cfg: OpenClawConfig) 
     mirror: entry.mirror,
     session: entry.session,
     gatewayClientScopes: entry.gatewayClientScopes,
+    skipParts: entry.sentParts,
     skipQueue: true, // Prevent re-enqueueing during recovery.
   } satisfies Parameters<DeliverFn>[0];
 }
@@ -213,10 +223,32 @@ async function drainQueuedEntry(opts: {
   stateDir?: string;
   onRecovered?: (entry: QueuedDelivery) => void;
   onFailed?: (entry: QueuedDelivery, errMsg: string) => void;
+  log: RecoveryLogger;
 }): Promise<"recovered" | "failed" | "moved-to-failed" | "already-gone"> {
   const { entry } = opts;
   try {
-    await opts.deliver(buildRecoveryDeliverParams(entry, opts.cfg));
+    // Remove the entry as soon as the resend is confirmed, not after hooks and the transcript copy:
+    // a hook that hangs and a second restart must not send it a third time. The ack after
+    // deliver() stays as the fallback for a deliver function that never calls back.
+    const failures: unknown[] = [];
+    const sent = await opts.deliver({
+      ...buildRecoveryDeliverParams(entry, opts.cfg),
+      ...(entry.bestEffort ? { onError: (err: unknown) => void failures.push(err) } : {}),
+      onSendsConfirmed: () => ackDelivery(entry.id, opts.stateDir),
+      // A failed write must not stop the remaining parts (the live path logs it the same way).
+      onPartSent: (partIndex) =>
+        markDeliveryPartsSent(entry.id, [partIndex], opts.stateDir).catch((err: unknown) => {
+          opts.log.warn(
+            `could not record sent part ${partIndex} of queue entry ${entry.id}: ${formatErrorMessage(err)}`,
+          );
+        }),
+    });
+    // FORK 2026-12-22 (bug-log `phone-answer-lost-at-restart`): a best-effort entry of which nothing was sent stays, like any other.
+    // It counted as sent and was deleted, also when its channel was only not connected yet. deliverOutboundPayloads already throws
+    // here by itself (onSendsConfirmed); this check covers a deliver function that does not.
+    if (failures.length > 0 && Array.isArray(sent) && sent.length === 0) {
+      throw new Error(formatErrorMessage(failures[0]));
+    }
     await ackDelivery(entry.id, opts.stateDir);
     opts.onRecovered?.(entry);
     return "recovered";
@@ -333,6 +365,7 @@ export async function drainPendingDeliveries(opts: {
         }
 
         const result = await drainQueuedEntry({
+          log: opts.log,
           entry: currentEntry,
           cfg: opts.cfg,
           deliver,
@@ -431,6 +464,7 @@ export async function recoverPendingDeliveries(opts: {
       }
 
       const result = await drainQueuedEntry({
+        log: opts.log,
         entry: currentEntry,
         cfg: opts.cfg,
         deliver: opts.deliver,

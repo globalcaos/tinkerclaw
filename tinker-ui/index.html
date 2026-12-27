@@ -2,7 +2,13 @@
 <html lang="en" data-theme="light">
   <head>
     <meta charset="UTF-8" />
-    <!-- FORK 2026-10-19 (the architect: phone app): viewport-fit=cover for the notch insets phone.css reads;
+    <script>
+      // The static file handler falls back to the chat shell for a directory URL.
+      if (location.pathname === "/tinker/diagrams/plc-copy/") {
+        location.replace("index.html" + location.search + location.hash);
+      }
+    </script>
+    <!-- FORK 2026-10-19 (phone app): viewport-fit=cover for the notch insets phone.css reads;
          resizes-content so the on-screen keyboard shrinks the layout instead of covering the input. -->
     <meta
       name="viewport"
@@ -48,7 +54,7 @@
     <!-- FORK 2026-12-11 (tasks panel): the board of tasks (src/tasks-panel.ts), its button and panes (src/tasks-wiring.ts). -->
     <link rel="stylesheet" href="/src/tasks-panel.css" />
     <link rel="stylesheet" href="/src/tasks-wiring.css" />
-    <!-- FORK 2026-10-19 (the architect: phone app): every rule scoped under body.phone (src/phone/phone-mode.ts). -->
+    <!-- FORK 2026-10-19 (phone app): every rule scoped under body.phone (src/phone/phone-mode.ts). -->
     <link rel="stylesheet" href="/src/styles/phone.css" />
   </head>
   <body>

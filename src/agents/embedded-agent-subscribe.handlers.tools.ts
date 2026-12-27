@@ -630,6 +630,8 @@ export function handleToolExecutionStart(
     );
 
     const shouldEmitToolEvents = ctx.shouldEmitToolResult();
+    const purpose = ctx.state.toolPurposeById?.get(toolCallId);
+    ctx.state.toolPurposeById?.delete(toolCallId);
     emitAgentEvent({
       runId: ctx.params.runId,
       stream: "tool",
@@ -638,6 +640,7 @@ export function handleToolExecutionStart(
         name: toolName,
         toolCallId,
         args: sanitizeToolArgs(args) as Record<string, unknown>,
+        ...(purpose ? { purpose } : {}),
       },
     });
     const itemData: AgentItemEventData = {

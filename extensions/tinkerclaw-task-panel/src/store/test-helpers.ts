@@ -24,7 +24,7 @@ export function setupInMemoryConfig(): InMemoryConfigHandle {
   const cfg: ControlPanelResolvedConfig = {
     dataDir: dir,
     dbPath,
-    calendarSync: { enabled: false, cadenceSeconds: 1800, sources: ["google.primary"] },
+    calendarSync: { enabled: true, cadenceSeconds: 1800, sources: ["google.primary"] },
     briefingImport: false,
     execMode: {
       leftPanelWidthPx: 360,

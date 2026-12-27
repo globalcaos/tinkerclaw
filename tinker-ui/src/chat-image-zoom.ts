@@ -56,7 +56,7 @@ function button(
   b.type = "button";
   b.textContent = label;
   b.title = title;
-  // Focus on click made the chat scroll the button into view (the architect 2026-10-14): never take it.
+  // Focus on click made the chat scroll the button into view (2026-10-14): never take it.
   b.tabIndex = -1;
   for (const type of ["pointerdown", "mousedown"]) {
     b.addEventListener(type, (ev) => {
@@ -192,7 +192,7 @@ function attach(img: HTMLImageElement): void {
   const shown = img.getBoundingClientRect().width;
   if (img.naturalWidth < MIN_NATURAL_WIDTH || shown < MIN_SHOWN_WIDTH) {
     // A thumbnail (e.g. a logo or photo in a comparison card) gets no bar, which would cover it
-    // (the architect 2026-10-15); a click opens the full-size viewer when the file holds more than is shown.
+    // (2026-10-15); a click opens the full-size viewer when the file holds more than is shown.
     if (shown > 0 && img.naturalWidth > shown * 1.2) {
       img.dataset[DONE] = "1";
       ensureStyle(doc);
@@ -218,7 +218,7 @@ function attach(img: HTMLImageElement): void {
   target.replaceWith(wrap);
   wrap.appendChild(target);
   // The zoom is a transform inside a frame that keeps the image's own size: the chat never reflows,
-  // never scrolls, and the bar stays under the pointer (the architect 2026-10-14). Each step is exactly
+  // never scrolls, and the bar stays under the pointer (2026-10-14). Each step is exactly
   // x1.25 or /1.25; above 1x around the frame's centre, below 1x the frame shrinks (floor 20%).
   let scale = 1;
   let x = 0;

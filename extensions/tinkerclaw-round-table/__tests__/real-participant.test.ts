@@ -121,14 +121,43 @@ describe("normalizeVote", () => {
     expect(normalizeVote("I cannot accept this plan.")).toBe("reject");
     expect(normalizeVote("I do not accept it. Amend step 2.")).toBe("reject");
   });
+  it.each([
+    "I don't accept this.",
+    "We can’t accept it as written.",
+    "I am not able to accept the plan.",
+    "Unable to accept this synthesis.",
+    "I'm never going to accept that.",
+    "I don't think that I can accept it.",
+    "I cannot in good conscience accept it.",
+    "I am not in a position to accept it.",
+  ])("hears the refusal in: %s", (text) => {
+    expect(normalizeVote(text)).toBe("reject");
+  });
+  it.each([
+    "Not perfect, but I accept.",
+    "I'm not opposed to accepting it.",
+    "I do not object and accept it.",
+  ])("hears the yes in: %s", (text) => {
+    expect(normalizeVote(text)).toBe("accept");
+  });
   it("takes the vote line over words in the reasoning", () => {
     expect(normalizeVote("**REJECT**\nI would accept it with a budget.")).toBe("reject");
     expect(normalizeVote("\nVote: AMEND\nI accept most of it.")).toBe("amend");
     expect(normalizeVote("ACCEPT\nNobody should reject this.")).toBe("accept");
   });
-  it("does not count a failed call as an accept", () => {
-    expect(normalizeVote("[openai/o3/critic] (error)")).toBe("amend");
-    expect(normalizeVote("[openai/o3/critic] (no response)")).toBe("amend");
+  it("takes the vote over a noun that starts like one", () => {
+    expect(normalizeVote("Both rejections were answered: ACCEPT")).toBe("accept");
+    expect(normalizeVote("With the amendment made, I accept.")).toBe("accept");
+    expect(normalizeVote("Acceptance is premature. REJECT")).toBe("reject");
+    expect(normalizeVote("Acceptable in parts, but rejected as a whole.")).toBe("reject");
+  });
+  it("still hears a noun when there is no vote word", () => {
+    expect(normalizeVote("Amendment: add a rollback step")).toBe("amend");
+    expect(normalizeVote("REJECTION")).toBe("reject");
+  });
+  it("does not count a failed call as a vote", () => {
+    expect(normalizeVote("[openai/o3/critic] (error)")).toBeNull();
+    expect(normalizeVote("[openai/o3/critic] (no response)")).toBeNull();
   });
 });
 

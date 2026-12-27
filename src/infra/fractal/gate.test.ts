@@ -187,7 +187,7 @@ describe("decideFractalGate", () => {
     expect(r.reasons).toContain("long turn: 31 tool calls");
   });
 
-  // 2026-10-26 (the architect): a costly turn always reflects, so Fractal can turn what it figured out into a skill or recipe.
+  // 2026-10-26: a costly turn always reflects, so Fractal can turn what it figured out into a skill or recipe.
   it("with Jev, a long turn still fires as delivery even when Jev finds it worth nothing", () => {
     const r = decideFractalGate(long, {
       probs: { delivery: 0.2, correction: 0.1 },

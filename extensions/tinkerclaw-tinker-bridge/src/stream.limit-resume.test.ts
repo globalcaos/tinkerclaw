@@ -29,7 +29,8 @@ const harness = vi.hoisted(() => {
       steer: () => false,
       unpromptedTurn: () => null,
       takeUnpromptedTurn: async () => undefined,
-      send: async () => {
+      send: async ({ onOpen }: { onOpen: () => void }) => {
+        onOpen();
         for (const line of state.lines) {
           for (const listener of listeners) {
             listener({ type: "stream_line", line });
@@ -66,8 +67,11 @@ const LIMIT_RESULT = {
 };
 const MODEL = { api: "anthropic-messages", provider: "claude-code", id: "claude-opus-5-5" };
 
-async function runLimitTurn(openclawSessionKey: string): Promise<string> {
-  harness.state.lines = [INIT, LIMIT_RESULT];
+async function runLimitTurn(
+  openclawSessionKey: string,
+  result: Record<string, unknown> = LIMIT_RESULT,
+): Promise<string> {
+  harness.state.lines = [INIT, result];
   const streamFn = createClaudeCodeStreamFn();
   const stream = await streamFn(
     MODEL as never,
@@ -101,6 +105,20 @@ describe("a Tinker turn the usage limit ended", () => {
     expect(wakes[0].sessionKey).toBe("agent:main:tinker:muwizxjp");
     expect(wakes[0].raw).toBe(LIMIT_TEXT);
     expect(wakes[0].fireAt - wakes[0].resetAt).toBe(2 * 60_000);
+  });
+
+  // FORK 2026-12-22 (bug id error-without-text): a result that broke off names its reasons in `errors`, not in `result`.
+  it("does the same when the limit stands in the result's list of errors", async () => {
+    const { result: _none, ...rest } = LIMIT_RESULT;
+    const text = await runLimitTurn("agent:main:tinker:muwizxjq", {
+      ...rest,
+      subtype: "error_during_execution",
+      errors: ["[diagnostic] result_type=user", LIMIT_TEXT],
+    });
+    expect(text).toContain('"category":"rate_limit"');
+    expect(readLimitResumes().map((wake) => wake.sessionKey)).toEqual([
+      "agent:main:tinker:muwizxjq",
+    ]);
   });
 
   it("arms nothing for a subagent's turn", async () => {

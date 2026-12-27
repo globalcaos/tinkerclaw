@@ -142,6 +142,27 @@ describe("events", () => {
     // A hold's wait runs out; the Allow under the reply does not (2026-10-31).
     expect(e?.grant).toMatch(/^JEV-/);
   });
+  it("a stored decision whose text a later version dropped is drawn without it", () => {
+    const e = buildInterventionEvent({
+      situation: s,
+      verdicts: [],
+      decisionId: "d",
+      book,
+      interventionId: "iv2",
+      decision: {
+        ...decision,
+        response: {
+          kind: "note",
+          templateId: "a-retired-text",
+          slots: {},
+          channel: "additionalContext",
+        },
+      },
+      state: "settled",
+    });
+    expect(e).toMatchObject({ id: "iv2", kind: "note" });
+    expect(e).not.toHaveProperty("told");
+  });
   it("stepLabel truncates", () => {
     const long = buildSituation(
       {

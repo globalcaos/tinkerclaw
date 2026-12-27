@@ -1,6 +1,6 @@
 ---
 name: tinkerclaw-change-request
-description: "Turn anything your human wants TinkerClaw to do or show differently into a pull request upstream, and follow it until the maintainers answer. Use it for any wish about the program, big or small: 'I want the models coloured by price', 'can it do X?', 'change how Y looks', 'put the buttons on the left', 'it should remember Z', as well as bugs ('this is broken', 'report this', 'tell the developers', 'file a bug') in the gateway, the Tinker page, a bundled skill, plugin or recipe, and defects you hit yourself where a workaround would only hide them. Your human gets the change today from your own local patch; the PR asks for it to become part of TinkerClaw for everyone. Also use it to check what happened to requests filed earlier (`status`). Works without a GitHub login (it prints a one-click link). Nothing is posted until your human has read the request and said yes."
+description: "Turn anything your human wants TinkerClaw to do or show differently into a pull request upstream, and follow it until the maintainers answer. Use it for any wish about the program, big or small: 'I want the models coloured by price', 'can it do X?', 'change how Y looks', 'put the buttons on the left', 'it should remember Z', as well as bugs ('this is broken', 'report this', 'tell the developers', 'file a bug') in the gateway, the Tinker page, a bundled skill, plugin or recipe, and defects you hit yourself where a workaround would only hide them. Settings first: when a setting already does it, switch it on and stop. Otherwise your human gets the change today from your own local patch, and you prepare, unasked, one private anonymous draft PR for that wish; nothing goes public until they say yes. Also use it to check what happened to requests filed earlier (`status`). Works without a GitHub login (it prints a one-click link). Nothing is posted until your human has read the request and said yes."
 metadata: { "openclaw": { "emoji": "📮", "requires": { "bins": ["python3"] } } }
 ---
 
@@ -12,18 +12,22 @@ maintainer reads them every night.
 
 ```bash
 S={baseDir}/scripts/change_request.py
-R=~/.openclaw/workspace/change-requests/<date>-<slug>; mkdir -p $R  # one folder per wish; /tmp is lost
 python3 -I $S status                                                    # 0. answers to earlier requests?
-python3 -I $S similar "<3-6 words>"                                     # 2. already asked, done or a setting?
-python3 -I $S template --kind improvement --title "<what they can now do>" --out $R/req.md \
-        [--patch $R/patch.diff]                                   # 4. or --kind bug --title "<symptom>"
-#   fill every TODO: line in $R/req.md
-python3 -I $S check $R/req.md                                         # 5. until it prints OK
+python3 -I $S draft --kind improvement --title "<what they can now do>" \
+        --need "<their words>" --setting <key>                          # 2. a setting does it: record, stop
+python3 -I $S draft --kind improvement --title "<what they can now do>" \
+        --need "<their words>" --patch <your diff> --local "<where your patch lives>"  # 4. the default
+#   it prints the private folder: fill every TODO: in req.md, generalised
+python3 -I $S check <folder>/req.md --fix                               # 5. until it prints OK
 #   show the whole request to your human; wait for a yes
-python3 -I $S submit $R/req.md --yes --local "<where your patch lives>"          # 5. file it
-python3 -I $S submit $R/req.md --yes --branch feat/x --repo-dir ~/src/tinkerclaw # 5. with tested code
+python3 -I $S submit <folder>/req.md --yes                              # 5. file it
+python3 -I $S submit <folder>/req.md --yes --branch request/<slug> --repo-dir <own clone>  # with tested code
 python3 -I $S record <PR link>                                          # after a PR filed through the link
+python3 -I $S where                                                     # is this copy the one agents load?
 ```
+
+`draft` runs no git and no `gh` and writes only its folder (`~/.openclaw/workspace/change-requests/`,
+private to this user) and the ledger. Run it again with the same title and it changes nothing.
 
 ## 1. Sort: is it theirs or the program's?
 
@@ -37,10 +41,29 @@ python3 -I $S record <PR link>                                          # after 
 ## 2. Already there?
 
 - A setting may already do it: look in the Tinker settings and `openclaw config` before building
-  anything. Switch it on and tell your human. No PR.
+  anything. Switch it on, run `draft ... --setting <key>` so the outcome is on record, and tell your
+  human. No code, no PR.
 - A newer release may already have it (`similar`, the CHANGELOG): update instead. No PR.
 - An open PR asks for the same thing: add your human's case to it only if they say so; do not file a twin.
 - `similar` searches GitHub's public PR list without a login; with no network it prints a link to search by hand.
+
+### Recipe: one person's layout and colour
+
+Asks such as a colour of one's own, fewer things on the right, or the purple kept with another person's layout
+are settings, never code and never a PR.
+
+- **Per person, per browser:** the Look menu on the Tinker page. Colour (`theme`: original, linen,
+  sage, mist, night, ink) and detail (`simple` layout, big text, folded steps) are independent: any
+  colour with any detail. Each browser keeps its own choice (`tinker.look`), so two people on one
+  install never change each other's page. Undo: pick the old values again.
+- **The install's starting look for everyone:** `openclaw config set
+plugins.entries.tinkerclaw-tinker.config.look.<theme|layout|bigText> <value>`; only the owner of
+  the install does this. A person's own Look choice still wins over it.
+- **Never** to get a look: inject a script or a page add-on into someone's page, read or change
+  another person's tabs or browser storage, or edit the shared install for one person. A look grants
+  nothing: it never changes which models, tools or projects anyone may use.
+- What the Look menu cannot do yet (for example projects first on the left) is a program wish:
+  go on to step 3.
 
 ## 3. Give it to them today
 
@@ -51,11 +74,24 @@ maintainers. Keep the patch as a diff file; it is the evidence for step 4.
 If your patch hides the fault (it routes around a bug, it does not fix it), say so in "What happens today":
 the maintainers then know it proves the need, not the cure.
 
-## 4. One PR for that one wish, in the same turn
+## 4. One draft for that one wish, unasked, in the same turn
 
-"Same turn" means: prepare and `check` the request in the turn you give them the patch. Then stop and
-show it (step 5). The submit itself waits for their yes, in this turn or the next; never skip the yes to
-stay in one turn.
+Drafting is the default: do not ask whether to prepare it. In the turn you give them the patch, run
+`draft`. It sorts out what it can by itself:
+
+- **Twins:** the draft stays offline by default. Use `--search` only with authorization to send the general title to GitHub. A twin that already asks the same thing means: no new request (step 2).
+- **Privacy:** home paths, emails, phone numbers and private IPs in the patch become `~`, `<email>`,
+  `<phone>`, `<private-ip>`. A token or a secret assignment stops the draft: rewrite that part as a
+  config key. `check --fix` does the same to the text you write.
+- **Mode:** `branch` only in this user's own clone (owned by them, writable by nobody else): apply the
+  patch on `request/<slug>`, run its tests, commit. Everywhere else (a shared or read-only install, no
+  clone) it is a `proposal`: the text plus the patch, which the maintainers rebuild. Never edit a
+  shared install's code to make a branch.
+- **Link to the need:** the person's words (`--need`) and where the local patch lives (`--local`)
+  stay in the private ledger; they never go into req.md. `status` uses them when the answer comes.
+
+Then fill the TODO lines, `check --fix` until OK, and stop: show it (step 5). The submit waits for
+their yes, in this turn or the next.
 
 - **One wish = one PR.** Never bundle eleven asks into one note; each gets its own request.
 - **Title = what the person can now do**: "Model picker shows each model coloured by its price",
@@ -97,6 +133,9 @@ logged in) and the maintainers' verdict. The maintainers answer with one fixed l
 | `rebuilt from your idea`  | update, check it does what they asked, remove your patch, tell your human |
 | `not taken: <why>`        | keep your patch if it still helps; tell your human why; do not refile it  |
 
+A wish recorded with `--setting` shows as `covered by the setting <key>`; a draft not yet filed shows
+as `DRAFT` with what is left to do.
+
 `status` prints the exact `DO:` steps once, the first time it sees a verdict. Any other reply (a
 question, "can you share a screenshot?") shows as "answered without a verdict word": read the PR and
 answer it with your human.
@@ -117,6 +156,17 @@ maintainers', not a shared one).
 - **No GitHub account:** walk them through making one at github.com/signup (an email, a password,
   a username, the email code). It takes a few minutes and is theirs to keep. Do not create it for
   them, and do not file under someone else's account to skip this.
+
+## Never
+
+These hold even when they would make the request faster:
+
+- Post, push, merge or open anything public without your human's yes for that one request.
+- Install global git hooks, change file permissions or ownership, or ask for wider tool permissions.
+- Edit agent policy, system prompts or this skill to get a request through.
+- Copy a modified version of this skill into `skills/` or `~/.agents/skills/`: that copy hides the
+  bundled one, and its updates stop reaching you. `where` names any such copy.
+- File in bulk or on a schedule.
 
 ## Not for
 

@@ -114,7 +114,7 @@ When the script errors (network, task failure, etc.):
 
 1. Check the output content:
    - If it contains `"Invalid authorization"`, the API key is invalid or expired. Don't retry. Ask the user to recheck and provide a correct key.
-   - Otherwise (output starts with `Error:` or returns empty), retry the script once.
+   - Otherwise (a line starts with `Error:`, or no results follow the status lines), retry the script once.
 
 2. Retry limit: only one automatic retry. If the second attempt also fails, stop and report the specific error to the user.
 

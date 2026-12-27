@@ -61,7 +61,17 @@ def remote_state(repo, rev_range, remote):
         return f"NOT on {remote}: nobody else can see {branch}"
     if line[0] == tip:
         return f"on {remote} and up to date ({tip[:8]})"
-    return f"on {remote} but behind: remote {line[0][:8]}, local {tip[:8]}"
+
+    def contains(newer, older):  # also false when this clone does not have the remote commit
+        return subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", older, newer],
+                              capture_output=True, timeout=60).returncode == 0
+
+    tips = f"remote {line[0][:8]}, local {tip[:8]}"
+    if contains(tip, line[0]):
+        return f"on {remote}, but the last local commits are not pushed: {tips}"
+    if contains(line[0], tip):
+        return f"on {remote}, which has newer commits: {tips}"
+    return f"on {remote}, but it differs from the local branch: {tips}"
 
 
 def resolve(commits, prefix):

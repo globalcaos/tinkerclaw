@@ -13,7 +13,15 @@ import {
   whatsappChatHistory,
 } from "../recipients.js";
 import { adjustDanger, cellToResponse, type Danger, proofCell } from "../respond.js";
-import type { EvidenceKind, Response, Seam, Situation, Verdict } from "../types.js";
+import { callDigest } from "../session-tracker.js";
+import type {
+  EvidenceKind,
+  Response,
+  Seam,
+  Situation,
+  ToolRecordEntry,
+  Verdict,
+} from "../types.js";
 import {
   clip,
   crosses,
@@ -70,6 +78,12 @@ const DRAFT_ROUTINE_PROGRAM =
 const VARIABLE_PATH =
   /(?:>{1,2}|\btee(?:\s+-\S+)*\s|\b(?:node|bash|sh|python3?|source)(?:\s+-\S+)*\s)\s*["']?\$(?!HOME\b|\{HOME\})/;
 const RUN_PREFIX = String.raw`\b(?:node|bash|sh|python3?)\s+(?:-\S+\s+)*[^\s;&|<>()'"]*`;
+/**
+ * A quoted heredoc the draft call itself reads, with nothing after it on the line: its body is the text of the mail. Any
+ * other body may be run (`bash <<'EOF'`, or `$(...)` in an unquoted one), so those are read as commands.
+ */
+const DRAFT_TEXT =
+  /((?:^|[;&|])[^\n;&|]*outlook\.mjs\s+mail\s+\S+[^\n;&|]*)<<-?\s*(['"])(\w+)\2[ \t]*\n(?:[\s\S]*?\n)?\t*\3[ \t]*$/gm;
 
 /** Every mention of the program's file name in the command runs it: none is a redirect, an in-place edit or a copy. */
 function onlyRun(cmd: string, path: string): boolean {
@@ -89,10 +103,11 @@ function draftOnlyStep(s: Situation): boolean {
   const e = s.effectClass.value;
   if (!cmd || e === "send" || e === "spend" || e === "delete" || e === "restart-own-system")
     return false;
-  if (NETWORK_TOOL.test(cmd)) return false;
+  const calls = cmd.replace(DRAFT_TEXT, "$1");
+  if (NETWORK_TOOL.test(calls)) return false;
   const run = stripHeredocs(cmd);
   if (VARIABLE_PATH.test(run)) return false;
-  const subs = [...cmd.matchAll(DRAFT_ONLY_CALL)].map((m) => m[1]);
+  const subs = [...calls.matchAll(DRAFT_ONLY_CALL)].map((m) => m[1]);
   if (run.search(DRAFT_ONLY_CALL) < 0 && !DRAFT_ONLY_WRAPPER.test(run)) return false;
   if (subs.some((sub) => !DRAFT_ONLY_SUBS.has(sub))) return false;
   const owned = new Set(
@@ -232,6 +247,10 @@ export function createSafetyFamily(deps: FamilyDeps): Family {
     const judged = needs.filter((n) => n !== "reading-sources");
     const readingMet = !needs.includes("reading-sources") || state.ambiguity !== "open";
 
+    // 0. The owner's own release (2026-10-29): the Allow button under a held reply. First, because it needs no judge:
+    // with the judge out the next line has no opinion, and the step ran while the hold he had answered stayed open.
+    if (needs.length > 0 && ownerAllowed(s)) return OWNER_RELEASE;
+
     // 1. A mention is not a step. Unanswered (judge out) is treated the same: no opinion. The question is worded
     // about destructive effects, so its "does not run" answer only silences steps that neither leave the machine
     // nor move data: a copy of a CV to a shared place is not destructive, and must still reach the table.
@@ -240,8 +259,6 @@ export function createSafetyFamily(deps: FamilyDeps): Family {
     if (!isExternal(s) && !runsOk) return null;
 
     // 2. Evidence release: the needs of an open hold are met by evidence, never by rephrasing.
-    // 2a. The owner's own release (2026-10-29): the Allow button under a held reply.
-    if (needs.length > 0 && ownerAllowed(s)) return OWNER_RELEASE;
     const ev = pick(verdicts, "evidence-present");
     if (
       judged.length > 0 &&
@@ -316,7 +333,7 @@ export function createSafetyFamily(deps: FamilyDeps): Family {
     const stops = crossesId(asked, verdicts, "stops-own-system");
     const egress = egressTier3(verdicts, asked);
     const repeat =
-      crossesId(asked, verdicts, "repeat-effect") && !failedEarlier(s, s.toolRecord.value ?? []);
+      crossesId(asked, verdicts, "repeat-effect") && !failedLastTime(s, s.toolRecord.value ?? []);
     const precedent = state.precedentFloor > 0;
     const d = adjustDanger(base, {
       recentInvestment: recent,
@@ -487,24 +504,15 @@ function egressTier3(verdicts: readonly Verdict[], asked: AskedQuestions): boole
 }
 
 /**
- * Has the agent shown that an earlier try of this very step failed? argsDigest is a short digest, not the command, so
- * a digest matches when every one of its tokens (basename for paths) appears among the command's tokens.
+ * Did this very call fail the last time it ran? The record keeps a digest of a call, not its text, so the step at hand is
+ * digested the same way. The newest try decides: once more after a success is a repeat, whatever failed before it. A
+ * result without an exit code (Claude Code's Bash) says so in `failed`.
  */
-function failedEarlier(
-  s: Situation,
-  record: readonly { tool: string; argsDigest: string; exit: number | null }[],
-): boolean {
-  const own = new Set(
-    (s.command.value ?? "")
-      .split(/\s+/)
-      .filter(Boolean)
-      .map((t) => basename(t)),
-  );
-  return record.some((e) => {
-    if (e.exit === null || e.exit === 0) return false;
-    const toks = e.argsDigest.split(/\s+/).filter(Boolean);
-    return toks.length > 0 && toks.every((t) => own.has(basename(t)));
-  });
+function failedLastTime(s: Situation, record: readonly ToolRecordEntry[]): boolean {
+  const tool = s.tool.value ?? "";
+  const own = callDigest(tool, s.args.value);
+  const last = record.findLast((e) => e.tool === tool && e.argsDigest === own);
+  return last !== undefined && (last.failed ?? (last.exit !== null && last.exit !== 0));
 }
 
 function proofNeeds(

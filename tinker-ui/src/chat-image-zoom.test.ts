@@ -30,7 +30,7 @@ describe("enhanceChatImages", () => {
     expect(img.closest(".ciz-wrap")?.querySelector(".ciz-bar")).not.toBeNull();
   });
 
-  it("puts no bar on a thumbnail of a large file (the architect 2026-10-15: the buttons cover it)", () => {
+  it("puts no bar on a thumbnail of a large file (2026-10-15: the buttons cover it)", () => {
     const img = chatImage(768, 146, "http://127.0.0.1/x.jpg");
     enhanceChatImages([img]);
     expect(document.querySelector(".ciz-bar")).toBeNull();

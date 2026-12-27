@@ -45,10 +45,7 @@ describe("scripts/owner-quote-check.sh", () => {
   it("blocks a quote with a time stamp between the name and the words, and 'His words:' (2026-12-15)", () => {
     expect(
       run(
-        added(
-          "a.ts",
-          '// FORK 2026-12-13 (compact head, the architect 11:49 "just show the number")',
-        ),
+        added("a.ts", '// FORK 2026-12-13 (compact head, the owner 11:49 "just show the number")'),
       ),
     ).toBe(1);
     expect(

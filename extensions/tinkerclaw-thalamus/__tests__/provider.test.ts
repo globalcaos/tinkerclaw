@@ -194,6 +194,17 @@ describe("routing questions on the amygdala's call", () => {
     expect(t.reads[0].kind).toBe("outcome");
   });
 
+  it("reads the step and the outcome with the configured confidence floor", async () => {
+    // Jev answers with confidence 0.9: under a floor of 0.95 that is not an answer.
+    const t = setup("tinker", { confidenceFloor: 0.95 });
+    off = t.off;
+    await decide(t.deps, input("pre-tool"));
+    await decide(t.deps, input("post-tool"));
+    const [step, outcome] = t.reads;
+    expect(step.kind === "step" && step.step.kind.source).toBe("fallback");
+    expect(outcome.kind === "outcome" && outcome.outcome.state.source).toBe("fallback");
+  });
+
   it("adds nothing for a private source: the amygdala's call carries only its own question", async () => {
     const t = setup("channel:whatsapp");
     off = t.off;

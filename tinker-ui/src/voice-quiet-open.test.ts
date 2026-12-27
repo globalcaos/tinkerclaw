@@ -1,5 +1,5 @@
 // 2026-12-06 (need: opening a butler ticket reads none of its waiting lines aloud). app.ts is a browser entry with no
-// export, so its part is checked here: the voice queue's options pass `quietOpen` to both players, and the rule that
+// export, so its part is checked here: the voice queue only takes a selected mega-chat, and the rule that
 // names a butler ticket is lifted from its source and run against a real area book.
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -30,18 +30,14 @@ function lift<T>(names: string[], scope: Record<string, unknown>): T {
 }
 
 describe("app.ts voice queue wiring", () => {
-  it("the queue's options pass quietOpen = isButlerTicketChat, and both players take them as they are", () => {
+  it("automatic playback requires an exact rendered line in the selected mega-chat", () => {
     const at = APP.indexOf("const voiceQueue = {");
-    expect(at, "voiceQueue moved or was renamed").toBeGreaterThan(0);
+    expect(at).toBeGreaterThan(0);
     const options = APP.slice(at, APP.indexOf("\n  };\n", at));
-    expect(options).toMatch(/^\s*quietOpen: \(key: string\) => isButlerTicketChat\(key\),$/m);
-    const calls = APP.split("startVoicePolling({").slice(1);
-    expect(calls).toHaveLength(2);
-    for (const call of calls) {
-      const body = call.slice(0, call.indexOf("\n    });"));
-      expect(body).toMatch(/^\s*\.\.\.voiceQueue,/);
-      expect(body).not.toContain("quietOpen");
-    }
+    expect(options).toContain("activeSession: automaticVoiceSession");
+    expect(options).toContain("strictLine:");
+    expect(options).not.toContain("quietOpen");
+    expect(APP.split("startVoicePolling({")).toHaveLength(2);
   });
 });
 

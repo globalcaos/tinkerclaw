@@ -19,3 +19,11 @@ export function isFractalRunId(runId: string | undefined | null): boolean {
 export function fractalParentOf(runId: string | undefined | null): string | null {
   return isFractalRunId(runId) ? (runId as string).slice(FRACTAL_RUN_PREFIX.length) : null;
 }
+
+/**
+ * FORK 2026-12-17 (mega-chat subjects) — the first line of a mega-chat root's Fractal prompt carries this token. The
+ * tinker bridge then starts that reflection as a FRESH session instead of a copy of the root's CLI conversation, which
+ * carries every subject (fractal-arc.ts has the why). Must equal `FRACTAL_ARC_MARKER` in
+ * extensions/tinkerclaw-tinker-bridge/src/fork-parent.ts.
+ */
+export const FRACTAL_ARC_MARKER = "⟦fractal-arc⟧";

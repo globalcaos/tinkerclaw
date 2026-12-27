@@ -37,7 +37,7 @@ function outbox(overrides: Record<string, unknown> = {}): Record<string, unknown
     n1: 2,
     n2: 1450,
     runId: "9f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f",
-    fields: { from: "acked", proof: "keyed" },
+    fields: { from: "acked", proof: "transcript" },
     ...overrides,
   };
 }
@@ -127,7 +127,7 @@ describe("logs.ingest gate: the rest of the boundary", () => {
           runId: "9f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f",
           sessionKey: "agent:main:tinker:ms39dshj",
           tsMs: NOW - 5_000,
-          fields: { from: "acked", proof: "keyed" },
+          fields: { from: "acked", proof: "transcript" },
         },
       },
       {
@@ -223,6 +223,7 @@ describe("logs.ingest gate: the closed sets cannot drift from their owners", () 
     expect(EVENT_CATALOG.filter((entry) => entry.uiIngestable).map((entry) => entry.name)).toEqual([
       "ui.outbox.state",
       "ui.prompt.state",
+      "ui.view.shift",
       "ui.context.action",
     ]);
   });

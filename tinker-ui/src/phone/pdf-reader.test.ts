@@ -1,9 +1,10 @@
-// FORK 2026-10-21 (the architect): the PDF reader layer on the phone.
+// FORK 2026-10-21: the PDF reader layer on the phone.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   closePdfReader,
   isPdfPath,
   lastPdf,
+  onPhoneDeckClick,
   openPdfReader,
   pdfDictate,
   pdfReaderOpen,
@@ -37,6 +38,89 @@ describe("pdf-reader", () => {
   it("knows a PDF path", () => {
     expect(isPdfPath("~/Documents/a.PDF")).toBe(true);
     expect(isPdfPath("~/Documents/a.md")).toBe(false);
+  });
+
+  it("recognizes HTML only under the reader's own papers mount", () => {
+    expect(isPdfPath("/pdf/papers/open/abc/Slides.HTML")).toBe(true);
+    expect(isPdfPath("/pdf/papers/x.htm?version=2#slide")).toBe(true);
+    expect(isPdfPath(location.origin + "/pdf/papers/talk.html")).toBe(true);
+    for (const other of [
+      "~/Documents/talk.html",
+      "/papers/talk.htm",
+      "/pdf/viewer/web/viewer.html",
+      "/pdf/papers-other/talk.html",
+      "/pdf/papers/../viewer/talk.html",
+      "/pdf/papers/talk.html.txt",
+      "/pdf/papers/file.txt?name=deck.html",
+      "https://example.test/pdf/papers/talk.html",
+      "https://example.test/news.html",
+    ]) {
+      expect(isPdfPath(other)).toBe(false);
+    }
+  });
+
+  it("opens a served deck over the chat without linking a disk file again", async () => {
+    const f = vi.fn(() => reply(200, {}));
+    await openPdfReader(
+      "/pdf/papers/open/abc/Day%201%20%232.htm?x=1",
+      f as unknown as typeof fetch,
+    );
+    const frame = document.querySelector<HTMLIFrameElement>("#pdf-reader-layer iframe");
+    expect(frame?.getAttribute("src")).toBe(pdfViewerUrl("/papers/open/abc/Day 1 #2.htm"));
+    expect(f).not.toHaveBeenCalledWith("/pdf/api/open", expect.anything());
+  });
+
+  it("takes ordinary phone taps on deck anchors and leaves other clicks alone", () => {
+    const link = document.createElement("a");
+    const child = link.appendChild(document.createElement("span"));
+    const tap = (ctrlKey = false) => {
+      const click = new MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey });
+      let handled = false;
+      link.addEventListener(
+        "click",
+        (ev) => {
+          handled = ev.defaultPrevented;
+          ev.preventDefault(); // keep jsdom from navigating on the links left alone
+        },
+        { once: true },
+      );
+      child.dispatchEvent(click);
+      return handled;
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => reply(200, {})),
+    );
+    link.addEventListener("click", onPhoneDeckClick);
+    try {
+      link.href = "/pdf/papers/talk.html";
+      expect(tap()).toBe(false);
+      document.body.classList.add("phone");
+      expect(tap(true)).toBe(false);
+      link.download = "talk.html";
+      expect(tap()).toBe(false);
+      link.removeAttribute("download");
+      link.href = "/help.html";
+      expect(tap()).toBe(false);
+      expect(pdfReaderOpen()).toBe(false);
+      link.href = "/pdf/papers/talk.html";
+      expect(tap()).toBe(true);
+      expect(pdfReaderOpen()).toBe(true);
+    } finally {
+      document.body.classList.remove("phone");
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("opens served HTML presentations without treating other web links as papers", async () => {
+    const file = "/pdf/papers/open/a/Field%20notes.HTM";
+    expect(isPdfPath(file)).toBe(true);
+    expect(isPdfPath("/pdf/papers/one.html")).toBe(true);
+    expect(isPdfPath("/pdf/help.html")).toBe(false);
+    expect(isPdfPath("https://example.net/index.html")).toBe(false);
+    const f = vi.fn();
+    expect(await servePdf(file, f)).toBe("/papers/open/a/Field notes.HTM");
+    expect(f).not.toHaveBeenCalled();
   });
 
   it("asks the server to serve the file and passes its refusal on", async () => {

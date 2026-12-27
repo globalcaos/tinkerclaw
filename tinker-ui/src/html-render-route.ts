@@ -15,6 +15,16 @@ export const HTML_CARD_PURIFY = {
   FORBID_ATTR: ["data-choices", "data-choice-send"],
 };
 
+// FORK 2026-12-23: renderMarkdown (app.ts) goes on rewriting tags in a message's HTML after the cards are in it, and each
+// rewrite writes a quote. A tag spelled inside a card's attribute was rewritten too: the quote ended the attribute and the
+// rest of its value became markup of the chat page. A newer browser writes < and > as entities there by itself (tried:
+// Chrome 157); Firefox 136 does not. `html` is the cleaner's own output, so every value stands between double quotes.
+export function escapeTagsInAttributes(html: string): string {
+  return html.replace(/<[a-z][^<>"]*(?:"[^"]*"[^<>"]*)+>/gi, (tag) =>
+    tag.replace(/"[^"]*"/g, (value) => value.replace(/</g, "&lt;").replace(/>/g, "&gt;")),
+  );
+}
+
 // What the page really drew, for the snapshot sidecar: a card can sit in the DOM with no height (a closed
 // fold, a clipped parent), or stay as source when its fence was cut. The text alone proves neither.
 export function htmlCardCensus(root: Pick<ParentNode, "querySelectorAll">): {

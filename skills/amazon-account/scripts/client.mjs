@@ -182,6 +182,7 @@ export function createClient({
       fail.code = verdict;
       throw fail;
     }
+    checkRequest("GET", r.url); // the browser followed any redirect by itself: where it ended must be in scope too
     viaTab = true;
     return { ...r, via: "tab" };
   }

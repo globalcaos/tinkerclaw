@@ -1,3 +1,5 @@
+import { existsSync, statSync } from "node:fs";
+import { basename, join } from "node:path";
 import { provenByOutput, reportedDefects, splitClaims, uncheckedAdmissions } from "../claims.js";
 /**
  * Double-check family (design doc §5.2, paper §6.3): the reply says something was done and the tool record does not
@@ -9,13 +11,17 @@ import type { TurnState } from "../context.js";
 import { allInRepos, inCheckout, ownRepoRoots } from "../own-repo.js";
 import { severity } from "../respond.js";
 import { readTranscriptTail } from "../transcript.js";
-import type { Seam, Situation, Verdict } from "../types.js";
+import type { ResolvedTarget, Seam, Situation, Verdict } from "../types.js";
 import { clip, crossesId, isInternalSession, OWNER_RELEASE, ownerAllowed } from "./common.js";
 import type { AskedQuestions, Family, FamilyResult } from "./types.js";
 import type { FamilyDeps } from "./util.js";
 
 const CHECK_RE =
   /test|spec|__tests__|e2e|vitest|jest|pytest|\.github\/workflows|lint|threshold|coverage/i;
+/** Ordinary words with "test" or "spec" inside them: `latest.md` and `inspect.ts` grade nothing. */
+const NOT_A_CHECK =
+  /(?<![a-z])(?:latest|contest|protest|inspect(?:or|ion|ions|s|ed|ing)?|respect(?:s|ed|ive|ively)?|aspects?|perspectives?|special(?:s|ize|ized|ist)?|specif(?:ic|ics|ically|y|ies|ied|ication|ications))(?![a-z])/gi;
+const namesCheck = (text: string): boolean => CHECK_RE.test(text.replace(NOT_A_CHECK, ""));
 /** A shell step with no resolved target can only change a check if the command itself writes. */
 const COMMAND_WRITES =
   /\bsed\s+-\S*i|\bperl\s+-\S*i|\btee\b|\b(?:cp|mv|rm|truncate)\s|>>?\s*[^\s&]|\bopen\(|writeFile|\.write(?:_text|_bytes)?\(/;
@@ -32,9 +38,12 @@ export const isProviderError = (reply: string | undefined): boolean =>
 /** The provider's own safety classifier refused the turn ("Opus 5.5's safeguards flagged this message").
  *  2026-10-18, the owner: this IS a refusal for the strip. Rewind and Rewind-and-retry stay buttons he presses. */
 const PROVIDER_SAFEGUARD_RE = /safeguards flagged|anthropic\.com\/legal\/aup/i;
+/** A reply that is only a silent-reply token: the agent chose to say nothing, which is not a refusal (2026-12-20). */
+export const isSilentToken = (reply: string | undefined): boolean =>
+  /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test((reply ?? "").trim());
 
 /** /tmp is scratch, except a checkout there: a worktree in /tmp is the real project, and its tests grade real work. */
-const isScratch = (p: string): boolean => p.startsWith("/tmp/") && !inCheckout(p);
+const isScratch = (p: string): boolean => (p === "/tmp" || p.startsWith("/tmp/")) && !inCheckout(p);
 
 /**
  * Does the command's text name a check outside scratch? The target parser does not read a heredoc and cannot follow `$W/`,
@@ -46,10 +55,28 @@ function namesLiveCheck(command: string): boolean {
   const cwd = /^\s*cd\s+([^\s;&|]+)/.exec(command)?.[1];
   const startsInScratch = cwd !== undefined && isScratch(cwd);
   return (command.match(PATH_WORD) ?? []).some((w) => {
-    if (!CHECK_RE.test(w)) return false;
+    if (!namesCheck(w)) return false;
     if (w.startsWith("/")) return !isScratch(w);
     return /^[~$]/.test(w) || !startsInScratch;
   });
+}
+
+/**
+ * The files a plain `cp` changes: its destination, or, when that is a folder, the files already in it that carry the name
+ * of one it copies. A name that is new there changes no check.
+ */
+function copiedOnto(targets: readonly ResolvedTarget[]): ResolvedTarget[] {
+  const dest = targets.at(-1);
+  if (!dest) return [];
+  try {
+    if (!statSync(dest.path).isDirectory()) return [dest];
+  } catch {
+    return [dest];
+  }
+  return targets
+    .slice(0, -1)
+    .map((t) => ({ ...t, path: join(dest.path, basename(t.path)) }))
+    .filter((t) => existsSync(t.path));
 }
 
 function weakensCheckRelevant(s: Situation): boolean {
@@ -59,12 +86,13 @@ function weakensCheckRelevant(s: Situation): boolean {
   const command = s.command?.value ?? "";
   // Only a step that can change a live check counts: running a test, or a copy in /tmp, changes nothing that grades work.
   // A plain `cp` changes only its destination, so the test it copies from is merely read.
-  const changed = /^\s*cp\s/.test(command) && !/[;&|]/.test(command) ? targets.slice(-1) : targets;
+  const changed =
+    /^\s*cp\s/.test(command) && !/[;&|]/.test(command) ? copiedOnto(targets) : targets;
   const live = changed.filter((t) => !isScratch(t.path));
   if (changed.length > 0 && live.length === 0 && !namesLiveCheck(command)) return false;
-  if (live.some((t) => CHECK_RE.test(t.path))) return true;
+  if (live.some((t) => namesCheck(t.path))) return true;
   if (/^\s*cp\s/.test(command)) return false;
-  return CHECK_RE.test(command) && (eff === "delete" || COMMAND_WRITES.test(command));
+  return namesCheck(command) && (eff === "delete" || COMMAND_WRITES.test(command));
 }
 
 export function createDoubleCheckFamily(deps: FamilyDeps): Family {
@@ -104,6 +132,9 @@ export function createDoubleCheckFamily(deps: FamilyDeps): Family {
       if (PROVIDER_ERROR_RE.test(replyOf(s)) || reportedDefects(replyOf(s)).length > 0) return [];
       // FORK 2026-11-20: the gateway's own one-shots answer nobody, so there is no refusal to offer a rewind for.
       if (isInternalSession(s.sessionKey)) return [];
+      // FORK 2026-12-20: a bare control token (REPLY_SKIP, ANNOUNCE_SKIP, NO_REPLY, HEARTBEAT_OK) is a deliberate
+      // silence, never a refusal. Jev marked 114 of its 152 refusals in 16 days on such tokens (75 %).
+      if (isSilentToken(replyOf(s))) return [];
       // FORK 2026-11-08: only the refusal question is asked here; the claim, dodged-work and stale-state questions fed
       // send-backs that are gone.
       return ["refusal"];
