@@ -1366,7 +1366,12 @@ export function interruptedSweepWakes(messages, previous) {
       if (opener && afterTool && Number.isFinite(m.timestamp) && m.timestamp > previous) {
         const [wake] = reportsOf([opener, ...afterTool]);
         if (wake?.from && wake.at !== null && !wake.answered) {
-          wakes.push(wake);
+          // FORK 2026-12-28 (joined wakes): a joined row holds several tickets' wakes; each one is flagged.
+          for (const w of wake.wakes?.length
+            ? wake.wakes
+            : [{ from: wake.from, task: wake.task }]) {
+            wakes.push({ ...wake, from: w.from, task: w.task });
+          }
         }
       }
       opener = m;
@@ -1449,7 +1454,8 @@ async function cmdSweep(paths, ctx, me, area, deps, all = false) {
       const history = await deps.gw.call("chat.history", {
         sessionKey: canon(me),
         limit: REPORT_ROWS,
-        maxChars: 1024,
+        // a joined wake row holds one head, `⟦FROM⟧` and `⟦TASK⟧` per ticket: 1024 cut the later ones (2026-12-28)
+        maxChars: 4096,
       });
       for (const wake of interruptedSweepWakes(history?.messages ?? [], lastSweep)) {
         if (rows.some((r) => r.key === wake.from)) {
@@ -3284,6 +3290,8 @@ async function reportList(dir, me, flags, deps) {
             // FORK 2026-12-06 (report open, C7): `from` is the ticket's key on the wake (null when it names
             // none); who opened the report, which round 2 gave as `from`, is `label`.
             from: r.from,
+            // FORK 2026-12-28 (joined wakes): every ticket of the report with its own task; one for a single wake.
+            wakes: r.wakes,
             label: r.label,
             task: r.task,
             title: r.title,

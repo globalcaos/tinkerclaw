@@ -20,6 +20,7 @@
  * stall it was runnable without a core, or waiting for disk or swap: that part is the machine's load, not this code.
  */
 import { constants as perfConstants, PerformanceObserver, performance } from "node:perf_hooks";
+import { startStallProbe } from "./stall-probe.js";
 
 export const DEFAULT_STALL_THRESHOLD_MS = 500;
 export const STALL_TICK_MS = 100;
@@ -197,6 +198,8 @@ export function createStallWatchdog(opts: {
    * The line then waits GC_SETTLE_MS for the entries, which perf_hooks delivers after the pause.
    */
   observeGc?: boolean;
+  /** Sample Linux main-thread waits while the event loop cannot run. */
+  observeWaits?: boolean;
   /** Test seam: GC entries instead of a PerformanceObserver; with it the line is not deferred. */
   readGc?: () => readonly GcEntry[];
   /** Test seam: CPU ms the main thread has used so far. */
@@ -211,6 +214,7 @@ export function createStallWatchdog(opts: {
   const gcEntries: GcEntry[] = [];
   let gcObserver: PerformanceObserver | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
+  let probe: ReturnType<typeof startStallProbe>;
   let last = 0;
   const readCpuMs = opts.readCpuMs;
   const readCpu =
@@ -246,6 +250,7 @@ export function createStallWatchdog(opts: {
   };
 
   const tick = () => {
+    probe?.tick();
     const t = now();
     const late = t - last - STALL_TICK_MS;
     last = t;
@@ -304,6 +309,9 @@ export function createStallWatchdog(opts: {
         });
         gcObserver.observe({ entryTypes: ["gc"] });
       }
+      if (opts.observeWaits) {
+        probe = startStallProbe(opts.log);
+      }
       last = now();
       lastCpu = readCpu();
       timer = setInterval(tick, STALL_TICK_MS);
@@ -314,6 +322,8 @@ export function createStallWatchdog(opts: {
         clearInterval(timer);
         timer = undefined;
       }
+      probe?.stop();
+      probe = undefined;
       gcObserver?.disconnect();
       gcObserver = undefined;
     },

@@ -211,9 +211,8 @@ export function titleWords(title) {
 
 /**
  * The twin of open step `s` among the steps of `b`, or null: the same decision, the same label, or the same ask.
- * FORK 2026-12-22 (round 2): one sentence of his sent to two workers is two jobs, not one topic ("Sister Mac iOS
- * update" was joined into "Tinkerclaw Clawhub Mia ship" on the words "Mac is on, finish the Mia upgrades"). A twin
- * from another worker (or with no worker) counts only when the two cards' titles share a topic word.
+ * Identical instructions can start unrelated jobs. Across workers, or when the worker is unknown,
+ * require a shared topic word in the card titles as well as a matching step.
  */
 function twinOf(s, a, b) {
   if (s.need && b.steps.some((t) => t.need === s.need)) {

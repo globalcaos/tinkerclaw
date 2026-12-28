@@ -41,7 +41,8 @@ describe("ticket wake drain", () => {
     clearFollowupQueue(key);
   });
 
-  it("joins only contiguous wakes, preserving each head, transcript and key in order", async () => {
+  // FORK 2026-12-28 (unsorted wakes): wakes from different tickets queued back to back share one turn too.
+  it("joins contiguous wakes of any ticket, preserving each head, transcript and key in order", async () => {
     const items = [
       wake(1),
       wake(2),
@@ -50,7 +51,7 @@ describe("ticket wake drain", () => {
       wake(5),
       createQueueTestRun({ prompt: "owner" }),
       wake(6),
-      wake(7),
+      wake(7, "pond"),
     ];
     for (const item of items) {
       add(item);
@@ -60,16 +61,17 @@ describe("ticket wake drain", () => {
       calls.push(run);
     });
     await drained();
-    expect(calls).toHaveLength(5);
-    expect(calls.slice(1, 4)).toEqual(items.slice(3, 6));
+    expect(calls).toHaveLength(3);
+    expect(calls[1]).toEqual(items[5]);
     for (const [run, batch] of [
-      [calls[0], items.slice(0, 3)],
-      [calls[4], items.slice(6)],
+      [calls[0], items.slice(0, 5)],
+      [calls[2], items.slice(6)],
     ] as const) {
       expect(run.prompt).toBe(batch.map((item) => item.prompt).join("\n\n"));
       expect(run.transcriptPrompt).toBe(batch.map((item) => item.transcriptPrompt).join("\n\n"));
       expect(run.promptKeys).toEqual(batch.map((item) => item.messageId));
     }
+    expect(calls[0].transcriptPrompt).toContain("⟦FROM⟧ agent:main:tinker:pond");
   });
 
   it("splits at a route, authorization, buffered steer or unverified lookalike", async () => {
@@ -90,6 +92,25 @@ describe("ticket wake drain", () => {
     // FORK 2026-12-24 (s17 review round 2, §3): item 5 answers a buffered steer of the owner, so it starts before the
     // agent-only wakes queued ahead of it (drain.ts promoteOwnerFollowup); every split still runs alone.
     expect(calls).toEqual([items[5], ...items.slice(0, 5), ...items.slice(6)]);
+  });
+
+  // FORK 2026-12-28 (unsorted wakes): a joined run takes the first item's routing, so only wakes that would run the
+  // same way join: same model, effort, reply route and static system prompt.
+  it("joins two tickets only when they would run with the same model, effort and reply route", async () => {
+    const items = [wake(1), wake(2, "pond"), wake(3, "pond"), wake(4), wake(5, "pond")];
+    items[2].run.model = "other-model";
+    items[4].run.thinkLevel = "high";
+    for (const item of items) {
+      add(item);
+    }
+    const calls: FollowupRun[] = [];
+    scheduleFollowupDrain(key, async (run) => {
+      calls.push(run);
+    });
+    await drained();
+    expect(calls).toHaveLength(4);
+    expect(calls[0].promptKeys).toEqual([items[0].messageId, items[1].messageId]);
+    expect(calls.slice(1)).toEqual(items.slice(2));
   });
 
   it("summarizes the oldest waiting prompt when a third typed prompt fills a two-slot backlog", async () => {

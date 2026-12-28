@@ -65,7 +65,10 @@ describe("app.ts sends a choice tap as the owner's prompt and keeps his draft (s
   it("with keepDraft, send() writes neither the box nor the saved draft", () => {
     const body = slice("async function send(", "\nfunction retryProvider(");
     expect(body.length).toBeGreaterThan(1000);
-    const gate = body.indexOf("if (draftTabId && !resendOf && !keepDraft) {");
+    expect(body).toContain("const draft = keepDraft || resendOf ? null : submittedDraft;");
+    const gate = body.indexOf("const releaseDraft = () => {");
+    expect(body).toContain("if (draft === null || loadDraftFor(sentTabId) !== draft) return;");
+    expect(body).toContain("if (!promptProtected && draft !== null) {");
     expect(gate).toBeGreaterThan(-1);
     const before = body.slice(0, gate);
     // Every put-back of the text is gated, and nothing before the gated block clears the draft or

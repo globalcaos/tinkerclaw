@@ -1806,6 +1806,57 @@ function proxyToPdfReview(req, res, url) {
   req.pipe(pReq);
 }
 
+// FORK 2026-12-28: the live voice talk page (apps/live-voice, loopback :18832) under /live/, so the
+// microphone works on the secure phone-door address like the rest of Tinker. Same pattern as /pdf/; the
+// prefix is stripped and the page uses relative URLs. Test: scripts/tinker-prod-ui.live.test.mjs.
+// Review 2026-12-28 finding 4: the talk page can steer his workers, so a page of another site in a browser
+// on this machine (DNS rebinding, a foreign Origin) gets a 403 here (isOwnPage), and the service itself
+// answers only its own loopback Host and Origin, so Host and any Origin are rewritten to that form.
+const LIVE_VOICE_PORT = Number(process.env.LIVE_VOICE_PORT || 18832);
+
+function routeLiveVoice(req, res, url) {
+  if (url.pathname === "/live") {
+    res.writeHead(302, { Location: "/live/" + url.search });
+    res.end();
+    return true;
+  }
+  if (!url.pathname.startsWith("/live/")) return false;
+  if (!isOwnPage(req)) {
+    res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+    res.end('{"error":"not this page"}');
+    return true;
+  }
+  const headers = { ...req.headers, host: `127.0.0.1:${LIVE_VOICE_PORT}` };
+  if (headers.origin !== undefined) headers.origin = `http://127.0.0.1:${LIVE_VOICE_PORT}`;
+  delete headers.authorization;
+  delete headers.cookie;
+  const pReq = http.request(
+    {
+      hostname: "127.0.0.1",
+      port: LIVE_VOICE_PORT,
+      path: url.pathname.slice("/live".length) + url.search,
+      method: req.method,
+      headers,
+    },
+    (pRes) => {
+      res.writeHead(pRes.statusCode ?? 502, pRes.headers);
+      pRes.pipe(res);
+    },
+  );
+  // A page that goes away mid-turn stops its upstream request too (review 6b).
+  res.on("close", () => {
+    if (!res.writableFinished) pReq.destroy();
+  });
+  pReq.on("error", (err) => {
+    if (res.destroyed || res.writableEnded) return;
+    console.error("[tinker-prod-ui] live-voice proxy failed", err);
+    if (!res.headersSent) res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end(`live-voice is not answering on 127.0.0.1:${LIVE_VOICE_PORT}: ${err.message}`);
+  });
+  req.pipe(pReq);
+  return true;
+}
+
 // FORK 2026-10-21: serve Zen Mail through the phone app the same way as the PDF reader. Zen Mail (apps/zen-mail, loopback :18804) under /zen/, reached through the phone
 // door like /pdf/. Its page finds its own base from its URL. It answers button presses only from its own
 // origin, so the Origin header is rewritten to it: the door and Tinker have already admitted the caller.
@@ -2080,7 +2131,9 @@ const OWN_USAGE_FRESH_MS = 5 * 60_000;
 // A report in which a peer host did not answer is kept only a minute, so its people appear soon after
 // the host comes back (2026-11-20: they stayed missing for minutes after the host was updated).
 const OWN_USAGE_PARTIAL_FRESH_MS = Number(process.env.TINKER_USAGE_PARTIAL_MS || 60_000);
-const OWN_USAGE_RUN_MS = 90_000;
+// The ledger scan alone took 88-122 s on the Pi's 49.5 GB ledger (2026-12-27); at 90 s the run was
+// killed and the panel kept an old answer. The last good answer is served while a run is going.
+const OWN_USAGE_RUN_MS = 240_000;
 const OWN_USAGE_RETRY_MS = 60_000;
 const OWN_USAGE_MAX_ZONES = 8;
 const OWN_USAGE_ZONE_RE = /^[A-Za-z0-9_+\-/]{1,64}$/;
@@ -2545,6 +2598,7 @@ const server = http.createServer((req, res) => {
     proxyToPdfReview(req, res, url);
     return;
   }
+  if (routeLiveVoice(req, res, url)) return;
   if (pathname === "/zen") {
     res.writeHead(302, { Location: "/zen/" + url.search });
     res.end();

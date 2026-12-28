@@ -38,7 +38,8 @@ describe("maxOutputTokensFor", () => {
     expect(maxOutputTokensFor("claude-sonnet-4-6[1m]")).toBe(
       maxOutputTokensFor("claude-sonnet-4-6"),
     );
-    expect(maxOutputTokensFor("claude-sonnet-4-6[1m]")).toBe(64_000);
+    // 128K since 2026-12-17 (defaults-output-cap.test.ts): Sonnet 4.6 documents that output ceiling.
+    expect(maxOutputTokensFor("claude-sonnet-4-6[1m]")).toBe(128_000);
     expect(maxOutputTokensFor("haiku[1m]")).toBe(maxOutputTokensFor("haiku"));
   });
 

@@ -309,6 +309,85 @@ class TestDatabases(Base):
         finally:
             con.close()
 
+    def memory_db(self, projection="id TEXT PRIMARY KEY, embedding FLOAT[384]", backing=True):
+        # Reproduce sqlite_master on a reader without vec0. Only this temporary test DB gets a synthetic schema.
+        p = self.path("data", "memory.sqlite")
+        con = sqlite3.connect(p)
+        with con:
+            con.execute("PRAGMA writable_schema=ON")
+            con.execute("INSERT INTO sqlite_master(type,name,tbl_name,rootpage,sql) VALUES('table','chunks_vec','chunks_vec',0,?)",
+                        ("CREATE VIRTUAL TABLE chunks_vec USING vec0(" + projection + ")",))
+            con.execute("PRAGMA writable_schema=OFF")
+            if backing:
+                con.execute("CREATE TABLE chunks_vec_rowids(rowid INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, "
+                            "chunk_id INTEGER, chunk_offset INTEGER)")
+                con.execute("INSERT INTO chunks_vec_rowids(id) VALUES (?)", (KEY1,))
+            con.execute("CREATE TABLE after_index(body TEXT)")
+            con.execute("INSERT INTO after_index VALUES (?)", (KEY2,))
+        con.close()
+        return p
+
+    def test_memory_vector_projection_uses_backing_ids_read_only(self):
+        p = self.memory_db()
+        before = sha(p)
+        res = self.scrub()
+        self.assertEqual(res["status"], "complete")
+        self.assertEqual(res["counts"]["databases.vec0_ids_via_backing_table"], 1)
+        self.assertEqual(sha(p), before)
+        self.assertEqual(len(self.ledger()), 2)
+        self.assertTrue(any("#chunks_vec_rowids.id@" in line for line in self.ledger()))
+        self.assertTrue(any("#after_index.body@" in line for line in self.ledger()))
+        self.assertNotIn(KEY1, "".join(self.ledger()))
+        self.assertEqual(self.scrub()["status"], "complete")
+        self.assertEqual(len(self.ledger()), 2)
+        con = sqlite3.connect(p)
+        with con:
+            con.execute("INSERT INTO chunks_vec_rowids(id) VALUES (?)", (KEY2,))
+        con.close()
+        self.assertEqual(self.scrub()["status"], "complete")
+        self.assertEqual(len(self.ledger()), 3)
+        self.assertIn("#chunks_vec_rowids.id@2", self.ledger()[-1])
+
+    def test_nonpositive_vector_ids_stay_due(self):
+        p = self.memory_db()
+        con = sqlite3.connect(p)
+        with con:
+            con.execute("INSERT INTO chunks_vec_rowids(rowid,id) VALUES (0,?)", (KEY2,))
+        self.assertEqual(self.scrub()["status"], "incomplete")
+        with con:
+            con.execute("UPDATE chunks_vec_rowids SET rowid=2 WHERE rowid=0")
+            con.execute("CREATE TABLE chunks_vec_vector_chunks00(rowid PRIMARY KEY, vectors BLOB NOT NULL)")
+            con.execute("INSERT INTO chunks_vec_vector_chunks00 VALUES (-1, ?)", (KEY1,))
+        con.close()
+        self.assertEqual(self.scrub()["status"], "incomplete")
+        self.assertIn(p, read_state(self.state)["due"])
+
+    def test_vector_blob_column_still_reports_text(self):
+        p = self.memory_db()
+        con = sqlite3.connect(p)
+        with con:
+            con.execute("CREATE TABLE chunks_vec_vector_chunks00(rowid PRIMARY KEY, vectors BLOB NOT NULL)")
+            con.execute("INSERT INTO chunks_vec_vector_chunks00 VALUES (1, zeroblob(1048576))")
+            con.execute("INSERT INTO chunks_vec_vector_chunks00 VALUES (2, ?)", (KEY1,))
+        con.close()
+        before = sha(p)
+        self.assertEqual(self.scrub()["status"], "complete")
+        self.assertTrue(any("#chunks_vec_vector_chunks00.vectors@2" in line for line in self.ledger()))
+        self.assertEqual(before, sha(p))
+
+    def test_unknown_vector_projection_stays_due(self):
+        p = self.memory_db(projection="id TEXT PRIMARY KEY, embedding FLOAT[384], +extra TEXT")
+        res = self.scrub()
+        self.assertEqual(res["status"], "incomplete")
+        self.assertIn(p, read_state(self.state)["due"])
+        self.assertIn("errors.databases.OperationalError", res["counts"])
+        self.assertNotIn("stopped_at_deadline", res["counts"])
+
+    def test_vector_projection_without_backing_stays_due(self):
+        p = self.memory_db(backing=False)
+        self.assertEqual(self.scrub()["status"], "incomplete")
+        self.assertIn(p, read_state(self.state)["due"])
+
     def test_not_listed_database_stays_report(self):
         p = self.make_db()
         self.scrub()

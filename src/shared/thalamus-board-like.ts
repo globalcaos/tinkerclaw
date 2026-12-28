@@ -12,6 +12,7 @@ export type ThalamusBoardLike = {
   rungs: FrontierRung[];
   roleRungs?: (
     role: ThalamusRole,
+    task?: { prompt: string; writes?: readonly string[]; previousModel?: string },
   ) => (FrontierRung & { headroom?: number; extraUsage?: boolean })[];
   supplies: Map<SupplyId, SupplyState>;
   /** What is left of each subscription until its resets (2026-12-21). Absent on an older or fake board = unknown. */

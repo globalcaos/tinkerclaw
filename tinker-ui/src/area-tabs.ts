@@ -297,7 +297,7 @@ export function ticketHeadPathHtml(v: ChatHeadView, esc: Escape): string {
 
 /**
  * The composer's words: the root takes what he needs in the area, a ticket is talked to directly. In the reader's
- * language since 2026-12-22 (Zen's ask: "Dile a Mia qué necesitas en …"); English unless the look says otherwise.
+ * language, defaulting to English unless the look specifies another language.
  */
 export function composerPlaceholder(
   view: ChatView,

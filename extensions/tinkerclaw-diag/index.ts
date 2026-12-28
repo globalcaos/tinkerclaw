@@ -100,6 +100,7 @@ export default definePluginEntry({
           : DEFAULT_STALL_THRESHOLD_MS,
       log: (line) => api.logger.warn(line),
       observeGc: true,
+      observeWaits: true,
     });
 
     api.registerService({

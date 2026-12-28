@@ -3,8 +3,8 @@ import { looksLikeCommand, readableJobLabel } from "./job-label.js";
 
 describe("readableJobLabel", () => {
   it("keeps a label a person gave", () => {
-    expect(readableJobLabel("Wenlow · Check rock placement", "x")).toBe(
-      "Wenlow · Check rock placement",
+    expect(readableJobLabel("Scene · Check rock placement", "x")).toBe(
+      "Scene · Check rock placement",
     );
     expect(readableJobLabel("Spark: pull Qwen4 (36 GB)", "x")).toBe("Spark: pull Qwen4 (36 GB)");
     expect(readableJobLabel("find the dead chats", "x")).toBe("find the dead chats");

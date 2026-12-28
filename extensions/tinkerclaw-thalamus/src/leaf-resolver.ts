@@ -11,6 +11,7 @@ import {
   rankRoleRoutes,
   reserveBlocks,
   roleLead,
+  taskRoute,
   resolvePeerFirst,
   supplyOfKey,
   type ThalamusBoardLike,
@@ -41,7 +42,6 @@ import {
   isCodeWork,
   QUOTA_SHARE_KIND,
   quotaShareOn,
-  THALAMUS_CODE_KEY,
   codeKeys,
 } from "../../../src/shared/thalamus-code-rule.js";
 import { isManualOnlyThalamusModel } from "../../../src/shared/thalamus-frontier.js";
@@ -190,26 +190,41 @@ export function createLeafResolver(
           isCodeWork(req.prompt, { writes: req.writes })
         ) {
           const id = `leaf:${nowMs}:${++n}`;
-          const rows = full.roleRungs?.("worker") ?? [];
-          let codeHeld = false;
-          const offered = codeKeys().flatMap((key) => {
+          const rows = full.roleRungs?.("worker", req) ?? full.rungs;
+          const candidates = codeKeys().flatMap((key) => {
             const row = rows.find((r) => r.key === key);
-            // The spawn re-checks the reserve on the live gates; leaving a held Claude out here keeps the log honest.
-            if (req.reserve !== false && reserveBlocks(key, req.role ?? "worker", nowMs)) {
-              codeHeld = true;
+            const supply = supplyOfKey(key);
+            const model = modelCoolingKey(key);
+            if (
+              !row ||
+              ("extraUsage" in row && row.extraUsage) ||
+              full.cooling?.has(supply) ||
+              (model && full.cooling?.has(model as typeof supply)) ||
+              (!full.roleRungs && full.supplies.get(supply)?.spent) ||
+              (req.reserve !== false && reserveBlocks(key, req.role ?? "worker", nowMs))
+            )
               return [];
-            }
-            return row ? [{ key, extraUsage: row.extraUsage === true }] : [];
+            return [{ key }];
           });
-          // Paid credit after every plan with room: none while the reserve holds a plan (2026-12-25).
-          const live = codeHeld ? offered.filter((c) => !c.extraUsage) : offered;
+          const task = taskRoute("worker", req.prompt, { code: true });
           const ranked = rankByShare({
-            candidates: live.length > 0 ? live : [{ key: THALAMUS_CODE_KEY, extraUsage: false }],
+            candidates,
             promptText: req.prompt,
-            leadKey: roleLead("worker"),
+            leadKey: task?.lead ?? roleLead("worker"),
             outlooks,
           });
-          const key = ranked[0]?.candidate.key ?? THALAMUS_CODE_KEY;
+          const key = ranked[0]?.candidate.key;
+          if (!key) {
+            d.record({
+              id,
+              runId: id,
+              kind: "leaf",
+              acted: false,
+              reason: "no-option",
+              detail: { site, label: req.label, rule: QUOTA_SHARE_KIND },
+            });
+            return undefined;
+          }
           const thinking = THALAMUS_FIXED_EFFORT[key] ?? req.thinking;
           const reason = `code share: ${formatShare(ranked, outlooks, nowMs)}`;
           d.record({
@@ -228,7 +243,7 @@ export function createLeafResolver(
           });
           console.log(
             `[thalamus-auto] leaf site=${site} label=${req.label ?? "(none)"} chose=${key}` +
-              ` effort=${thinking ?? "(none)"} acted switch=${QUOTA_SHARE_KIND} ${reason}`,
+              ` effort=${thinking ?? "(none)"} acted switch=${QUOTA_SHARE_KIND}${task ? " taskCost=code" : ""} ${reason}`,
           );
           picks += 1;
           return {
@@ -243,7 +258,8 @@ export function createLeafResolver(
           const estIn = approxTokens(req.prompt) + LEAF_PROMPT_OVERHEAD_TOKENS;
           // The live board already admits only locally included/verified billing routes.
           // Role placement uses the two subscription seats, never second-opinion rungs.
-          const roleRows = full.roleRungs?.(role);
+          const task = taskRoute(role, req.prompt, req);
+          const roleRows = full.roleRungs?.(role, req);
           let roleHeld = false;
           const offered = (roleRows ?? full.rungs).flatMap((r) => {
             // The role's own pair is let through: Astra is reserved for the dial, not for the pair the owner gave it
@@ -280,13 +296,14 @@ export function createLeafResolver(
             ];
           });
           // Paid credit after every plan with room: none while the reserve holds a plan (2026-12-25).
-          const candidates = roleHeld ? offered.filter((c) => !c.extraUsage) : offered;
+          const candidates = roleHeld || task ? offered.filter((c) => !c.extraUsage) : offered;
           // QUOTA SHARE (2026-12-21): strength, room in every window and time to reset, with Astra's head start.
-          const leadKey = roleLead(role);
+          const leadKey = task?.lead ?? roleLead(role);
           const ranked = rankRoleRoutes({
             role,
             promptText: req.prompt,
             candidates,
+            ...(task ? { pair: task.pair } : {}),
             ...(leadKey ? { preferredKey: leadKey } : {}),
             ...(quotaShareOn() ? { share: { outlooks } } : {}),
           });
@@ -316,7 +333,7 @@ export function createLeafResolver(
             console.log(
               `[thalamus-auto] spawn site=${site} role=${role} label=${req.label ?? "(none)"}` +
                 ` chose=${pick.key} effort=${pick.effort ?? "(none)"} ${acts ? "acted" : "shadow"}` +
-                ` switch=${QUOTA_SHARE_KIND} ${shareLine}`,
+                ` switch=${QUOTA_SHARE_KIND}${task ? ` taskCost=${task.kind}` : ""} ${shareLine}`,
             );
           }
           if (!pick || !acts) return undefined;

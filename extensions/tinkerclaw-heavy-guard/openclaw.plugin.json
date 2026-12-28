@@ -35,9 +35,9 @@
         "type": "string",
         "description": "The folder an exec call without `workdir` runs in (the agent workspace), used to name the folder in the replacement command."
       },
-      "wenlowHook": {
+      "sceneHook": {
         "type": "string",
-        "description": "The Wenlow guard (a Claude Code PreToolUse hook script, run as `python3 -I <file>` with the call as JSON on stdin; exit 2 refuses with its stderr). Asked only for a possible node start whose folder or command names page.mjs or sealife; when it cannot answer in time the call is refused with a retry, never run unchecked. Default ~/.openclaw/workspace/scripts/wenlow_guard.py. No file: not asked."
+        "description": "The Scene guard (a Claude Code PreToolUse hook script, run as `python3 -I <file>` with the call as JSON on stdin; exit 2 refuses with its stderr). Asked only for a possible node start whose folder or command names page.mjs or sealife; when it cannot answer in time the call is refused with a retry, never run unchecked. Default ~/.openclaw/workspace/scripts/scene_guard.py. No file: not asked."
       }
     }
   }

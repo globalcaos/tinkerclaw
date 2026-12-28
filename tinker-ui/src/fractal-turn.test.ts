@@ -217,7 +217,11 @@ describe("fractal turn — the message", () => {
 
   it("tells the model it runs in the background and where the owner's chat is", () => {
     expect(msg).toContain("running in the BACKGROUND on a copy of that conversation");
-    expect(msg).toContain("sessions_history on agent:main:tinker:abc");
+    // 2026-12-22: workers call gateway tools as agent:main:claude-code, so sessions_history on the chat is always
+    // "forbidden" (visibility=tree); a reflection whose copy failed must be sent to the trail script instead.
+    expect(msg).toContain("fractal-parent-trail.py");
+    expect(msg).toContain("from a worker sessions_history cannot read agent:main:tinker:abc");
+    expect(msg).not.toContain("read it first with sessions_history");
     expect(msg).toContain("naming every path you changed and every commit you made");
   });
 
@@ -300,7 +304,8 @@ describe("fractal turn — a mega-chat root's subject arc (2026-12-17)", () => {
     const msg = buildFractalTurnMessage(base);
     expect(msg).not.toContain("⟦fractal-arc⟧");
     expect(msg).toContain("running in the BACKGROUND on a copy of that conversation");
-    expect(msg).toContain("read it first with sessions_history on agent:main:tinker:root1");
+    expect(msg).toContain("fractal-parent-trail.py");
+    expect(msg).toContain("from a worker sessions_history cannot read agent:main:tinker:root1");
   });
 });
 

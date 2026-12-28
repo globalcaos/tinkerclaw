@@ -7,6 +7,7 @@ import { clearOrcaBiasCache } from "./orca-bias-store.js";
 import { isHandPicked, readThalamusBoard } from "./thalamus-board.js";
 import { clearThalamusCoolingCache, recordSupplyLimit } from "./thalamus-cooling.js";
 import { clearThalamusTierDefaultsCache } from "./thalamus-tier-defaults.js";
+import { setBillingSeatReader } from "./usage-snapshot-store.js";
 
 let tmp = "";
 let prevBias: string | undefined;
@@ -26,8 +27,21 @@ beforeAll(() => {
   clearOrcaBiasCache();
   clearThalamusTierDefaultsCache();
   clearThalamusCoolingCache();
+  // Auto routes need a verified subscription seat (2026-12-09): a fresh fixture reading with room, not the machine's.
+  const fetchedAtMs = Date.now();
+  setBillingSeatReader("claude-code", () => ({
+    route: { provider: "claude-code", auth: "cli-login", account: "fixture" },
+    evidence: {
+      route: "claude-cli",
+      account: "fixture",
+      fetchedAtMs,
+      overageDisabled: true,
+      windows: [{ usedPercent: 25, resetAtMs: fetchedAtMs + 86_400_000 }],
+    },
+  }));
 });
 afterAll(() => {
+  setBillingSeatReader("claude-code", () => undefined);
   const restore = (name: string, prev: string | undefined) => {
     if (prev === undefined) delete process.env[name];
     else process.env[name] = prev;

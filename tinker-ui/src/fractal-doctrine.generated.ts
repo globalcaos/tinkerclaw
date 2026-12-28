@@ -827,6 +827,10 @@ time>\`). Too few tries after it: the claim is "not proven yet", with the count 
       failed". Before calling a file delivered, check its type against that list and ask where the
       reader's browser runs. Anything else goes out as an http URL he can reach, fetched once with
       curl: 200, the right content type, the same md5 as the source.
+      A type on that list is necessary, not sufficient (2026-12-22): the page must also render the
+      directive. The Tinker UI showed every \`MEDIA:\` line as dead text until \`24ec523f15\`, and a
+      turn told a colleague to click a re-attached PDF she could not open. Check the served bundle
+      (\`command grep -c 'MEDIA:' tinker-ui/dist/assets/index-*.js\`) before calling it delivered.
 - [ ] **The delivered file, in the program he runs it with (2026-11-03).** A macro workbook was
       "verified" by a harness that swapped its Excel-only calls for stand-ins and called inner
       functions instead of the buttons. The user opened the delivered file and every button raised

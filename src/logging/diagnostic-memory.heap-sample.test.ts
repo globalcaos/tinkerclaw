@@ -1,5 +1,5 @@
 /**
- * The heap sample a critical memory pressure event starts (diagnostic-memory.ts, FORK 2026-10-29).
+ * Opt-in heap sampling on a critical memory pressure event (diagnostic-memory.ts, FORK 2026-10-29).
  * Every test drives the real producer, emitDiagnosticMemorySample. A fake inspector session, passed
  * through the `heapSample.openSession` seam, covers the throttle, the bounded stop and the failure
  * paths; one test runs the real node:inspector session. Rows are captured at the emit.ts module
@@ -122,7 +122,7 @@ function criticalSample(now: number, openSession?: () => DiagnosticHeapSampleSes
     emitSample: false,
     memoryUsage: memoryUsage({ rss: 4_000, heapUsed: 2_500 }),
     thresholds: THRESHOLDS,
-    heapSample: { openSession },
+    heapSample: { enabled: true, openSession },
   });
 }
 
@@ -191,6 +191,29 @@ describe("heap sample on critical memory pressure", () => {
     vi.useRealTimers();
     resetDiagnosticEventsForTest();
     resetDiagnosticMemoryForTest();
+  });
+
+  it("keeps critical pressure events without opening a profiler on heartbeat", () => {
+    const pressure: DiagnosticEventPayload[] = [];
+    const stop = onDiagnosticEvent((event) => {
+      if (event.type === "diagnostic.memory.pressure") {
+        pressure.push(event);
+      }
+    });
+    const openSession = vi.fn(() => fakeSession().session);
+    try {
+      emitDiagnosticMemorySample({
+        now: 1_000,
+        memoryUsage: memoryUsage({ rss: 4_000, heapUsed: 2_500 }),
+        thresholds: THRESHOLDS,
+        heapSample: { openSession },
+        breakdown: false,
+      });
+      expect(pressure).toHaveLength(1);
+      expect(openSession).not.toHaveBeenCalled();
+    } finally {
+      stop();
+    }
   });
 
   it("samples at most once an hour: two critical events in one hour give one sample", async () => {
@@ -367,7 +390,7 @@ describe("heap sample on critical memory pressure", () => {
       emitSample: false,
       memoryUsage: memoryUsage({ rss: 2_000 }),
       thresholds: THRESHOLDS,
-      heapSample: { openSession },
+      heapSample: { enabled: true, openSession },
     });
     setDiagnosticsEnabledForProcess(false);
     criticalSample(2_000, openSession);

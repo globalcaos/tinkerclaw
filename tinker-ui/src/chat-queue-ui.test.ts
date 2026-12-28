@@ -19,6 +19,8 @@ describe("chat queue strip", () => {
     expect(html.indexOf('data-chatq-id="a"')).toBeLessThan(html.indexOf('data-chatq-id="b"'));
     expect(html).toContain("first &lt;b&gt;");
     expect(html).not.toContain("<b>");
+    expect(html.match(/data-chatq-act="send"/g)).toHaveLength(2);
+    expect(html.match(/>Send now<\/button>/g)).toHaveLength(2);
     expect(html.match(/data-chatq-act="edit"/g)).toHaveLength(2);
     expect(html.match(/data-chatq-act="remove"/g)).toHaveLength(2);
   });

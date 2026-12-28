@@ -8,6 +8,9 @@
 # names the skill instead.
 # A worker loads this plugin twice (the repo copy and the marketplace copy), so the once-per-session marker
 # is taken with mkdir, which only one of two concurrent copies can win.
+# The lists name the files a session edited, a confidential project's paths among them: owner-only
+# (2026-12-23: 127 sat in /tmp/tinkerclaw-orca-nudge at 664, readable by the other shell account).
+umask 077
 input="$(cat 2>/dev/null)" || exit 0
 
 sid="$(printf '%s' "$input" | python3 -c $'import sys,json\ntry:\n d=json.load(sys.stdin)\n print(d.get("session_id",""))\nexcept Exception:\n print("")' 2>/dev/null)"

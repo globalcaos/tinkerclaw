@@ -34,8 +34,14 @@ function cutTo(s: string, max: number): string {
  * reads as a command (isCommandLikeChoice): Discuss can type it into his composer.
  */
 export function reportTask(openerText: string): string {
+  let froms = 0;
   for (const line of openerText.split("\n")) {
     const t = line.trimStart();
+    // FORK 2026-12-28 (joined wakes): a joined row holds several wakes; the task is the first wake's own, never the
+    // next wake's when the first has none.
+    if (t.startsWith(FROM_MARK) && ++froms > 1) {
+      return "";
+    }
     if (t.startsWith(TASK_MARK)) {
       const task = cutTo(t.slice(TASK_MARK.length).replace(/[⟦⟧]/g, ""), TASK_MAX_CHARS);
       return task && !isCommandLikeChoice(task) ? task : "";
@@ -58,6 +64,43 @@ export function reportTicketKey(openerText: string): string {
     }
   }
   return "";
+}
+
+/**
+ * FORK 2026-12-28 (unsorted wakes): the one ticket a wake row comes from: the key when every `⟦FROM⟧` line names the
+ * same good key (a joined batch of one ticket's wakes too); "" for none, a bad key or a batch of several tickets.
+ */
+export function soleTicketKey(openerText: string): string {
+  let key = "";
+  for (const line of openerText.split("\n")) {
+    const t = line.trimStart();
+    if (t.startsWith(FROM_MARK)) {
+      const k = t.slice(FROM_MARK.length).trim();
+      if (!FROM_KEY_RE.test(k) || (key && k !== key)) {
+        return "";
+      }
+      key = k;
+    }
+  }
+  return key;
+}
+
+/**
+ * FORK 2026-12-28 (joined wakes): every good ticket key on the row's `⟦FROM⟧` lines, in order, each once. The gateway
+ * joins wakes of different tickets that waited together into one row.
+ */
+export function ticketKeysOf(openerText: string): string[] {
+  const keys: string[] = [];
+  for (const line of openerText.split("\n")) {
+    const t = line.trimStart();
+    if (t.startsWith(FROM_MARK)) {
+      const k = t.slice(FROM_MARK.length).trim();
+      if (FROM_KEY_RE.test(k) && !keys.includes(k)) {
+        keys.push(k);
+      }
+    }
+  }
+  return keys;
 }
 
 /** True when the row carries a `⟦FROM⟧` line at all, good key or not. */
@@ -84,6 +127,15 @@ export function stripTaskLine(text: string): string {
 export function agentRowBody(body: string): string {
   if (!body.includes(TASK_MARK) && !body.includes(FROM_MARK)) {
     return body;
+  }
+  // FORK 2026-12-28 (joined wakes): each later wake of a joined row reads `<its label> finished: <its task>`, never
+  // its raw `⟦AGENT:…⟧` head.
+  // a later wake opens with its own `[Sun 2026-12-27 15:26 GMT+1]` stamp, as the gateway stores it
+  const next = /\n[ \t]*(?:\[[^\]\n]*\][ \t]*)?⟦AGENT:([^⟧\n]*)⟧[ \t]*/u.exec(body);
+  if (next) {
+    const label = next[1].trim();
+    const later = agentRowBody(body.slice(next.index + next[0].length));
+    return `${agentRowBody(body.slice(0, next.index)).replace(/\n+$/, "")}\n${label ? `${label} ` : ""}${later}`;
   }
   const task = reportTask(body);
   const rest = stripTaskLine(body);

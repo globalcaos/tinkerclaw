@@ -161,13 +161,19 @@ function resolveCrossChannelKey(item: FollowupRun): { cross?: true; key?: string
 
 // Only direct completions carry a source. Unlike collect mode, routed webchat is
 // eligible, but the entire route and authorization must match, even across a reset.
+// FORK 2026-12-28 (unsorted wakes, owner 07:09): the source ticket is no longer part of the key. Wakes from
+// DIFFERENT tickets that wait together now share one turn. Measured on the gateway journal 26-28 Dec: a wake
+// waited a median 7 min in a mega-chat queue, and joining the ones waiting together (same model) removes 116 of 546 wake
+// turns (98M of 490M tokens). Each wake keeps its own head, `⟦FROM⟧` line and prompt key in the joined prompt,
+// and every reader takes all of them (pending-decisions.mjs wakesOf, stuck-guard.mjs wokenByAll, the page's
+// wake-task.ts). The joined run inherits the first item's routing, so model, effort, reply route and the
+// static system prompt are in the key: only wakes that would run the same way join.
 function ticketWakeKey(item: FollowupRun): string | undefined {
   if (!item.ticketWakeSource || item.promptKeys?.length) {
     return undefined;
   }
   const { run } = item;
   return JSON.stringify([
-    item.ticketWakeSource,
     item.originatingChannel,
     item.originatingTo,
     item.originatingAccountId,
@@ -186,6 +192,14 @@ function ticketWakeKey(item: FollowupRun): string | undefined {
     run.elevatedLevel,
     run.authProfileId,
     resolveFollowupAuthorizationKey(run),
+    run.provider,
+    run.model,
+    run.thinkLevel,
+    run.extraSystemPromptStatic,
+    item.answerTo?.channel,
+    item.answerTo?.to,
+    item.answerTo?.accountId,
+    item.answerTo?.threadId,
   ]);
 }
 

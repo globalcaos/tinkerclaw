@@ -3,12 +3,15 @@ import { describe, expect, it } from "vitest";
 import {
   appPollTickDue,
   APP_IDLE_POLL_EVERY,
+  bottomStripHidden,
   deltaRenderDelay,
   isJarvisApp,
   rightDrawerHidden,
+  skipBottomStripRead,
   skipDrawerPanelPaint,
   STREAM_RENDER_MS,
   tabsToPrefetch,
+  takeBottomStripStale,
   takeDrawerPanelsStale,
   uiSnapshotAllowed,
 } from "./battery";
@@ -66,6 +69,45 @@ describe("skipDrawerPanelPaint", () => {
   it("never skips in a browser", () => {
     expect(skipDrawerPanelPaint(false, classes("phone"))).toBe(false);
     expect(takeDrawerPanelsStale()).toBe(false);
+  });
+});
+
+describe("bottomStripHidden", () => {
+  it("is hidden in the app whenever phone mode is on, whichever drawer is open", () => {
+    expect(bottomStripHidden(true, classes("phone"))).toBe(true);
+    expect(bottomStripHidden(true, classes("phone", "phone-right-open"))).toBe(true);
+    expect(bottomStripHidden(true, classes("phone", "phone-right-drag"))).toBe(true);
+    expect(bottomStripHidden(true, classes("phone", "phone-left-open"))).toBe(true);
+  });
+  it("is never hidden in a browser or outside phone mode", () => {
+    expect(bottomStripHidden(false, classes("phone"))).toBe(false);
+    expect(bottomStripHidden(false, classes())).toBe(false);
+    expect(bottomStripHidden(true, classes())).toBe(false);
+  });
+});
+
+describe("skipBottomStripRead", () => {
+  it("remembers a skipped read until it is taken", () => {
+    takeBottomStripStale();
+    expect(skipBottomStripRead(true, classes())).toBe(false);
+    expect(takeBottomStripStale()).toBe(false);
+    expect(skipBottomStripRead(true, classes("phone"))).toBe(true);
+    expect(takeBottomStripStale()).toBe(true);
+    expect(takeBottomStripStale()).toBe(false);
+  });
+  it("never skips in a browser", () => {
+    expect(skipBottomStripRead(false, classes("phone"))).toBe(false);
+    expect(takeBottomStripStale()).toBe(false);
+  });
+  it("keeps its mark apart from the drawer panels' mark", () => {
+    takeDrawerPanelsStale();
+    takeBottomStripStale();
+    skipBottomStripRead(true, classes("phone", "phone-right-open"));
+    expect(takeDrawerPanelsStale()).toBe(false);
+    skipDrawerPanelPaint(true, classes("phone"));
+    expect(takeBottomStripStale()).toBe(true);
+    expect(takeBottomStripStale()).toBe(false);
+    expect(takeDrawerPanelsStale()).toBe(true);
   });
 });
 

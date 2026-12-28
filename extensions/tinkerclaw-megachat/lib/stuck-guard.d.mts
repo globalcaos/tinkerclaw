@@ -58,9 +58,10 @@ export declare function stuckLine(kind: keyof StuckGroups, e: StuckEntry): strin
 export declare function stuckLines(g: StuckGroups, max?: number): string[];
 export declare function sweepText(o: { area: string; cli: string }): string;
 export declare function wokenBy(prompt: string): string;
+export declare function wokenByAll(prompt: string): string[];
 export declare function claimedBlock(o: {
   check: StuckEntry[];
-  fromTicket: string;
+  fromTicket: string | readonly string[];
   notes?: GuardNote[];
   cli: string;
 }): string;

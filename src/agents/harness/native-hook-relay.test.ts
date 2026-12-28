@@ -46,6 +46,31 @@ describe("native hook relay registry", () => {
     );
   });
 
+  it.each([
+    [undefined, "active", "missing hook turn"],
+    ["early", undefined, "no active turn"],
+    ["old", "active", "different turn"],
+  ] as const)(
+    "classifies a rejected turn without disclosing its id (%s)",
+    async (turn, active, why) => {
+      const relay = registerNativeHookRelay({
+        provider: "codex",
+        sessionId: "s",
+        runId: "r",
+        currentTurnId: async () => active,
+      });
+      await expect(
+        invokeNativeHookRelay({
+          provider: "codex",
+          relayId: relay.relayId,
+          event: "pre_tool_use",
+          rawPayload: turn ? { turn_id: turn } : {},
+        }),
+      ).rejects.toThrow(new Error(`native hook relay turn mismatch: ${why}`));
+      expect(__testing.getNativeHookRelayInvocationsForTests()).toHaveLength(0);
+    },
+  );
+
   it("accepts an allowed Codex invocation and preserves raw payload", async () => {
     const relay = registerNativeHookRelay({
       provider: "codex",

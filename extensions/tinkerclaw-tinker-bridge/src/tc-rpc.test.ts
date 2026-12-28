@@ -810,6 +810,21 @@ describe("the prompt and the worker side of TC_RPC", () => {
     expect(prompt).toContain("`prefrontal.plan.close`");
   });
 
+  it("names every status prefrontal.plan.close accepts, so a dropped plan is closed without a search", () => {
+    // 2026-12-22: the prompt named only "done"; a worker whose plan was dropped by a later message
+    // spent five calls finding "aborted" in this schema. A status added there fails here until the
+    // prompt names it.
+    const prompt = fs.readFileSync(path.join(here, "..", "prompts", "plan-tools.md"), "utf8");
+    const schema = readRepoFile("src/gateway/protocol/schema/prefrontal-plan.ts");
+    const close = schema.slice(schema.indexOf("export const PrefrontalPlanCloseParamsSchema"));
+    const union = close.slice(close.indexOf("status:"), close.indexOf("]),"));
+    const statuses = [...union.matchAll(/Type\.Literal\("([^"]+)"\)/g)].map((match) => match[1]);
+    expect(statuses).toEqual(expect.arrayContaining(["done", "aborted"]));
+    for (const status of statuses) {
+      expect(prompt).toContain(`status:"${status}"`);
+    }
+  });
+
   it("sets TC_RPC from the env the child really gets, after the allowlist copy (source check)", () => {
     const worker = fs.readFileSync(path.join(here, "worker.ts"), "utf8");
     const copied = worker.indexOf("cleanEnv[key] = v;");

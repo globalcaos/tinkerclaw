@@ -129,6 +129,32 @@ describe("seriesPoints cumulative", () => {
   });
 });
 
+describe("seriesPoints moving average", () => {
+  it("averages the trailing 7 days, and fewer when fewer exist", () => {
+    const values = [7, 0, 14, 0, 0, 0, 0, 21];
+    const pts = seriesPoints({
+      id: "graph.website.public.example.org",
+      label: "example.org",
+      movingAverage: 7,
+      points: values.map((value, i) => ({ ts: T0 + i * DAY, value })),
+    });
+    expect(pts.map((p) => p.value)).toEqual([7, 3.5, 7, 5.25, 4.2, 3.5, 3, 5]);
+  });
+  it("leaves a missing day out instead of counting it as zero", () => {
+    const pts = seriesPoints({
+      id: "graph.website.public.example.org",
+      label: "example.org",
+      movingAverage: 7,
+      points: [
+        { ts: T0, value: 4 },
+        { ts: T0 + 3 * DAY, value: 8 },
+        { ts: T0 + 9 * DAY, value: 2 },
+      ],
+    });
+    expect(pts.map((p) => p.value)).toEqual([4, 6, 5]);
+  });
+});
+
 // FORK 2026-11-21 — a graph line that stops says so in the chart header.
 describe("health marker", () => {
   const NOW = Date.UTC(2026, 10, 21, 12);

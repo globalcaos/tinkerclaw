@@ -260,7 +260,7 @@ describe("U2 — isBrowserOnlyPrompt answers what the retired `_undelivered` fla
     ["chat.send acked", false, { transport: "acked" }],
     ["chat.send rejected", true, { transport: "rejected" }],
     ["re-drawn from the outbox, unacked", true, outboxPromptFacts(outboxEntry())],
-    ["re-drawn from the outbox, acked and unproven", true, acked],
+    ["re-drawn from the outbox, acked and unproven", false, acked],
     ["proven by a keyed transcript row", false, { ...acked, ...PROVEN_PROMPT_FACTS }],
   ];
   it.each(MOMENTS)("%s → %s", (_moment, undelivered, facts) => {
@@ -290,8 +290,8 @@ describe("U2 — a re-injected LOST bubble survives loadChat", () => {
     content: [{ type: "text", text: "a later answer" }],
     timestamp: T + 300_000,
   };
-  // Acked by the gateway, never proven by a transcript row.
-  const lostEntry = outboxEntry({ ackedAt: T + 500 });
+  // Journal recovery has already checked the transcript.
+  const lostEntry = outboxEntry({ ackedAt: T + 500, recoveredAt: T + 500 });
 
   it("is re-drawn LOST from its outbox entry: amber, solid, `not in history`, client-only", () => {
     const b = redrawnBubble(lostEntry);

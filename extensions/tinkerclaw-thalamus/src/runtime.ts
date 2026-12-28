@@ -1642,8 +1642,19 @@ export function createRuntime(deps: RuntimeDeps) {
       });
     },
 
-    status(): RuntimeStatus {
+    async status(): Promise<RuntimeStatus> {
       const lastDecision = store?.listDecisions({ limit: 1 })[0]?.ts;
+      let counts: RuntimeStatus["counts"];
+      if (store) {
+        try {
+          counts = await store.countsCached(STATUS_COUNTS_MAX_AGE_MS, Date.now(), (ms) =>
+            deps.logger.info(`[thalamus] status counts refreshed off thread in ${ms} ms`),
+          );
+        } catch (err) {
+          // A failed reader must not stop heartbeats or trigger a main-thread recount.
+          deps.logger.warn(`[thalamus] status counts unavailable: ${String(err)}`);
+        }
+      }
       return {
         mode: cfg.mode,
         running,
@@ -1652,7 +1663,7 @@ export function createRuntime(deps: RuntimeDeps) {
           sendRealSituations: cfg.jev.sendRealSituations,
           hasKey: jevHasKey(),
         },
-        ...(store ? { counts: store.countsCached(STATUS_COUNTS_MAX_AGE_MS) } : {}),
+        ...(counts ? { counts } : {}),
         ...(running ? { shadow: shadowStats() } : {}),
         cache: { runs: feedRuns() },
         cards: cardMap.size,

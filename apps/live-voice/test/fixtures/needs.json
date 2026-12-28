@@ -1,0 +1,13 @@
+{
+  "area": "synthetic",
+  "scope": "area",
+  "open": [
+    {
+      "id": "n1",
+      "title": "Which colour for the roofs",
+      "why": "Two looks are ready.",
+      "ticket": "agent:main:tinker:tk000002",
+      "state": "open"
+    }
+  ]
+}

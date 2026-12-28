@@ -1,0 +1,20 @@
+# Live voice for mega-chats (apps/live-voice): loopback :18832, reached at https://<pi>/live/ through tinker-prod-ui.
+# Install: cp to ~/.config/systemd/user/, then systemctl --user daemon-reload && systemctl --user enable --now live-voice
+[Unit]
+Description=Live voice talk page for mega-chats (loopback :18832)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/src/tinkerclaw/apps/live-voice
+ExecStart=%h/.nvm/versions/node/v22.23.4/bin/node server.mjs
+Environment=LIVE_VOICE_PORT=18832
+Restart=on-failure
+RestartSec=5
+Nice=5
+MemoryMax=300M
+StandardOutput=append:%h/.local/state/live-voice.log
+StandardError=append:%h/.local/state/live-voice.log
+
+[Install]
+WantedBy=default.target

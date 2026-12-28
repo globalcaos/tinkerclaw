@@ -1,4 +1,4 @@
-// Look part modelTable (2026-12-22, from Zen's page (Mia), INVENTORY row 25): the MODELS list as a table. Each row of
+// Look part modelTable: the MODELS list as a table. Each row of
 // "Smart models" and "More models" gets four columns, under a header: price, quota left, tokens of the last 7 days
 // and status. Only the first five rows show until "Show N more"; the choice is kept in this browser.
 //

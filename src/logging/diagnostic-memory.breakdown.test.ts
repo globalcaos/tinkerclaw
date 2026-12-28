@@ -1,7 +1,7 @@
 /**
  * The 10-minute memory breakdown (diagnostic-memory.ts, FORK 2026-12-09): the parts add up to the
- * RSS, what no owner claims is reported (P9), the cadence holds, and unowned heap growth starts a
- * retained heap sample. Rows are captured at the emit.ts module boundary, like the heap-sample
+ * RSS, what no owner claims is reported (P9), the cadence holds, and only opt-in growth
+ * profiling starts a retained heap sample. Rows are captured at the emit.ts module boundary, like the heap-sample
  * test. Readers come in through the `breakdown` seam, so the numbers are exact.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -279,14 +279,26 @@ describe("memory breakdown", () => {
     expect(vi.mocked(diagnosticLogger.warn)).not.toHaveBeenCalled();
   });
 
-  it("unowned heap growth past the fraction starts a retained heap sample, labelled growth", async () => {
+  it("records unowned growth without starting a profiler by default", async () => {
+    const openSession = vi.fn(() => fakeSession().session);
+    tick(1_000, 1300, { heapSample: { openSession } });
+    await vi.advanceTimersByTimeAsync(0);
+    tick(1_000 + MEMORY_BREAKDOWN_INTERVAL_MS, 1500, { heapSample: { openSession } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(breakdownRows()).toHaveLength(2);
+    expect(openSession).not.toHaveBeenCalled();
+  });
+
+  it("unowned heap growth past the fraction starts an opted-in sample, labelled growth", async () => {
     const fake = fakeSession();
     const openSession = vi.fn(() => fake.session);
     const grownMb = 1300 + Math.ceil(1300 * HEAP_GROWTH_SAMPLE_FRACTION) + 1;
 
-    tick(1_000, 1300, { heapSample: { openSession } });
+    tick(1_000, 1300, { heapSample: { enabled: true, openSession } });
     await vi.advanceTimersByTimeAsync(0);
-    tick(1_000 + MEMORY_BREAKDOWN_INTERVAL_MS, grownMb, { heapSample: { openSession } });
+    tick(1_000 + MEMORY_BREAKDOWN_INTERVAL_MS, grownMb, {
+      heapSample: { enabled: true, openSession },
+    });
     await vi.advanceTimersByTimeAsync(0);
     expect(openSession).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(HEAP_SAMPLE_WINDOW_MS);
@@ -299,9 +311,11 @@ describe("memory breakdown", () => {
     const openSession = vi.fn(() => fakeSession().session);
     const grownMb = 1300 + Math.floor(1300 * HEAP_GROWTH_SAMPLE_FRACTION) - 1;
 
-    tick(1_000, 1300, { heapSample: { openSession } });
+    tick(1_000, 1300, { heapSample: { enabled: true, openSession } });
     await vi.advanceTimersByTimeAsync(0);
-    tick(1_000 + MEMORY_BREAKDOWN_INTERVAL_MS, grownMb, { heapSample: { openSession } });
+    tick(1_000 + MEMORY_BREAKDOWN_INTERVAL_MS, grownMb, {
+      heapSample: { enabled: true, openSession },
+    });
     await vi.advanceTimersByTimeAsync(HEAP_SAMPLE_WINDOW_MS);
 
     expect(openSession).not.toHaveBeenCalled();

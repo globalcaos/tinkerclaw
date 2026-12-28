@@ -1,5 +1,7 @@
 import DOMPurify from "dompurify";
 import MarkdownIt from "markdown-it";
+// FORK 2026-12-11 (owner 12:14): the prompts a busy mega-chat holds until it is idle.
+import { isAbortTrigger } from "../../src/shared/abort-trigger.js";
 import { withoutTurnContracts } from "../../src/shared/appended-prompt-blocks.js";
 import { applyFractalOverlays } from "../../src/shared/fractal-overlay.js";
 import {
@@ -61,7 +63,6 @@ import { createBringUp, type BringUp } from "./bring-up.js";
 // FORK 2026-12-22: the living butler at the bottom of the page (the assistant seen, not only read and heard).
 import { startButlerSwitch, type ButlerSwitch } from "./butler/butler-switch.js";
 import { enhanceChatImages } from "./chat-image-zoom";
-// FORK 2026-12-11 (owner 12:14): the Queue button of a mega-chat and the prompts it holds until the chat is idle.
 import { chatQueueStripHtml, itemsFromAnswer, type ChatQueueItem } from "./chat-queue-ui.js";
 import {
   lastNamedAnswerModel,
@@ -309,6 +310,8 @@ import {
 import {
   DEFAULT_HISTORY_RECONCILE_DEPS,
   historyPromptKey,
+  heldPromptKeys,
+  noteSentPromptKey,
   historyRowIdentity,
   historyRowTime,
   isLiveClientRow,
@@ -380,8 +383,8 @@ import {
   startLocalDictation,
 } from "./local-dictation.js";
 import { localHelperAvailable, openWithLocalApp } from "./local-helper.js";
-import "./look-part-modules.js";
 import { processPct } from "./longjob-rows.js";
+import "./look-part-modules.js";
 // look part (2026-12-22, from Zen's page): the slots the parts of the look fill, and their change event.
 import {
   appendLookMenuItems,
@@ -394,7 +397,7 @@ import {
 import { lookPart, onLookChange } from "./look-parts.js";
 import { closingAnswer, loadPagePresets, readLookSetting } from "./look-settings.js";
 import { startLook } from "./look.js";
-import { FS_PATH_CODE_RE, openExternalLinksInNewTab } from "./md-links.js";
+import { FS_PATH_CODE_RE, mediaLinesToFsPaths, openExternalLinksInNewTab } from "./md-links.js";
 import { drawSecretHandlesAsChips } from "./md-secret-chip.js";
 import { modelPriceAttrs, paintModelPrices } from "./model-price-colors.js";
 // FORK 2026-10-02: models seen live in the last 30 min stay pinned in the collapsed SMART
@@ -477,7 +480,7 @@ import {
   type OutboxTaskDiscussed,
   type OutboxEntry,
   type OutboxStore,
-  markAcked,
+  recordPromptReceipt,
   normalizeForMatch,
   readJournal,
   OUTBOX_CURSOR_PROOF_LIMIT,
@@ -619,7 +622,7 @@ import {
 import { fetchHiveMe, initHiveUsersPanel, renderHiveUsersTab } from "./panels/hive-admin.ts";
 import { groupByOwner, type HiveMe, ownerBucket } from "./panels/hive-owner-groups.ts";
 import type { PanelHandle } from "./panels/panel-handle.js";
-import { fetchTokenReport, tokenUsageGroup } from "./panels/token-users.ts";
+import { dailyTokenGroup, fetchTokenReport, tokenUsageGroup } from "./panels/token-users.ts";
 // FORK 2026-12-06 (pending decisions; tinker-ui.md §5.8BK): the panel at the top of the mega-chat, its pure half.
 import {
   dismissBody,
@@ -697,7 +700,9 @@ import {
   readProjectsSetting,
 } from "./projects-settings.js";
 import { startProjects } from "./projects.js";
+import { promptEchoOnPage, promptRowText } from "./prompt-echo.js";
 import { providerSafeguardOutcome, renderProviderSafeguard } from "./provider-safeguard.js";
+import { quoteText } from "./quote-text.js";
 import { applyRedactedRows, makeRedactionGate } from "./redaction-refresh.js";
 // FORK 2026-12-06 (report acts; tinker-ui.md §5.8BM): Read and Discuss under the butler's reports in the mega-chat.
 import {
@@ -755,8 +760,10 @@ import {
   SUBJECT_ID_RE,
   REST_CUTOFF,
   subjectLooksOf,
+  ticketTopicsOf,
   pendingTopics,
   subjectLook,
+  isFixedTopic,
   type SubjectLook,
   type SubjectStates,
 } from "./subject-groups.js";
@@ -1034,14 +1041,18 @@ import {
 } from "./phase-group.js";
 import {
   appPollTickDue,
+  bottomStripHidden,
   DEBUG_SNAPSHOT_KEY,
   deltaRenderDelay,
   isJarvisApp,
   rightDrawerHidden,
+  skipBottomStripRead,
   skipDrawerPanelPaint,
+  takeBottomStripStale,
   takeDrawerPanelsStale,
   uiSnapshotAllowed,
 } from "./phone/battery.js";
+import { resizeComposer, watchComposer } from "./phone/composer.js";
 import {
   isPdfPath,
   onPhoneDeckClick,
@@ -5424,11 +5435,27 @@ function refreshTimelineRespectingMode(): void {
   if (!timelineCtrl) {
     return;
   }
+  // 2026-12-27 (battery D8): in the app's phone mode the timeline is never on screen (phone.css); it reads once
+  // when phone mode goes off (watchBottomStripForReload).
+  if (skipBottomStripRead(isJarvisApp(window), document.body.classList)) {
+    return;
+  }
   if (timelineCtrl.getFilterMode() === "all") {
     timelineCtrl.loadAllSessions(sessions.map((s: unknown) => s.key));
   } else {
     timelineCtrl.loadSession(sessionKey);
   }
+}
+
+/**
+ * 2026-12-27 (battery D8): the run-start and run-end anatomy polls only push rows into the timeline. Skipped where
+ * it is hidden; the timeline's own read when it comes back on screen brings those rows.
+ */
+function timelineTurnPollWanted(sk: string): boolean {
+  return (
+    Boolean(sk && timelineCtrl) &&
+    !skipBottomStripRead(isJarvisApp(window), document.body.classList)
+  );
 }
 
 // ─── Tab State ───
@@ -9917,7 +9944,7 @@ function noteMissingLooks(areaId: string, ids: Iterable<string>): void {
         ? `board of another area (${tasksRead.area})`
         : "card not on the board";
   for (const id of ids) {
-    if (looks.has(id) || subjectLookMissNoted.has(`${id}|${state}`)) {
+    if (isFixedTopic(id) || looks.has(id) || subjectLookMissNoted.has(`${id}|${state}`)) {
       continue;
     }
     subjectLookMissNoted.add(`${id}|${state}`);
@@ -12962,6 +12989,7 @@ const draftMirror = new DraftMirror({
 async function restoreDraftFromGateway(tabId: string): Promise<void> {
   const sk = draftSessionKeyFor(tabId);
   if (!sk || !connected || !draftMirror.enabled) return;
+  const requestedAt = loadDraftMetaFor(tabId).at;
   let remote: RemoteDraft;
   try {
     remote = await req<RemoteDraft>("tinker.draft.get", { sessionKey: sk });
@@ -12969,7 +12997,7 @@ async function restoreDraftFromGateway(tabId: string): Promise<void> {
     draftMirror.noteError(err); // an older gateway: quiet, the mirror is off for this connection
     return;
   }
-  if (draftSessionKeyFor(tabId) !== sk) return;
+  if (draftSessionKeyFor(tabId) !== sk || requestedAt !== loadDraftMetaFor(tabId).at) return;
   const ta = document.getElementById("chat-textarea") as HTMLTextAreaElement | null;
   const isActive = tabId === activeTabId && !!ta;
   const local = { text: isActive ? ta!.value : loadDraftFor(tabId), ...loadDraftMetaFor(tabId) };
@@ -12994,8 +13022,7 @@ async function restoreDraftFromGateway(tabId: string): Promise<void> {
     if (st) st.draft = remote.text;
     if (isActive) {
       ta!.value = remote.text;
-      ta!.style.height = "auto";
-      ta!.style.height = `${ta!.scrollHeight}px`;
+      resizeComposer(ta!);
     }
   } else if (local.text === remote.text) {
     draftMirror.noteRemote(sk, remote.text);
@@ -14160,6 +14187,96 @@ function clearConnectWatchdogFor(sock: WebSocket | null): void {
   }
 }
 
+// A WS history reply may be for a background tab. Time only the first nonempty paint
+// of the chosen chat, including a cached copy. No session key or message leaves the page.
+// FORK 2026-12-28: phase times after ms=, all ms since `at`, -1 = not seen before the paint:
+// q = the render that painted, raf = its two-frame wait, req/res = the history read sent/answered,
+// n = paints the frame check refused. res < 0 or res > q: the paint came before any reply for this
+// open. That is timing only; it does not say which copy the painted rows came from.
+type PhoneChatOpen = {
+  source: string;
+  at: number;
+  queued: boolean;
+  req: number;
+  res: number;
+  n: number;
+};
+const phoneChatOpening = (source: string, at: number): PhoneChatOpen => ({
+  source,
+  at,
+  queued: false,
+  req: -1,
+  res: -1,
+  n: 0,
+});
+let phoneChatOpen: PhoneChatOpen | null = isJarvisApp(window)
+  ? phoneChatOpening("navigation", 0)
+  : null;
+/** The open a history read belongs to, taken once when the read starts. Phone app only. */
+function phoneHistoryOpening(key: string): PhoneChatOpen | null {
+  return phoneChatOpen && key === sessionKey ? phoneChatOpen : null;
+}
+/** One attempt of that read is sent: its ms, and the first send shows as req until a reply. */
+function notePhoneHistorySent(opening: PhoneChatOpen | null): number {
+  if (!opening) {
+    return -1;
+  }
+  const sent = Math.round(performance.now() - opening.at);
+  if (opening.req < 0) {
+    opening.req = sent;
+  }
+  return sent;
+}
+/** The read's final reply: stamp req/res of the attempt that answered, only if it is still the open. */
+function notePhoneHistoryAnswered(opening: PhoneChatOpen | null, sent: number, res: unknown): void {
+  if (!opening || res === null || opening.res >= 0 || phoneChatOpen !== opening) {
+    return;
+  }
+  opening.req = sent;
+  opening.res = Math.round(performance.now() - opening.at);
+}
+function notePhoneChatPaint(el: HTMLElement): void {
+  const opening = phoneChatOpen;
+  if (
+    !opening ||
+    opening.queued ||
+    document.hidden ||
+    !messages.length ||
+    messagesKey !== sessionKey
+  )
+    return;
+  const key = sessionKey;
+  opening.queued = true;
+  const queuedAt = performance.now();
+  requestAnimationFrame(() =>
+    requestAnimationFrame(() => {
+      opening.queued = false;
+      if (
+        phoneChatOpen !== opening ||
+        document.hidden ||
+        sessionKey !== key ||
+        el.dataset.viewKey !== key ||
+        !activeChatInView() ||
+        !el.querySelector(".msg.user, .msg.assistant")
+      ) {
+        opening.n++;
+        return;
+      }
+      phoneChatOpen = null;
+      const now = performance.now();
+      const detail =
+        `source=${opening.source} ms=${Math.round(now - opening.at)}` +
+        ` q=${Math.round(queuedAt - opening.at)} raf=${Math.round(now - queuedAt)}` +
+        ` req=${opening.req} res=${opening.res} n=${opening.n}`;
+      void fetch("/api/page-load", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Tinker-Action": "page-load" },
+        body: JSON.stringify({ cause: "phone-chat-paint", bundle: OWN_BUNDLE, detail }),
+      }).catch((err) => console.error("[phone-chat-paint]", err));
+    }),
+  );
+}
+
 /**
  * FORK 2026-11-12 — inside the phone app the gateway socket sleeps while the app is off screen.
  *
@@ -14179,6 +14296,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") {
     // FORK 2026-12-24 (phone offline): keep what the viewed chat shows before the app sleeps.
     if (sessionKey) saveOfflineCopy(sessionKey, true);
+    phoneChatOpen = null;
     socketAsleep = true;
     // 2026-11-29 (battery D4): a dial still CONNECTING is closed too (this aborts it). Before, it
     // finished in the pocket and the gateway streamed every row to a locked phone for hours.
@@ -17227,21 +17345,11 @@ function onEvent(evt: unknown) {
               .join("")
       ).trim();
       const key = typeof m.idempotencyKey === "string" ? m.idempotencyKey : "";
-      const known =
-        (key && messages.some((x) => x._clientMsgId === key || x.idempotencyKey === key)) ||
-        messages
-          .filter((x) => String(x.role ?? "").toLowerCase() === "user")
-          .slice(-5)
-          .some((x) => {
-            const c = x.content;
-            const t =
-              typeof c === "string"
-                ? c
-                : Array.isArray(c)
-                  ? c.map((b: any) => (b?.type === "text" ? b.text : "")).join("")
-                  : "";
-            return t.trim() === text;
-          });
+      const known = promptEchoOnPage(
+        m,
+        messages,
+        queuedForSession(pendingQueuedSends, sessionKey, sessionKeyMatches),
+      );
       if (!isToolResult && text && !known) {
         messages.push({ ...m, ...(key ? { _clientMsgId: key } : {}) });
         updateChat();
@@ -18741,7 +18849,7 @@ function onEvent(evt: unknown) {
           const sk = sessionKey;
           const tn = currentTurnNumber;
           setTimeout(() => {
-            if (sk && timelineCtrl) {
+            if (timelineTurnPollWanted(sk)) {
               // Same-origin relative URL: no address here answers another origin.
               fetch(`/tinker/api/context-anatomy/${encodeURIComponent(sk)}?limit=10`, {
                 headers: houseHeaders(),
@@ -19002,7 +19110,7 @@ function onEvent(evt: unknown) {
         const sk = sessionKey;
         const turnNum = currentTurnNumber;
         setTimeout(() => {
-          if (sk && timelineCtrl) {
+          if (timelineTurnPollWanted(sk)) {
             // FORK 2026-06-26: same-origin (relative) anatomy fetch — see the load-reconcile
             // note below; the DEV :18789 hardcode hit the gateway cross-origin and returned 0.
             const base = "";
@@ -20313,6 +20421,8 @@ async function readViewedChat(opts: ChatLoadOptions, keyAtStart: string) {
     messages,
   );
   // FORK 2026-10-06 — the moving indicator is up while the read is in flight (history-loading.ts).
+  const phoneOpening = phoneHistoryOpening(keyAtStart);
+  let phoneSent = notePhoneHistorySent(phoneOpening);
   let res = await withHistoryLoad(
     keyAtStart,
     "tail",
@@ -20324,11 +20434,13 @@ async function readViewedChat(opts: ChatLoadOptions, keyAtStart: string) {
       return;
     }
     ({ request, base } = retry);
+    phoneSent = notePhoneHistorySent(phoneOpening);
     res = await withHistoryLoad(keyAtStart, "tail", fetchChatHistoryResilient(keyAtStart, request));
     if (res === null) {
       return;
     }
   }
+  notePhoneHistoryAnswered(phoneOpening, phoneSent, res);
   // FORK: If user switched tabs while loading, write to that tab's state, not globals
   if (!sessionKeyMatches(keyAtStart)) {
     const targetTab =
@@ -22166,7 +22278,7 @@ function msgHasVisibleContent(m: Record<string, unknown>): boolean {
 // already present so each user prompt appears exactly once.
 function pushUserMsgDeduped(m: Record<string, unknown>): void {
   const id = m._clientMsgId;
-  if (id && messages.some((x) => x._clientMsgId === id)) {
+  if (typeof id === "string" && messages.some((x) => heldPromptKeys(x).includes(id))) {
     return;
   }
   messages.push(m);
@@ -22500,7 +22612,7 @@ function onPromptDispositionFinal(
  * empty and nothing is recorded, so every prompt's facts stay exactly what they were before U3.
  */
 function endPromptsKeyedToRun(
-  p: { state?: unknown; sessionKey?: unknown },
+  p: { state?: unknown; sessionKey?: unknown; message?: unknown },
   scope: TerminalScope,
 ): void {
   const facts = terminalPromptFacts(p.state);
@@ -22508,13 +22620,10 @@ function endPromptsKeyedToRun(
     return;
   }
   const evtSession = typeof p.sessionKey === "string" ? p.sessionKey : undefined;
-  for (const key of takeSessionPromptKeys(steeredPromptKeys, evtSession, sessionKeyMatches)) {
-    notePromptFactsById(key, facts);
-  }
-  if (scope.kind === "linked") {
-    for (const key of scope.keys) {
-      notePromptFactsById(key, facts);
-    }
+  const keys = new Set(takeSessionPromptKeys(steeredPromptKeys, evtSession, sessionKeyMatches));
+  if (scope.kind === "linked") for (const key of scope.keys) keys.add(key);
+  for (const key of keys) {
+    notePromptTerminal(p, { key, facts });
   }
 }
 
@@ -22635,6 +22744,7 @@ async function resendOutboxEntry(entry: OutboxEntry): Promise<boolean> {
     return false;
   }
   markAttempted(outboxStore, entry.id, Date.now());
+  if (entry.queue) return queueFromComposer(entry);
   try {
     const injected = await buildInjectedPrompt(entry.text);
     if (wantsFractalTurn(entry.text)) {
@@ -22654,33 +22764,17 @@ async function resendOutboxEntry(entry: OutboxEntry): Promise<boolean> {
       idempotencyKey: entry.id,
       ...(effortPin ? { thinking: effortPin } : {}),
       ...(modelPin ? { model: modelPin } : {}),
+      ...(entry.attachments ? { attachments: entry.attachments } : {}),
       ...(entry.dictation ? { dictation: entry.dictation } : {}),
       ...(isUiLang(entry.uiLang) ? uiLangField(entry.uiLang) : {}),
     })) as { status?: unknown } | null | undefined;
-    // FORK 2026-09-04.
-    //
-    // THIS LINE USED TO BE `markPromptDelivered(entry.id)` — an unconditional removeFromOutbox on a
-    // bare ack. It is the exact anti-pattern the send path removed on 2026-08-24 under the heading
-    // "ACK IS NOT DURABILITY", left standing in the replay path, where it is strictly worse: a
-    // replay reuses the ORIGINAL idempotencyKey by design, so the ack it draws is the gateway's
-    // DEDUPE CACHE echoing a run that already finished. The comment below has always said exactly
-    // that, three lines under a call that treated the same ack as proof of persistence.
-    //
-    // The loss sequence, observed four times on 2026-09-04: gateway accepts the turn but never
-    // persists the user row -> reconcile can never prove it -> replayed after the 15s grace ->
-    // dedupe echoes {status:"ok"} -> entry deleted. The prompt then existed nowhere: not in the
-    // transcript, not in the outbox, and the draft had been cleared on the original send.
-    //
-    // An ack proves the gateway HOLDS this id, which is reason enough to stop re-sending — and no
-    // reason at all to destroy the last copy. So park it instead. Only reconcileWithHistory, which
-    // reads the actual transcript, may retire an entry.
-    markAcked(outboxStore, entry.id, Date.now());
+    recordPromptReceipt(outboxStore, entry.id, Date.now(), ack);
     notePendingDiscussSent(entry.discussReplies);
     noteTaskDiscussed(entry.taskDiscussed); // FORK 2026-12-11 (tasks panel)
     // FORK 2026-09-24 (prompt-queue.md U2) — and the bubble records the same fact: the gateway holds
     // it now, so it is ACCEPTED and no longer browser-only. Before U2 a replayed prompt kept its
     // amber badge until a transcript proof arrived, after the ack had already said otherwise.
-    notePromptFactsById(entry.id, { transport: "acked" });
+    notePromptFactsById(entry.id, { transport: "acked", noGatewayHolder: false });
     // FORK 2026-08-28 — READ THE ACK. THIS is the call site where it matters: a replay reuses the
     // ORIGINAL idempotencyKey by design, so it is the one that lands on the gateway's dedupe cache
     // and comes back `{ status: "ok" }` — an ack for a run that already finished and already
@@ -22753,12 +22847,34 @@ async function flushOutbox(reason: string): Promise<void> {
   if (outboxFlushInFlight || !ws || ws.readyState !== WebSocket.OPEN) {
     return;
   }
-  const pending = readOutbox(outboxStore);
+  let pending = readOutbox(outboxStore);
   if (pending.length === 0) {
     return;
   }
   outboxFlushInFlight = true;
   try {
+    // The response can disappear on a restart, as can old clients' transport-only ACKs.
+    // Ask once per reconnect. The ledger, when it has the whole send, now owns recovery.
+    if (reason === "reconnect" && pending.some((e) => !e.queue)) {
+      const status = (await req("promptLedger.status", {}).catch(() => null)) as {
+        open?: Array<{ key: string; sessionKey: string; attachmentsDropped?: boolean }>;
+      } | null;
+      for (const entry of pending) {
+        if (
+          entry.queue ||
+          !status?.open?.some(
+            (row) =>
+              row.key === entry.id &&
+              !row.attachmentsDropped &&
+              sessionKeyMatches(row.sessionKey, entry.sessionKey),
+          )
+        )
+          continue;
+        recordPromptReceipt(outboxStore, entry.id, Date.now(), { durable: true });
+        notePromptFactsById(entry.id, { transport: "acked", noGatewayHolder: false });
+      }
+      pending = readOutbox(outboxStore);
+    }
     // FORK 2026-09-23 — gateway event-loop saturation fix. This used to fetch chat.history for
     // EVERY session holding ANY outbox entry, so an acked/unprovable entry kept its session's
     // whole transcript re-read every 20s tick forever. Narrowed to sessions that actually need
@@ -22818,7 +22934,8 @@ async function flushOutbox(reason: string): Promise<void> {
         `[outbox] replaying ${due.length} unconfirmed prompt(s) for ${key} (${reason})`,
       );
       for (const entry of due) {
-        await resendOutboxEntry(entry);
+        const accepted = await resendOutboxEntry(entry);
+        if (!accepted && entry.queue) break;
       }
     }
   } finally {
@@ -22837,7 +22954,8 @@ function outboxHistoryUsers(incoming: unknown[]): HistoryUserMsg[] {
       supersededIdempotencyKeys: Array.isArray(m.supersededIdempotencyKeys)
         ? m.supersededIdempotencyKeys
         : undefined,
-      text: assistantMsgText(m),
+      // System notices end at a newline. Fold whitespace only after stripping them.
+      text: promptRowText(m),
       // FORK 2026-08-16 (2nd pass) — the transcript timestamp is what stops an OLD identical turn
       // from confirming (and thereby deleting) a freshly typed prompt. Without it the text match
       // is unbounded in time, which is precisely how the first version lost prompts.
@@ -23013,14 +23131,29 @@ function reinjectOutboxBubbles(sessionKeyForTab: string): void {
   // one's words; counting it hid the later prompt's bubble (12-22, 15:38, mxaz7y75).
   const wordsById = new Map(mine.map((e) => [e.id, promptWordsOf(e.text)] as const));
   const onScreen = new Set<string>();
+  // Provider retries keep the original bubble. During the initial socket wait or
+  // a live run it also stands for the retry. Once stranded, the retry needs its
+  // own recovery action. A served key still needs the words check below.
+  const now = Date.now();
+  const sending = new Set(
+    mine
+      .filter((e) => e.ackedAt === undefined && now - e.ts < OUTBOX_REPLAY_GRACE_MS)
+      .map((e) => e.id),
+  );
   for (const m of messages as Array<Record<string, unknown>>) {
     if (typeof m._clientMsgId === "string") {
       onScreen.add(m._clientMsgId);
     }
+    if (Array.isArray(m._sentKeys)) {
+      for (const key of heldPromptKeys(m)) {
+        if (key !== m.idempotencyKey && (activeRuns.has(key) || sending.has(key)))
+          onScreen.add(key);
+      }
+    }
     const servedKey = historyPromptKey(m);
     if (servedKey !== null && servedKey !== m._clientMsgId) {
       const wanted = wordsById.get(servedKey);
-      if (!wanted || rowHoldsPromptWords(assistantMsgText(m), wanted)) {
+      if (!wanted || rowHoldsPromptWords(promptRowText(m), wanted)) {
         onScreen.add(servedKey);
       }
     }
@@ -23284,6 +23417,10 @@ function resendLostPrompt(id: string): void {
   if (!sessionKeyMatches(entry.sessionKey)) {
     // send() addresses the VIEWED session, and a prompt is re-sent into the session it was typed in.
     console.warn("[outbox] resend skipped: the prompt belongs to another session", id);
+    return;
+  }
+  if (entry.queue || entry.attachments) {
+    void resendOutboxEntry(entry);
     return;
   }
   void send(entry.text, undefined, id);
@@ -23572,10 +23709,12 @@ function dropPromptBubbles(id: string): void {
  * answered nothing, so it is not stamped. The first own-run outcome stands on disk as well: an
  * entry already stopped is never stamped answered, and an answered one is never stamped stopped.
  */
-function notePromptTerminal(p: unknown): void {
-  const own = ownRunTerminal(
-    p as { state?: unknown; runId?: unknown; disposition?: unknown } | null | undefined,
-  );
+function notePromptTerminal(p: unknown, linked?: ReturnType<typeof ownRunTerminal>): void {
+  const own =
+    linked ??
+    ownRunTerminal(
+      p as { state?: unknown; runId?: unknown; disposition?: unknown } | null | undefined,
+    );
   if (own === null) {
     return;
   }
@@ -23611,6 +23750,8 @@ function notePromptTerminal(p: unknown): void {
 // consumes it as its FIRST statement — before any await — so on a single thread it cannot leak to
 // any other caller: nothing can run between the raise here and the consume there.
 let composerSendArmed = false;
+// Only Enter and the composer button transfer a draft. Choice buttons and injected prompts do not.
+let submittedDraft: string | null = null;
 
 // FORK 2026-11-03 — the RECORD button beside Send. Press it, speak, press it again: the words go
 // into the box. Press it again to add another take, then Send once. Audio is not attached; drag and
@@ -24402,6 +24543,8 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
   // u14: consume the composer's one-shot owner-intent flag (see sendFromComposer) — FIRST, always.
   const fromComposer = composerSendArmed;
   composerSendArmed = false;
+  const draft = keepDraft || resendOf ? null : submittedDraft;
+  submittedDraft = null;
   // FORK 2026-11-03 — the record button's one-shot, taken here with the composer flag.
   const files = fromComposer ? filesForNextSend : null;
   filesForNextSend = null;
@@ -24718,8 +24861,8 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
   // text still survives even though the outbox cannot.
   //
   // FORK 2026-09-08 — `enqueueOutbox` stamps this entry `keyedProofExpected: true`: the gateway now
-  // serves `idempotencyKey` back on the user row it persists, so the ONLY thing that can ever retire
-  // this entry is a chat.history row carrying `clientMsgId` as its key. Text can no longer confirm
+  // serves `idempotencyKey` back on the user row it persists. Without a durable gateway receipt,
+  // the history proof must carry `clientMsgId` as its key. Text alone cannot confirm
   // it (outbox.ts, historyMatchesEntry) — the text tail was blind to real prompts sitting behind
   // tool_result rows and re-sent them until they were answered twice.
   // FORK 2026-09-23 (plan task 8) — plus the tab's seq cursor at this moment, so the proof read can
@@ -24728,7 +24871,25 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
     fromComposer && !keepDraft ? pendingDiscussReplies(sentSessionKey, text) : [];
   // FORK 2026-12-11 (tasks panel): a Discuss of a task card rides along the same way.
   const taskDiscussed = fromComposer && !keepDraft ? taskDiscussedBy(sentSessionKey, text) : [];
+  const isQueued = sendWouldDefer();
+  // A command may be the very thing the current turn is waiting for.
+  const wait =
+    draft !== null &&
+    isRootKey(sentSessionKey) &&
+    !text.trimStart().startsWith("/") &&
+    !isAbortTrigger(text) &&
+    shouldHoldComposer(sentSessionKey, isQueued);
+  const queue = wait
+    ? typedTurnFields(sentSessionKey, text, "chatq-" + clientMsgId).fields
+    : undefined;
+  const payload = {
+    ...(queue ? { queue } : {}),
+    ...(files ? { attachments: files.map(attachmentForSend) } : {}),
+    ...(dictation ? { dictation } : {}),
+    ...uiLangField(uiLang.now()),
+  };
   const promptProtected = enqueueOutbox(outboxStore, {
+    ...payload,
     id: clientMsgId,
     sessionKey: sentSessionKey,
     text,
@@ -24736,8 +24897,6 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
     ...outboxSendCursor(sentTabId, sentSessionKey),
     ...(discussReplies.length ? { discussReplies } : {}),
     ...(taskDiscussed.length ? { taskDiscussed } : {}),
-    ...(dictation ? { dictation } : {}),
-    ...uiLangField(uiLang.now()),
     // FORK 2026-09-24 (U4) — an explicit Resend links the NEW prompt to the LOST one it replaces.
     ...(resendOf ? { retryOf: resendOf } : {}),
   });
@@ -24773,21 +24932,54 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
     }
   }
 
-  // FORK: Mark message as queued only if THIS session has an active run
-  // FORK 2026-08-26 — the SAME shared predicate viewedSessionBusy() now uses. This value feeds
-  // shouldQueue(), so ONE orphaned activeRuns entry silently queued every prompt typed into that
-  // tab from then on — one of the three independent paths to the lost-prompt bug. The BARE
-  // matcher is correct here, unlike in viewedSessionBusy(): a queued prompt belongs to the
-  // session it was typed into, and a subagent running under it is not a reason to hold the
-  // architect's next turn.
-  // FORK 2026-08-28 — SEND() MUST NEVER LOSE THE USER'S TEXT TO AN EXCEPTION, and it must reach the
-  // same verdict the composer button just PROMISED. Both live in `sendWouldDefer()` now (see its
-  // header): one predicate, two consumers, so the button cannot advertise a hold the send path will
-  // not perform. Its own history is the argument for the guard — this decision used to be computed
-  // inline here, and when `sessionHasFreshClientRun` threw a TypeError on the shape app.ts passes,
-  // it threw BEFORE the bubble push and BEFORE chat.send, while the keydown handler had already
-  // blanked the composer. Neither drawn nor delivered.
-  const isQueued = sendWouldDefer();
+  // Transfer ownership synchronously. A socket failure or reload now has one
+  // recoverable copy. A late acknowledgement never writes the next draft.
+  const releaseDraft = () => {
+    if (draft === null || loadDraftFor(sentTabId) !== draft) return;
+    clearDraftFor(sentTabId);
+    const st = tabStates.get(sentTabId);
+    if (st?.draft === draft) st.draft = "";
+  };
+  if (promptProtected) releaseDraft();
+  if (queue) {
+    const accepted = await queueFromComposer({
+      id: clientMsgId,
+      sessionKey: sentSessionKey,
+      text,
+      ...payload,
+      queue,
+      discussReplies,
+      taskDiscussed,
+    });
+    if (accepted && !promptProtected) releaseDraft();
+    if (files) {
+      filesInFlight = false;
+      if (accepted || promptProtected) discardComposerFile();
+    }
+    if (!accepted && !promptProtected) {
+      if (targetIsActive() && loadDraftFor(sentTabId) === draft) {
+        restoreComposerText(draft ?? text);
+      } else {
+        // Storage full and the next draft has already begun. Keep the failed
+        // text visible on its source tab even if the draft archive is full too.
+        archiveDraft(sentTabId, draft ?? text);
+        const failed = {
+          role: "user",
+          _clientMsgId: clientMsgId,
+          content: text,
+          _promptStartedAt: typedAt,
+          _promptState: { transport: "rejected" },
+        };
+        if (targetIsActive()) {
+          pushUserMsgDeduped(failed);
+          updateChat();
+        } else {
+          tabStates.get(sentTabId)?.messages.push(failed);
+        }
+      }
+    }
+    return;
+  }
   if (!isQueued) {
     setSending(true);
     // Opens the "sending" window — the pill's first state, closed when chat.send resolves.
@@ -24841,6 +25033,13 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
   // original there would make the gateway dedup the retry into a silent no-op (the auto-retry path
   // documents exactly this — "a FRESH idempotencyKey; reusing the original would").
   const bubbleMsgId = reuseClientMsgId ?? clientMsgId;
+  const retryOnPage =
+    reuseClientMsgId &&
+    noteSentPromptKey(
+      targetIsActive() ? messages : (tabStates.get(sentTabId)?.messages ?? []),
+      reuseClientMsgId,
+      clientMsgId,
+    );
   const outgoingUserMsg: Record<string, unknown> = {
     role: "user",
     _clientMsgId: bubbleMsgId,
@@ -24865,15 +25064,11 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
     // `notePromptFacts`; nothing else writes this field.
     _promptState: { transport: "in-flight", deferred: isQueued },
   };
-  if (isQueued) {
-    // FORK 2026-06-04 — bug task-mpwfiot2: hold the queued bubble OUT of messages[] (see the
-    // pendingQueuedSends declaration). It renders as a trailing "queued" bubble and is flushed
-    // into messages[] when the in-flight turn ends, so the running turn's later bubbles can
-    // never jump above it.
+  if (!retryOnPage && isQueued) {
     pendingQueuedSends.push(outgoingUserMsg);
-  } else if (targetIsActive()) {
+  } else if (!retryOnPage && targetIsActive()) {
     pushUserMsgDeduped(outgoingUserMsg);
-  } else {
+  } else if (!retryOnPage) {
     // The await above completed after the user left the source tab. Write into that tab's saved
     // state, never the globals that now belong to the newly selected tab.
     const targetState = tabStates.get(sentTabId) ?? freshTabState();
@@ -24985,7 +25180,7 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
   // FORK 2026-06-07 — the saved draft is dropped ONLY on a CONFIRMED send. A failed send (e.g. the
   // gateway is down / restarting) MUST keep the draft and put the text back in the composer, so a
   // failed "enter" can never lose what you typed.
-  const draftTabId = sentTabId;
+
   let sendOk = false;
   // FORK 2026-06-14 (bible §5.84-C): re-apply the session's effort pin every turn via
   // the webchat-safe `thinking` param. The gateway injects it as a `/think <level>`
@@ -25044,35 +25239,8 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
         filesInFlight = false;
         discardComposerFile();
       }
-      // FORK 2026-08-24 — ACK IS NOT DURABILITY. This used to call `removeFromOutbox` here, on the
-      // belief (stated in the old comment) that a resolved `chat.send` meant the gateway had
-      // already written the user turn to the transcript. It had not: chat.ts fires the eager
-      // `void emitUserTranscriptUpdate()` WITHOUT awaiting it and returns, so the RPC resolves
-      // while the transcript write is still in flight. Between those two moments the message
-      // existed in exactly one place — gateway memory — because this handler had just deleted the
-      // outbox entry AND the send path clears the composer draft on the same `sendOk`. A
-      // `gateway.restart_shutdown_timeout` in that window (two of them on 2026-08-24, at 11:17 and
-      // 11:34) destroyed the prompt with no copy anywhere. That is the reported symptom: the draft
-      // survives refreshes and restarts all day, and is then thrown away by its own send.
-      //
-      // The entry now stays on disk until `reconcileOutboxAgainst` PROVES it in `chat.history` —
-      // which is the retirement rule outbox.ts documents and `reconcileWithHistory` implements.
-      // If the gateway died before persisting, the turn is absent from history and the entry is
-      // replayed with its ORIGINAL idempotencyKey, so a replay cannot double-run an accepted turn.
-      //
-      // The ack IS recorded here, as the bubble's transport fact (prompt-queue.md U2: "acked"
-      // derives ACCEPTED, which draws no badge and is no longer browser-only): the ack is good
-      // enough to stop warning the user, it is only not good enough to destroy the last copy.
-      // Recorded against `outgoingUserMsg` directly rather than by id lookup: on the retryProvider
-      // path the bubble deliberately keeps its ORIGINAL `_clientMsgId` while the gateway gets a
-      // fresh idempotencyKey, so the two ids differ and a lookup would miss.
-      notePromptFacts(outgoingUserMsg, { transport: "acked" });
-      // FORK 2026-09-04 — park the entry against the 20s replay tick for the same reason the replay
-      // path now parks it: the gateway holds this idempotencyKey, so re-sending draws a dedupe echo
-      // and nothing else. This is the UPSTREAM half of the fix — it stops the replay that used to
-      // end in a deletion from ever being attempted. The entry itself STAYS until history proves
-      // it. Reconnects leave the park intact so an acknowledged turn cannot execute again.
-      markAcked(outboxStore, clientMsgId, Date.now());
+      notePromptFacts(outgoingUserMsg, { transport: "acked", noGatewayHolder: false });
+      recordPromptReceipt(outboxStore, clientMsgId, Date.now(), ack);
       // FORK 2026-08-13 — chat.send has RETURNED: the message is on the gateway and a
       // runId exists. Everything after this point is the gateway assembling the prompt
       // (engram retrieval, total-recall pack, prompt build) before it can name a model.
@@ -25129,7 +25297,10 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
     })
     .catch((e) => {
       console.error(e);
-      if (files && filesInFlight) {
+      if (files && filesInFlight && promptProtected) {
+        filesInFlight = false;
+        discardComposerFile();
+      } else if (files && filesInFlight) {
         filesInFlight = false;
         showFileNotice(
           "The files did not reach the gateway. They are kept: press Send to try again.",
@@ -25183,35 +25354,10 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
       }
       if (targetIsActive()) updateBtn();
     });
-  // FORK 2026-09-24 (U4) — a Resend did not come from the composer, so it must not touch the
-  // composer's draft: clearing it on success would wipe whatever the owner is typing right now.
-  // FORK 2026-09-25 (A6) — nor did the COMPACT button's `/compact` (`keepDraft`), and on a failed
-  // send the restore below would overwrite that draft with "/compact".
-  if (draftTabId && !resendOf && !keepDraft) {
-    if (sendOk && promptProtected) {
-      // Confirmed AND the outbox holds a copy → safe to drop the saved draft (clearDraftFor
-      // archives it into the ring first).
-      // FORK 2026-08-16 (2nd pass): `promptProtected` gates this. If the outbox write failed
-      // (quota), clearing the draft here would leave the prompt with NO durable copy at all —
-      // the exact hole the outbox was added to close, reopened by its own failure path.
-      clearDraftFor(draftTabId);
-      const st = tabStates.get(draftTabId);
-      if (st) st.draft = "";
-    } else {
-      // FAILED — keep the draft persisted and restore the text into the composer so it's not lost.
-      saveDraftFor(draftTabId, text);
-      const st = tabStates.get(draftTabId);
-      if (st) st.draft = text;
-      if (activeTabId === draftTabId) {
-        const ta2 = $("chat-textarea") as HTMLTextAreaElement | null;
-        if (ta2 && !ta2.value.trim()) {
-          ta2.value = text;
-          ta2.dispatchEvent(new Event("input"));
-        }
-      }
-    }
+  if (!promptProtected && draft !== null) {
+    if (sendOk) releaseDraft();
+    else if (targetIsActive() && loadDraftFor(sentTabId) === draft) restoreComposerText(draft);
   }
-  // FORK: After first message in a tab session, refresh to canonicalize key
   if (isFirstMessage) {
     loadSessions();
   }
@@ -25906,7 +26052,11 @@ function renderMarkdown(text: string): string {
   });
   // Ensure a blank line before table-header rows so markdown-it parses them
   // as tables even when they follow a list or paragraph with no gap.
-  const fixed = preExtracted.replace(/([^\n])\n(\|[^\n]+\|\s*\n\|[\s:|-]+\|\s*\n)/g, "$1\n\n$2");
+  // FORK 2026-12-22: a `MEDIA:<path>` line becomes a clickable file path (md-links.ts).
+  const fixed = mediaLinesToFsPaths(preExtracted).replace(
+    /([^\n])\n(\|[^\n]+\|\s*\n\|[\s:|-]+\|\s*\n)/g,
+    "$1\n\n$2",
+  );
   let h = mdParser.render(fixed);
   if (htmlFrames.length > 0) {
     // markdown-it wraps the bare placeholder line in <p>…</p>; consume that too.
@@ -26044,19 +26194,6 @@ function renderMarkdown(text: string): string {
     '<button type="button" class="bq-copy" title="Copy the whole text">Copy</button></blockquote>',
   );
   return h;
-}
-
-/** Plain text of a quote for the clipboard: one block per paragraph, the Copy button left out. */
-function quoteText(quote: HTMLElement): string {
-  const clone = quote.cloneNode(true) as HTMLElement;
-  for (const b of clone.querySelectorAll(".bq-copy")) {
-    b.remove();
-  }
-  for (const br of clone.querySelectorAll("br")) {
-    br.replaceWith("\n");
-  }
-  const blocks = [...clone.children].map((el) => (el.textContent ?? "").trim()).filter(Boolean);
-  return blocks.length > 0 ? blocks.join("\n\n") : (clone.textContent ?? "").trim();
 }
 
 /** Copy a quote's text; falls back to execCommand where the page is not a secure context (LAN http). */
@@ -30778,7 +30915,7 @@ const MODEL_PRICE_RULES: { match: RegExp; io: [number | null, number] }[] = [
   { match: /muse-ember-1\.1/i, io: [0.07, 0.35] },
   { match: /sonnet-5[.-][56]/i, io: [2, 10] },
   { match: /haiku-5[.-]5/i, io: [0.1, 0.5] },
-  { match: /gpt-6\.2-astra/i, io: [8, 40] },
+  { match: /gpt-6\.[23]-astra/i, io: [8, 40] },
   { match: /gpt-6\.2-sol/i, io: [2, 10] },
   { match: /gpt-6\.1-sol/i, io: [2, 10] },
   { match: /gpt-6\.1-terra/i, io: [1, 5] },
@@ -30859,7 +30996,11 @@ const MODEL_PRICE_RULES: { match: RegExp; io: [number | null, number] }[] = [
   { match: /grok/i, io: [null, 6] },
 ];
 
-function modelPrice(name: string): [number | null, number] | null {
+function modelPrice(modelId: string): [number | null, number] | null {
+  // A DeepInfra listing and an OpenRouter listing can share a name and differ in price.
+  const listed = CN_PROVIDER_PRICES.routePrices?.[modelId];
+  if (listed) return listed;
+  const name = modelId.split("/").slice(1).join("/") || modelId;
   for (const row of MODEL_PRICE_RULES) {
     if (row.match.test(name)) {
       return row.io;
@@ -30874,8 +31015,7 @@ function modelPrice(name: string): [number | null, number] | null {
 
 // FORK 2026-12-11: look.modelColors "price" — the row's blended list price and maker, read by paintModelPrices.
 function costColPriceAttrs(modelId: string, provider: string): string {
-  const name = modelId.split("/").slice(1).join("/") || modelId;
-  const io = provider === "ollama" ? null : modelPrice(name);
+  const io = provider === "ollama" ? null : modelPrice(modelId);
   return modelPriceAttrs(look?.choices().modelColors, modelId, provider, io); // look part: a reader's choice
 }
 
@@ -30914,7 +31054,7 @@ function renderCostCol(modelId: string): string {
   // one number reconciled all three surfaces; now the panel draws LINEAR and the
   // selector + EEG draw LOG, so the hover carries both — otherwise a reader measuring a
   // chip against this row would conclude one of them is broken.
-  const price = modelPrice(name);
+  const price = modelPrice(modelId);
   const lunaMult = eegCostLunaMult(costKey, provider);
   const parts: string[] = [];
   if (provider === "github-copilot") {
@@ -31211,6 +31351,8 @@ function chatRunRail(
 // screens, so a page he reads can be without focus. Frozen while the page is hidden, so a short look at another tab
 // leaves the answer as it was. subject-groups.ts topicBlocks never folds one of these by itself.
 let chatOnScreen: ReadonlySet<string> = new Set();
+/** FORK 2026-12-27: when chatOnScreen was last measured (fold diagnostics). */
+let chatOnScreenAt = 0;
 function chatOnScreenNow(): ReadonlySet<string> {
   const el = document.getElementById("messages");
   if (document.hidden || !el) return chatOnScreen;
@@ -31227,6 +31369,7 @@ function chatOnScreenNow(): ReadonlySet<string> {
     }
   }
   chatOnScreen = keys;
+  chatOnScreenAt = Date.now();
   return keys;
 }
 
@@ -31235,7 +31378,15 @@ function chatOnScreenNow(): ReadonlySet<string> {
 let closingSubjectBar: string | null = null;
 const answerFoldStats = { shown: new Set<string>(), tap: 0, auto: 0, sent: "" };
 const mainAnswer = '.msg.assistant[data-oc-part="main"][data-oc-id]:not(.msg-thinking)';
-type AnswerFoldWatch = { session: string; rows: Set<string>; marks: number; heads: Set<string> };
+// FORK 2026-12-27: rowUnit = the top-level row key each watched answer sat in, so a fold without his tap can say
+// whether that row was in the on-screen set the render used (watcher answer-fold-watch4 caught 2 on 27 Dec 21:12).
+type AnswerFoldWatch = {
+  session: string;
+  rows: Set<string>;
+  marks: number;
+  heads: Set<string>;
+  rowUnit: Map<string, string>;
+};
 // The topics drawn open as blocks (their head line), in view or not: a whole topic that closes is logged too.
 function openTopicHeads(el: HTMLElement): Set<string> {
   const out = new Set<string>();
@@ -31251,6 +31402,7 @@ function answerFoldBefore(el: HTMLElement): AnswerFoldWatch {
     rows: new Set(),
     marks: readKeysNow(sessionKey).size,
     heads: openTopicHeads(el),
+    rowUnit: new Map(),
   };
   if (!megaViewTab() || document.hidden || !chatOnScreen.size) return w;
   const box = el.getBoundingClientRect();
@@ -31263,7 +31415,10 @@ function answerFoldBefore(el: HTMLElement): AnswerFoldWatch {
     for (const node of nodes) {
       const r = node.getBoundingClientRect();
       if (!node.dataset.ocId || r.height <= 0 || r.bottom <= top || r.top >= bottom) continue;
-      if (rowShown(node)) w.rows.add(node.dataset.ocId);
+      if (rowShown(node)) {
+        w.rows.add(node.dataset.ocId);
+        w.rowUnit.set(node.dataset.ocId, unitKeyOf(child) ?? "");
+      }
     }
   }
   for (const id of w.rows) answerFoldStats.shown.add(`${sessionKey}|${id}`);
@@ -31313,9 +31468,15 @@ function answerFoldAfter(el: HTMLElement, w: AnswerFoldWatch): void {
     const why = tapped ? "tap" : "auto";
     answerFoldStats[why]++;
     const marks = readKeysNow(sessionKey).size !== w.marks ? "changed" : "same";
+    // Which guard missed: inSet=no = the screen set did not hold the row (tracker); inSet=yes = the fold rule did.
+    const rowKey = w.rowUnit.get(id) ?? "";
+    const diag =
+      why === "auto"
+        ? ` unit=${rowKey.split(":")[0] || "-"} inSet=${chatOnScreen.has(rowKey) ? "yes" : "no"} set=${chatOnScreen.size} setAgeMs=${Math.round(Date.now() - chatOnScreenAt)}`
+        : "";
     reportAnswerFold(
       "answer-fold",
-      `why=${why} visible=yes where=${report ? "report" : "topic"}:1 source=${source} by=${by ?? "-"} marks=${marks} key=${key}`,
+      `why=${why} visible=yes where=${report ? "report" : "topic"}:1 source=${source} by=${by ?? "-"} marks=${marks} key=${key}${diag}`,
     );
   }
 }
@@ -31459,6 +31620,7 @@ function updateChat(skipScroll = false): ChatPositioning | null {
       : null;
   const foldWatch = answerFoldBefore(el);
   const fresh = renderChatInto(el, units, CHAT_UNIT_RENDER);
+  notePhoneChatPaint(el);
   answerFoldAfter(el, foldWatch);
   if (guardFocus && !(document.activeElement instanceof HTMLInputElement)) {
     const box = [...el.querySelectorAll<HTMLInputElement>("input.amy-guard-input")].find(
@@ -33358,6 +33520,13 @@ function reportDepsNow(): ReportDeps | undefined {
     subjects: subjectLooksNow(),
     workers: { root: key, subjects: workersBySubject(tasksRead?.feed ?? null, areaId) },
     topicMap: topicMapOf(areaId), // FORK 2026-12-18 (topic blocks): the backfill of the area's old history
+    // FORK 2026-12-28 (unsorted wakes): a ticket's one card, for its wakes the butler did not tag (inferWakeTopics).
+    ticketTopics: ticketTopicsOf(
+      [...(tasksRead?.feed?.cards ?? []), ...(tasksRead?.feed?.cleared ?? [])].filter(
+        (c) => c.area === areaId,
+      ),
+      tasksRead?.feed?.joined,
+    ),
     topicAlias: new Map(Object.entries(tasksRead?.feed?.joined ?? {})), // FORK 2026-12-22 (docket clearing)
     // FORK 2026-12-18 (subjects weave, chat lane): the gather, his folds of open subjects, the unread per subject.
     focus: chatSubjectFocus(areaId),
@@ -37073,6 +37242,12 @@ function initAttachStrip(): void {
  * the stale-panel bug.
  */
 function applyTabSwitch(tab: Tab) {
+  if (isJarvisApp(window)) {
+    phoneChatOpen =
+      tab.sessionKey && !isUnusedNewTab(tab.sessionKey)
+        ? phoneChatOpening("switch", performance.now())
+        : null;
+  }
   // FORK: Save current tab's full state before switching
   saveCurrentTabState();
   // FORK 2026-10-05 — going to another chat leaves the Gantt chart; renderTabs below redraws.
@@ -37625,41 +37800,20 @@ function updateBtn() {
   // FORK 2026-12-24 (phone offline): in the app a press with no door goes into the outbox (send() writes it
   // before chat.send, which then fails at once), and the reconnect sends it once (flushOutbox).
   btn.disabled = !connected && !offlineCacheOn();
-  // FORK 2026-12-04 — ONE WORD, ONE COLOUR. The press sends in both states (the 2026-08-28 note
-  // below), and a yellow "Queue" still read as "held back". The owner asked that the button stop
-  // changing, so the label and the colour stay "Send". Only the title still says where the bubble
-  // is drawn while a reply is being written.
   btn.className = "";
   btn.textContent = uiText("Send");
-  // FORK 2026-08-28 — SAY WHAT THE PRESS ACTUALLY DOES. The whole state was text-plus-colour with
-  // no title and no aria-label, and the word "Queue" reads as "this will be held back" — which is
-  // why reporting it as queued while being processed was a fair complaint. It is not
-  // held back: `chat.send` fires on every send, deferred or not (lifecycles.md L-PROMPT). The only
-  // thing deferred is WHERE THE BUBBLE IS DRAWN, so that the running turn's own replies cannot land
-  // above a prompt that came after them.
   btn.title = uiText(
-    willDefer
-      ? "Sends now. Your message is delivered immediately — only its bubble waits below the reply that is still being written."
+    isRootKey(sessionKey) && shouldHoldComposer(sessionKey, willDefer)
+      ? "Waits for this chat to finish. Choose Send now to join the current turn."
       : "Sends now.",
   );
   btn.setAttribute("aria-label", btn.title);
-  // FORK 2026-12-11: the Queue button lives beside Send on a mega-chat only.
-  const qb = $("queue-btn") as HTMLButtonElement | null;
-  if (qb) {
-    const mega = isRootKey(sessionKey);
-    qb.hidden = !mega;
-    qb.disabled = !connected;
-    qb.title = uiText(
-      "Holds this prompt and sends it, as if you typed it, when this chat is idle.",
-    );
-    qb.setAttribute("aria-label", qb.title);
-  }
   refreshLook();
 }
 
 // ─── The chat queue (FORK 2026-12-11, owner request 12:14: prompts queued into a mega-chat, taken when it is idle) ───
 // The gateway holds the list (src/gateway/chat-queue.ts) and sends the first prompt when the mega-chat is idle. The
-// page only adds, edits and removes, and shows the list above the composer. It reads the list on a chat switch,
+// page adds, sends now, edits and removes, and shows the list above the composer. It reads the list on a chat switch,
 // after each of its own changes, and every CHAT_QUEUE_POLL_MS while a mega-chat is on screen.
 const CHAT_QUEUE_POLL_MS = 5_000;
 let chatQueueKey: string | null = null;
@@ -37716,48 +37870,61 @@ function applyChatQueueAnswer(key: string, ans: unknown): void {
   renderChatQueue();
 }
 
-/** The Queue button: the composer's text goes to the gateway's list with the tab's pins, and the box empties. */
-async function queueFromComposer(ta: HTMLTextAreaElement): Promise<void> {
-  const key = sessionKey;
-  const text = ta.value;
-  if (!key || !text.trim() || !isRootKey(key)) {
-    return;
-  }
-  if (pendingFiles.length) {
-    showToast(
-      uiText("Queue holds text only. Send the files with Send, or remove them first."),
-      true,
-      4500,
-    );
-    return;
-  }
-  const thinking = isModelPinnedFor(key) ? effortPinBySession.get(key) : undefined;
-  const model = modelPinBySession.get(key);
+function shouldHoldComposer(key: string, busy: boolean): boolean {
+  return (
+    busy ||
+    !connected ||
+    (chatQueueKey === key && chatQueueItems.length > 0) ||
+    readOutbox(outboxStore).some((entry) => entry.queue && sessionKeyMatches(entry.sessionKey, key))
+  );
+}
+
+// The first add and every reconnect use the same id. Even a removed or already
+// delivered prompt has a gateway receipt, so losing the response cannot re-add it.
+async function queueFromComposer(
+  entry: Pick<
+    OutboxEntry,
+    | "id"
+    | "sessionKey"
+    | "text"
+    | "queue"
+    | "attachments"
+    | "dictation"
+    | "uiLang"
+    | "discussReplies"
+    | "taskDiscussed"
+  >,
+): Promise<boolean> {
+  const { id, sessionKey: key, text, queue, attachments, dictation, uiLang: lang } = entry;
   try {
     const ans = await req("chatQueue.add", {
+      id,
       sessionKey: key,
       text,
-      ...(model ? { model } : {}),
-      ...(thinking ? { thinking } : {}),
+      ...queue,
+      ...(attachments ? { attachments } : {}),
+      ...(dictation ? { dictation } : {}),
+      ...(lang ? { uiLang: lang } : {}),
     });
-    if (ta.value === text) {
-      ta.value = "";
-      ta.style.height = "auto";
-    }
-    saveDraftFor(activeTabId, ta.value);
-    const st = tabStates.get(activeTabId);
-    if (st) {
-      st.draft = ta.value;
-    }
+    recordPromptReceipt(outboxStore, id, Date.now(), { durable: true });
+    dropPromptBubbles(id);
     applyChatQueueAnswer(key, ans);
-    console.info(`[chat-queue] queued into ${key}`);
+    if (key === sessionKey) updateChat();
+    notePendingDiscussSent(entry.discussReplies);
+    noteTaskDiscussed(entry.taskDiscussed);
+    return true;
   } catch (err) {
     console.error("[chat-queue] add failed", err);
-    showToast(
-      `${uiText("Could not queue it")}: ${String((err as Error)?.message ?? err)}`,
-      true,
-      5000,
-    );
+    if (key === sessionKey) {
+      reinjectOutboxBubbles(key);
+      updateChat();
+      if (!connected && readOutbox(outboxStore).some((item) => item.id === id)) {
+        showToast(uiText("Saved on this device. Will queue when connected."));
+      } else {
+        showToast(uiText("Could not queue it") + " · " + (err as Error).message, true, 5000);
+      }
+    }
+    return false;
   }
 }
 
@@ -37791,6 +37958,9 @@ async function onChatQueueClick(ev: Event): Promise<void> {
       if (host) {
         host.innerHTML = "";
       }
+      applyChatQueueAnswer(key, ans);
+    } else if (act === "send") {
+      const ans = await req("chatQueue.sendNow", { sessionKey: key, id });
       applyChatQueueAnswer(key, ans);
     } else if (act === "remove") {
       const ans = await req("chatQueue.remove", { sessionKey: key, id });
@@ -40288,6 +40458,10 @@ function renderAuthKeyRow(
 }
 
 function refreshTreemap() {
+  // 2026-12-27 (battery D8): forensic.getLive draws only into the bottom strip, hidden in the app's phone mode.
+  if (skipBottomStripRead(isJarvisApp(window), document.body.classList)) {
+    return;
+  }
   const tmCanvas = $("treemap-canvas");
   if (tmCanvas) {
     (tmCanvas as unknown).__treemapRefresh?.();
@@ -40302,6 +40476,10 @@ function treemapLoaded(): boolean {
 
 // ─── Response map ───
 function updateResponseMap() {
+  // 2026-12-27 (battery D8): the same strip; every history merge and older page used to ask forensic.getResponseLive.
+  if (skipBottomStripRead(isJarvisApp(window), document.body.classList)) {
+    return;
+  }
   const canvas = $("response-canvas");
   if (canvas) {
     (canvas as unknown).__responseRefresh?.();
@@ -41467,6 +41645,23 @@ function watchRightDrawerForPaint(): void {
     if (!rightDrawerHidden(true, document.body.classList) && takeDrawerPanelsStale()) {
       updateSessionsPanel();
       updateBudgetPanel();
+    }
+  }).observe(document.body, { attributes: true, attributeFilter: ["class"] });
+}
+
+/**
+ * 2026-12-27 (battery D8): in the app the bottom strip's reads are skipped while phone mode hides it
+ * (skipBottomStripRead). When phone mode goes off, the strip reads once, as a page load reads it.
+ */
+function watchBottomStripForReload(): void {
+  if (!isJarvisApp(window) || typeof MutationObserver !== "function") {
+    return;
+  }
+  new MutationObserver(() => {
+    if (!bottomStripHidden(true, document.body.classList) && takeBottomStripStale()) {
+      refreshTreemap();
+      updateResponseMap();
+      refreshTimelineRespectingMode();
     }
   }).observe(document.body, { attributes: true, attributeFilter: ["class"] });
 }
@@ -42731,9 +42926,10 @@ function init() {
       <div class="chatq-strip" id="chatq-strip" hidden></div>
       <div class="chat-input">
         <textarea id="chat-textarea" placeholder="Message..." rows="1"></textarea>
-        <button type="button" id="rec-btn" class="rec-btn"></button>
-        <button type="button" id="queue-btn" hidden>Queue</button>
-        <button id="action-btn" disabled>Send</button>
+        <div id="composer-actions">
+          <button type="button" id="rec-btn" class="rec-btn"></button>
+          <button id="action-btn" disabled>Send</button>
+        </div>
       </div>
     </div>
     <div class="right-panels">
@@ -43039,6 +43235,7 @@ function init() {
     },
   });
   watchRightDrawerForPaint();
+  watchBottomStripForReload();
   document.addEventListener("visibilitychange", resumeVisibleChat);
   // FORK 2026-10-27 — the window showing or hiding is a read of the chat in view (up to that instant),
   // and focus decides whether the title carries the unread count.
@@ -43205,10 +43402,13 @@ function init() {
   try {
     ta.value = loadDraftFor(activeTabId);
   } catch {}
-  function autoResizeTA() {
-    ta.style.height = "auto";
-    ta.style.height = `${ta.scrollHeight}px`;
-  }
+  watchComposer(ta);
+  onLookChange((prev, next) => {
+    if (prev.bigText !== next.bigText && document.body.classList.contains("phone")) {
+      resizeComposer(ta);
+    }
+  });
+  const autoResizeTA = () => resizeComposer(ta);
   ta.addEventListener("input", (event) => {
     if (event.isTrusted && (nativeRecording || dictationSession || dictationStart)) {
       void stopRecording();
@@ -43304,12 +43504,10 @@ function init() {
       filesForNextSend = files;
       filesInFlight = true;
     }
-    // FORK 2026-06-07 — do NOT clear the saved draft here. send() clears it ONLY on a
-    // CONFIRMED send (and restores it on failure), so a failed send can't lose the draft.
-    // The owner's own Enter / send button — re-arms the chat follow latch (u14, sendFromComposer).
-    sendFromComposer(text);
+    submittedDraft = ta.value;
     ta.value = "";
-    ta.style.height = "auto";
+    void sendFromComposer(text);
+    resizeComposer(ta, true);
     renderDictationOverlay();
     if (refocus) {
       ta.focus();
@@ -43317,10 +43515,6 @@ function init() {
   };
   $("action-btn")!.addEventListener("click", () => {
     void sendComposer(true);
-  });
-  // FORK 2026-12-11: Queue holds the prompt in the gateway until this mega-chat is idle (queueFromComposer).
-  $("queue-btn")!.addEventListener("click", () => {
-    void queueFromComposer(ta).then(() => ta.focus());
   });
   $("chatq-strip")!.addEventListener("click", (ev) => {
     void onChatQueueClick(ev);
@@ -46980,6 +47174,7 @@ function init() {
   // The exec-panel's actual data is driven by the backend poller; this
   // UI just visualizes whatever it finds.
   type KpiMetric = {
+    updated_at?: number;
     id: string;
     class: "LIVE" | "SNAPSHOT";
     source: string;
@@ -47094,7 +47289,10 @@ function init() {
       return;
     }
     if (attempt === 1) execKpiLastLoad = now;
-    const tokenGroup = execTokenGroup(); // the door, not the gateway: runs beside the RPCs below
+    // Opt in only on a dedicated, authenticated gateway whose entire Pulse store is
+    // for a single tenant. Never infer this from an unavailable hive identity.
+    const usePushed = document.documentElement.dataset.pulseTokens === "snapshot";
+    const tokenGroup = usePushed ? null : execTokenGroup();
     await execAwaitGateway(); // after the loading paint, before the first RPC
     try {
       const metricsRes = (await req("control-panel.list", {})) as {
@@ -47103,8 +47301,12 @@ function init() {
       };
       // FORK 2026-11-21 — per-line health for the graph header marker (absent on older gateways).
       const healthById = new Map((metricsRes.health ?? []).map((h) => [h.id, h]));
+      const tokenId = (m: KpiMetric) => m.id.startsWith("graph.tokens.daily.");
       const visible = (metricsRes.metrics ?? []).filter(
-        (m) => (m.id.startsWith("kpi.") || m.id.startsWith("graph.")) && m.class === "SNAPSHOT",
+        (m) =>
+          (m.id.startsWith("kpi.") || m.id.startsWith("graph.")) &&
+          m.class === "SNAPSHOT" &&
+          (!tokenId(m) || (usePushed && m.source?.startsWith("daily-tokens:"))),
       );
       // FORK 2026-06-05 — load ALL recorded history (no time window). The 30d
       // cap was hiding months of already-collected data; the owner wants the full
@@ -47485,25 +47687,91 @@ function init() {
           label: "plugin · budget",
         },
       };
+      // A host-filtered series supersedes the older whole-property line on this installation.
+      const published = new Set(
+        obsLists
+          .filter(({ metric }) => metric.source?.startsWith("public-site:"))
+          .map(({ metric }) => metric.id),
+      );
+      const pushed = dailyTokenGroup([]);
+      const noteUpdate = (group: GGroup, at?: number) => {
+        if (at && Number.isFinite(new Date(at).getTime()))
+          group.updatedAt = Math.min(group.updatedAt ?? at, at);
+      };
       const presenceGroups = new Map<string, GGroup>();
       const groupHealth = new Map<string, Array<{ label: string; health?: SeriesHealth }>>();
       for (const { metric, observations, health } of obsLists) {
         if (!isGraphTemplate(metric.template)) {
           continue;
         }
+        if (tokenId(metric)) {
+          if (!observations.length && health?.state !== "unread") continue;
+          const label = metric.source.slice("daily-tokens:".length);
+          pushed.series.push({ id: metric.id, label, points: observations });
+          noteUpdate(pushed, metric.updated_at);
+          const rows = groupHealth.get(pushed.key) ?? [];
+          rows.push({ label, health });
+          groupHealth.set(pushed.key, rows);
+          continue;
+        }
         // A line without a point stays when there is a reason to show; a new one waits for its first poll.
         const failed = health?.state === "stale" || health?.state === "unread";
-        if (observations.length === 0 && !failed) continue;
+        const site =
+          metric.source?.startsWith("public-site:") &&
+          /^graph\.(website|webrequests)\.public\.([a-z0-9.-]+)$/.exec(metric.id);
+        if (!site && observations.length === 0 && !failed) continue;
+        if (
+          metric.id === "graph.website.visits.daily" &&
+          published.has("graph.website.public.thetinkerzone.com")
+        )
+          continue;
+        if (
+          metric.id === "graph.website.visits.sprintpaper" &&
+          published.has("graph.website.public.sprintpaper.com")
+        )
+          continue;
         const meta = groupMeta(metric.id);
+        // 2026-12-28 his ask: daily visits as a 7-day moving average, not a running total, so a new site
+        // with few visits shows next to the old ones.
+        if (site)
+          meta.title =
+            site[1] === "website"
+              ? "Website · GA4 sessions, 7-day average"
+              : "Website · filtered page requests, 7-day average";
         let grp = presenceGroups.get(meta.key);
         if (!grp) {
           grp = { key: meta.key, title: meta.title, series: [], accent: meta.accent };
+          if (site) grp.note = "A day with less than 7 days of data averages the days that exist.";
           presenceGroups.set(meta.key, grp);
         }
         // Strip the group name from the line label ("Moltbook karma" → "karma").
         let label = deriveKpiPresentation(metric.id).label;
         if (label.toLowerCase().startsWith(meta.title.toLowerCase() + " ")) {
           label = label.slice(meta.title.length + 1);
+        }
+        if (site) {
+          if (usePushed) noteUpdate(grp, metric.updated_at);
+          const [since, status, rank] = metric.source.slice("public-site:".length).split("|");
+          const name = site[2];
+          const color =
+            name === "thetinkerzone.com"
+              ? "#8ECAE6"
+              : name === "sprintpaper.com"
+                ? "#b6f02c"
+                : undefined;
+          grp.series.push({
+            id: metric.id,
+            label: name,
+            color,
+            movingAverage: 7,
+            points: observations.map(({ ts, value }) => ({ ts, value })),
+            site: {
+              since,
+              status: health?.state === "unread" ? "Not loaded" : status,
+              order: usePushed && /^\d+$/.test(rank) ? Number(rank) : undefined,
+            },
+          });
+          continue;
         }
         grp.series.push({
           id: metric.id,
@@ -47516,13 +47784,22 @@ function init() {
         groupHealth.set(meta.key, lines);
       }
       for (const [key, grp] of presenceGroups) {
+        if (grp.series.some((line) => line.site?.order !== undefined)) {
+          grp.series.sort(
+            (a, b) =>
+              (a.site?.order ?? Number.MAX_SAFE_INTEGER) -
+              (b.site?.order ?? Number.MAX_SAFE_INTEGER),
+          );
+        }
         grp.marker = healthMarker(groupHealth.get(key) ?? []) ?? undefined;
       }
       kpisBody.innerHTML = kpiHtml || `<div class="exec-kpi-empty">No KPIs configured yet.</div>`;
-      const tokens = await tokenGroup;
-      graphsBody.innerHTML = renderPresenceGraphsHtml(
-        tokens ? [tokens, ...presenceGroups.values()] : [...presenceGroups.values()],
-      );
+      pushed.marker = healthMarker(groupHealth.get(pushed.key) ?? []) ?? undefined;
+      const tokens = pushed.series.length ? pushed : await tokenGroup;
+      const groups = tokens ? [tokens, ...presenceGroups.values()] : [...presenceGroups.values()];
+      graphsBody.innerHTML =
+        (usePushed && !tokens ? '<div class="exec-kpi-empty">No token data yet.</div>' : "") +
+        (groups.length || !usePushed ? renderPresenceGraphsHtml(groups) : "");
       kpisBody.dataset.populated = "1";
       graphsBody.dataset.populated = "1";
       // FORK 2026-06-04 — grouped charts get zoom/pan/hover here. The old

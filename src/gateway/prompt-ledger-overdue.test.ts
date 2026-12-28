@@ -572,3 +572,91 @@ describe("review §5: the strict split", () => {
     expect(ledger.get(OWNER)?.state).toBe("waiting");
   });
 });
+
+describe("2026-12-27: a ticket prompt that never started, carried over a restart", () => {
+  const T1 = "ticket-11111111-aaaa";
+  const T2 = "ticket-22222222-bbbb";
+  const RESENT = "ticket-33333333-cccc";
+
+  afterEach(() => {
+    for (const key of [T1, T2, RESENT]) {
+      disarmLedgerHandover(key);
+    }
+  });
+
+  it("goes as itself right after recovery's pass, though its chat never goes idle, behind the owner's own", async () => {
+    const before = newLedger("boot-a");
+    accept(before, T1, "read the log and report", { thinking: "high" });
+    accept(before, T2, "then check the tests");
+    accept(before, OWNER, "a typed prompt");
+    advance(195_000);
+
+    const ledger = newLedger("boot-b");
+    const h = harness(ledger);
+    h.recovering = true;
+    const bootAt = mono;
+    h.onSleep = () => {
+      if (h.recovering) {
+        expect(h.sent).toEqual([]);
+        h.recovering = mono - bootAt < 5 * 60_000;
+      }
+    };
+    const result = await runBootReplay(h.deps);
+
+    expect(sentKeys(h)).toEqual([OWNER, T1, T2]);
+    expect(h.sent[1]).toMatchObject({
+      kind: "self",
+      params: { message: "read the log and report", thinking: "high" },
+    });
+    expect(result).toMatchObject({ dispatched: 3, left: 0 });
+    expect(isLedgerHandover(T1)).toBe(true);
+    expect(onDisk(T1)).toMatchObject({ attempts: 1, bootId: "boot-b" });
+    await runBootReplay(h.deps);
+    expect(h.sent).toHaveLength(3);
+  });
+
+  it("one that reached the worker keeps the idle wait", async () => {
+    const before = newLedger("boot-a");
+    accept(before, T1, "read the log and report");
+    before.markStarted(T1, T1);
+    const ledger = newLedger("boot-b");
+    const h = harness(ledger);
+    await runBootReplay(h.deps);
+    expect(h.sent).toEqual([]);
+    expect(ledger.get(T1)?.state).toBe("waiting");
+  });
+
+  it("one sent again under a new key while recovery ran is not sent twice", async () => {
+    const before = newLedger("boot-a");
+    accept(before, T1, "read the log and report");
+    accept(before, T2, "then check the tests");
+    const ledger = newLedger("boot-b");
+    const h = harness(ledger);
+    h.recovering = true;
+    h.onSleep = () => {
+      if (h.recovering) {
+        accept(ledger, RESENT, "read the log and report");
+        ledger.markStarted(RESENT, RESENT);
+        h.recovering = false;
+      }
+    };
+    const result = await runBootReplay(h.deps);
+    expect(sentKeys(h)).toEqual([T2]);
+    expect(result).toMatchObject({ dispatched: 1, settled: 1 });
+    expect(onDisk(T1)).toBeNull();
+    // The new key still owes the answer.
+    expect(ledger.get(RESENT)?.state).toBe("started");
+  });
+
+  it("the same words with other params, in another chat, or both from before the restart are no resend", async () => {
+    const before = newLedger("boot-a");
+    accept(before, T1, "read the log and report");
+    accept(before, T2, "read the log and report");
+    const ledger = newLedger("boot-b");
+    accept(ledger, RESENT, "read the log and report", { thinking: "high" });
+    accept(ledger, "ticket-44444444-dddd", "read the log and report", {}, `${SESSION}-other`);
+    const h = harness(ledger);
+    await runBootReplay(h.deps);
+    expect(sentKeys(h)).toEqual([T1, T2]);
+  });
+});

@@ -1,4 +1,4 @@
-// Look part controlInSettings (2026-12-22, from Zen's page (Mia), INVENTORY row 22): the control panel (Crons, Today,
+// Look part controlInSettings: the control panel (Crons, Today,
 // Pulse) loses the handle on its rim (styles/look-part-b.css) and opens and closes from a "Control panel" row of the ⚙
 // card. The phone keeps its handle. Off, the card has no such row and the handle is back.
 import { lookApp, lookSlots } from "./look-integrations.js";

@@ -153,13 +153,23 @@ export function wokenBy(prompt) {
   return FROM_RE.exec(String(prompt ?? ""))?.[1] ?? "";
 }
 
+/** FORK 2026-12-28 (joined wakes): every ticket key a root's prompt was woken by, in order (a joined row has several). */
+export function wokenByAll(prompt) {
+  const keys = [...String(prompt ?? "").matchAll(new RegExp(FROM_RE.source, "gu"))].map(
+    (m) => m[1],
+  );
+  return [...new Set(keys)];
+}
+
 /**
  * The block a root reads at the start of a turn: the claimed steps waiting for its check (the waking ticket's first),
  * and the guard's notes for it. "" when there is nothing.
  */
 export function claimedBlock({ check, fromTicket, notes = [], cli }) {
-  const mine = check.filter((e) => fromTicket && e.ticket === fromTicket);
-  const rest = check.filter((e) => !(fromTicket && e.ticket === fromTicket));
+  // one key, or every key of a joined wake (wokenByAll)
+  const woke = new Set([fromTicket].flat().filter(Boolean));
+  const mine = check.filter((e) => woke.has(e.ticket));
+  const rest = check.filter((e) => !woke.has(e.ticket));
   const out = [];
   if (mine.length || rest.length) {
     out.push(

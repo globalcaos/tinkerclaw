@@ -1,4 +1,4 @@
-// Look part quietRight (2026-12-22, from Zen's page (Mia), INVENTORY row 23): a quiet right column. One font, one
+// Look part quietRight: a quiet right column. One font, one
 // focus (the model in use), red only for what cannot be used, no glow; the doc links, AI analysis, the budget's scope
 // toggle, the "Updated" time, the price legend and the badges are hidden. All of that is CSS
 // (styles/look-part-c.css, under body.look-part-quiet-right).

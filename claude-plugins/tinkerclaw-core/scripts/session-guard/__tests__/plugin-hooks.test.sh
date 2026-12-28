@@ -82,6 +82,9 @@ out=$(nudge_mkt s3 /x/b.ts)
 case "$out" in *"workflow of the tinker-orca skill"*) ok "marketplace copy names the skill" ;; *) bad "marketplace copy" "$out" ;; esac
 out=$(printf 'not json' | TMPDIR="$T" bash "$G/orca-nudge.sh"; echo "rc=$?")
 [ "$out" = "rc=0" ] && ok "bad payload: silent, exit 0" || bad "bad payload" "$out"
+# 2026-12-23: the lists name the files a session edited; 127 sat in /tmp at 664, readable by the other shell account
+nudge sess-P "$T/private.ts" >/dev/null; m=$(stat -c %a "$T/tinkerclaw-orca-nudge/sess-P.files" 2>&1)
+[ "$m" = 600 ] && ok "state list is owner-only (600)" || bad "state list mode" "$m"
 
 echo "=== ownership ledger follows OPENCLAW_STATE_DIR ==="
 git init -q "$T/repo" && echo x > "$T/repo/a.ts"

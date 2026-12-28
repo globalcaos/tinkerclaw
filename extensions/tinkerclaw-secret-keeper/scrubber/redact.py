@@ -71,6 +71,11 @@ BUSY_WAIT = 10.0  # seconds a scrubber pass waits for a database's writer (turn 
 MIN_TOKEN = 12  # a JSON string token of fewer characters (quotes included) cannot hold a finding
 
 
+def file_version(st):
+    """JSON-compatible identity. ctime also changes on a same-size rewrite with mtime restored."""
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
 def q(name):
     return '"%s"' % name.replace('"', '""')
 
@@ -295,7 +300,7 @@ class Redactor:
         self.admit(self.keys_for(0, spans))
         return self.replace_in(body, spans, hashes_for_short=True)
 
-    def redact_jsonl(self, path, start=0, final=False):
+    def redact_jsonl(self, path, start=0, final=False, expected=None):
         if not re.match(r"^[ -~]+$", path):
             self.defer("path_not_ascii")
             return self.stats
@@ -303,6 +308,10 @@ class Redactor:
         fd = os.open(path, os.O_RDONLY if self.report_only else os.O_RDWR)
         try:
             st0 = os.fstat(fd)
+            if expected is not None and file_version(st0) != expected:
+                self.defer("changed_since_read")
+                self.incomplete = True
+                return self.stats
             size = st0.st_size  # a line appended after this instant is not ours to touch
             self.scanned_to = start
             for offset, raw in self.iter_lines(fd, size, start, final):
@@ -365,12 +374,15 @@ class Redactor:
                 # changed meanwhile: then the old line would land over the new file. Read the same bytes again; for
                 # a whole document (final) also its size and inode. Any difference: write nothing, retry later. This
                 # narrows the window to the time between this read and the pwrite below; it does not close it.
-                if self.changed_since_read(fd, path, raw, offset, st0, whole=final):
+                if (self.changed_since_read(fd, path, raw, offset, st0, whole=final or expected is not None)
+                        or (expected is not None and file_version(os.fstat(fd)) != expected)):
                     self.defer("changed_since_read")
                     if self.first_retry is None:
                         self.first_retry = offset
                     continue
                 os.pwrite(fd, new_line, offset)  # same length, at its own offset: bytes before and after are not touched
+                if expected is not None:
+                    expected = file_version(os.fstat(fd))  # our own same-length write changed the timestamps
                 self.bump("lines_changed")
             if not self.report_only:
                 os.fsync(fd)
@@ -401,6 +413,27 @@ class Redactor:
                 out[name] = "content=" in sql.replace(" ", "").lower()
         return out
 
+    @staticmethod
+    def memory_vector_projection(con, sql):
+        """The memory index projects one text ID and a numeric vector. The ordinary rowids table
+        below holds every ID. Require that exact layout before relying on it without sqlite-vec."""
+        if not re.fullmatch(r"CREATE VIRTUAL TABLE chunks_vec USING vec0\(\s*id TEXT PRIMARY KEY,\s*"
+                            r"embedding FLOAT\[\d+\]\s*\)", sql or "", re.I):
+            return False
+        backing = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks_vec_rowids'").fetchone()
+        if not backing or not re.fullmatch(
+                r'CREATE TABLE "?chunks_vec_rowids"?\(\s*rowid INTEGER PRIMARY KEY AUTOINCREMENT,\s*'
+                r'id TEXT UNIQUE NOT NULL,\s*chunk_id INTEGER,\s*chunk_offset INTEGER\s*\)', backing[0] or "", re.I):
+            return False
+        # The incremental reader starts at zero. Do not rely on an index with earlier IDs.
+        if con.execute("SELECT 1 FROM chunks_vec_rowids WHERE rowid <= 0 LIMIT 1").fetchone():
+            return False
+        # The vectors table uses a named, nullable primary key, not an INTEGER PRIMARY KEY.
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks_vec_vector_chunks00'").fetchone():
+            if con.execute("SELECT 1 FROM chunks_vec_vector_chunks00 WHERE rowid <= 0 OR rowid IS NULL LIMIT 1").fetchone():
+                return False
+        return True
+
     def redact_sqlite(self, path, watermarks=None):
         """watermarks: table -> rowid already clean (a scrubber pass starts after it; the plumber passes None = all).
         self.watermarks holds the new ones; self.incomplete is set when the deadline stopped the pass."""
@@ -420,6 +453,9 @@ class Redactor:
             shadow = {name + suffix for name in fts for suffix in ("_data", "_idx", "_content", "_docsize", "_config")}
             tables = []
             for name, sql in con.execute("SELECT name, sql FROM sqlite_master WHERE type IN ('table') AND name NOT LIKE 'sqlite_%'").fetchall():
+                if self.report_only and name == "chunks_vec" and self.memory_vector_projection(con, sql):
+                    self.bump("vec0_ids_via_backing_table")
+                    continue  # only this virtual projection; scan its ordinary backing tables and all later tables
                 if name in shadow or (name in fts and fts[name]):
                     continue  # shadow tables are never updated directly; an external-content index follows its base table
                 if re.search(r"\bWITHOUT\s+ROWID\b", sql or "", re.I):
@@ -456,6 +492,10 @@ class Redactor:
     def redact_table(self, con, sp, table, columns, start=0, fts=None, secure_set=True, batch=500):
         tname = safeout.ident(table)
         cname_list = ", ".join(q(c) for c in columns)
+        if self.report_only and table == "chunks_vec_vector_chunks00":
+            # SQLite can check storage class without copying batches of multi-MB numeric vectors.
+            # As below, every text value is still checked, even in a declared BLOB column.
+            cname_list = ", ".join("CASE WHEN typeof(%s)='text' THEN %s END" % (q(c), q(c)) for c in columns)
         last = start
         first_waiting = None
         limit = min(batch, 64)  # small first: a table of 1 MB rows must not cost 500 MB before the size is known

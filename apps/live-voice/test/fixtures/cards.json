@@ -1,0 +1,45 @@
+{
+  "area": "synthetic",
+  "cards": [
+    {
+      "id": "t-1",
+      "title": "Talk with every chat",
+      "state": "going",
+      "steps": [
+        {
+          "id": "s1",
+          "label": "Build the talk page",
+          "state": "going",
+          "reason": "Running in 🎙️ Voice page",
+          "waitsFor": null,
+          "ticket": { "key": "agent:main:tinker:tk000001", "title": "Voice page" },
+          "changedAt": 1000000000000
+        },
+        {
+          "id": "s2",
+          "label": "Old step",
+          "state": "done",
+          "reason": "done",
+          "ticket": { "key": "agent:main:tinker:tk000003", "title": "Old asleep thing" },
+          "changedAt": 900000000000
+        }
+      ]
+    },
+    {
+      "id": "t-2",
+      "title": "Builder",
+      "state": "parked",
+      "steps": [
+        {
+          "id": "s1",
+          "label": "Build the mill",
+          "state": "parked",
+          "waitsFor": "the Monday release",
+          "ticket": { "key": "agent:main:tinker:tk000004", "title": "Parked builder" },
+          "changedAt": 998000000000
+        }
+      ]
+    },
+    { "id": "t-3", "title": "Finished card", "state": "done", "steps": [] }
+  ]
+}

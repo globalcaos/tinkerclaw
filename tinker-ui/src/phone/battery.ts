@@ -57,6 +57,33 @@ export function takeDrawerPanelsStale(): boolean {
   return stale;
 }
 
+/**
+ * D8 (2026-12-27): are the bottom strip's panels off screen? The context timeline, the context treemap and the
+ * response map sit in `.context-timeline` and `.bottom-right-panel`, which phone.css hides outright under body.phone:
+ * no drawer or rim tab opens them. Only in the app, as the rules above; anywhere else this is false.
+ */
+export function bottomStripHidden(inApp: boolean, body: ClassTest): boolean {
+  return inApp && body.contains("phone");
+}
+
+let bottomStripStale = false;
+
+/** D8: skip this bottom-strip read? A skip is remembered, so the strip reads once when it comes on screen. */
+export function skipBottomStripRead(inApp: boolean, body: ClassTest): boolean {
+  const skip = bottomStripHidden(inApp, body);
+  if (skip) {
+    bottomStripStale = true;
+  }
+  return skip;
+}
+
+/** D8: was a bottom-strip read skipped since the last call? Clears the mark. */
+export function takeBottomStripStale(): boolean {
+  const stale = bottomStripStale;
+  bottomStripStale = false;
+  return stale;
+}
+
 /** D2: in the app an idle poll runs on every 5th tick only (a 4 s tick → 20 s, a 5 s tick → 25 s). */
 export const APP_IDLE_POLL_EVERY = 5;
 

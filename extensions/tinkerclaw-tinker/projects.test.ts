@@ -388,7 +388,7 @@ describe("the page is told", () => {
   });
 });
 
-// 2026-12-22, from Zen's page (Mia), INVENTORY rows 15-17 (look part projectEdit): "＋ New project", "Convert to project"
+// Project editor: "＋ New project", "Convert to project"
 // and "Rename" ask the server; it writes only inside the folder of the sheets, never over a file, never a second name.
 describe("making and renaming a project", () => {
   it("off: create and rename answer 404 and write nothing", async () => {

@@ -2800,6 +2800,9 @@ blockquote:has(> .bq-copy) {
   background-blend-mode: multiply;
   background-color: #4b5338;
 }
+#composer-actions {
+  display: contents;
+}
 .chat-input textarea {
   flex: 1;
   background: rgba(30, 43, 26, 0.7);
@@ -2868,19 +2871,6 @@ blockquote:has(> .bq-copy) {
 }
 .chat-input button.abort {
   background: var(--red);
-}
-/* FORK 2026-12-11: Queue beside Send on a mega-chat (app.ts queueFromComposer): an outlined twin of Send, so the two
-   presses never read as one. Selected by id: the class rule of the old composer state is retired (prompt-queue.md). */
-.chat-input #queue-btn {
-  background: transparent;
-  color: #dce8cc;
-  border: 1px solid var(--accent);
-}
-.chat-input #queue-btn:hover {
-  background: rgba(107, 142, 35, 0.25);
-}
-.chat-input #queue-btn[hidden] {
-  display: none;
 }
 /* The prompts waiting in the queue, above the composer (chat-queue-ui.ts chatQueueStripHtml). */
 .chatq-strip {
@@ -10302,6 +10292,19 @@ body.phone .msg-recall-line .msg-agent-badge {
 .pg-chart[data-dragging="1"] {
   opacity: 0.55;
 }
+.pg-updated {
+  padding: 4px 8px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.pg-note {
+  padding: 4px 8px 0;
+  font-size: 12px;
+  line-height: 1.4;
+  opacity: 0.75;
+}
+.pg-chart.collapsed .pg-note,
+.pg-chart.collapsed .pg-updated,
 .pg-chart.collapsed .pg-body {
   display: none;
 }
@@ -10854,7 +10857,7 @@ line.eeg-marker.eeg-hl {
 }
 
 /* FORK 2026-06-13 (eeg): shared tick-label layer printed UNDER both sliders so
-   EVERY stop shows (the architect's "every option written in the slider"); each label
+   every stop has a visible label. Each label
    is absolutely positioned so its CENTER lands on the SAME x as the matching
    seismograph column (eegStopLeftCss → bible §5.8h invariant 2 alignment). */
 .model-think-slider-row,

@@ -4,7 +4,7 @@ import { orderPicks, quickPicks, readPicks, registerModelList } from "./look-par
 import { type LookPartId, partsOff, publishLook, resetLookPartsForTest } from "./look-parts.js";
 import { type LookChoices, lookText, readLookSetting } from "./look-settings.js";
 
-// Look part modelList (2026-12-22, from Zen's page (Mia), INVENTORY rows 26 and 27): the model choice as a list, Auto
+// Look part modelList: the model choice as a list, Auto
 // first and then strongest first, quick buttons above the effort, grey swatches but the chosen one. Every press goes
 // to the page's own chip, so its click handler decides as it always did.
 

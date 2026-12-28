@@ -17,8 +17,14 @@
 // reserve.
 
 export const FIVE_HOUR_RESERVE_PERCENT = 10;
-/** The vault's FULL mark for a week (llmvaultd.py FULL = 0.97). */
+/** The vault's FULL mark for a week (llmvaultd.py FULL = 0.97): the hard mark, kept for the vault's own fallback. */
 export const WEEK_FULL_PERCENT = 97;
+/**
+ * WEEK RESERVE (2026-12-28: keep about a tenth of every subscription week unused): automatic work treats a seat at
+ * 100 - this percent of its WEEK as having no room, like the 5-hour reserve. Vault twin: WEEK_RESERVE_FULL = 0.90.
+ */
+export const WEEK_RESERVE_PERCENT = 10;
+export const WEEK_RESERVE_LIMIT_PERCENT = 100 - WEEK_RESERVE_PERCENT;
 /** What one new Claude dispatch is assumed to take from a 5-hour window before the next reading shows it. */
 export const PER_DISPATCH_PERCENT = 1;
 /** How far ahead the climb rate is carried: the vault reads every seat about every 10 minutes. */
@@ -96,7 +102,7 @@ export function fiveHourReserve(input: {
       continue;
     }
     const weekOver = s.weekResetAtMs !== undefined && s.weekResetAtMs <= nowMs;
-    if (!weekOver && s.weekUsedPercent >= WEEK_FULL_PERCENT) {
+    if (!weekOver && s.weekUsedPercent >= WEEK_RESERVE_LIMIT_PERCENT) {
       skipped.push(`${s.label} week ${Math.round(s.weekUsedPercent)}%`);
       continue;
     }

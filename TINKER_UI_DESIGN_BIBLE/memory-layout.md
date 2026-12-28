@@ -726,12 +726,12 @@ scrubber pass when the chat sends that message again: a new pool line, not the o
 - `+ native bytes an owner reports` (external and V8 malloced of every isolate, `registerCache` rows with `space: "native"`)
 - `+ UNATTRIBUTED` (the rest: glibc arenas and fragmentation, addons that report nothing, thread stacks). Without `/proc/self/status` it is `unknown`, never 0; negative means two parts counted the same bytes.
 
-Inside the main heap, `used = registered heap caches + UNOWNED`. A breakdown whose unowned heap grew by 1/32 of the used heap since the previous one starts the retained heap sample (`growth:heap_unowned`), still at most one an hour. `diag.heap` also returns every worker's heap and the last breakdown.
+Inside the main heap, `used = registered heap caches + UNOWNED`. The live heartbeat reports unowned growth without starting a profiler. With explicit profiling enabled, growth by 1/32 of the used heap can trigger a retained sample (`growth:heap_unowned`) at most once an hour. `diag.heap` also returns every worker's heap and the last breakdown.
 
 **Choices.**
 
 - Workers are enumerated through node's `worker_threads` diagnostics channel (present in node 22.23), subscribed when the registry module loads: every later `new Worker` is seen with no call at its site, named after its creator's `file:line`. `registerWorker(name, worker)` gives a clearer name; the ONNX worker registers as `learned-intuition-onnx` through `globalThis`. A worker that does not answer in 2 s is a row with its error and its bytes fall to the remainder.
-- The heap sampler records RETAINED objects (both `includeObjectsCollectedBy*` flags off, 300 s window): the size of a site is what it allocated and still holds after the stop's full GC. Churn stays one call away (`diag.heapSample {includeCollected: true}`).
+- The opt-in heap sampler records RETAINED objects (both `includeObjectsCollectedBy*` flags off, 300 s window): the size of a site is what it allocated and still holds after the stop's full GC. Churn stays one call away (`diag.heapSample {includeCollected: true}`).
 - `CacheReport.space` ("heap" default, "native") so each registered byte is subtracted from its own pool.
 - The ONNX embedding sessions run without the CPU arena and report their model files as a native row.
 

@@ -94,22 +94,17 @@ export function resolveSubagentModelAndThinkingPlan(params: {
           promptText: params.task ?? "",
         })
       : undefined;
-  if (pick && "none" in pick && isCode) {
+  // An agent naming Opus is also an Auto request. With no subscription, never fall
+  // through to the same model as a direct override after the share refused it.
+  if (pick && "none" in pick) {
     return {
       status: "error" as const,
-      error: `${codeWaitText(pick.none)}; spawn it again when a seat has room.`,
+      error: isCode
+        ? `${codeWaitText(pick.none)}; spawn it again when a seat has room.`
+        : `No subscription can take this now (${pick.none}); spawn it again when a seat has room.`,
     };
   }
-  // FIVE-HOUR RESERVE (owner, 2026-12-24): work that is not code waits too when Claude is held back for the work already
-  // running and no other model can take it; it never falls back onto the Opus its agent named.
-  if (pick && "none" in pick && /five-hour reserve|ChatGPT plan reserve/.test(pick.none)) {
-    return {
-      status: "error" as const,
-      error: `No subscription can take this now (${pick.none}); spawn it again when a seat has room.`,
-    };
-  }
-  // Work that is not code and finds no room in the share keeps the Opus its agent named, on the ordinary path below.
-  if (pick && !("none" in pick)) {
+  if (pick) {
     const thinkingPlan = resolveSubagentThinkingOverride({
       cfg: params.cfg,
       targetAgentConfig: params.targetAgentConfig,

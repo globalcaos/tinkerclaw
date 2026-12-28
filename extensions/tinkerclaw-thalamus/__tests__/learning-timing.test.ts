@@ -169,6 +169,7 @@ describe("a learning run's timings", () => {
       "number",
     );
     expect(timing.counts).toMatchObject({ uses: 6, triggerCases: 6, facts: 0 });
+    expect(timing.counts.writerFirstSyncMs).toBeGreaterThanOrEqual(0);
     expect(timing.counts.triggerRankCalls).toBeGreaterThan(0);
     expect(timing.counts.triggerCatalogueBuildCalls).toBeGreaterThan(0);
     // The catalogue cache still hits: far fewer builds than ranking calls.
@@ -178,6 +179,36 @@ describe("a learning run's timings", () => {
     const json = JSON.stringify(timing);
     expect(json).not.toContain("zebracorn");
     expect(json).not.toMatch(/skill:|"o[0-9]"/);
+  });
+
+  it("lets a queued callback run between trigger rankings without changing the report", async () => {
+    let calls = 0;
+    let progressed = false;
+    let sawProgress = false;
+    const run = (slow: boolean) =>
+      createCardLoop({
+        store: () => fill(),
+        now: () => NOW + 100_000,
+        triggers: {
+          rank: () => {
+            if (slow && ++calls === 1) {
+              setImmediate(() => {
+                progressed = true;
+              });
+              // Simulate one expensive catalogue lookup without spinning a core.
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40);
+            }
+            if (progressed) {
+              sawProgress = true;
+            }
+            return ["skill:a", "skill:b", "skill:c"];
+          },
+        },
+      }).run({ dry: true });
+    const expected = await run(false);
+    expect(await run(true)).toEqual(expected);
+    expect(calls).toBeGreaterThan(1);
+    expect(sawProgress).toBe(true);
   });
 
   it("timing changes nothing: the card loop's report is the same with and without a timer", async () => {

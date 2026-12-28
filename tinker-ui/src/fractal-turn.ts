@@ -621,8 +621,10 @@ export function buildFractalTurnMessage(opts: {
     `The owner is not waiting for it and keeps talking in ${opts.parentSessionKey}. He does not see ` +
     "this prompt: the page shows your last text block folded under the reply it reflects on. No " +
     "**Jarvis:** line and no voice call, this turn is not spoken. The whole trail of that turn is in " +
-    "your context; if it is not (the copy failed), read it first with sessions_history on " +
-    `${opts.parentSessionKey}. Your whole answer in this turn is the 🌿 FRACTAL section: act first ` +
+    "your context; if it is not (the copy failed), run " +
+    "`python3 -I ~/.openclaw/workspace/scripts/fractal-parent-trail.py` first (from a worker " +
+    `sessions_history cannot read ${opts.parentSessionKey}). Your whole answer in this turn is the ` +
+    "🌿 FRACTAL section: act first " +
     "with tools, then write it as your LAST text block, naming every path you changed and every " +
     "commit you made (the page checks each one).\n\n" +
     "What the page measured for the turn above:\n" +

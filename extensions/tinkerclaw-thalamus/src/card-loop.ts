@@ -19,16 +19,18 @@
 // `enh_proposals` for a person. Jev is not called here; the default ranker is local word matching, and a Jev-backed ranker
 // is an argument.
 
+import { setImmediate as nextTurn } from "node:timers/promises";
 import {
   applyEdit,
   createRecall,
   docsFromCards,
   estimateRates,
   evaluateEdit,
+  evaluateEditSteps,
   fitCalibrationFrom,
   groupMisses,
   isHouseRule,
-  learnTriggers,
+  learnTriggerSteps,
   localRank,
   missesFrom,
   proposalsFrom,
@@ -148,6 +150,22 @@ function recallRanker(read: (path: string) => string | undefined, timer?: StageT
   };
 }
 
+// Give socket and heartbeat callbacks a turn between ranks. A single rank is indivisible.
+// Keep the original order, including both passes over pinned cases.
+async function runSliced<T>(steps: Generator<void, T>): Promise<T> {
+  const budgetMs = 25;
+  let deadline = performance.now() + budgetMs;
+  for (let step = steps.next(); ; step = steps.next()) {
+    if (step.done) {
+      return step.value;
+    }
+    if (performance.now() >= deadline) {
+      await nextTurn();
+      deadline = performance.now() + budgetMs;
+    }
+  }
+}
+
 export function createCardLoop(d: CardLoopDeps) {
   const rank = d.rank ?? defaultRank;
 
@@ -215,6 +233,8 @@ export function createCardLoop(d: CardLoopDeps) {
     const attempts: Attempt[] = [];
     let kept = 0;
     if (d.writer) {
+      // Only the first preparation and synchronous call setup precede the first writer wait.
+      let firstStart: number | undefined = performance.now();
       for (const group of groups.slice(0, MAX_GROUPS_PER_NIGHT)) {
         const card = cards.find((c) => c.id === group.cardId);
         if (!card) continue;
@@ -230,9 +250,12 @@ export function createCardLoop(d: CardLoopDeps) {
         let edits: CardEdit[] = [];
         st.lap("cards.writer.prepare");
         try {
-          edits = (
-            await d.writer.propose({ card, group, examples: examples.map((x) => x.text) })
-          ).slice(0, 1);
+          const pending = d.writer.propose({ card, group, examples: examples.map((x) => x.text) });
+          if (firstStart !== undefined) {
+            st.count("writerFirstSyncMs", performance.now() - firstStart);
+            firstStart = undefined;
+          }
+          edits = (await pending).slice(0, 1);
         } catch (err) {
           d.onError?.(err);
         }
@@ -312,16 +335,18 @@ export function createCardLoop(d: CardLoopDeps) {
         "triggerRank",
         d.triggers?.rank ?? recallRanker(d.triggers?.readCard ?? readCardFile, st),
       );
-      const result = learnTriggers({
-        cases,
-        cards,
-        rank: triggerRank,
-        weight: (taskId, cardId, onList) =>
-          weightOf(
-            onList ? useById.get(taskId)?.used.find((x) => x.cardId === cardId)?.rank : undefined,
-            rates.pi,
-          ),
-      });
+      const result = await runSliced(
+        learnTriggerSteps({
+          cases,
+          cards,
+          rank: triggerRank,
+          weight: (taskId, cardId, onList) =>
+            weightOf(
+              onList ? useById.get(taskId)?.used.find((x) => x.cardId === cardId)?.rank : undefined,
+              rates.pi,
+            ),
+        }),
+      );
       // The pass above only knows the pins of its own cases: one on an older task, or on a task that used no card, has its
       // say here, before the edit is stored.
       st.lap("cards.triggers.learn");
@@ -332,15 +357,22 @@ export function createCardLoop(d: CardLoopDeps) {
       const pinned = replay.filter((r) => r.pinned);
       let keptHere = 0;
       let undone = 0;
-      const checked = result.attempts.map((a): TriggerAttempt => {
+      const checked: TriggerAttempt[] = [];
+      for (const a of result.attempts) {
         const prev = cards.find((c) => c.id === a.cardId);
         const next = result.cards.find((c) => c.id === a.cardId);
-        if (!a.kept || !prev || !next) return a;
+        if (!a.kept || !prev || !next) {
+          checked.push(a);
+          continue;
+        }
         const after = cards.map((c) => (c.id === a.cardId ? next : c));
-        const v = evaluateEdit({ tasks: pinned, before: cards, after, rank: triggerRank });
+        const v = await runSliced(
+          evaluateEditSteps({ tasks: pinned, before: cards, after, rank: triggerRank }),
+        );
         if (v.pinnedLost.length > 0) {
           undone += a.hit3After - a.hit3Before;
-          return { ...a, kept: false, why: "pinned-case-lost" };
+          checked.push({ ...a, kept: false, why: "pinned-case-lost" });
+          continue;
         }
         if (!o.dry)
           store.addCardVersion(next, {
@@ -350,8 +382,8 @@ export function createCardLoop(d: CardLoopDeps) {
           });
         keptHere += 1;
         cards = after;
-        return a;
-      });
+        checked.push(a);
+      }
       st.lap("cards.triggers.pins");
       kept += keptHere;
       triggers = {

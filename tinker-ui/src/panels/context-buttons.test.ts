@@ -709,7 +709,7 @@ describe("app.ts wires the CLI route (source check; CONTROL: fails on the parent
 
   it("the button's send leaves the composer draft alone", () => {
     expect(app).toMatch(/async function send\([^)]*keepDraft = false,?\s*\)/);
-    expect(app).toContain("if (draftTabId && !resendOf && !keepDraft) {");
+    expect(app).toContain("const draft = keepDraft || resendOf ? null : submittedDraft;");
   });
 
   it("the viewed session's compaction `end` toasts through cliCompactionToast", () => {

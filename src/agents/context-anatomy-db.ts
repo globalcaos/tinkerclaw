@@ -197,6 +197,8 @@ export function openAnatomyDb(): Database.Database {
 
     CREATE INDEX IF NOT EXISTS idx_timestamp_ms ON anatomy_events(timestamp_ms);
     CREATE INDEX IF NOT EXISTS idx_session_key ON anatomy_events(session_key);
+    -- Read a chat newest first, including ties, without sorting its entire history for a ten-row poll.
+    CREATE INDEX IF NOT EXISTS idx_session_key_time ON anatomy_events(session_key, timestamp_ms, id);
 
     -- FORK 2026-08-28 (gateway event-loop stall hunt): updateAnatomyResponse() matches on
     -- (run_id, round_number) and NOTHING indexed run_id, so every response update was a full

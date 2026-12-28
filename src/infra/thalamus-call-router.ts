@@ -182,6 +182,8 @@ export type LeafModelRequest = {
   /** What the unit reads and what it changes, as the script declared them. Only the declared writes are ever trusted. */
   reads?: string[];
   writes?: string[];
+  /** A managed re-pick may have lost the original writes. Preserve a strong placement. */
+  previousModel?: string;
   thinking?: string;
   /** Absent means `orchestrate-auto`, the first and original consumer. */
   site?: ModelChoiceSite;

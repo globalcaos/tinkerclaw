@@ -1,4 +1,4 @@
-// Look part modelList (2026-12-22, from Zen's page (Mia), INVENTORY rows 26 and 27): the model choice as a list. Auto,
+// Look part modelList: the model choice as a list. Auto,
 // the recommended choice, on top; then every model the picker offers, strongest first (appearance-detail.ts
 // strongestFirst, by the intelligence score its row in the panel shows). Above the effort row, quick buttons: Auto and
 // the four models used most in the last 7 days (the four strongest while no use is known). Each swatch is grey but

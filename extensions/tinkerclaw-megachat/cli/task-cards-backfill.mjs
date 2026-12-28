@@ -222,8 +222,15 @@ const markWord = (mark) =>
  * proof, changedAt }] }]. `tickets` = [{ key, title, lastAt, busy, job, open, openAt }], `reports` = reportsOf
  * rows, `marks` = report key -> mark.
  */
-export function planArea({ tickets, reports, marks, now, days }) {
+export function planArea({ tickets, reports: rows, marks, now, days }) {
   const since = now - days * DAY;
+  // FORK 2026-12-28 (joined wakes): a report of a joined row stands for each of its tickets, with that ticket's own
+  // task. `sole` is false on those copies: one Dismiss of the joined answer does not close another ticket's ask.
+  const reports = rows.flatMap((r) =>
+    (r.wakes?.length ?? 0) > 1
+      ? r.wakes.map((w) => ({ ...r, from: w.from, task: w.task, sole: false }))
+      : [{ ...r, sole: true }],
+  );
   const inWindow = (r) => r.task && typeof r.at === "number" && r.at >= since && r.at <= now;
   // A broadcast (the same ask sent to BROADCAST_MIN or more tickets of the area, e.g. a general nudge the butler
   // forwarded to every ticket) is not a task of any one card: it gets no step. Seen on real data 2026-12-11.
@@ -252,7 +259,7 @@ export function planArea({ tickets, reports, marks, now, days }) {
     const steps = [];
     for (const [task, g] of groups) {
       const last = g.at(-1);
-      const mark = last.key ? marks.get(last.key) : undefined;
+      const mark = last.key && last.sole ? marks.get(last.key) : undefined;
       const state = mark ? "done" : last.answered && idle && !t.open ? "claimed" : "going";
       steps.push({
         label: cutLabel(task, LABEL_MAX) || "(ask)",

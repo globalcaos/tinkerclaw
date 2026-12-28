@@ -58,12 +58,19 @@ const FABLE = "claude-code/claude-fable-5-2";
 const OPUS = "claude-code/claude-opus-5-5";
 const ASTRA = "openai-codex/gpt-6.3-astra";
 const SONNET = "claude-code/claude-sonnet-5-5";
+const HELPER = "claude-code/claude-sonnet-5-6";
+const LUNA = "openai-codex/gpt-6-luna";
+const HAIKU = "claude-code/claude-haiku-5-5";
 let stateDir = "";
 const models = Object.fromEntries(
-  [...Object.values(THALAMUS_ROLE_PAIRS).flat(), FABLE, "openai-codex/gpt-6.2-sol"].map((key) => [
-    key,
-    { intelligenceIndex: 60 },
-  ]),
+  [
+    ...Object.values(THALAMUS_ROLE_PAIRS).flat(),
+    HELPER,
+    LUNA,
+    HAIKU,
+    FABLE,
+    "openai-codex/gpt-6.2-sol",
+  ].map((key) => [key, { intelligenceIndex: 60 }]),
 );
 const cfg: OpenClawConfig = { agents: { defaults: { models } } };
 const createState = (
@@ -139,20 +146,25 @@ it.each([
   expect(`${state.provider}/${state.model}`).toBe(lead);
   expect(
     [`${state.provider}/${state.model}`, ...(state.thalamusRoute?.chain ?? [])].sort(),
-  ).toEqual([...new Set([lead, ...THALAMUS_ROLE_PAIRS[role]])].sort());
+  ).toEqual(
+    [
+      ...new Set([lead, ...(role === "slave" ? [HELPER, ASTRA] : THALAMUS_ROLE_PAIRS[role])]),
+    ].sort(),
+  );
 });
 
-it("uses a single verified seat and falls through to ordinary Auto if neither seat is verified", async () => {
+it("uses a verified seat, then queues costed workers when Auto cannot verify any seat", async () => {
   billing.available.delete("claude-code");
   const available = await createState("tinker:slave");
   expect(available.provider).toBe("openai-codex");
   expect(available.thalamusRoute?.chain).toEqual([]);
   billing.available.clear();
-  // A role pair is a preference, never a dead end: with no pair model available the chat takes the
-  // ordinary Auto path (GPT, then Claude, then Grok) instead of ending the turn with a refusal.
+  // An unverified default cannot be used to service a worker. Mega-chat behaviour is unchanged.
   for (const key of ["tinker:slave", "tinker:mega", "tinker:master"]) {
     const none = await createState(key);
-    expect(none.thalamusNoCapacity).toBeUndefined();
+    expect(none.thalamusNoCapacity).toBe(
+      key === "tinker:mega" ? undefined : key === "tinker:slave" ? "slave" : "worker",
+    );
     expect(none.thalamusStrictFallback).toBeUndefined();
   }
   expect((await createState("tinker:unbound")).thalamusNoCapacity).toBeUndefined();
@@ -284,7 +296,7 @@ it("keeps a warm chat where it is when the two are close", async () => {
   expect([warm, cold]).toEqual(["claude-opus-5-5", "gpt-6.3-astra"]);
 });
 
-it("uses paid Claude credit only when nothing with subscription room can run, mega-chats too", async () => {
+it("keeps the existing mega-chat extra grant but never spends it on a costed ticket", async () => {
   setRows(3);
   billing.available.delete("claude-code");
   billing.claudeExtra = true;
@@ -295,7 +307,8 @@ it("uses paid Claude credit only when nothing with subscription room can run, me
   billing.available.delete("openai-codex");
   for (const key of ["mega", "ticket"]) {
     const paid = await createState(`agent:main:tinker:${key}`);
-    expect(`${paid.provider}/${paid.model}`).toBe(OPUS);
+    if (key === "ticket") expect(paid.thalamusNoCapacity).toBe("worker");
+    else expect(`${paid.provider}/${paid.model}`).toBe(OPUS);
   }
 });
 
@@ -461,4 +474,26 @@ it("five-hour reserve: a user's own pick of Opus is never held", async () => {
   });
   expect(`${pinned.provider}/${pinned.model}`).toBe(OPUS);
   expect(pinned.thalamusNoCapacity).toBeUndefined();
+});
+
+it("limits scan fallbacks, respects a picker pin, and never downgrades a marked follow-up", async () => {
+  const promptText = "Extract dates: April 4";
+  const key = "agent:main:tinker:ticket";
+  const scan = await createState(key, { promptText });
+  expect(`${scan.provider}/${scan.model}`).toBe(LUNA);
+  expect(scan.thalamusRoute?.chain).toEqual([HAIKU]);
+  const pinned = await createState(key, {
+    promptText,
+    sessionEntry: {
+      providerOverride: "claude-code",
+      modelOverride: "claude-opus-5-5",
+      modelOverrideSource: "user",
+    } as never,
+  });
+  expect(pinned.thalamusStrictFallback).toBeUndefined();
+  expect(pinned.model).toBe("claude-opus-5-5");
+  await createState(key, { promptText: CODE });
+  const marked = await createState(key, { promptText });
+  expect(`${marked.provider}/${marked.model}`).toBe(ASTRA);
+  expect(marked.thalamusRoute?.chain).toEqual([OPUS]);
 });

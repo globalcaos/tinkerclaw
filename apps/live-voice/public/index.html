@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Jarvis Live</title>
+<style>
+  :root { --cream: #f6efe2; --paper: #fffaf0; --wood: #6b4a2f; --wood-dark: #4a3220; --amber: #c98a3a; --ink: #2f2418; --muted: #8b7760; --ok: #4f7a3a; --bad: #a3442f; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--cream); color: var(--ink); font: 16px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; min-height: 100vh; display: flex; flex-direction: column; }
+  header { display: flex; gap: 8px; align-items: center; padding: 12px 14px; background: var(--wood); color: var(--paper); }
+  header h1 { font-size: 18px; margin: 0 auto 0 0; font-weight: 600; letter-spacing: .02em; }
+  select { font: inherit; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--wood-dark); background: var(--paper); color: var(--ink); max-width: 46vw; }
+  main { flex: 1; display: flex; flex-direction: column; align-items: center; padding: 18px 14px; gap: 14px; }
+  #talk { width: 168px; height: 168px; border-radius: 50%; border: 6px solid var(--wood-dark); background: radial-gradient(circle at 35% 30%, #a2734a, var(--wood)); color: var(--paper); font-size: 26px; font-weight: 700; cursor: pointer; box-shadow: 0 6px 18px rgba(74, 50, 32, .35); }
+  #talk[aria-pressed="true"] { background: radial-gradient(circle at 35% 30%, #e0a85a, var(--amber)); color: var(--wood-dark); }
+  #talk.listening { box-shadow: 0 0 0 10px rgba(201, 138, 58, .35), 0 6px 18px rgba(74, 50, 32, .35); }
+  #status { color: var(--muted); min-height: 1.4em; text-align: center; }
+  #level { width: 220px; height: 6px; background: #e6dac4; border-radius: 3px; overflow: hidden; }
+  #level span { display: block; height: 100%; width: 0; background: var(--amber); transition: width 60ms linear; }
+  #confirm { width: min(560px, 100%); background: var(--paper); border: 2px solid var(--amber); border-radius: 12px; padding: 12px 14px; }
+  #confirm p { margin: 0 0 10px; }
+  #confirm button { font: inherit; font-weight: 600; padding: 10px 18px; border-radius: 8px; border: 0; margin-right: 8px; cursor: pointer; }
+  #confirm-yes { background: var(--ok); color: #fff; }
+  #confirm-no { background: #e6dac4; color: var(--ink); }
+  #log { width: min(560px, 100%); list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  #log li { background: var(--paper); border-radius: 10px; padding: 8px 12px; border-left: 4px solid #d8c7a8; }
+  #log li.him { border-left-color: var(--wood); }
+  #log li.jarvis { border-left-color: var(--amber); }
+  #log li.note { border-left-color: var(--ok); }
+  #log li.err { border-left-color: var(--bad); color: var(--bad); }
+  #log b { font-weight: 600; margin-right: 4px; }
+  footer { padding: 8px 14px calc(8px + env(safe-area-inset-bottom)); color: var(--muted); font-size: 13px; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Jarvis Live</h1>
+  <select id="chat" aria-label="Mega-chat"></select>
+  <select id="lang" aria-label="Language"><option value="en">EN</option><option value="es">ES</option></select>
+</header>
+<main>
+  <button id="talk" aria-pressed="false">Talk</button>
+  <div id="status">Off</div>
+  <div id="level"><span></span></div>
+  <section id="confirm" hidden>
+    <p id="confirm-text"></p>
+    <button id="confirm-yes" type="button">Confirm</button>
+    <button id="confirm-no" type="button">Cancel</button>
+  </section>
+  <ol id="log"></ol>
+</main>
+<footer id="metrics">No turns yet.</footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -29,10 +29,11 @@
  * `--tz <zone>` is added to each argv, so every host files its days in the zone the page asked for.
  * `--viewer` names the owner on that host, which leaves his row there out of its answer.
  *
- * Command (prints the report as JSON; reads the ledger, writes nothing):
+ * Command (prints the report as JSON; opens the ledger read-only, caches UTC totals beside it):
  *   node own-usage.mjs report [--tz <zone>] [--ledger <file>] [--peers <file>]
  */
 import { execFile } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -67,32 +68,210 @@ export function defaultPeersFile(env = process.env) {
   return path.join(state, "data", "usage-peers.json");
 }
 
-/**
- * This agent's model calls summed per UTC hour ("YYYY-MM-DDTHH"). Read-only; null when there is no
- * ledger. One column to group by keeps the scan short: the ledger also stores every request and
- * reply, and on a small machine the door's four-column grouping of the same table took three times
- * as long (6.3 s against 1.9 s on a 6 GB ledger, measured 2026-11-20).
- */
+// The ledger writer inserts completed calls with an AUTOINCREMENT id. This is a SQLite
+// cursor, not a byte offset: WAL commits can reuse pages anywhere in the file. Cache UTC
+// hours to preserve the existing 07:00 day calculation. No edits to old token counts,
+// backdated ids or deletion inside the prefix: those require a fresh checkpoint.
+const BATCH_SQL = `SELECT strftime('%Y-%m-%dT%H', started_at) AS hour, COUNT(*) AS calls, MAX(id) AS last,
+              SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)
+                  + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)) AS total
+         FROM calls WHERE id BETWEEN ? AND ? GROUP BY 1`;
+const HOURS_VERSION = digest([BATCH_SQL, HOUR_RE.source]);
+
+function sourceId(file) {
+  const s = fs.statSync(file, { bigint: true });
+  return [s.dev, s.ino].join(":");
+}
+
+// An unchanged cursor with a changed database or WAL is not an append. In particular,
+// a restore can reuse the inode, row count and both ends of the old table. As with other
+// derived data, restores that also edit historical calls and append new ones in place
+// must invalidate the checkpoint or replace the database by rename.
+function changeStamp(file) {
+  const stat = (name) => fs.statSync(name, { bigint: true, throwIfNoEntry: false });
+  const wal = stat(file + "-wal");
+  // Opening the database can create an empty WAL before any transaction commits.
+  return [stat(file)?.ctimeNs, wal?.size ? wal.mtimeNs : null].join(":");
+}
+
+function digest(value) {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+function loadHours(cache, source) {
+  try {
+    const { state, checksum } = JSON.parse(fs.readFileSync(cache, "utf8"));
+    if (
+      state.version === HOURS_VERSION &&
+      state.source === source &&
+      Number.isSafeInteger(state.id) &&
+      checksum === digest(state)
+    ) {
+      return state;
+    }
+  } catch {
+    // Missing or damaged checkpoints are disposable. The ledger remains authoritative.
+  }
+  return null;
+}
+
+function saveHours(file, cache, state) {
+  // A concurrent reader may checkpoint an older snapshot. It is still internally complete:
+  // the next read simply replays a larger suffix. Never publish totals without their cursor.
+  const next = cache + "." + randomUUID();
+  let created = false;
+  try {
+    if (sourceId(file) !== state.source) return false;
+    const fd = fs.openSync(next, "wx", 0o600);
+    created = true;
+    try {
+      fs.writeFileSync(fd, JSON.stringify({ state, checksum: digest(state) }));
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(next, cache);
+    return true;
+  } catch (err) {
+    if (created) fs.rmSync(next, { force: true });
+    console.error("[own-usage] cannot save checkpoint", err);
+    return false;
+  }
+}
+
+// Optional local measurements. Count bytes returned by read/pread (including cached pages)
+// separately from physical storage I/O. Never put these or the checkpoint in a peer report.
+function readIo() {
+  try {
+    const data = fs.readFileSync("/proc/thread-self/io", "utf8");
+    return {
+      bytes: Number(data.match(/^rchar: (\d+)/m)[1]),
+      disk: Number(data.match(/^read_bytes: (\d+)/m)[1]),
+      length: data.length,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** One committed snapshot as UTC { hour, calls, total } rows, or null for a missing ledger. */
 export async function readOwnHours(file) {
   if (!file || !fs.existsSync(file)) {
     return null;
   }
   const { DatabaseSync } = await import("node:sqlite");
-  const db = new DatabaseSync(file, { readOnly: true });
+  const source = sourceId(file);
+  const cache = file + ".own-hours.json";
+  const measure = cache + ".measure";
+  const start = performance.now();
+  // An empty sample records an interrupted read, even if a timeout kills the process.
+  let sampleFd;
+  if (fs.existsSync(measure)) {
+    try {
+      sampleFd = fs.openSync(path.join(measure, randomUUID()), "wx", 0o600);
+    } catch (err) {
+      console.error("[own-usage] cannot start measurement", err);
+    }
+  }
+  const before = sampleFd !== undefined ? readIo() : null;
+  const saved = loadHours(cache, source);
+  let db;
   try {
-    db.exec("PRAGMA busy_timeout=5000;");
-    return db
-      .prepare(
-        `SELECT strftime('%Y-%m-%dT%H', started_at) AS hour, COUNT(*) AS calls,
-                SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)
-                    + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)) AS total
-           FROM calls GROUP BY 1`,
-      )
-      .all()
-      .filter((h) => typeof h.hour === "string" && HOUR_RE.test(h.hour))
-      .map((h) => ({ hour: h.hour, calls: Number(h.calls) || 0, total: Number(h.total) || 0 }));
-  } finally {
+    db = new DatabaseSync(file, { readOnly: true });
+    db.exec("PRAGMA busy_timeout=5000; BEGIN");
+    const stamp = changeStamp(file);
+    const high = db.prepare("SELECT MAX(id) AS id FROM calls").get().id;
+    const pages = db.prepare("PRAGMA page_count").get().page_count;
+    // In-place truncation followed by regrowth can keep the inode and even reuse ids.
+    // Check both ends of the cached prefix. Keep no call identifiers in the checkpoint.
+    const hasKey = db
+      .prepare("SELECT 1 FROM pragma_table_info('calls') WHERE name='call_id'")
+      .get();
+    const fields = `id, ${hasKey ? "call_id," : ""} started_at, input_tokens, output_tokens,
+      cache_read_tokens, cache_write_tokens`;
+    const first = db.prepare(`SELECT ${fields} FROM calls ORDER BY id LIMIT 1`).get();
+    const boundary = db.prepare(`SELECT ${fields} FROM calls WHERE id = ?`);
+    const anchor = (id) => digest([first, boundary.get(id)]);
+    const cached =
+      saved &&
+      high !== null &&
+      saved.pages <= pages &&
+      saved.id <= high &&
+      (saved.id < high || stamp === saved.stamp) &&
+      saved.anchor === anchor(saved.id)
+        ? saved
+        : null;
+    const hours = new Map((cached?.hours ?? []).map((h) => [h.hour, h]));
+    // On a cold start save complete prefixes along the way. A page server timeout must
+    // not force the next request to begin the same multi-minute scan at zero.
+    const next = db.prepare("SELECT id FROM calls WHERE id > ? ORDER BY id LIMIT 1");
+    const batch = db.prepare(BATCH_SQL);
+    let writable = true;
+    let low = cached ? next.get(cached.id)?.id : first?.id;
+    while (low !== undefined) {
+      let last = low;
+      for (const row of batch.all(low, Math.min(high, low + 4095))) {
+        last = Math.max(last, row.last);
+        if (typeof row.hour !== "string" || !HOUR_RE.test(row.hour)) continue;
+        const prev = hours.get(row.hour);
+        hours.set(row.hour, {
+          hour: row.hour,
+          calls: (prev?.calls ?? 0) + row.calls,
+          total: (prev?.total ?? 0) + row.total,
+        });
+      }
+      if (last < high && writable) {
+        writable = saveHours(file, cache, {
+          stamp,
+          version: HOURS_VERSION,
+          source,
+          pages,
+          id: last,
+          anchor: anchor(last),
+          hours: [...hours.values()],
+        });
+      }
+      low = next.get(last)?.id;
+    }
+    const result = [...hours.values()].sort((a, b) =>
+      a.hour < b.hour ? -1 : a.hour > b.hour ? 1 : 0,
+    );
+    const mark = high === null ? null : anchor(high);
+    db.exec("COMMIT");
     db.close();
+    db = undefined;
+    if (writable && cached?.id !== high && (high !== null || saved)) {
+      saveHours(file, cache, {
+        version: HOURS_VERSION,
+        source,
+        stamp,
+        pages,
+        id: high,
+        anchor: mark,
+        hours: result,
+      });
+    }
+    if (before) {
+      const after = readIo();
+      if (after) {
+        const sample = {
+          at: new Date().toISOString(),
+          ms: performance.now() - start,
+          bytes: after.bytes - before.bytes - before.length,
+          disk: after.disk - before.disk,
+          from: cached?.id ?? null,
+          to: high,
+        };
+        try {
+          fs.writeFileSync(sampleFd, JSON.stringify(sample));
+        } catch (err) {
+          console.error("[own-usage] cannot record measurement", err);
+        }
+      }
+    }
+    return result;
+  } finally {
+    if (sampleFd !== undefined) fs.closeSync(sampleFd);
+    db?.close();
   }
 }
 
@@ -323,10 +502,11 @@ if (isMain) {
   for (const problem of config.problems) {
     console.error(`[own-usage] ${problem}`);
   }
-  // The peers are asked first and answer while the ledger is read.
-  const asked = config.peers.map((p) => fetchPeer(p, timeZone));
+  // The peers answer BEFORE the ledger is read. The read is synchronous and blocks this process
+  // (122 s on the Pi's 49.5 GB ledger, 2026-12-27); a peer still talking then is cut short and
+  // its answer fails as "not a usage report", so the panel lost every peer line.
+  const peers = await Promise.all(config.peers.map((p) => fetchPeer(p, timeZone)));
   const hours = await readOwnHours(argValue(argv, "ledger") ?? defaultLedgerFile());
-  const peers = await Promise.all(asked);
   for (const p of peers) {
     if (p.error) {
       console.error(`[own-usage] peer ${p.id}: ${p.error}`);

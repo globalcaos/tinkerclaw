@@ -62,7 +62,8 @@ export function chatQueueStripHtml(
       return (
         `<div class="chatq-item" data-chatq-id="${esc(it.id)}">${n}` +
         `<span class="chatq-text" title="${esc(it.text)}">${esc(it.text)}</span>` +
-        `<span class="chatq-btns"><button type="button" class="chatq-btn" data-chatq-act="edit" title="Edit" aria-label="Edit">✎</button>` +
+        `<span class="chatq-btns"><button type="button" class="chatq-save" data-chatq-act="send" title="Add to the current turn">Send now</button>` +
+        `<button type="button" class="chatq-btn" data-chatq-act="edit" title="Edit" aria-label="Edit">✎</button>` +
         `<button type="button" class="chatq-btn" data-chatq-act="remove" title="Remove" aria-label="Remove">✕</button></span></div>`
       );
     })

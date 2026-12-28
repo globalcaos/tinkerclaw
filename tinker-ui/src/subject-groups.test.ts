@@ -39,6 +39,9 @@ import {
   type SubjectExchange,
   rowWithoutQuotedMarks,
   withoutQuotedMarks,
+  inferWakeTopics,
+  ticketTopicsOf,
+  AUTOREMIND_ID,
 } from "./subject-groups.js";
 
 // FORK 2026-12-17 (mega-chat subjects) — the marker, the look and the regrouping pass (tinker-ui.md §5.8CA).
@@ -1188,5 +1191,84 @@ describe("topicBlocks", () => {
       dismissed: new Map([["t-unsorted", 1]]),
     });
     expect(keys(old)).toContain("subject-dismissed:t-unsorted");
+  });
+});
+
+// FORK 2026-12-28 (unsorted wakes, owner 07:09)
+describe("inferWakeTopics", () => {
+  const ex = (over: Partial<SubjectExchange>): SubjectExchange => ({
+    start: 0,
+    end: 1,
+    opener: true,
+    owner: false,
+    mark: null,
+    complete: true,
+    answers: 1,
+    report: null,
+    ...over,
+  });
+  const T = "agent:main:tinker:mxparts1";
+
+  it("borrows the latest earlier tag of the same ticket, else the first later one, never final", () => {
+    const list = [
+      ex({ from: T, mark: { id: "t-aaaa", final: false } }),
+      ex({ from: T }),
+      ex({ from: T, settled: true, complete: false, answers: 0 }),
+      ex({ from: T, mark: { id: "t-bbbb", final: false } }),
+      ex({ from: T }),
+    ];
+    const out = inferWakeTopics(list);
+    expect(out[1].mark).toEqual({ id: "t-aaaa", final: false });
+    expect(out[2].home).toBe("t-aaaa");
+    expect(out[2].mark).toBeNull();
+    expect(out[4].mark).toEqual({ id: "t-bbbb", final: false });
+    expect(inferWakeTopics([ex({ from: T }), list[3]])[0].mark?.id).toBe("t-bbbb");
+  });
+
+  // FORK 2026-12-28 (round 2): a guess never reopens a topic the butler closed with `final`.
+  it("after a final tag, a complete answer stays Unsorted and a silent row still goes home", () => {
+    const list = [
+      ex({ from: T, mark: { id: "t-aaaa", final: true } }),
+      ex({ from: T }),
+      ex({ from: T, settled: true, complete: false, answers: 0 }),
+    ];
+    const out = inferWakeTopics(list);
+    expect(out[1].mark).toBeNull();
+    expect(out[2].home).toBe("t-aaaa");
+  });
+
+  it("falls back to the board, then Auto-remind; leaves his prompts, live runs and other rows alone", () => {
+    const board = new Map([[T, "t-cccc"]]);
+    const list = [
+      ex({ from: T }),
+      ex({ reminder: true, settled: true, complete: false, answers: 0 }),
+      ex({ owner: true }),
+      ex({ from: T, complete: false }),
+      ex({}),
+      ex({ from: "agent:main:tinker:mxother1" }),
+    ];
+    const out = inferWakeTopics(list, board);
+    expect(out[0].mark?.id).toBe("t-cccc");
+    expect(out[1].home).toBe(AUTOREMIND_ID);
+    expect(out.slice(2)).toEqual(list.slice(2));
+  });
+});
+
+describe("ticketTopicsOf", () => {
+  it("maps a ticket to its one card, through a join; a ticket on two cards names neither", () => {
+    const step = (key: string) => ({ ticket: { key } });
+    const m = ticketTopicsOf(
+      [
+        { id: "t-aaaa", steps: [step("k1"), step("k2")] },
+        { id: "t-bbbb", steps: [step("k2"), { ticket: null }] },
+        { id: "t-old1", steps: [step("k3")] },
+        { id: "t-cccc", steps: [step("k3")] },
+      ],
+      { "t-old1": "t-cccc" },
+    );
+    expect([...m]).toEqual([
+      ["k1", "t-aaaa"],
+      ["k3", "t-cccc"],
+    ]);
   });
 });

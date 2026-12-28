@@ -70,6 +70,12 @@ export type HistoryReconcileDeps = {
    * Optional: absent means identity by `identityOf` alone, the old rule.
    */
   promptKeyOf?: (m: unknown) => string | null;
+  /**
+   * FORK 2026-12-27 — EVERY prompt key a PAGE row holds (`heldPromptKeys`). A retry keeps the bubble
+   * and its `_clientMsgId` but goes out under a fresh key, so the row the gateway serves for it
+   * matched nothing and was written as a second prompt. Optional: absent means `promptKeyOf` alone.
+   */
+  heldKeysOf?: (m: unknown) => readonly string[];
 };
 
 export type HistoryReconcileResult = {
@@ -252,7 +258,7 @@ export function reconcileHistoryIntoPage(
 }
 
 /**
- * FORK 2026-10-03 — the prompt keys the page holds (`promptKeyOf`), each with the first page row
+ * FORK 2026-10-03 — the prompt keys the page holds (`heldKeysOf`, else `promptKeyOf`), each with the first page row
  * that holds it, so a planner can anchor on that row as it would on a row known by identity.
  */
 export function promptKeysOf(
@@ -264,9 +270,11 @@ export function promptKeysOf(
     return keys;
   }
   for (const m of page) {
-    const k = deps.promptKeyOf(m);
-    if (k !== null && !keys.has(k)) {
-      keys.set(k, m);
+    const own = deps.promptKeyOf(m);
+    for (const k of deps.heldKeysOf?.(m) ?? (own === null ? [] : [own])) {
+      if (!keys.has(k)) {
+        keys.set(k, m);
+      }
     }
   }
   return keys;
@@ -400,6 +408,36 @@ export function historyPromptKey(m: unknown): string | null {
   return null;
 }
 
+/** FORK 2026-12-27 — every key a page's prompt row stands for: the served key, the bubble's own id,
+ *  and the keys its retries were sent under (`_sentKeys`). Empty for every other role. */
+export function heldPromptKeys(m: unknown): string[] {
+  const rec = asRecord(m);
+  if (rec === null || String(rec.role ?? "").toLowerCase() !== "user") {
+    return [];
+  }
+  const sent = Array.isArray(rec._sentKeys) ? (rec._sentKeys as unknown[]) : [];
+  return [rec.idempotencyKey, rec._clientMsgId, ...sent].filter(
+    (k): k is string => typeof k === "string" && k.length > 0,
+  );
+}
+
+/** Record on the bubble with id `bubbleId` that its prompt was sent again under `key`. False when no
+ *  row of `rows` is that bubble. */
+export function noteSentPromptKey(
+  rows: readonly unknown[],
+  bubbleId: string,
+  key: string,
+): boolean {
+  const rec = rows.map(asRecord).find((m) => m !== null && m._clientMsgId === bubbleId);
+  if (!rec) {
+    return false;
+  }
+  if (!heldPromptKeys(rec).includes(key)) {
+    rec._sentKeys = [...(Array.isArray(rec._sentKeys) ? (rec._sentKeys as unknown[]) : []), key];
+  }
+  return true;
+}
+
 export const DEFAULT_HISTORY_RECONCILE_DEPS: HistoryReconcileDeps = {
   identityOf: historyRowIdentity,
   timeOf: historyRowTime,
@@ -408,4 +446,5 @@ export const DEFAULT_HISTORY_RECONCILE_DEPS: HistoryReconcileDeps = {
   watchedFromOf: liveClientRowWatchedFrom,
   watchedToOf: liveClientRowWatchedTo,
   promptKeyOf: historyPromptKey,
+  heldKeysOf: heldPromptKeys,
 };

@@ -11,7 +11,7 @@
 import type { OpenClawPluginApi } from "../api.js";
 import type { ControlPanelResolvedConfig } from "./paths.js";
 import { addAxis, deleteAxis, listAxes, reorderAxes, updateAxis } from "./store/axes.js";
-import { syncGoogleCalendarRange } from "./store/calendar-sync.js";
+import { syncGoogleCalendarRange, type SyncResult } from "./store/calendar-sync.js";
 import {
   getCalendarDensity,
   getCalendarReadAt,
@@ -55,6 +55,57 @@ function mayWrite(client: GatewayMethodHandlerArg["client"]): boolean {
   }
   const scopes: readonly string[] = client.connect.scopes ?? [];
   return scopes.includes(WRITE_SCOPE) || scopes.includes("operator.admin");
+}
+
+const REFRESH_INTERVAL_MS = 3_000;
+const FAILURE_BACKOFF_MS = 30_000;
+
+function cached(error: string): SyncResult {
+  return { ok: false, synced: 0, skipped: 0, error };
+}
+
+/** One calendar per panel. Both method names and every client share this slot. */
+function calendarRefresher(cfg: ControlPanelResolvedConfig) {
+  let active: { from: string; to: string; result: Promise<SyncResult> } | undefined;
+  let nextStart = 0;
+  let retryAfter = 0;
+
+  async function pull(from: string, to: string): Promise<SyncResult> {
+    // Delay a new explicit request after a quick success. Dropping it could hide an edit.
+    const wait = Math.ceil(nextStart - performance.now());
+    if (wait > 0) {
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+    nextStart = performance.now() + REFRESH_INTERVAL_MS;
+    let result: SyncResult;
+    try {
+      result = await syncGoogleCalendarRange(cfg, { from, to });
+    } catch (err) {
+      result = cached(err instanceof Error ? err.message : String(err));
+    }
+    if (!result.ok) {
+      retryAfter = performance.now() + FAILURE_BACKOFF_MS;
+      // eslint-disable-next-line no-console
+      console.warn(`[task-panel] calendar refresh failed: ${result.error}`);
+    }
+    return result;
+  }
+
+  return async (from: string, to: string): Promise<SyncResult> => {
+    if (active) {
+      return active.from === from && active.to === to
+        ? active.result
+        : cached("refreshing another date range");
+    }
+    if (performance.now() < retryAfter) {
+      return cached("previous refresh failed, try again shortly");
+    }
+    const result = pull(from, to).finally(() => {
+      active = undefined;
+    });
+    active = { from, to, result };
+    return result;
+  };
 }
 
 function ok(handler: (p: GatewayMethodHandlerArg) => Promise<void> | void) {
@@ -297,6 +348,7 @@ export function registerTaskPanelMethods(params: {
   );
 
   // ───────────────────────────────────────────────────── calendar
+  const refreshCalendar = calendarRefresher(cfg);
   register(
     ["taskpanel.calendar.list", "control-panel.calendar.list"],
     ok(async ({ params: p, respond, client }) => {
@@ -313,17 +365,11 @@ export function registerTaskPanelMethods(params: {
       // switched off in the settings is not asked.
       // FORK 2026-12-24: nor is it asked for a connection that may only read. A
       // refresh starts a program and replaces the stored events.
-      let syncInfo: { ok: boolean; synced: number; skipped: number; error?: string } | undefined;
+      let syncInfo: SyncResult | undefined;
       if (p.refresh === true && cfg.calendarSync.enabled) {
         syncInfo = mayWrite(client)
-          ? await syncGoogleCalendarRange(cfg, { from: p.from, to: p.to }).catch(
-              (err: unknown) => ({ ok: false, synced: 0, skipped: 0, error: String(err) }),
-            )
-          : { ok: false, synced: 0, skipped: 0, error: `a refresh needs ${WRITE_SCOPE}` };
-        if (!syncInfo.ok) {
-          // eslint-disable-next-line no-console
-          console.warn(`[task-panel] calendar refresh failed: ${syncInfo.error}`);
-        }
+          ? await refreshCalendar(p.from, p.to)
+          : cached(`a refresh needs ${WRITE_SCOPE}`);
       }
       const rows = listCalendarEvents(cfg, {
         from: p.from,

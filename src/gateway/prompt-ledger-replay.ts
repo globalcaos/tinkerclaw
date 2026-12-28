@@ -10,7 +10,7 @@
  *     minutes, then the entries are left `waiting` for the retry timer). 2026-12-24 s17: an overdue ticket or
  *     long-job wake that never reached the worker waits only for recovery and is sent again as itself, a turn of its
  *     own behind the running one (handsOverAsItself); on the boot pass so is the owner's own never-started prompt,
- *     first and with its params (ownerHandsOverAsItself, round 3); the rest keeps this idle wait;
+ *     first, and a ticket's, both with their params (carriedHandsOverAsItself, round 3); the rest keeps this idle wait;
  *   - started or steered and unanswered: ONE catch-up message for the session quoting each prompt;
  *     background wakes, prompts with attachments, or never started (no user row with its key): dispatched again as itself,
  *     same key, same params.
@@ -25,6 +25,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { isSessionsYieldToolResult } from "../agents/subagent-yield-output.js";
 import { armLedgerHandover } from "../auto-reply/reply/ledger-handover.js";
 import type { ReplyOperation } from "../auto-reply/reply/reply-run-registry.js";
@@ -228,7 +229,7 @@ function isOverdue(entry: PromptLedgerEntry, now: number): boolean {
  *   - sources: a ticket's wake (`wake-agent:`) and a long job's wake (`longjob-`). Not a standing-job reminder: a late
  *     one is usually superseded by the next one of its job (staleReminderOutcome), so it keeps the idle wait. Not a
  *     background turn (sendsWithoutIdle covers the bridge's notices). The owner's own prompt or tap has its own rule,
- *     boot pass only (ownerHandsOverAsItself);
+ *     boot pass only (carriedHandsOverAsItself);
  *   - nothing but the text: no model, effort or channel pin, no attachment, none dropped for size, and no
  *     `[bg-turn …]` marker in the body (the bridge would take the turn as a background notice);
  *   - never reached the worker: `accepted` or `waiting`, no run id, and no transcript row claims its key. Recovery's
@@ -264,14 +265,19 @@ function handsOverAsItself(
  * (lane-priority.ts followupPriorityKey). Unlike a wake it keeps its params: model, effort, channel and attachments
  * travel with it. Still never: one that reached the worker (recovery may answer it), one stored without its
  * attachments, a `[bg-turn …]` marker in its text, or a Fractal session.
+ *
+ * 2026-12-27: a prompt sent to a ticket (`ticket-<uuid>`) too. It is an
+ * agent's key, so this rule left it out, and it is no `wake-agent:` / `longjob-` key, so the overdue rule did as well.
+ * Three of them, acked and never started, stayed `accepted` after a restart: recovery's pass held every chat for six
+ * minutes, and by its end each chat had a newer prompt at work.
  */
-function ownerHandsOverAsItself(
+function carriedHandsOverAsItself(
   entry: PromptLedgerEntry,
   fractal: boolean,
   rows: readonly unknown[] | null,
 ): boolean {
   return (
-    !isAgentWakeKey(entry.key) &&
+    (!isAgentWakeKey(entry.key) || isTicketPrompt(entry.key)) &&
     !fractal &&
     !entry.attachmentsDropped &&
     !entry.params.message.includes("[bg-turn ") &&
@@ -280,6 +286,33 @@ function ownerHandsOverAsItself(
     rows !== null &&
     findClaimingRow(rows, entry.key) < 0
   );
+}
+
+/** A prompt sent into a ticket's chat (openclaw-ticket.mjs). A ticket's wake has the key `wake-agent:…`. */
+function isTicketPrompt(key: string): boolean {
+  return key.startsWith("ticket-");
+}
+
+/**
+ * 2026-12-27: a carried ticket prompt that was sent again after the restart, under a new key, while this pay waited.
+ * The newer entry of this boot, same chat and same params, holds the debt from then on.
+ */
+function wasSentAgain(ledger: PromptLedger, entry: PromptLedgerEntry): boolean {
+  if (!isTicketPrompt(entry.key)) {
+    return false;
+  }
+  const carried = new Set(ledger.listCarriedOver().map((e) => e.key));
+  return ledger
+    .list()
+    .some(
+      (e) =>
+        e.seq > entry.seq &&
+        e.sessionKey === entry.sessionKey &&
+        isTicketPrompt(e.key) &&
+        !carried.has(e.key) &&
+        !e.attachmentsDropped &&
+        isDeepStrictEqual(e.params, entry.params),
+    );
 }
 
 /** Owner prompts before agent wakes, each group in its own order. */
@@ -345,8 +378,17 @@ function answeredPromptRow(rows: readonly unknown[], key: string, message?: stri
     if (!isPromptRow(rows[i])) {
       continue;
     }
-    const words = promptWords(rowText(rows[i]));
-    if (words === wanted || words.startsWith(`${wanted} `)) {
+    const text = rowText(rows[i]);
+    const leads = (w: string) => w === wanted || w.startsWith(`${wanted} `);
+    // 2026-12-28 (joined wakes): the queue joins waiting wakes of different tickets into one row, "\n\n" between
+    // them (queue/drain.ts drainTicketWakes); a wake itself holds no blank line. Each part proves its own wake, not
+    // only the first one.
+    // Only a part that opens with a wake's head: a typed prompt is still proven by the row's first words alone.
+    const wakePart = (part: string) => /^\s*(?:\[[^\]\n]*\]\s*)?⟦AGENT:/u.test(part);
+    if (
+      leads(promptWords(text)) ||
+      text.split("\n\n").some((part) => wakePart(part) && leads(promptWords(part)))
+    ) {
       return completedAfter(rows, i) ? i : -1;
     }
   }
@@ -948,12 +990,12 @@ async function paySession(
   // 2026-12-13: a Fractal is never quoted into a catch-up message. Its prompt is the reflection's whole
   // brief, and only its own key draws its card: it is always sent again as itself.
   const fractalParent = fractalParentOfSessionKey(sessionKey);
-  // Owner prompts only on the boot pass: the ones a restart carried over (round 3, item 3).
-  const ownerHandsOver = (e: PromptLedgerEntry, rows: readonly unknown[] | null) =>
-    source === "boot" && ownerHandsOverAsItself(e, fractalParent !== null, rows);
+  // Owner and ticket prompts only on the boot pass: the ones a restart carried over (round 3, item 3).
+  const carriedHandsOver = (e: PromptLedgerEntry, rows: readonly unknown[] | null) =>
+    source === "boot" && carriedHandsOverAsItself(e, fractalParent !== null, rows);
   const handsOver = (e: PromptLedgerEntry, rows: readonly unknown[] | null) =>
     (handsOverAsItself(e, fractalParent !== null, rows) && isOverdue(e, deps.now())) ||
-    ownerHandsOver(e, rows);
+    carriedHandsOver(e, rows);
 
   /** Returns the entries that stopped being eligible while recovery was awaited: they take the idle gate. */
   async function handOver(entries: PromptLedgerEntry[]): Promise<PromptLedgerEntry[]> {
@@ -982,6 +1024,12 @@ async function paySession(
         later.push(now);
         continue;
       }
+      if (source === "boot" && wasSentAgain(ledger, now)) {
+        if (ledger.settle(now.key, "duplicate")) {
+          out.settled += 1;
+        }
+        continue;
+      }
       if (!ledger.noteRedispatch(now.key, source)) {
         continue;
       }
@@ -989,7 +1037,7 @@ async function paySession(
       // (agent-runner.ts never steers it, get-reply-run.ts never lets it interrupt), and its own hooks end it.
       armLedgerHandover(now.key);
       deps.log.info(
-        `[prompt-ledger] handover key=${now.key} session=${sessionKey} source=${source} (${ownerHandsOver(now, rows) ? "owner prompt carried over a restart" : "overdue"}, sent as itself)`,
+        `[prompt-ledger] handover key=${now.key} session=${sessionKey} source=${source} (${carriedHandsOver(now, rows) ? "carried over a restart" : "overdue"}, sent as itself)`,
       );
       if (
         await send(deps, { sessionKey, key: now.key, params: now.params, kind: "self", source }, [

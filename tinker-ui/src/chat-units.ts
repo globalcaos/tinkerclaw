@@ -53,6 +53,8 @@ import { placeStopBubbles, type StopBubble } from "./stop-bubble-placement.js";
 import {
   fillSubjectChips,
   topicBlocks,
+  AUTOREMIND_ID,
+  inferWakeTopics,
   rowSubject,
   rowWithoutSubject,
   rowWithoutQuotedMarks,
@@ -67,6 +69,10 @@ import {
 } from "./subject-groups.js";
 import { detectAgentMessage, detectSystemNotice, stripRecallPack } from "./system-notice.js";
 import { placeTimingBoxes } from "./timing-owner.js";
+import { soleTicketKey, ticketKeysOf } from "./wake-task.js";
+
+/** FORK 2026-12-28 (unsorted wakes): an Auto-remind fire, as megachat-reminder.mjs REMINDER_MARK opens it. */
+const REMINDER_LINE_RE = /^(?:\[[^\]\n]*\]\s*)?⟦AGENT:⏰ Reminder⟧/m;
 
 /** A transcript row as the renderer reads it: server wire JSON plus the client's `_` stamps. */
 // oxlint-disable-next-line typescript-eslint/no-explicit-any
@@ -196,6 +202,8 @@ export type ReportDeps = {
   marks?: ReadonlyMap<string, MarkInfo>;
   /** FORK 2026-12-18 (topic blocks) — the area's backfill: opening row id (`oc:<id>`) → its topic's card id. */
   topicMap?: ReadonlyMap<string, string>;
+  /** FORK 2026-12-28 (unsorted wakes): a ticket's session key -> its one card on the board (inferWakeTopics). */
+  ticketTopics?: ReadonlyMap<string, string>;
   /** FORK 2026-12-22 (docket clearing): a joined card's id → the card it went into; its marks gather there. */
   topicAlias?: ReadonlyMap<string, string>;
   /**
@@ -765,6 +773,11 @@ export function buildChatUnits(page: Row[], deps: ChatUnitDeps): ChatUnit[] {
     let openerUnitKey = "";
     // FORK 2026-12-17 (mega-chat subjects) — each exchange as a span of units, for regroupSubjects after the loop.
     const exchanges: SubjectExchange[] = [];
+    // FORK 2026-12-28 (unsorted wakes): a ticket's latest topic in this chat so far, for its next untagged wake.
+    // ticket key -> its latest topic; topic id -> closed by its latest own mark (`final`), in page order, whoever wrote
+    // it: a guess never reopens a closed topic (subject-groups.ts topicClosed reads the topic's last exchange)
+    const wakeTopics = new Map<string, string>();
+    const closedTopics = new Map<string, boolean>();
     for (let i = 0; i <= view.length; i++) {
       const isUserOrEnd = i === view.length || isRunBoundary(view[i]);
       if (!isUserOrEnd) {
@@ -969,12 +982,46 @@ export function buildChatUnits(page: Row[], deps: ChatUnitDeps): ChatUnit[] {
         const t = id ? rep?.topicMap?.get(id) : undefined;
         return t ? { id: t, final: false } : null;
       };
-      const named =
+      // FORK 2026-12-28 (unsorted wakes, owner 07:09): a wake the butler did not tag (a NO_REPLY can carry no line)
+      // stands in the topic it serves: its ticket's latest topic in this chat, else the ticket's one card on the board,
+      // else, for an Auto-remind fire, the Auto-remind block. A row that joins several tickets' wakes names none.
+      // inferWakeTopics (subject-groups.ts) then tries the ticket's first later topic for what is still untagged.
+      const ownerOpener =
+        !!rep && !!opener && promptAuthorOf(opener, extractUserText)?.by === "owner";
+      const wakeText = rep && opener && !ownerOpener ? (extractUserText(opener) ?? "") : "";
+      const wakeFrom = wakeText ? soleTicketKey(wakeText) : "";
+      const reminder = REMINDER_LINE_RE.test(wakeText);
+      // `answer`: a complete answer is never guessed into a topic closed with `final` (it stays Unsorted, in view); a
+      // silent row may still go home there, which reopens nothing.
+      const topicOfTicket = (k: string): string | undefined =>
+        wakeTopics.get(k) ?? rep?.ticketTopics?.get(k);
+      const open = (id: string | undefined, answer: boolean) =>
+        id && answer && closedTopics.get(id) ? undefined : id;
+      // FORK 2026-12-28 (joined wakes): a row of several tickets' wakes goes to a topic only when every one of its
+      // tickets that has a topic has the same one; never to the first ticket's topic over another's.
+      const joinedTopic = (): string | undefined => {
+        const known = new Set(
+          ticketKeysOf(wakeText)
+            .map(topicOfTicket)
+            .filter((t): t is string => !!t),
+        );
+        return known.size === 1 ? [...known][0] : undefined;
+      };
+      const placed = (answer = true): SubjectMark | null => {
+        const id =
+          open(wakeFrom ? topicOfTicket(wakeFrom) : wakeText ? joinedTopic() : undefined, answer) ??
+          (reminder ? AUTOREMIND_ID : undefined);
+        return id ? { id, final: false } : null;
+      };
+      const aliased = (m: SubjectMark | null): SubjectMark | null => {
+        const alias = m ? rep?.topicAlias?.get(m.id) : undefined;
+        return m && alias ? { ...m, id: alias } : m;
+      };
+      const mark =
         rep && answerIndices.length > 0
-          ? (rowSubject(view[answerIndices[answerIndices.length - 1]]) ?? backfilled())
+          ? (aliased(rowSubject(view[answerIndices[answerIndices.length - 1]]) ?? backfilled()) ??
+            (finished ? placed() : null))
           : null;
-      const alias = named ? rep?.topicAlias?.get(named.id) : undefined;
-      const mark = named && alias ? { ...named, id: alias } : named;
       const complete = answerIndices.length > 0 && finished;
 
       // FORK 2026-08-24 (Fractal pass timings show only when Fractal is expanded) — IS THIS RUN THE REFLECTION PASS?
@@ -1377,17 +1424,26 @@ export function buildChatUnits(page: Row[], deps: ChatUnitDeps): ChatUnit[] {
           });
         }
         const hasOpener = !!opener && openerUnitIdx >= 0;
+        const settled = answerIndices.length === 0 && finished;
+        const home = settled ? ((aliased(backfilled()) ?? placed(false))?.id ?? null) : null;
+        const topic = mark?.id ?? home;
+        if (wakeFrom && topic) {
+          wakeTopics.set(wakeFrom, topic);
+        }
+        if (mark) {
+          closedTopics.set(mark.id, mark.final);
+        }
         exchanges.push({
           start: hasOpener ? openerUnitIdx : runFirstUnit,
           end: units.length,
           opener: hasOpener,
-          owner: !!opener && promptAuthorOf(opener, extractUserText)?.by === "owner",
+          owner: ownerOpener,
           mark,
+          ...(wakeFrom ? { from: wakeFrom } : {}),
+          ...(reminder ? { reminder: true } : {}),
           complete,
           // FORK 2026-12-21: its turn ended with no answer (a wake with nothing to say). It is not a run being written.
-          ...(answerIndices.length === 0 && finished
-            ? { settled: true, home: backfilled()?.id ?? null }
-            : {}),
+          ...(settled ? { settled: true, home } : {}),
           answers: answerIndices.length,
           report,
           // FORK 2026-12-18 (subjects weave, never miss): its time and his receipt, for the unread of its subject.
@@ -1419,6 +1475,9 @@ export function buildChatUnits(page: Row[], deps: ChatUnitDeps): ChatUnit[] {
     // is one bar, every chip slot is written, the focus line goes on top, and the page learns each subject's state.
     const focus = rep?.focus ?? null;
     if (rep && exchanges.length > 0) {
+      // FORK 2026-12-28 (unsorted wakes): a wake with no topic line takes the topic it serves (subject-groups.ts).
+      const placed = inferWakeTopics(exchanges, rep.ticketTopics);
+      exchanges.splice(0, exchanges.length, ...placed);
       // FORK 2026-12-18 (topic blocks, owner 17:01): one block per topic, bare minimum in view (subject-groups.ts).
       // If the board joins two topics after history was drawn, the joined topic
       // inherits both opening times. An explicit Dismiss still wins in topicBlocks.

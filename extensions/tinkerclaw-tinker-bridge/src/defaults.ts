@@ -271,16 +271,21 @@ export const RESUME_MAX_TRANSCRIPT_LINES = 50_000;
 // CLAUDE_CODE_MAX_OUTPUT_TOKENS on the CLI and reports as the provider's
 // maxTokens. NOT a round-number reflex: each is at-or-below its family's
 // documented output ceiling (so it never 400s) and far above any realistic
-// response (~15k), so it never truncates. Sonnet 4.x carries the higher 64k
-// output ceiling; the Opus/Haiku families sit at 32k. Bump a value here when
-// Anthropic raises a model's output limit — single source of truth.
+// response, so it never truncates. Opus 4.6+, Sonnet 4.6+ and the Opus/Fable
+// 5.x rows document 128K (the CLI streams, so 128K is usable); the Haiku rows
+// are unverified. Bump a value here when Anthropic raises a model's output
+// limit — single source of truth.
+// 2026-12-17: Opus 5.5 still carried the old 32k Opus pin. At max effort three
+// turns (14, 15 and 17 Dec) spent exactly 32,000 tokens thinking and stopped on
+// max_tokens before any tool call, so a max-effort response is not "~15k".
+// Test: defaults-output-cap.test.ts.
 export const DEFAULT_MODELS = [
   {
     id: "claude-opus-5-5",
     name: "Claude Opus 5.5",
     reasoning: true,
     contextWindow: 1_000_000,
-    maxOutputTokens: 32_000,
+    maxOutputTokens: 128_000,
   },
   {
     id: "claude-opus-5-6",
@@ -294,7 +299,7 @@ export const DEFAULT_MODELS = [
     name: "Claude Sonnet 5.5",
     reasoning: true,
     contextWindow: 1_000_000,
-    maxOutputTokens: 64_000,
+    maxOutputTokens: 128_000,
   },
   {
     id: "claude-fable-5-2",
@@ -308,42 +313,42 @@ export const DEFAULT_MODELS = [
     name: "Claude Fable 5.1",
     reasoning: true,
     contextWindow: 1_000_000,
-    maxOutputTokens: 32_000,
+    maxOutputTokens: 128_000,
   },
   {
     id: "claude-opus-5",
     name: "Claude Opus 5",
     reasoning: true,
     contextWindow: 1_000_000,
-    maxOutputTokens: 32_000,
+    maxOutputTokens: 128_000,
   },
   {
     id: "claude-opus-4-8",
     name: "Claude Opus 4.8",
     reasoning: true,
     contextWindow: 1_000_000,
-    maxOutputTokens: 32_000,
+    maxOutputTokens: 128_000,
   },
   {
     id: "claude-opus-4-7",
     name: "Claude Opus 4.7",
     reasoning: true,
     contextWindow: 1_000_000,
-    maxOutputTokens: 32_000,
+    maxOutputTokens: 128_000,
   },
   {
     id: "claude-opus-4-6",
     name: "Claude Opus 4.6",
     reasoning: true,
     contextWindow: 200_000,
-    maxOutputTokens: 32_000,
+    maxOutputTokens: 128_000,
   },
   {
     id: "claude-sonnet-4-6",
     name: "Claude Sonnet 4.6",
     reasoning: true,
     contextWindow: 1_000_000,
-    maxOutputTokens: 64_000,
+    maxOutputTokens: 128_000,
   },
   {
     id: "claude-haiku-5-5",

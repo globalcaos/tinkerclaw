@@ -17,7 +17,7 @@ import { relCostLookup } from "../shared/rel-cost-table.js";
 import type { ThalamusBoardLike } from "../shared/thalamus-board-like.js";
 import { thalamusCandidates } from "../shared/thalamus-candidates.js";
 import { frontierRungsFor, THALAMUS_DEFAULT_BIAS_IDX } from "../shared/thalamus-frontier.js";
-import { mayUseClaudeExtra, rolePair } from "../shared/thalamus-role-routing.js";
+import { mayUseClaudeExtra, rolePair, taskRoute } from "../shared/thalamus-role-routing.js";
 import { readOrcaBias } from "./orca-bias-store.js";
 import { thalamusBillingForKey } from "./thalamus-billing.js";
 import {
@@ -61,13 +61,15 @@ export function readThalamusBoard(
   const cooled = readThalamusCooling({ nowMs });
   return {
     rungs: parts.rungs,
-    roleRungs: (role) =>
-      rolePair(role).flatMap((key) => {
+    roleRungs: (role, task) => {
+      const route = task && taskRoute(role, task.prompt, task);
+      return (route?.pair ?? rolePair(role)).flatMap((key) => {
         const model = catalog[key];
         const billing = billingForKey(key);
         // A Claude model whose week is spent stays a candidate on today's paid extra usage, flagged so that it ranks
         // after every model with subscription room (2026-12-21), as on the chat path.
-        const onExtra = mayUseClaudeExtra(key) && billing.extraUsageUntilMs !== undefined;
+        const onExtra = !route && mayUseClaudeExtra(key) && billing.extraUsageUntilMs !== undefined;
+        if (route && billing.extraUsageUntilMs !== undefined) return [];
         if (
           !model ||
           billing.kind !== "subscription" ||
@@ -81,7 +83,8 @@ export function readThalamusBoard(
           headroom: billing.headroom,
           ...(onExtra ? { extraUsage: true } : {}),
         }));
-      }),
+      });
+    },
     ...(parts.secondOpinionRungs.length > 0
       ? { secondOpinionRungs: parts.secondOpinionRungs }
       : {}),

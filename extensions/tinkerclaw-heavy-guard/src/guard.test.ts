@@ -241,20 +241,20 @@ describe("heavy-guard before_tool_call", () => {
   });
 });
 
-describe("heavy-guard Wenlow hook", () => {
+describe("heavy-guard Scene hook", () => {
   const ROUTE =
-    "REFUSED: run it on Desk1:\n  wenlow-run run --name bed --src /w/s/W -- 'node tests/sealife/bed.mjs'";
+    "REFUSED: run it on Desk1:\n  scene-run run --name bed --src /w/s/W -- 'node tests/sealife/bed.mjs'";
   type RunHook = (hook: string, input: string, opts: HookOpts) => Promise<HookRun>;
-  function wenlowSetup(
+  function sceneSetup(
     runHook: RunHook,
     hookBudgetMs?: number,
     extra: { defaultCwd?: string; env?: NodeJS.ProcessEnv } = {},
   ) {
-    const dir = fs.mkdtempSync(path.join(T, "wenlow-"));
+    const dir = fs.mkdtempSync(path.join(T, "scene-"));
     const statePath = path.join(dir, "state.json");
     fs.writeFileSync(statePath, JSON.stringify(UP));
-    const wenlowHook = path.join(dir, "wenlow_guard.py");
-    fs.writeFileSync(wenlowHook, "");
+    const sceneHook = path.join(dir, "scene_guard.py");
+    fs.writeFileSync(sceneHook, "");
     const logs: string[] = [];
     const calls: Array<{ hook: string; input: Record<string, unknown>; opts: HookOpts }> = [];
     const guard = createHeavyGuard(
@@ -263,7 +263,7 @@ describe("heavy-guard Wenlow hook", () => {
         statePath,
         offFile: path.join(dir, "off"),
         logPath: path.join(dir, "heavy-guard.log"),
-        wenlowHook,
+        sceneHook,
         defaultCwd: extra.defaultCwd,
       },
       {
@@ -279,7 +279,7 @@ describe("heavy-guard Wenlow hook", () => {
       },
     );
     const logFile = () => fs.readFileSync(path.join(dir, "heavy-guard.log"), "utf8");
-    return { dir, guard, logs, calls, wenlowHook, logFile };
+    return { dir, guard, logs, calls, sceneHook, logFile };
   }
   const refuseSealife: RunHook = async (_hook, input) =>
     input.includes("sealife") ? { code: 2, stderr: `${ROUTE}\n` } : { code: 0, stderr: "" };
@@ -296,7 +296,7 @@ describe("heavy-guard Wenlow hook", () => {
     );
 
   it("hands a candidate to the hook as a Claude PreToolUse call and refuses with its route, logging no command", async () => {
-    const { guard, logs, calls, wenlowHook, logFile } = wenlowSetup(refuseSealife);
+    const { guard, logs, calls, sceneHook, logFile } = sceneSetup(refuseSealife);
     const command = "cd /w/s && timeout 55 node W/tests/sealife/bed.mjs";
     const r = await guard(
       { toolName: "exec", params: { command, workdir: "/w/home" } },
@@ -305,7 +305,7 @@ describe("heavy-guard Wenlow hook", () => {
     expect(r).toEqual({ block: true, blockReason: ROUTE });
     expect(calls.map(({ hook, input }) => ({ hook, input }))).toEqual([
       {
-        hook: wenlowHook,
+        hook: sceneHook,
         input: {
           hook_event_name: "PreToolUse",
           tool_name: "Bash",
@@ -316,13 +316,13 @@ describe("heavy-guard Wenlow hook", () => {
     ]);
     expect(calls[0].opts.timeoutMs).toBeGreaterThan(10_000);
     expect(calls[0].opts.timeoutMs).toBeLessThanOrEqual(12_000);
-    expect(logs).toEqual(["wenlow-refused tool=exec session=agent:main:t"]);
-    expect(logFile()).toMatch(/ gateway wenlow-refused tool=exec session=agent:main:t\n$/);
+    expect(logs).toEqual(["scene-refused tool=exec session=agent:main:t"]);
+    expect(logFile()).toMatch(/ gateway scene-refused tool=exec session=agent:main:t\n$/);
     expect(logFile()).not.toMatch(/sealife|bed\.mjs/);
   });
 
   it("reads codex shapes, wrapped and variable starts, and gives the hook an absolute folder", async () => {
-    const { guard, calls } = wenlowSetup(refuseSealife);
+    const { guard, calls } = sceneSetup(refuseSealife);
     const blocked = async (params: Record<string, unknown>) =>
       (await guard({ toolName: params.cmd ? "exec_command" : "exec", params }))?.block;
     expect(
@@ -347,7 +347,7 @@ describe("heavy-guard Wenlow hook", () => {
   });
 
   it("takes the folder where exec runs it: defaultCwd only without workdir and cwd; PWD is that folder, not the gateway's", async () => {
-    const { guard, calls } = wenlowSetup(refuseSealife, undefined, {
+    const { guard, calls } = sceneSetup(refuseSealife, undefined, {
       defaultCwd: "/w/default",
       env: { PWD: "/gateway/own" },
     });
@@ -371,7 +371,7 @@ describe("heavy-guard Wenlow hook", () => {
   });
 
   it("takes the native relay's nativeCwd as the folder, after an explicit cwd, for every form", async () => {
-    const { guard, calls } = wenlowSetup(refuseSealife, undefined, { defaultCwd: "/w/default" });
+    const { guard, calls } = sceneSetup(refuseSealife, undefined, { defaultCwd: "/w/default" });
     for (const [toolName, params] of [
       ["exec_command", { cmd: ["node", "bed.mjs"], workdir: "tests/sealife", nativeCwd: "/w/s/W" }],
       ["exec_command", { cmd: "node bed.mjs", nativeCwd: "/w/s/W/tests/sealife" }],
@@ -398,7 +398,7 @@ describe("heavy-guard Wenlow hook", () => {
       {
         rulesPath: SAMPLE,
         offFile: path.join(dir, "off"),
-        wenlowHook: path.relative(process.cwd(), abs),
+        sceneHook: path.relative(process.cwd(), abs),
       },
       {
         log: () => {},
@@ -415,7 +415,7 @@ describe("heavy-guard Wenlow hook", () => {
   });
 
   it("starts no process for ordinary calls, variable reads, host=node, other tools, or while switched off; answers them synchronously", () => {
-    const { dir, guard, calls } = wenlowSetup(refuseSealife);
+    const { dir, guard, calls } = sceneSetup(refuseSealife);
     for (const command of [
       "ls -la /w/s/W/tests/sealife",
       "cat /w/s/W/page.mjs",
@@ -448,7 +448,7 @@ describe("heavy-guard Wenlow hook", () => {
   it("three simultaneous candidates: at most two hooks run, the third waits and gets its own route", async () => {
     let inFlight = 0;
     let maxInFlight = 0;
-    const { guard, calls, logs } = wenlowSetup(async (_hook, input) => {
+    const { guard, calls, logs } = sceneSetup(async (_hook, input) => {
       inFlight += 1;
       maxInFlight = Math.max(maxInFlight, inFlight);
       await new Promise((r) => setTimeout(r, 30));
@@ -471,15 +471,15 @@ describe("heavy-guard Wenlow hook", () => {
     expect(maxInFlight).toBe(2);
     expect(calls).toHaveLength(3);
     expect(logs.toSorted()).toEqual([
-      "wenlow-refused tool=exec session=agent:main:s0",
-      "wenlow-refused tool=exec session=agent:main:s1",
-      "wenlow-refused tool=exec session=agent:main:s2",
+      "scene-refused tool=exec session=agent:main:s0",
+      "scene-refused tool=exec session=agent:main:s1",
+      "scene-refused tool=exec session=agent:main:s2",
     ]);
   });
 
   it("refuses with a retry when saturated or out of time, never runs a candidate unchecked, and recovers", async () => {
     let mode: "hang" | "answer" = "hang";
-    const { guard, calls, logs, logFile } = wenlowSetup(
+    const { guard, calls, logs, logFile } = sceneSetup(
       (hook, input, opts) =>
         mode === "hang" ? hang(hook, input, opts) : refuseSealife(hook, input, opts),
       150,
@@ -493,17 +493,17 @@ describe("heavy-guard Wenlow hook", () => {
     const pending = Array.from({ length: 8 }, (_, i) => call(i));
     const ninth = await call(8);
     expect(ninth?.block).toBe(true);
-    expect(ninth?.blockReason).toMatch(/^REFUSED for now \(the guard is busy\).*wenlow-run/s);
+    expect(ninth?.blockReason).toMatch(/^REFUSED for now \(the guard is busy\).*scene-run/s);
     const rest = await Promise.all(pending);
     for (const r of rest) {
       expect(r?.block).toBe(true);
-      expect(r?.blockReason).toMatch(/^REFUSED for now .*wenlow-run/s);
+      expect(r?.blockReason).toMatch(/^REFUSED for now .*scene-run/s);
     }
     expect(calls).toHaveLength(2); // the waiters ran out of time before a slot freed
-    expect(logs.filter((l) => l.startsWith("wenlow-retry reason=busy "))).toHaveLength(1);
-    expect(logs.filter((l) => l.startsWith("wenlow-retry reason=wait "))).toHaveLength(6);
-    expect(logs.filter((l) => l.startsWith("wenlow-retry reason=timeout "))).toHaveLength(2);
-    expect(logs.some((l) => l.startsWith("wenlow-refused"))).toBe(false);
+    expect(logs.filter((l) => l.startsWith("scene-retry reason=busy "))).toHaveLength(1);
+    expect(logs.filter((l) => l.startsWith("scene-retry reason=wait "))).toHaveLength(6);
+    expect(logs.filter((l) => l.startsWith("scene-retry reason=timeout "))).toHaveLength(2);
+    expect(logs.some((l) => l.startsWith("scene-refused"))).toBe(false);
     expect(logFile()).not.toMatch(/sealife|\.mjs/);
     // the killed hooks gave their slots back: the next call gets the real route
     mode = "answer";
@@ -511,7 +511,7 @@ describe("heavy-guard Wenlow hook", () => {
   });
 
   it("a hook that allows leaves the call to the heavy rules; a failing hook refuses with a retry; a missing one is not asked", async () => {
-    const { guard, logs } = wenlowSetup(refuseSealife);
+    const { guard, logs } = sceneSetup(refuseSealife);
     // the hook allows another site's page.mjs; the ffmpeg after it is still the heavy rules' to refuse
     const both = await guard({
       toolName: "exec",
@@ -541,23 +541,21 @@ describe("heavy-guard Wenlow hook", () => {
       [async () => ({ code: null, signal: "SIGTERM", stderr: "" }), "signal"],
     ];
     for (const [runHook, reason] of failures) {
-      const failing = wenlowSetup(runHook);
+      const failing = sceneSetup(runHook);
       const r = await failing.guard(call, { sessionKey: "agent:main:f" });
-      expect(r?.blockReason).toMatch(/^REFUSED for now .*wenlow-run/s);
+      expect(r?.blockReason).toMatch(/^REFUSED for now .*scene-run/s);
       expect(r?.blockReason).not.toMatch(/sealife/);
-      expect(failing.logs).toContain(
-        `wenlow-retry reason=${reason} tool=exec session=agent:main:f`,
-      );
+      expect(failing.logs).toContain(`scene-retry reason=${reason} tool=exec session=agent:main:f`);
     }
 
-    const missing = wenlowSetup(refuseSealife);
-    fs.rmSync(missing.wenlowHook);
+    const missing = sceneSetup(refuseSealife);
+    fs.rmSync(missing.sceneHook);
     expect(missing.guard(call)).toBeUndefined();
     expect(missing.calls).toHaveLength(0);
   });
 
   it("keeps log words bounded and on one line", async () => {
-    const { guard, logs } = wenlowSetup(refuseSealife);
+    const { guard, logs } = sceneSetup(refuseSealife);
     await guard(
       { toolName: "exec", params: { command: "node tests/sealife/a.mjs", workdir: "/w/s" } },
       { sessionKey: `agent:main:x\ninjected ${"y".repeat(500)}` },
@@ -568,11 +566,11 @@ describe("heavy-guard Wenlow hook", () => {
   });
 });
 
-describe("heavy-guard Wenlow hook, failed spawn", () => {
+describe("heavy-guard Scene hook, failed spawn", () => {
   it("survives a start with no pipes and a next-tick error (EMFILE): one retry each, no unheard error, slots back", async () => {
     const dir = fs.mkdtempSync(path.join(T, "nopipes-"));
-    const wenlowHook = path.join(dir, "wenlow_guard.py");
-    fs.writeFileSync(wenlowHook, "");
+    const sceneHook = path.join(dir, "scene_guard.py");
+    fs.writeFileSync(sceneHook, "");
     const logs: string[] = [];
     const guard = createHeavyGuard(
       {
@@ -580,7 +578,7 @@ describe("heavy-guard Wenlow hook, failed spawn", () => {
         statePath: path.join(dir, "state.json"),
         offFile: path.join(dir, "off"),
         logPath: path.join(dir, "heavy-guard.log"),
-        wenlowHook,
+        sceneHook,
       },
       // no runHook: this is the real runPythonHook, only spawn is fake
       { log: (m) => logs.push(m), env: {}, home: HOME, now: () => NOW, hookBudgetMs: 100 },
@@ -620,11 +618,11 @@ describe("heavy-guard Wenlow hook, failed spawn", () => {
       results.push(await call(3));
       for (const r of results) {
         expect(r?.block).toBe(true);
-        expect(r?.blockReason).toMatch(/^REFUSED for now \(the guard failed\).*wenlow-run/s);
+        expect(r?.blockReason).toMatch(/^REFUSED for now \(the guard failed\).*scene-run/s);
       }
-      expect(logs.filter((l) => l.startsWith("wenlow-retry reason=error "))).toHaveLength(4);
-      expect(logs).toContain("wenlow hook error: spawn python3 EMFILE");
-      expect(logs).toContain("wenlow hook error: python3 started without its pipes");
+      expect(logs.filter((l) => l.startsWith("scene-retry reason=error "))).toHaveLength(4);
+      expect(logs).toContain("scene hook error: spawn python3 EMFILE");
+      expect(logs).toContain("scene hook error: python3 started without its pipes");
       expect(unheard).toEqual([]);
       // no kill timer left behind for a process that never existed
       await new Promise((r) => setTimeout(r, 250));
@@ -683,7 +681,7 @@ describe("heavy-guard plugin entry, real hook process", () => {
         statePath: path.join(dir, "state.json"),
         offFile: path.join(dir, "off"),
         logPath: path.join(dir, "heavy-guard.log"),
-        wenlowHook: hook,
+        sceneHook: hook,
       },
       logger: { info: (m: string) => info.push(m) },
       on: (name: string, handler: (event: unknown, ctx: unknown) => unknown) => {
@@ -703,7 +701,7 @@ describe("heavy-guard plugin entry, real hook process", () => {
       `REFUSED route for ${callerDir} from ${fs.realpathSync(hookDir)} cmd ${command}`,
     );
     expect(fs.existsSync(marker)).toBe(false);
-    expect(info).toEqual(["[heavy-guard] wenlow-refused tool=exec session=agent:main:gpt"]);
+    expect(info).toEqual(["[heavy-guard] scene-refused tool=exec session=agent:main:gpt"]);
     expect(
       await handlers[0](
         { toolName: "exec", params: { command: "node site/page.mjs", cwd: dir } },
@@ -736,7 +734,7 @@ describe("heavy-guard plugin entry, real hook process", () => {
         rulesPath: SAMPLE,
         offFile: path.join(dir, "off"),
         logPath: path.join(dir, "heavy-guard.log"),
-        wenlowHook: hook,
+        sceneHook: hook,
       },
       { log: () => {}, env: { PATH: process.env.PATH, PWD: dir }, home: HOME },
     );
@@ -760,7 +758,7 @@ describe("heavy-guard plugin entry, real hook process", () => {
         "import json, os, sys",
         "json.load(sys.stdin)",
         "e = os.environ",
-        "print(e.get('HOME'), e.get('TC_WENLOW_GUARD'), e.get('GATEWAY_TOKEN'), bool(e.get('PATH')), file=sys.stderr)",
+        "print(e.get('HOME'), e.get('TC_SCENE_GUARD'), e.get('GATEWAY_TOKEN'), bool(e.get('PATH')), file=sys.stderr)",
         "sys.exit(2)",
       ].join("\n"),
     );
@@ -770,11 +768,11 @@ describe("heavy-guard plugin entry, real hook process", () => {
         statePath: path.join(dir, "state.json"),
         offFile: path.join(dir, "off"),
         logPath: path.join(dir, "heavy-guard.log"),
-        wenlowHook: hook,
+        sceneHook: hook,
       },
       {
         log: () => {},
-        env: { PATH: process.env.PATH, TC_WENLOW_GUARD: "on", GATEWAY_TOKEN: "s3cret" },
+        env: { PATH: process.env.PATH, TC_SCENE_GUARD: "on", GATEWAY_TOKEN: "s3cret" },
         home: HOME,
       },
     );

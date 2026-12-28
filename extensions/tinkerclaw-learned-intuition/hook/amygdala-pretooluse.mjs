@@ -473,7 +473,7 @@ async function main() {
   const allText = `${toolName} ${safeStringify(toolInput)}`;
 
   const enforcement = policy.hookEnforcement !== false;
-  let sampledAllow = false;
+  let observation;
 
   for (const r of policy.rules) {
     if (!r || !r.source) continue;
@@ -568,8 +568,8 @@ async function main() {
       });
       return;
     }
-    // Matched but observe-only (enforce:false or enforcement globally off).
-    spool({
+    // Keep the first observation only if no later rule blocks the call.
+    observation ??= {
       ts: new Date().toISOString(),
       tool: toolName,
       target,
@@ -577,14 +577,18 @@ async function main() {
       rule: r.id,
       enforced: false,
       src: "cc-hook",
-    });
+    };
+    if (!enforcement) break;
+  }
+
+  if (observation) {
+    spool(observation);
     return;
   }
 
   // No rule matched: spool a sampled "allow" so the feed shows the gate is alive
   // without writing a row for every benign tool call (latency + file growth).
-  sampledAllow = pickSample(toolName, allText);
-  if (sampledAllow) {
+  if (pickSample(toolName, allText)) {
     spool({
       ts: new Date().toISOString(),
       tool: toolName,

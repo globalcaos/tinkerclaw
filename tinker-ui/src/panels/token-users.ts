@@ -78,6 +78,17 @@ export function tokenUsageGroup(report: TokenReport): GGroup | null {
   if (!report.ledger.found || !report.rows.length || !report.days.length) {
     return null;
   }
+  return dailyTokenGroup(
+    report.rows.map((r) => ({
+      id: `tokens.${r.id}`,
+      label: r.status && r.status !== "active" ? `${r.name} (${r.status})` : r.name,
+      points: report.days.map((day, i) => ({ ts: dayTs(day), value: r.daily[i] ?? 0 })),
+    })),
+  );
+}
+
+/** A hosted panel can receive already dated, daily points through its own Pulse store. */
+export function dailyTokenGroup(series: GGroup["series"]): GGroup {
   return {
     key: "tokens",
     title: "Tokens per person",
@@ -85,10 +96,6 @@ export function tokenUsageGroup(report: TokenReport): GGroup | null {
     first: true,
     spanDays: FIRST_VIEW_DAYS,
     logY: true,
-    series: report.rows.map((r) => ({
-      id: `tokens.${r.id}`,
-      label: r.status && r.status !== "active" ? `${r.name} (${r.status})` : r.name,
-      points: report.days.map((day, i) => ({ ts: dayTs(day), value: r.daily[i] ?? 0 })),
-    })),
+    series,
   };
 }

@@ -1,4 +1,4 @@
-// Look part assistantsPop (2026-12-22, from Zen's page (Mia), INVENTORY rows 20, 21): "My assistants" opens in a small
+// Look part assistantsPop: "My assistants" opens in a small
 // window fixed at the top left, where the projects list opens, with a cap on its height and a scroll. It does not change
 // the view and does not cover the tabs. A name writes "<Name>, " at the start of the box, as the Agents view does
 // (assistants.ts); nothing is sent. Escape, a click outside or a second press closes it. Row 21 (the Agents view shows

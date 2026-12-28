@@ -1,0 +1,18 @@
+[Unit]
+Description=Live voice for the mega-chats (Desk1 half): faster-whisper ASR + Piper TTS on tailnet :8774; audio and text in memory only
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/live-voice-desk/app
+Environment=PYTHONUNBUFFERED=1
+Environment=LIVE_VOICE_HOST=100.64.0.40
+Environment=LIVE_VOICE_PORT=8774
+EnvironmentFile=-%h/live-voice-desk/env
+ExecStart=%h/live-voice-desk/.venv/bin/python -I %h/live-voice-desk/app/live_voice_desk.py
+Nice=5
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

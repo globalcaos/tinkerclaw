@@ -31,7 +31,7 @@ function paint(after: string, closed: string | null = null) {
     "CSS",
     "closingSubjectBar",
     `
-    const sessionKey = "test", chatOnScreen = new Set(["row"]), readKeysNow = () => new Set();
+    const sessionKey = "test", chatOnScreen = new Set(["row"]), chatOnScreenAt = Date.now(), readKeysNow = () => new Set();
     const rowShown = n => !n.closest("[hidden]"), unitKeyOf = n => n.dataset.unit ?? "row";
     const markInfosFor = () => new Map(), markInfos = {}, keysMatch = () => false;
     const megaViewTab = () => ({});
@@ -79,6 +79,8 @@ it.each([
   expect(events).toHaveLength(1);
   expect(events[0]).toContain("source=" + source);
   expect(events[0]).toContain("why=auto");
+  // FORK 2026-12-27: an automatic fold names its row and whether the screen set held it.
+  expect(events[0]).toContain("unit=row inSet=yes set=1 setAgeMs=");
 });
 
 it("distinguishes an actual Dismiss on any screen from an automatic whole-topic fold", () => {

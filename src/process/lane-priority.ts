@@ -26,8 +26,15 @@ export const LanePriority = {
  * owner typed or tapped. Run priority demotes such a run from Owner to Normal (embedded-agent-runner/run-priority.ts);
  * the follow-up queue starts an owner item before them (auto-reply/reply/queue/drain.ts). A key this list does not
  * name is treated as the owner's: an unknown source is never demoted.
+ *
+ * 2026-12-27 (t-mxx0ssfqazlu s19): three machine keys were missing and passed as his: the bridge's usage-limit wake
+ * (`limit-resume-<chat>-<ms>`, limit-resume.ts), `lane-watch-` (named by the s17 review; no producer found on
+ * the Pi on 12-27, kept because no owner key can start with it) and a Fractal turn
+ * (`fractal-<P>`, e.g. `fractal-wake-agent:…`, side-run-governor.ts). After a restart such an entry no longer hands
+ * itself over at once as an owner prompt (gateway/prompt-ledger-replay.ts); it keeps the idle wait.
  */
-const AGENT_WAKE_KEY = /^(wake-|reminder-|longjob-|bg-turn-|ticket-|announce:)/;
+const AGENT_WAKE_KEY =
+  /^(wake-|reminder-|longjob-|bg-turn-|ticket-|announce:|limit-resume-|lane-watch-|fractal-)/;
 
 export function isAgentWakeKey(key: string | undefined): boolean {
   return typeof key === "string" && AGENT_WAKE_KEY.test(key);

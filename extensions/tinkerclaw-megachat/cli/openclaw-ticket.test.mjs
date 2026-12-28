@@ -1194,6 +1194,19 @@ describe("sweep", () => {
     assert.match(s.out.join("\n"), /interrupted ticket wake.*read agent:main:tinker:tka 5/);
   });
 
+  // FORK 2026-12-28 (joined wakes): the gateway joins wakes of different tickets that waited together into one row.
+  it("flags every ticket of an interrupted joined wake, the second one too", async () => {
+    const joined = {
+      ...wake,
+      content: `⟦AGENT:Pond⟧ turn finished, continue\n⟦FROM⟧ agent:main:tinker:tkb\n⟦TASK⟧ Fill the pond\n\n${wake.content}`,
+    };
+    const s = afterWake([joined, check, next]);
+    assert.equal(await main(["sweep"], s.deps), 0);
+    const out = s.out.join("\n");
+    assert.match(out, /interrupted ticket wake.*read agent:main:tinker:tka 5/);
+    assert.match(out, /interrupted ticket wake.*read agent:main:tinker:tkb 5/);
+  });
+
   it("keeps ticket and panel results if the root history check fails", async () => {
     const env = world();
     takeSweepMark(pendingDirFor(env.TINKER_UI_STATE), ROOT1, NOW - 60_000);

@@ -1,0 +1,6 @@
+faster-whisper>=1.1.0
+nvidia-cublas-cu12
+nvidia-cudnn-cu12==9.*
+piper-tts>=1.2
+numpy
+pytest

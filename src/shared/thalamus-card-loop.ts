@@ -194,12 +194,12 @@ export type EditVerdict = {
  * reciprocal rank rises and every pinned case keeps its rank or improves. A pinned case is checked on its own, not averaged
  * away: one lost pin refuses the edit whatever else it gained.
  */
-export function evaluateEdit(p: {
+export function* evaluateEditSteps(p: {
   tasks: readonly ReplayTask[];
   before: readonly EnhancementCard[];
   after: readonly EnhancementCard[];
   rank: Ranker;
-}): EditVerdict {
+}): Generator<void, EditVerdict> {
   const n = p.tasks.length;
   if (n === 0)
     return { keep: false, before: 0, after: 0, n, pinnedLost: [], why: "empty-replay-set" };
@@ -207,7 +207,9 @@ export function evaluateEdit(p: {
   const a = new Map<string, number | undefined>();
   for (const t of p.tasks) {
     b.set(t.taskId, rankIn(p.rank(t.text, p.before), t.usedCardId));
+    yield;
     a.set(t.taskId, rankIn(p.rank(t.text, p.after), t.usedCardId));
+    yield;
   }
   const before = wmrr(p.tasks, (t) => b.get(t.taskId));
   const after = wmrr(p.tasks, (t) => a.get(t.taskId));
@@ -224,6 +226,16 @@ export function evaluateEdit(p: {
   if (!(after > before + 1e-12))
     return { keep: false, before, after, n, pinnedLost, why: "no-gain" };
   return { keep: true, before, after, n, pinnedLost, why: "kept" };
+}
+
+/** Synchronous callers use the same replay, without pausing between ranks. */
+export function evaluateEdit(p: Parameters<typeof evaluateEditSteps>[0]): EditVerdict {
+  const steps = evaluateEditSteps(p);
+  let step = steps.next();
+  while (!step.done) {
+    step = steps.next();
+  }
+  return step.value;
 }
 
 export type CardEdit = {

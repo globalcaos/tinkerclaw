@@ -87,3 +87,41 @@ describe("a worker's own pair on Auto", () => {
     expect(resolve(true, "Write the summary of the report")?.model).not.toBe(FABLE);
   });
 });
+
+describe("costed leaf pairs", () => {
+  afterEach(() => vi.unstubAllEnvs());
+  const luna = "openai-codex/gpt-6-luna";
+  const haiku = "claude-code/claude-haiku-5-5";
+  const sonnet = "claude-code/claude-sonnet-5-6";
+  function pick(prompt: string, cooling: boolean, extra = false, previousModel?: string) {
+    vi.stubEnv("OPENCLAW_GPT_RUNTIME", "embedded");
+    const full = board(false);
+    full.roleRungs = () =>
+      rows([OPUS, ASTRA, luna, haiku, sonnet, FABLE]).map((r) => ({
+        ...r,
+        extraUsage: extra && (r.key === haiku || r.key === OPUS),
+      }));
+    if (cooling) full.cooling = new Set(["openai"]);
+    return createLeafResolver({
+      cfg: () => parseConfig({ mode: "enforce", enforce: { ownModelChoices: true } }),
+      board: () => full,
+      priceUnit: (() => undefined) as never,
+      now: () => 1,
+      record: () => {},
+    }).resolve({ role: "slave", prompt, site: "subagent", reserve: false, previousModel });
+  }
+  it("does not invent an Opus pick when only paid overage remains for code", () => {
+    expect(pick("Implement the patch", false, true)?.model).toBe(ASTRA);
+    expect(pick("Implement the patch", true, false)?.model).toBe(OPUS);
+    expect(pick("Implement the patch", true, true)).toBeUndefined();
+  });
+  it("checks cooling and included capacity before offering a mechanical task", () => {
+    expect(pick("Extract dates: May 3", false)?.model).toBe(luna);
+    expect(pick("Extract dates: May 3", true)?.model).toBe(haiku);
+    expect(pick("Extract dates: May 3", true, true)).toBeUndefined();
+    expect(pick("Summarize this: A pear is green.", true)?.model).toBe(sonnet);
+    expect(pick("Retry the failed extraction", true)?.model).toBe(OPUS);
+    // The original leaf declared a file write. Only its strong model survives into a re-pick.
+    expect(pick("Extract dates: May 3", true, false, ASTRA)?.model).toBe(OPUS);
+  });
+});

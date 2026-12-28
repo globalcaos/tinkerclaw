@@ -92,13 +92,14 @@ describe("thalamus reserve (live ledger)", () => {
       return { ...snap([10]), windows: { "openai-codex": windows } };
     }
 
-    it("holds a week at 97 % and a 5-hour window at 90 %, never below", () => {
-      setUsageSnapshot(gpt([{ label: "Weekly", usedPercent: 96, resetAtMs: NOW + 40 * H }]));
+    it("holds a week at 90 % and a 5-hour window at 90 %, never below", () => {
+      setUsageSnapshot(gpt([{ label: "Weekly", usedPercent: 89, resetAtMs: NOW + 40 * H }]));
       expect(reserveBlocks(ASTRA, "worker", NOW)).toBeUndefined();
-      setUsageSnapshot(gpt([{ label: "Weekly", usedPercent: 97, resetAtMs: NOW + 40 * H }]));
+      setUsageSnapshot(gpt([{ label: "Weekly", usedPercent: 90, resetAtMs: NOW + 40 * H }]));
       expect(reserveBlocks(ASTRA, "worker", NOW)).toMatch(
-        /ChatGPT plan reserve: Weekly 97% \(limit 97%\)/,
+        /ChatGPT plan reserve: Weekly 90% \(limit 90%\)/,
       );
+      expect(reserveBlocks(ASTRA, "megachat", NOW)).toBeUndefined();
       expect(reserveBlocks("codex/gpt-6.3-astra", "worker", NOW)).toMatch(/ChatGPT plan reserve/);
       setUsageSnapshot(gpt([{ label: "5h", usedPercent: 89, resetAtMs: NOW + 2 * H }]));
       expect(reserveBlocks(ASTRA, "worker", NOW)).toBeUndefined();

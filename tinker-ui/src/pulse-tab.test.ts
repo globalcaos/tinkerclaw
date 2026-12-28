@@ -5,6 +5,7 @@ import { join } from "node:path";
 import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { healthMarker, renderPresenceGraphsHtml } from "./panels/presence-graph.js";
+import { dailyTokenGroup } from "./panels/token-users.js";
 
 const srcRoot = ["tinker-ui/src", "src"]
   .map((p) => join(process.cwd(), p))
@@ -34,7 +35,7 @@ const js = ts.transpileModule(
   { compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext } },
 ).outputText;
 
-type Metric = { id: string; template: string };
+type Metric = { updated_at?: number; id: string; template: string; source?: string };
 type Point = { ts: number; value: number };
 const graph = (id: string): Metric => ({ id, template: "sparkline" });
 const figure = (id: string): Metric => ({ id, template: "single-stat" });
@@ -53,6 +54,7 @@ async function load(
   metrics: Metric[],
   health: unknown[],
   points: (id: string) => Point[] | Promise<Point[]>,
+  snapshot = false,
 ) {
   const body = () => ({ innerHTML: "", dataset: {} as Record<string, string> });
   const kpis = body();
@@ -61,14 +63,16 @@ async function load(
     ensureExecPanel: () => ({
       querySelector: (q: string) => (q === "#exec-kpis-body" ? kpis : graphs),
     }),
-    execTokenGroup: async () => null,
+    dailyTokenGroup,
+    document: { documentElement: { dataset: { pulseTokens: snapshot ? "snapshot" : undefined } } },
+    execTokenGroup: vi.fn(async () => null),
     execAwaitGateway: async () => {},
     req: async (method: string, p: { id: string }) =>
       method === "control-panel.list"
         ? { metrics: metrics.map((m) => ({ ...m, class: "SNAPSHOT" })), health }
         : { observations: await points(p.id) },
     healthMarker,
-    renderPresenceGraphsHtml,
+    renderPresenceGraphsHtml: vi.fn(renderPresenceGraphsHtml),
     attachGraphInteractions: () => {},
     attachPresenceGraphs: () => {},
     renderKpiSparkline: () => "",
@@ -85,10 +89,145 @@ async function load(
       .replace(/<svg[\s\S]*?<\/svg>|<[^>]*>/g, " ")
       .replace(/\s+/g, " ")
       .trim();
-  return { kpis: text(kpis.innerHTML), graphs: text(graphs.innerHTML) };
+  return {
+    kpis: text(kpis.innerHTML),
+    graphs: text(graphs.innerHTML),
+    html: graphs.innerHTML,
+    local: scope.execTokenGroup,
+    groups: scope.renderPresenceGraphsHtml.mock.calls.at(-1)?.[0] ?? [],
+  };
 }
 
 describe("the Pulse tab", () => {
+  it("renders a single dated daily chart from pushed rows and preserves query failures", async () => {
+    const ts = Date.UTC(2026, 11, 24, 12);
+    const { graphs, html, local } = await load(
+      ["A", "B"].map((name) => ({
+        ...graph("graph.tokens.daily." + name),
+        source: "daily-tokens:" + name,
+        updated_at: name === "A" ? ts : ts + 5000,
+      })),
+      [],
+      (id) => (id.endsWith("A") ? [{ ts, value: 123 }] : timedOut()),
+      true,
+    );
+    expect(local).not.toHaveBeenCalled();
+    expect(html.match(/data-group="tokens"/g)).toHaveLength(1);
+    expect(html).toContain(new Date(ts).toISOString());
+    expect(graphs).toContain("per day · log scale");
+    expect(graphs).toContain("not loaded");
+  });
+
+  it("never queries pushed rows on a default installation and still calls its report", async () => {
+    const query = vi.fn(() => []);
+    const { local, html } = await load(
+      [{ ...graph("graph.tokens.daily.a"), source: "daily-tokens:A" }],
+      [],
+      query,
+    );
+    expect(local).toHaveBeenCalledOnce();
+    expect(query).not.toHaveBeenCalled();
+    expect(html).not.toContain('data-group="tokens"');
+  });
+
+  it("does not fall back to another report while a snapshot is empty", async () => {
+    const { local, html } = await load(
+      [{ ...graph("graph.tokens.daily.a"), source: "daily-tokens:A" }],
+      [],
+      () => [],
+      true,
+    );
+    expect(html).toContain("No token data yet.");
+    expect(local).not.toHaveBeenCalled();
+    expect(html).not.toContain('data-group="tokens"');
+  });
+
+  it("distinguishes a reported zero from a missing day and ignores an invalid timestamp", async () => {
+    const { html } = await load(
+      [{ ...graph("graph.tokens.daily.a"), source: "daily-tokens:A", updated_at: 1e30 }],
+      [],
+      () => [{ ts: Date.UTC(2026, 11, 26, 12), value: 0 }],
+      true,
+    );
+    expect(html).toContain('data-group="tokens"');
+    expect(html).not.toContain("pg-updated");
+    expect(html).not.toContain("No token data yet.");
+  });
+
+  it("shows a failed snapshot without drawing a false zero", async () => {
+    const { graphs, html } = await load(
+      [{ ...graph("graph.tokens.daily.a"), source: "daily-tokens:A" }],
+      [],
+      timedOut,
+      true,
+    );
+    expect(graphs).toContain("not loaded");
+    expect(html).not.toMatch(/NaN|Infinity|<circle[^>]*data-sid/);
+  });
+
+  it("keeps the configured site order and hides empty axes until a count is reported", async () => {
+    const metrics = ["a.example.org", "b.example.org"].map((host, i) => ({
+      ...graph("graph.website.public." + host),
+      source: "public-site:|Tag pending|" + (1 - i),
+    }));
+    const empty = await load(metrics, [], () => [], true);
+    const labels = (result: typeof empty) =>
+      result.groups.find((g) => g.key === "website")?.series.map((line) => line.label);
+    expect(labels(empty)).toEqual(["b.example.org", "a.example.org"]);
+    expect(empty.html).toContain('class="pg-body" hidden');
+    const regular = await load(metrics, [], () => []);
+    expect(labels(regular)).toEqual(["a.example.org", "b.example.org"]);
+    expect(regular.html).not.toContain('class="pg-body" hidden');
+    const active = await load(
+      metrics,
+      [],
+      (id) => (id.endsWith(".a.example.org") ? [{ ts: Date.UTC(2026, 11, 26), value: 0 }] : []),
+      true,
+    );
+    expect(labels(active)).toEqual(["b.example.org", "a.example.org"]);
+    expect(active.html).toContain('circle data-sid="1"');
+    expect(active.html).not.toContain('circle data-sid="0"');
+    expect(active.html).not.toMatch(/pg-site|pg-legend|example\.org/);
+    expect(active.html).toContain('class="pg-body"');
+    expect(active.html).not.toContain('class="pg-body" hidden');
+  });
+
+  it("keeps separate visit series and hover labels without a legend or captions", async () => {
+    const { graphs, html, groups } = await load(
+      [
+        { ...graph("graph.website.public.example.org"), source: "public-site:|Tag pending" },
+        {
+          ...graph("graph.webrequests.public.example.org"),
+          source: "public-site:2026-12-27|Origin logs",
+        },
+      ],
+      [],
+      (id) =>
+        id.startsWith("graph.webrequests.") ? [{ ts: Date.UTC(2026, 11, 27), value: 7 }] : [],
+    );
+    expect(graphs).toContain("GA4 sessions");
+    expect(groups.find((g) => g.key === "website")?.series[0]).toMatchObject({
+      label: "example.org",
+      points: [],
+    });
+    expect(graphs).toContain("filtered page requests");
+    expect(groups.find((g) => g.key === "webrequests")?.series[0]).toMatchObject({
+      label: "example.org",
+      points: [{ value: 7 }],
+    });
+    // 2026-12-28: daily visits as a 7-day moving average, said in one line under each site chart.
+    for (const key of ["website", "webrequests"]) {
+      const grp = groups.find((g) => g.key === key);
+      expect(grp?.title).toContain("7-day average");
+      expect(grp?.note).toContain("less than 7 days");
+      expect(grp?.series[0]).toMatchObject({ movingAverage: 7 });
+      expect(grp?.series[0].cumulative).toBeUndefined();
+    }
+    expect(html).not.toMatch(
+      /pg-site|pg-legend|example\.org|Counting since|Cumulative (sessions|origin)/,
+    );
+  });
+
   beforeEach(() => {
     vi.spyOn(console, "error").mockImplementation(() => {});
   });

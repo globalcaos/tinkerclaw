@@ -1,4 +1,4 @@
-// Look part projectEdit (2026-12-22, from Zen's page (Mia), INVENTORY rows 15-17): make projects and rename them from
+// Look part projectEdit: make projects and rename them from
 // the page. A "＋ New project" row on top of the projects list, "Convert to project" in a tab's right-click menu, and
 // "Rename" in a project's window, which changes only the title of its sheet. The server writes the sheet
 // (extensions/tinkerclaw-tinker/projects.ts, POST with action "create" or "rename"): it picks the file, inside the folder

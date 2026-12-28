@@ -35,3 +35,23 @@ export function openExternalLinksInNewTab(md: MarkdownIt): void {
  *  real name. Shared global regex: callers use it only through String.replace. */
 export const FS_PATH_CODE_RE =
   /<code(\s[^>]*)?>(~\/(?:[\p{L}\p{M}\p{N}·./_()+,'@#~-]|&amp;| (?!-\S|\s))*(?:[\p{L}\p{M}\p{N}·/_()+,'@#~-]|&amp;)|\/(?:home|usr|tmp|var|opt|etc|mnt|media|data|srv)\/(?:[\p{L}\p{M}\p{N}·./_()+,'@#~-]|&amp;| (?!-\S|\s))*(?:[\p{L}\p{M}\p{N}·/_()+,'@#~-]|&amp;))<\/code>/gu;
+
+/** FORK 2026-12-22 (a colleague could not open a PDF she was told to click): an agent hands over a
+ *  file with a `MEDIA:<path>` line, and the gateway's base prompt says the web UI renders it. This
+ *  UI had no code for that line, so it showed as dead text. Each such line outside a code fence
+ *  becomes a backtick path, which the `.fs-link` pass makes clickable; on a page loaded from
+ *  another machine the click fetches the file over the socket and opens it in a new tab. */
+export function mediaLinesToFsPaths(text: string): string {
+  let inFence = false;
+  return text
+    .split("\n")
+    .map((line) => {
+      if (/^\s*(```|~~~)/.test(line)) {
+        inFence = !inFence;
+        return line;
+      }
+      const m = inFence ? null : /^\s*MEDIA:\s*((?:~|)\/\S.*?)\s*$/.exec(line);
+      return m ? `📎 \`${m[1]}\`` : line;
+    })
+    .join("\n");
+}

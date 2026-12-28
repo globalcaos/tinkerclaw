@@ -159,12 +159,13 @@ describe("querySessionTree — subagent family expansion", () => {
     const spy = vi.spyOn(Database.prototype, "prepare");
     let sources: string[] = [];
     try {
+      querySessionEvents(tab, 10);
       querySessionTree(tab, 500);
       sources = spy.mock.calls.map(([s]) => s).filter((s) => s.includes("anatomy_events"));
     } finally {
       spy.mockRestore();
     }
-    expect(sources).toHaveLength(2);
+    expect(sources).toHaveLength(3);
     for (const sql of sources) {
       const args = Array.from({ length: sql.split("?").length - 1 }, () => 1);
       const plan = (
@@ -175,6 +176,11 @@ describe("querySessionTree — subagent family expansion", () => {
         .map((r) => r.detail)
         .join(" | ");
       expect(plan).toContain("USING INDEX idx_session_key");
+      // The exact session reads must stop at LIMIT, even on a long chat. The family spans keys.
+      if (sql.includes("session_key = ?")) {
+        expect(plan).toContain("idx_session_key_time");
+        expect(plan).not.toContain("TEMP B-TREE");
+      }
     }
   });
 

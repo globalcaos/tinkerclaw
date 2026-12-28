@@ -38,8 +38,8 @@ export function pickByShare(input: {
   const nowMs = input.nowMs ?? Date.now();
   const runtime = resolveGptRuntime(input.cfg);
   const blocked: string[] = [];
-  let held = false;
-  const offered = input.keys.flatMap((board) => {
+  // Auto cannot use an account's overage grant as a fallback for a worker or code job.
+  const candidates = input.keys.flatMap((board) => {
     const key = toGptRuntimeKey(board, runtime);
     if (input.allowed && !input.allowed(key) && !input.allowed(board)) {
       blocked.push(`${board}: not in this agent's model allowlist`);
@@ -48,21 +48,14 @@ export function pickByShare(input: {
     // FIVE-HOUR RESERVE (owner, 2026-12-24): leave ~10% of every Claude 5-hour window for the work already running.
     const reserve = input.reserve === false ? undefined : reserveBlocks(key, input.role, nowMs);
     if (reserve) {
-      held = true;
       blocked.push(`${board}: ${reserve}`);
       return [];
     }
     const why = thalamusRouteUnavailable(input.cfg, key, true, nowMs);
     if (!why) return [{ key, extraUsage: false }];
-    if (!thalamusRouteUnavailable(input.cfg, key, true, nowMs, true)) {
-      return [{ key, extraUsage: true }];
-    }
     blocked.push(`${board}: ${why}`);
     return [];
   });
-  // Paid credit comes after every plan with room: a plan the reserve holds still has room, so while one is held no
-  // pick goes onto paid extra usage (2026-12-25 review B2).
-  const candidates = held ? offered.filter((c) => !c.extraUsage) : offered;
   const outlooks = liveOutlooks(nowMs);
   const leadKey = roleLead(input.role);
   const ranked = rankByShare({

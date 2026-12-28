@@ -37,7 +37,7 @@ const WORDS = [
   "📦",
   "✓",
   "→",
-  "Wenlow",
+  "Scene",
   "ticket",
   "lane",
   "build",

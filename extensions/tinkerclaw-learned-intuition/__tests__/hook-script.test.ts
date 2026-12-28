@@ -109,6 +109,18 @@ describe("amygdala-pretooluse hook", () => {
     );
   });
 
+  it("checks enforced rules after an observation and records only the denial", () => {
+    const rules = [
+      { id: "NOTICE", source: "Fixture", scope: "all", enforce: false },
+      { id: "STOP", source: "Fixture", scope: "all", enforce: true, explanation: "test" },
+    ];
+    writeFileSync(join(dir, "policy.json"), JSON.stringify({ hookEnforcement: true, rules }));
+    const r = run({ tool_name: "Fixture", tool_input: {} });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain('"permissionDecision":"deny"');
+    expect(spool()).toEqual([expect.objectContaining({ decision: "deny", rule: "STOP" })]);
+  });
+
   it("does not deny when hookEnforcement is off", () => {
     writePolicy(false);
     const r = run({ tool_name: "Bash", tool_input: { command: "rm -rf /" } });

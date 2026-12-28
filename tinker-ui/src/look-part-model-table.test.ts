@@ -15,7 +15,7 @@ import {
 import { type LookPartId, partsOff, publishLook, resetLookPartsForTest } from "./look-parts.js";
 import { type LookChoices, lookText, readLookSetting } from "./look-settings.js";
 
-// Look part modelTable (2026-12-22, from Zen's page (Mia), INVENTORY row 25): the models as a table with price, quota,
+// Look part modelTable: the models as a table with price, quota,
 // tokens of 7 days and status, a header, and the first five rows until "more".
 
 const base = readLookSetting(undefined)!.defaults;

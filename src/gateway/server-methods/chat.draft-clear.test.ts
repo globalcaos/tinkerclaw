@@ -88,6 +88,8 @@ async function sendOn(sock: WebSocket, key: string, extra: Record<string, unknow
     ...extra,
   });
   expect(res.ok).toBe(true);
+  if (sock === page && extra.dispatchAgent !== false)
+    expect(res.payload).toMatchObject({ durable: true });
   await terminal;
 }
 
@@ -124,10 +126,17 @@ describe("chat.send and the gateway's draft", () => {
   test("a composer's confirmed send deletes the draft", async () => {
     page ??= await connectWebchatClient({ port });
     await rpcReq(page, "tinker.draft.set", { sessionKey: "main", text: "draft", clientAt: 1 });
-    await sendOn(page, "idem-draft-composer");
+    await sendOn(page, "idem-draft-composer", { message: "draft" });
     const after = (await draftOf(page)) as { text: string; updatedAt: number };
     expect(after.text).toBe("");
     expect(after.updatedAt).toBeGreaterThan(0); // a tombstone, so a second device clears its stale copy
+  });
+
+  test("a late send or panel tap preserves the next draft", async () => {
+    page ??= await connectWebchatClient({ port });
+    await rpcReq(page, "tinker.draft.set", { sessionKey: "main", text: "next", clientAt: 2 });
+    await sendOn(page, "idem-draft-next");
+    expect((await draftOf(page))?.text).toBe("next");
   });
 
   test("a probe (dispatchAgent:false) keeps the draft", async () => {

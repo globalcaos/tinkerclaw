@@ -15,9 +15,9 @@ import {
 import { type LookChoices, readLookSetting } from "./look-settings.js";
 import { FLAGS_KEY, getFlag, setFlag } from "./panels/ui-state.js";
 
-// Look part noTimeline (row 9, from Zen's page): stylesheet only since the 2026-12-23 review (finding 1). The bottom row
+// Look part noTimeline: stylesheet only since the 2026-12-23 review (finding 1). The bottom row
 // closes under body.look-part-no-timeline; the page's durable flag "topbar:timeline" is never written, so OFF needs no
-// memory and a cold start that forgets the part (the architect's Chrome clears site data on exit) shows develop's page again.
+// memory. Clearing site data on exit restores the default layout at the next start.
 
 const src = [
   process.cwd(),

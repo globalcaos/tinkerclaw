@@ -479,7 +479,7 @@ export function registerStuckGuard(api: OpenClawPluginApi, deps: GuardDeps) {
         const notes = G.takeNotes(d.deskFile, key, now);
         const block = G.claimedBlock({
           check: g.check,
-          fromTicket: G.wokenBy(event?.prompt ?? ""),
+          fromTicket: G.wokenByAll(event?.prompt ?? ""),
           notes,
           cli: d.ticketCli,
         });

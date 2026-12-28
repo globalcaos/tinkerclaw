@@ -347,7 +347,146 @@ describe("the ledger and the report command", () => {
     assert.equal(await readOwnHours(path.join(tmp, "none.sqlite")), null);
   });
 
-  it("`report` prints the owner's row and the peers' people; it writes nothing", async () => {
+  it("counts only committed appends, including late calls and gaps, across report runs", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const file = path.join(tmp, "delta.sqlite");
+    const cache = file + ".own-hours.json";
+    const readState = () => JSON.parse(fs.readFileSync(cache, "utf8")).state;
+    await makeLedger(file, [["2026-11-17T10:12:00Z", 1, 2, null, 3]]);
+    const writer = new DatabaseSync(file);
+    try {
+      writer.exec("PRAGMA journal_mode=WAL");
+      const initial = await readOwnHours(file);
+      assert.equal(readState().id, 1);
+      const old = fs.readFileSync(cache);
+      assert.equal(fs.statSync(cache).mode & 0o777, 0o600);
+      writer.exec(
+        "BEGIN; INSERT INTO calls(started_at,input_tokens) VALUES ('2026-11-17T10:02:00Z', 11)",
+      );
+      assert.deepEqual(await readOwnHours(file), initial);
+      assert.equal(readState().stamp, JSON.parse(old).state.stamp);
+      assert.deepEqual(fs.readFileSync(cache), old);
+      writer.exec(`COMMIT;
+        INSERT INTO calls(id,started_at,output_tokens) VALUES(30000,'2026-11-16T05:23:00Z', 9);
+        INSERT INTO calls(started_at,output_tokens) VALUES ('bad date', 1234)`);
+      const expected = [
+        { hour: "2026-11-16T05", calls: 1, total: 9 },
+        { hour: "2026-11-17T10", calls: 2, total: 17 },
+      ];
+      assert.deepEqual(await readOwnHours(file), expected);
+      assert.equal(readState().id, 30001);
+      assert.deepEqual(await readOwnHours(file), expected);
+      fs.writeFileSync(cache, '{"state":');
+      assert.deepEqual(await readOwnHours(file), expected);
+      const broken = JSON.parse(fs.readFileSync(cache, "utf8"));
+      broken.state.hours[0].total++;
+      fs.writeFileSync(cache, JSON.stringify(broken));
+      assert.deepEqual(await readOwnHours(file), expected);
+    } finally {
+      writer.close();
+    }
+  });
+
+  it("uses the saved prefix with real call ids, ignored inserts and a new connection", async (t) => {
+    if (process.platform !== "linux" || !fs.existsSync("/proc/thread-self/io")) return t.skip();
+    const { DatabaseSync } = await import("node:sqlite");
+    const file = path.join(tmp, "named.sqlite");
+    const dir = file + ".own-hours.json.measure";
+    const db = new DatabaseSync(file);
+    db.exec(`PRAGMA journal_mode=WAL;
+      CREATE TABLE calls(id INTEGER PRIMARY KEY AUTOINCREMENT, call_id TEXT UNIQUE NOT NULL,
+        started_at TEXT, input_tokens INTEGER, output_tokens INTEGER,
+        cache_read_tokens INTEGER, cache_write_tokens INTEGER)`);
+    const add = db.prepare(
+      "INSERT OR IGNORE INTO calls(call_id,started_at,input_tokens) VALUES (?, '2026-11-17T10:12:00Z', ?)",
+    );
+    try {
+      add.run("first-call", 1);
+      await readOwnHours(file);
+      fs.mkdirSync(dir);
+      add.run("first-call", 77);
+      add.run("next-call", 4);
+      const original = [file, file + "-wal"].map((name) => fs.readFileSync(name));
+      assert.deepEqual(await readOwnHours(file), [{ hour: "2026-11-17T10", calls: 2, total: 5 }]);
+      assert.deepEqual(
+        [file, file + "-wal"].map((name) => fs.readFileSync(name)),
+        original,
+      );
+      const [sample] = fs.readdirSync(dir);
+      const stats = JSON.parse(fs.readFileSync(path.join(dir, sample), "utf8"));
+      assert.equal(stats.from, 1);
+      assert.equal(stats.to, 3);
+      assert.ok(stats.bytes > 0);
+      assert.ok(!fs.readFileSync(file + ".own-hours.json", "utf8").includes("first-call"));
+    } finally {
+      db.close();
+    }
+  });
+
+  it("resumes a cold read after interruption without double counting the prefix", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const file = path.join(tmp, "resume.sqlite");
+    await makeLedger(file, []);
+    const writer = new DatabaseSync(file);
+    writer.exec(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<5000)
+      INSERT INTO calls(started_at,input_tokens) SELECT '2026-11-17T10:12:00Z',1 FROM seq`);
+    writer.close();
+    const cache = file + ".own-hours.json";
+    const script = `
+      import fs from "node:fs";
+      import {readOwnHours} from ${JSON.stringify(new URL("./own-usage.mjs", import.meta.url).href)};
+      const rename = fs.renameSync;
+      fs.renameSync = (src, dest) => {
+        rename(src, dest);
+        if (dest === process.argv[1] + ".own-hours.json") process.exit(77);
+      };
+      await readOwnHours(process.argv[1]);
+    `;
+    assert.throws(
+      () => execFileSync(process.execPath, ["--input-type=module", "-e", script, file]),
+      { status: 77 },
+    );
+    assert.equal(JSON.parse(fs.readFileSync(cache, "utf8")).state.id, 4096);
+    assert.deepEqual(await readOwnHours(file), [
+      { hour: "2026-11-17T10", calls: 5000, total: 5000 },
+    ]);
+  });
+
+  it("rebuilds after replacement, truncation, same-inode regrowth and rotation", async () => {
+    const { DatabaseSync } = await import("node:sqlite");
+    const file = path.join(tmp, "replace.sqlite");
+    const date = "2026-11-17T10:12:00Z";
+    const call = (n) => [date, n, null, null, null];
+    await makeLedger(file, [call(1), call(2), call(3)]);
+    assert.equal((await readOwnHours(file))[0].total, 6);
+    await makeLedger(file + ".new", [call(1), call(99), call(3)]);
+    fs.renameSync(file + ".new", file);
+    assert.equal((await readOwnHours(file))[0].total, 103);
+    // Restore in place with the same endpoints, page count, ids and number of rows.
+    await makeLedger(file + ".restore", [call(1), call(72), call(3)]);
+    const inode = fs.statSync(file).ino;
+    fs.writeFileSync(file, fs.readFileSync(file + ".restore"));
+    assert.equal(fs.statSync(file).ino, inode);
+    assert.equal((await readOwnHours(file))[0].total, 76);
+    const db = new DatabaseSync(file);
+    try {
+      db.exec("DELETE FROM calls WHERE id > 1");
+      assert.deepEqual(await readOwnHours(file), [{ hour: "2026-11-17T10", calls: 1, total: 1 }]);
+      db.exec(`DELETE FROM calls; INSERT INTO calls(id,started_at,input_tokens)
+        VALUES(1,'${date}',5),(2,'${date}',10)`);
+      assert.equal((await readOwnHours(file))[0].total, 15);
+      db.exec("DELETE FROM calls");
+      assert.deepEqual(await readOwnHours(file), []);
+    } finally {
+      db.close();
+    }
+    fs.renameSync(file, file + ".old");
+    assert.equal(await readOwnHours(file), null);
+    await makeLedger(file, [call(42)]);
+    assert.equal((await readOwnHours(file))[0].total, 42);
+  });
+
+  it("`report` prints the owner's row and the peers' people; it never writes the ledger", async () => {
     // Dates come from today: the axis ends on the day the command runs.
     const today = usageDayIn(TZ)(new Date());
     const office = { ...OFFICE, days: [dayMinus(today, 2), dayMinus(today, 1), today] };

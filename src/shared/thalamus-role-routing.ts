@@ -1,5 +1,6 @@
 import { toGptBoardKey } from "./gpt-runtime.js";
-import { quotaShareOn } from "./thalamus-code-rule.js";
+import { taskCostLead, type TaskCostClass } from "./rel-cost-table.js";
+import { isCodeWork, quotaShareOn } from "./thalamus-code-rule.js";
 import {
   classifyTaskDomain,
   domainStrengthFor,
@@ -32,6 +33,68 @@ export const THALAMUS_ROLE_LEAD: Readonly<Partial<Record<ThalamusRole, string>>>
   worker: ASTRA,
   slave: ASTRA,
 };
+
+const SONNET_56 = "claude-code/claude-sonnet-5-6";
+const LUNA = "openai-codex/gpt-6-luna";
+const HAIKU = "claude-code/claude-haiku-5-5";
+
+export type TaskRoute = { kind: TaskCostClass; pair: readonly string[]; lead: string };
+
+/**
+ * Auto only. The caller retains explicit selections and passes the sticky code mark.
+ * Small models need one closed instruction with its source inline. No file writes,
+ * external actions, follow-ups or open-ended judgement. A retry gets the strong pair.
+ * Undo: OPENCLAW_THALAMUS_TASK_COST=off restores both old role pairs and leads.
+ */
+export function taskRoute(
+  role: ThalamusRole,
+  prompt: string,
+  opts: { code?: boolean; writes?: readonly string[]; previousModel?: string } = {},
+): TaskRoute | undefined {
+  if (
+    role === "megachat" ||
+    !quotaShareOn() ||
+    (typeof process !== "undefined" && process.env.OPENCLAW_THALAMUS_TASK_COST === "off")
+  )
+    return;
+  const route = (kind: TaskCostClass, pair: readonly string[], lead = ASTRA): TaskRoute => ({
+    kind,
+    pair,
+    lead: taskCostLead(kind, pair, lead),
+  });
+  const strong = THALAMUS_ROLE_PAIRS.worker;
+  if (opts.code || isCodeWork(prompt, opts)) return route("code", strong);
+  const text = prompt.trim();
+  if (
+    // A managed re-pick has the original model but may not have the declared writes.
+    (opts.previousModel && strong.includes(toGptBoardKey(opts.previousModel))) ||
+    opts.writes?.length ||
+    /\b(retry|try again|failed|wrong|low confidence|uncertain|review|verify|audit|design|debug|implement|script|code|patch|execute|deploy|publish|send|run|tool|research|investigate|plan|decide)\b/i.test(
+      text,
+    )
+  ) {
+    return route("long", strong);
+  }
+  const supplied = text.length <= 4000 && /^([^:\n]{1,100}):\s*(\S[\s\S]*)$/.exec(text);
+  if (supplied) {
+    const instruction = supplied[1]!.trim();
+    if (
+      /^(?:count (?:the )?(?:lines|words|rows)|sort (?:the )?(?:lines|names|list)(?: alphabetically)?|extract (?:the )?(?:dates|emails?|email addresses|numbers)|(?:re)?format (?:the )?(?:json|csv))$/i.test(
+        instruction,
+      )
+    ) {
+      return route("scan", [HAIKU, LUNA], HAIKU);
+    }
+    if (
+      /^(?:summari[sz]e|translate)(?: (?:this|the following)(?: text)?)?(?: (?:to|into) [a-z]+)?$/i.test(
+        instruction,
+      )
+    ) {
+      return route("short", [SONNET_56, ASTRA]);
+    }
+  }
+  return role === "slave" ? route("helper", [SONNET_56, ASTRA]) : route("long", strong);
+}
 
 /** The pair a role draws on now: the one above, or the pair of 2026-12-08 with the share switched off. */
 export function rolePair(role: ThalamusRole): readonly string[] {

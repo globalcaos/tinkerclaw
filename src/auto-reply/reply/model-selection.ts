@@ -85,6 +85,7 @@ import {
   THALAMUS_FIXED_EFFORT,
   rolePair,
   roleLead,
+  taskRoute,
   type ThalamusRole,
 } from "../../shared/thalamus-role-routing.js";
 import {
@@ -687,7 +688,10 @@ export async function createModelSelectionState(params: {
       : undefined);
   const autoFirstKey = autoRow ? toGptBoardKey(autoRow.key) : THALAMUS_CHAT_FIRST_KEY;
   // ROLE LEADS (2026-12-21): Astra leads workers and slaves, the row (Opus) leads mega-chats, Opus leads their code.
-  const roleLeadModel = chatRole ? roleLead(chatRole) : undefined;
+  const task = chatRole
+    ? taskRoute(chatRole, params.promptText ?? "", { code: codeActive })
+    : undefined;
+  const roleLeadModel = task?.lead ?? (chatRole ? roleLead(chatRole) : undefined);
   const roleLeadKey = roleLeadModel ? toGptBoardKey(roleLeadModel) : undefined;
   const leadKey = roleLeadKey ?? (codeActive ? toGptBoardKey(THALAMUS_CODE_KEY) : autoFirstKey);
   const rolePickedAt = Date.now();
@@ -722,7 +726,7 @@ export async function createModelSelectionState(params: {
     // model must not change which verified seats can serve this role.
     const built = Object.entries(catalog).flatMap(([key, entry]) => {
       const boardKey = toGptBoardKey(key);
-      const pair = codeActive ? codeKeys() : rolePair(role);
+      const pair = codeActive ? codeKeys() : role === chatRole && task ? task.pair : rolePair(role);
       if (boardKey !== leadKey && !pair.includes(boardKey)) return [];
       const runtimeKey = toGptRuntimeKey(boardKey, runtime);
       const exclude = (reason: string): never[] => {
@@ -740,6 +744,7 @@ export async function createModelSelectionState(params: {
       if (unavailable) {
         // Only on paid extra usage: kept as a candidate, ranked after every model with subscription room.
         if (
+          (task && role === chatRole) ||
           !mayUseClaudeExtra(boardKey, leadKey) ||
           thalamusRouteUnavailable(cfg, runtimeKey, true, nowMs, true)
         ) {
@@ -754,6 +759,8 @@ export async function createModelSelectionState(params: {
       const cost = relCostLookup(boardKey);
       if (cost === undefined) return exclude("missing price");
       const billing = billingForKey(boardKey);
+      if (task && role === chatRole && billing.extraUsageUntilMs !== undefined)
+        return exclude("extra usage");
       return frontierRungsFor(boardKey, entry.intelligenceIndex, cost).map((rung) => ({
         ...rung,
         runtimeKey,
@@ -787,7 +794,7 @@ export async function createModelSelectionState(params: {
         role: chatRole,
         promptText: params.promptText ?? "",
         candidates: chatCandidates,
-        ...(codeActive ? { pair: codeKeys() } : {}),
+        ...(codeActive ? { pair: codeKeys() } : task ? { pair: task.pair } : {}),
         preferredKey: leadKey,
         rowKey: autoFirstKey,
         preferredEffort: autoRow?.effort,
@@ -1006,6 +1013,7 @@ export async function createModelSelectionState(params: {
         `[thalamus-auto] session=${sessionKey ?? "(none)"} role=${role} bias=${autoBiasIdx ?? "unset"} row=${autoTier}` +
           ` rowModel=${autoRow?.key ?? "(unset)"} rowEffort=${autoRow?.effort ?? "(unset)"}` +
           ` chose=${pick.runtimeKey} effort=${pick.effort}` +
+          (task ? ` taskCost=${task.kind}` : "") +
           (pick.extraUsage ? " billing=claude-extra-usage" : "") +
           (share
             ? ` switch=${QUOTA_SHARE_KIND}${codeActive ? ` code=${codeCheck.why ?? "words"}` : ""}${yielded ? ` replaced-agent-pin=${storedKeyForCode}` : ""} ${shareLine}${exclusions.size ? ` excluded=${[...exclusions].join(", ")}` : ""}`
@@ -1468,7 +1476,20 @@ export async function createModelSelectionState(params: {
     !codeWait &&
     reserveBlocks(autoWalkKey, chatRole),
   );
-  if (reserveWait) {
+  // The ordinary Auto walk can leave the default in place when it found no eligible
+  // model. Never let a task route fall through to an unverified or paid default.
+  const taskWait = Boolean(
+    task &&
+    !role &&
+    !codeWait &&
+    !reserveWait &&
+    thalamusRouteUnavailable(cfg, autoWalkKey, true, rolePickedAt),
+  );
+  if (taskWait) {
+    console.log(
+      `[thalamus-auto] session=${sessionKey} role=${chatRole} taskCost=${task?.kind} chose=(none) subscription=wait`,
+    );
+  } else if (reserveWait) {
     console.log(
       `[thalamus-auto] session=${sessionKey ?? "(none)"} role=${chatRole} reserve=wait chose=(none)` +
         ` held=${autoWalkKey} reason=${reserveBlocks(autoWalkKey, chatRole)}`,
@@ -1492,7 +1513,7 @@ export async function createModelSelectionState(params: {
     ...(!hasExplicitModelSelection ? { thalamusAutoChat: true } : {}),
     ...(role && (thalamusRoute ? { thalamusStrictFallback: true } : { thalamusNoCapacity: role })),
     ...(codeWait ? { thalamusNoCapacity: "code" as const } : {}),
-    ...(reserveWait && chatRole ? { thalamusNoCapacity: chatRole } : {}),
+    ...((reserveWait || taskWait) && chatRole ? { thalamusNoCapacity: chatRole } : {}),
     ...(localHostDown?.state === "keep-local" ? { thalamusNoCapacity: "local" as const } : {}),
     ...(localHostDown?.state === "stand-in"
       ? {

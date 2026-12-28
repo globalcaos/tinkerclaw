@@ -668,10 +668,10 @@ export const EEG_COST_LADDER_DOC: readonly (readonly [string, number])[] = [
   ["codex/gpt-5.6-terra", 3.02], // 2026-12-26 Pro subscription measurement (was 2.95px).
   ["tencent/hy3", 3.07], // 0.528 — re-checked 2026-09-19 live (Tencent took cheapest back; DeepInfra $0.435 gone)
   ["xiaomi/mimo-v2.6-pro", 4.3], // 0.7395 (GMICloud bf16, −5.6%; was 0.783 DeepInfra via OR) — re-checked 2026-10-28 live endpoints
-  ["z-ai/glm-5.3", 4.65], // re-priced 2026-12-25 live endpoints (was 6.4px). 0.8 (Tenstorrent fp8, -27%). Earlier: 1.1 (Fireworks, was 8.14px at Wafer fp4 $1.40, -21%) — re-checked 2026-12-09 live endpoints
   ["minimax/minimax-m3", 5.12], // re-priced 2026-10-27 live endpoints (was 5.58px). 0.96 (CoreWeave, −20% vs the OR list the table carried) — re-checked 2026-10-01 live endpoints
   ["claude-fable-5", 5.68], // 2026-10-10 seat re-measurement (was 6.62); 2026-09-23 measured-seat re-base
   ["qwen/qwen3.8-27b", 6.1], // re-priced 2026-11-19 (was 7.27px): 1.05 StreamLake cheapest, was Chutes $1.25. Earlier: re-priced 2026-10-26 live endpoints (was 2.91px). 0.5 (Tenstorrent fp4, -60%; was Chutes $1.25) — re-checked 2026-10-16 live endpoints
+  ["z-ai/glm-5.3", 6.4], // Fireworks $1.10 output on 2026-12-28 (was 4.65px).
   ["openai-codex/gpt-5.5", 7.54], // 2026-12-26 Pro subscription measurement (was 7.38px).
   ["z-ai/glm-5.2", 8.37], // re-priced 2026-11-26 live endpoints (was 3.45px). Earlier: re-priced 2026-11-22 live endpoints (was 5.53px). 0.594 (Baidu fp8, -37%; was StreamLake 0.9504). Earlier: re-priced 2026-11-21 live endpoints (was 8.37px). 0.9504 (StreamLake, -34%; was DeepInfra $1.44). Earlier: re-priced 2026-10-26 live endpoints (was 3.45px). 0.594 (Baidu fp8, -59%; was DeepInfra, our route, $1.44) — re-checked 2026-10-24 live endpoints (was 8.37px)
   ["deepseek/deepseek-v4-pro-0813", 10.13], // 2026-12-26 OpenRouter seller price (was 11.51px).
@@ -813,10 +813,10 @@ export const EEG_COST_LOG_LADDER_DOC: readonly (readonly [string, number])[] = [
   ["codex/gpt-5.6-terra", 13.86], // 2026-12-26 Pro subscription measurement (was 13.78px).
   ["tencent/hy3", 13.91], // 0.528 — re-checked 2026-09-19 live (Tencent took cheapest back; DeepInfra $0.435 gone)
   ["xiaomi/mimo-v2.6-pro", 15.03], // 0.7395 (GMICloud bf16, −5.6%; was 0.783 DeepInfra via OR) — re-checked 2026-10-28 live endpoints
-  ["z-ai/glm-5.3", 15.29], // re-priced 2026-12-25 live endpoints (was 16.35px). 0.8 (Tenstorrent fp8, -27%). Earlier: 1.1 (Fireworks, was 17.14px at Wafer fp4 $1.40) — re-checked 2026-12-09 live endpoints
   ["minimax/minimax-m3", 15.61], // re-priced 2026-10-27 live endpoints (was 15.89px). 0.96 (CoreWeave, −20% vs the OR list the table carried) — re-checked 2026-10-01 live endpoints
   ["claude-fable-5", 15.95], // 2026-10-10 seat re-measurement (was 16.46); 2026-09-23 measured-seat re-base
   ["qwen/qwen3.8-27b", 16.19], // re-priced 2026-11-19 (was 16.77px): 1.05 StreamLake cheapest, was Chutes $1.25. Earlier: re-priced 2026-10-26 live endpoints (was 13.73px). 0.5 (Tenstorrent fp4, -60%; was Chutes $1.25) — re-checked 2026-10-16 live endpoints
+  ["z-ai/glm-5.3", 16.35], // Fireworks $1.10 output on 2026-12-28 (was 15.29px).
   ["openai-codex/gpt-5.5", 16.89], // 2026-12-26 Pro subscription measurement (was 16.82px).
   ["z-ai/glm-5.2", 17.24], // re-priced 2026-11-26 live endpoints (was 14.3px). Earlier: re-priced 2026-11-22 live endpoints (was 15.86px). 0.594 (Baidu fp8, -37%; was StreamLake 0.9504). Earlier: re-priced 2026-11-21 live endpoints (was 17.24px). 0.9504 (StreamLake, -34%; was DeepInfra $1.44). Earlier: re-priced 2026-10-26 live endpoints (was 14.3px). 1.44 (DeepInfra, our route, -20%; was $1.80) — re-checked 2026-10-24 live endpoints
   ["deepseek/deepseek-v4-pro", 17.39], // 2026-12-26 OpenRouter seller price (was 17.37px).

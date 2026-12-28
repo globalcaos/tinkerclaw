@@ -95,6 +95,31 @@ describe("prompt ledger transcript proof", () => {
     });
   });
 
+  // 2026-12-28 (joined wakes): the queue joins waiting wakes of different tickets into one row, "\n\n" between them.
+  // Each wake's key is on that row; each wake's words lead one part of it, not the row.
+  it("proves every wake of a joined row, not only the first, and only once it has an answer", () => {
+    const wakeA = "⟦AGENT:Beds⟧ turn finished, continue\n⟦FROM⟧ agent:main:tinker:a\n⟦TASK⟧ Dig";
+    const wakeB = "⟦AGENT:Pond⟧ turn finished, continue\n⟦FROM⟧ agent:main:tinker:b\n⟦TASK⟧ Fill";
+    const joined = {
+      role: "user",
+      idempotencyKey: "wb",
+      supersededIdempotencyKeys: ["wa"],
+      content: [
+        {
+          type: "text",
+          text: `[Sun 2026-12-27 15:25 GMT+1] ${wakeA}\n\n[Sun 2026-12-27 15:26 GMT+1] ${wakeB}`,
+        },
+      ],
+    };
+    const answer = { role: "assistant", stopReason: "stop", content: "Both handled." };
+    expect(isAnsweredInTranscript([joined, answer], "wb", wakeB)).toBe(true);
+    expect(isAnsweredInTranscript([joined, answer], "wa", wakeA)).toBe(true);
+    expect(isAnsweredInTranscript([joined], "wb", wakeB)).toBe(false);
+    expect(isAnsweredInTranscript([joined, answer], "wb", "⟦AGENT:Other⟧ turn finished")).toBe(
+      false,
+    );
+  });
+
   it("still sees a turn with only tool calls and a warning as unanswered", () => {
     const other = { role: "toolResult", toolName: "exec", content: [{ type: "text", text: "ok" }] };
     expect(isAnsweredInTranscript([prompt, toolCall, other, warning], "k1")).toBe(false);

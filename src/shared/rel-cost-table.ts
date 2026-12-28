@@ -269,6 +269,11 @@ export const REL_COST_TABLE: { modelMatch: RegExp; relCost: number }[] = [
   { modelMatch: /^deepinfra\/tencent\/hy4$/i, relCost: 2.501 },
   { modelMatch: /^deepinfra\/thinkingmachines\/inkling-2-small$/i, relCost: 1 },
   { modelMatch: /^deepinfra\/thinkingmachines\/inkling-2-mini$/i, relCost: 0.3 },
+  // Standard OpenAI output rates per million tokens, checked 2026-12-27
+  // against developers.openai.com/api/docs/models/{o3,gpt-4.1,gpt-4o}.
+  { modelMatch: /^openai\/o3$/i, relCost: 8 },
+  { modelMatch: /^openai\/gpt-4\.1$/i, relCost: 8 },
+  { modelMatch: /^openai\/gpt-4o$/i, relCost: 10 },
   // GPT-5.4 comparison at standard API rates. No change to the Codex subscription.
   { modelMatch: /^(?:openrouter\/)?openai\/gpt-5\.4$/i, relCost: 15 },
   { modelMatch: /^openrouter\/tencent\/hy4\.1-flash$/i, relCost: 0.1405 },
@@ -342,7 +347,7 @@ export const REL_COST_TABLE: { modelMatch: RegExp; relCost: number }[] = [
   //    rows below — regex order decides, and the generic rows misprice these by up
   //    to 6× (a K2.6 dot priced as a K3 dot is a lie the chart cannot walk back).
   // 2026-12-05 arrivals, OpenRouter live list $/Mtok in/out; above the generic /glm/ and /minimax/ rows.
-  { modelMatch: /glm-5\.4/i, relCost: 1 }, // 2026-12-26 Thinking Machines $0.24/$1. Previously: re-checked 2026-12-25 live endpoints. $0.18/$3.00 Thinking Machines fp4 cheapest, 100% uptime (was $4.40, -32%; DeepInfra $3.74 next). Earlier: $1.40/$4.40 (Z.AI and four others; PrimeIntellect $4.00)
+  { modelMatch: /glm-5\.4/i, relCost: 2 }, // Thinking Machines fp4 $0.24/$2 on 2026-12-27, up from $1 output.
   { modelMatch: /minimax-m4/i, relCost: 3.1 }, // $0.80/$3.10 MiniMax, the only seat
   { modelMatch: /qwen4-max/i, relCost: 4.275 }, // $1.425/$4.275 Alibaba, the only seat
   { modelMatch: /qwen4-35b/i, relCost: 0.144 }, // re-checked 2026-12-09 live endpoints. $0.024/$0.144 Darkbloom int4 cheapest, 100% uptime (was PrimeIntellect $0.18, -20%; PrimeIntellect fp8 now second). Earlier: re-checked 2026-12-08 $0.03/$0.18 PrimeIntellect (was $0.36, -50%). Earlier: $0.06/$0.36
@@ -398,7 +403,7 @@ export const REL_COST_TABLE: { modelMatch: RegExp; relCost: number }[] = [
   { modelMatch: /nex-n2/i, relCost: 1.0 }, // nex-n2-pro $0.250/$1.000
   { modelMatch: /solar-pro/i, relCost: 0.6 }, // re-checked 2026-12-08 live endpoints. $0.15/$0.6 Upstage cheapest (was $0.12, +400%). Earlier: $0.030/$0.120
   { modelMatch: /glm-5\.3-flash/i, relCost: 0.125 }, // re-checked 2026-12-18 live endpoints. $0.0375/$0.125 Fireworks cheapest, 100% uptime (was $0.0784, +59%; Wafer $0.184 next). Earlier: re-checked 2026-11-20 live endpoints. $0.0399/$0.0784 Relace cheapest (was Relace $0.0513/$0.0701, +11.8%; Darkbloom $0.18 and Wafer $0.184 next). Earlier: re-checked 2026-10-27 live endpoints. $0.0513/$0.0701 Relace cheapest sane seat (was Relace $0.0413/$0.0758, -8%; OpenInference lists $0.0986 in / $0.0173 out, an output price below its input, held out again; DeepInfra, our route, $0.15/$0.50). Earlier: re-checked 2026-10-26 live endpoints. $0.0413/$0.0758 Relace cheapest sane seat (was OpenInference $0.0665/$0.0698, +9%; OpenInference now lists $0.0765 in / $0.0100 out, an output price below its input, read as a listing glitch and not used). Earlier: re-checked 2026-10-25 live endpoints. $0.0665/$0.0698 OpenInference cheapest (was Relace $0.0304/$0.0852, -18%). Earlier: re-checked 2026-10-24 live endpoints. $0.0304/$0.0852 Relace cheapest (was OpenInference $0.059/$0.16, -47%; Darkbloom $0.18 and Wafer $0.20 next; DeepInfra, our route, unchanged at $0.075/$0.25). Earlier: re-checked 2026-10-20 live endpoints. $0.059/$0.16 OpenInference cheapest (was OpenInference $0.048/$0.20, -20%; DeepInfra, our route, unchanged at $0.075/$0.25). Earlier: re-checked 2026-10-18 live endpoints. $0.048/$0.20 OpenInference cheapest (was StreamLake $0.075/$0.25, -20%). Earlier: re-checked 2026-10-17 live endpoints. $0.075/$0.25 StreamLake and DeepInfra (our route) cheapest (was StreamLake $0.0435/$0.145, +72%). Earlier: re-checked 2026-10-14 live endpoints. $0.0435/$0.145 StreamLake cheapest (was DeepInfra $0.075/$0.25, -42%; InferenceNet $0.15 next; DeepInfra, our route, unchanged).
-  { modelMatch: /glm-5\.3/i, relCost: 0.8 }, // re-checked 2026-12-25 live endpoints. $0.40/$0.80 Tenstorrent fp8 cheapest, 100% uptime (was Fireworks $1.10, -27%; Fireworks spot/flex $1.10 next). Earlier: re-checked 2026-12-09 live endpoints. $0.35/$1.10 Fireworks cheapest, 100% uptime (was Wafer fp4 $1.40, -21%; Relace $1.32 next). Earlier: re-checked 2026-10-19 live endpoints. $0.079/$1.40 Wafer fp4 cheapest (was Sail Research $0.50/$1.505, -7%; Inceptron $0.55/$1.40 ties on output). Earlier: re-checked 2026-10-16 live endpoints. $0.50/$1.505 Sail Research cheapest (was Novita $0.70/$2.20, -32%; Inceptron $2.20 next; DeepInfra, our route, unchanged). Earlier: re-checked 2026-10-09 live endpoints. $0.70/$2.20 Novita cheapest (was $0.42/$1.32, +67%; DeepInfra, our route, unchanged at $0.5625/$2.50). OR list $0.07/$7.00 is a cheap-input seat, not the buy
+  { modelMatch: /glm-5\.3/i, relCost: 1.1 }, // 2026-12-28 Fireworks $0.35/$1.10. Tenstorrent rose from $0.80 to $2.50 output. Previously: re-checked 2026-12-25 live endpoints. $0.40/$0.80 Tenstorrent fp8 cheapest, 100% uptime (was Fireworks $1.10, -27%; Fireworks spot/flex $1.10 next). Earlier: re-checked 2026-12-09 live endpoints. $0.35/$1.10 Fireworks cheapest, 100% uptime (was Wafer fp4 $1.40, -21%; Relace $1.32 next). Earlier: re-checked 2026-10-19 live endpoints. $0.079/$1.40 Wafer fp4 cheapest (was Sail Research $0.50/$1.505, -7%; Inceptron $0.55/$1.40 ties on output). Earlier: re-checked 2026-10-16 live endpoints. $0.50/$1.505 Sail Research cheapest (was Novita $0.70/$2.20, -32%; Inceptron $2.20 next; DeepInfra, our route, unchanged). Earlier: re-checked 2026-10-09 live endpoints. $0.70/$2.20 Novita cheapest (was $0.42/$1.32, +67%; DeepInfra, our route, unchanged at $0.5625/$2.50). OR list $0.07/$7.00 is a cheap-input seat, not the buy
   { modelMatch: /glm-5\.1/i, relCost: 3.036 }, // 2026-12-26 StreamLake $0.966/$3.036. Previously: re-checked 2026-10-27 live endpoints. $0.90/$2.90 Chutes fp8 cheapest (was StreamLake $0.966/$3.036, -4%; StreamLake unchanged). Earlier: $0.966/$3.036 — re-checked 2026-09-10 live endpoints (StreamLake still cheapest)
   { modelMatch: /glm-5\.2/i, relCost: 1.44 }, // re-checked 2026-11-26 live endpoints. $0.45/$1.44 DeepInfra, our route, fp4 cheapest healthy seat: Baidu promo gone (was $0.594, +142%). Earlier: re-checked 2026-11-22 live endpoints. $0.189/$0.594 Baidu fp8 cheapest, 100% uptime (was StreamLake $0.2376/$0.9504, -37%; StreamLake $0.88 next; Baidu's price comes and goes, see 2026-10-24 and 10-26 below). Earlier: re-checked 2026-11-21 live endpoints. $0.2376/$0.9504 StreamLake cheapest (was DeepInfra $0.45/$1.44, -34%). Earlier: re-checked 2026-10-26 live endpoints. $0.45/$1.44 DeepInfra, our route, fp4 cheapest, 100% uptime (was Baidu $0.189/$0.594, +142%: Baidu promo ended, now $4.40; StreamLake $1.93 next). Earlier: re-checked 2026-10-24 live endpoints. $0.189/$0.594 Baidu fp8 cheapest, 100% uptime (was DeepInfra, our route, $0.45/$1.44, -59%; StreamLake $0.88 next; DeepInfra unchanged). Earlier: re-checked 2026-10-23 live endpoints. $0.45/$1.44 DeepInfra (our route) cheapest, new fp4 listing (was DeepInfra $0.5625/$1.80, -20%). Earlier: re-checked 2026-10-16 live endpoints. $0.5625/$1.80 DeepInfra (our route) cheapest again (was Decart $0.273/$1.68, +7%). Earlier: re-checked 2026-10-10 live endpoints. $0.273/$1.68 Decart cheapest (was DeepInfra $0.5625/$1.80, -7%; DeepInfra, our route, unchanged). OR list $0.0112/$12 is a cheap-input seat.
   // FORK 2026-08-15: `/glm-5(?![.\d])/i` blocks a following digit or dot, but NOT a
@@ -414,7 +419,7 @@ export const REL_COST_TABLE: { modelMatch: RegExp; relCost: number }[] = [
   // at $0.220/$0.660 — confirmed via /api/v1/models/deepseek/deepseek-v4-flash-vision-exp/endpoints.
   // The 2026-08-27 "correction" to $1.32 was wrong; the $0.66 this pass wrote is real.
   { modelMatch: /deepseek-v4-flash-vision/i, relCost: 0.5174 }, // $0.1725/$0.5174 — re-checked 2026-11-19 live endpoints (DeepInfra cheapest, uptime not reported; was DeepInfra $0.2156/$0.6468, -20%, which is still listed as the next seat). Earlier: 2026-09-12 (DeepInfra cheapest, −2% vs the $0.66 DeepSeek seat of 2026-08-29)
-  { modelMatch: /deepseek-v4\.1-flash-1017/i, relCost: 0.2352 }, // re-checked 2026-11-26 live endpoints. $0.0784/$0.2352 DeepInfra, our route, cheapest healthy seat: Sail Research gone (was $0.1, +135%). Earlier: re-checked 2026-11-22 live endpoints. $0.04/$0.10 Sail Research fp4 cheapest, 100% uptime (was Sail Research $0.101/$0.15, -33%; DeepInfra, our route, $0.0784/$0.2352 next). Earlier: re-checked 2026-10-23 live endpoints. $0.101/$0.15 Sail Research cheapest (was Decart $0.09/$0.18, -17%; DeepInfra, our route, $0.0784/$0.2352). Earlier: added 2026-10-20 (AA 45.0965, 10-17 snapshot). $0.09/$0.18 Decart cheapest sane seat; DeepInfra, our route, $0.0784/$0.2352 via OR (API list $0.20/$0.60). Relace lists $0.05/$0.024 (output below input), held out.
+  { modelMatch: /deepseek-v4\.1-flash-1017/i, relCost: 0.23 }, // Relace $0.135/$0.23 on OpenRouter. DeepInfra direct is separate above.
   { modelMatch: /deepseek-v4\.1-flash/i, relCost: 0.2 }, // re-checked 2026-12-20 live endpoints. $0.15/$0.20 Relace cheapest healthy seat, 100% uptime, flat price (OpenRouter dropped the time windows; same $0.20 seen since 2026-12-15). Was DeepInfra $0.112/$0.336, -40%; DeepInfra, our route, still sells at $0.336. Earlier: re-checked 2026-11-26 live endpoints. $0.112/$0.336 DeepInfra, our route, cheapest healthy seat: Baidu gone (was $0.2028, +66%). Earlier: re-checked 2026-11-21 live endpoints. $0.0507/$0.2028 Baidu fp8 cheapest, 100% uptime (was DeepInfra $0.112/$0.336, -39.6%: Baidu is listed again, it left on 2026-11-20). Earlier: re-checked 2026-11-20 live endpoints. $0.112/$0.336 DeepInfra, our route, cheapest (was Baidu $0.0507/$0.2028, +66%: Baidu is no longer listed; Novita $0.48 next). Earlier: re-checked 2026-11-14 live endpoints. $0.0507/$0.2028 Baidu fp8 cheapest, 100% uptime (was Decart $0.09/$0.18, +13%; DeepInfra, our route, $0.112/$0.336).
   { modelMatch: /deepseek-v4-flash-0731/i, relCost: 0.14 }, // re-checked 2026-12-18 live endpoints. $0.14/$0.14 Relace fp4 cheapest, 100% uptime (was $0.18, -22%; DeepInfra $0.048/$0.144 next). Earlier: re-checked 2026-12-08 live endpoints. $0.06/$0.18 DeepInfra cheapest (was $0.132, +36%). Earlier: re-checked 2026-11-21 live endpoints. $0.0443/$0.132 Baidu cheapest (was Sail Research $0.15, -12%). Earlier: re-checked 2026-10-26 live endpoints. $0.15/$0.15 Sail Research fp4 cheapest (was Baidu $0.0444/$0.1333, +12%: Baidu seat gone from the list; DeepInfra, our route, $0.18). Earlier: re-checked 2026-10-24 live endpoints. $0.0444/$0.1333 Baidu fp8 cheapest (was Sail Research $0.15, -11%; Sail Research, Relace $0.1694 and DeepInfra, our route, $0.18 follow). Earlier: re-checked 2026-10-23 live endpoints. $0.15/$0.15 Sail Research fp4 cheapest (was DeepInfra, our route, $0.06/$0.18, -17%; DeepInfra unchanged; Relace $0.0475/$0.1568 next). Earlier: $0.06/$0.18 — re-checked 2026-10-10 live endpoints (DeepInfra, our route, now cheapest; StreamLake rose to $0.264, so +36% vs $0.132). No time-window overrides.
   { modelMatch: /deepseek-v4-flash(?!-)/i, relCost: 0.14 }, // re-checked 2026-12-08 live endpoints. $0.07/$0.14 Cohere cheapest (was $0.1652, -15%). Earlier: re-checked 2026-10-26 live endpoints. $0.0826/$0.1652 StreamLake fp8 cheapest, 100% uptime (was Baidu $0.0237/$0.0473, +249%: Baidu promo ended, now $0.14/$0.28; DeepInfra, our route, $0.09/$0.18). Earlier: re-checked 2026-10-25 live endpoints. $0.0237/$0.0473 Baidu fp8 cheapest, 100% uptime (was Baidu $0.0489/$0.0977, -52%: promo, may revert). Earlier: $0.0489/$0.0977 — re-checked 2026-09-25 live endpoints (Baidu still cheapest, +32% out vs $0.0742).
@@ -737,4 +742,146 @@ export function relCostLookup(model: string, provider?: string): number | undefi
     if (row.modelMatch.test(key)) return row.relCost;
   }
   return undefined;
+}
+
+// Task costs are distinct from chart prices per million tokens. Dec 14–27, 2026:
+// one single-model card step with a recorded proof = one accepted result. Include
+// the spend on attributable unfinished steps in each class. Exclude mixed models,
+// missing usage, and ambiguous timing. These are observational, not paired trials.
+// For short work only, Dec 1–27 turns with <5 calls are a provisional proxy.
+// Ending a turn says nothing about correctness. Never pool these two denominators.
+export type TaskCostClass = "code" | "long" | "short" | "scan" | "helper";
+type TaskCost = {
+  basis: "proof" | "turn";
+  finished: number;
+  observed: number;
+  /** Sum across observed attempts, including rework and unfinished work, divided by finished. */
+  tokensPerFinished: number;
+  /** Same denominator. Price fresh input, cache reads and writes, and output separately. */
+  listUsdPerFinished: number;
+  medianSeconds: number;
+};
+
+export const TASK_COST: Readonly<Record<TaskCostClass, Readonly<Record<string, TaskCost>>>> = {
+  code: {
+    "claude-code/claude-opus-5-5": {
+      basis: "proof",
+      finished: 40,
+      observed: 46,
+      tokensPerFinished: 11446840,
+      listUsdPerFinished: 5.199975,
+      medianSeconds: 527,
+    },
+    "openai-codex/gpt-6.3-astra": {
+      basis: "proof",
+      finished: 2,
+      observed: 2,
+      tokensPerFinished: 391363,
+      listUsdPerFinished: 1.829951,
+      medianSeconds: 155,
+    },
+  },
+  long: {
+    "claude-code/claude-opus-5-5": {
+      basis: "proof",
+      finished: 72,
+      observed: 79,
+      tokensPerFinished: 6763535,
+      listUsdPerFinished: 3.389258,
+      medianSeconds: 417,
+    },
+    "claude-code/claude-opus-5-6": {
+      basis: "proof",
+      finished: 3,
+      observed: 3,
+      tokensPerFinished: 7788886,
+      listUsdPerFinished: 4.820601,
+      medianSeconds: 1099,
+    },
+    "openai-codex/gpt-6.3-astra": {
+      basis: "proof",
+      finished: 5,
+      observed: 6,
+      tokensPerFinished: 2127569,
+      listUsdPerFinished: 5.63757,
+      medianSeconds: 79,
+    },
+  },
+  short: {
+    "claude-code/claude-sonnet-5-6": {
+      basis: "turn",
+      finished: 27,
+      observed: 29,
+      tokensPerFinished: 716588,
+      listUsdPerFinished: 0.346809,
+      medianSeconds: 19,
+    },
+    "openai-codex/gpt-6.3-astra": {
+      basis: "turn",
+      finished: 99,
+      observed: 99,
+      tokensPerFinished: 249870,
+      listUsdPerFinished: 0.446807,
+      medianSeconds: 17,
+    },
+  },
+  scan: {
+    "openai-codex/gpt-6-luna": {
+      basis: "turn",
+      finished: 38,
+      observed: 38,
+      tokensPerFinished: 12744,
+      listUsdPerFinished: 0.000412,
+      medianSeconds: 10,
+    },
+    "claude-code/claude-haiku-5-5": {
+      basis: "turn",
+      finished: 47,
+      observed: 47,
+      tokensPerFinished: 233313,
+      listUsdPerFinished: 0.016323,
+      medianSeconds: 3,
+    },
+  },
+  // No comparable verified helper outcomes. Keep quota sharing in charge.
+  helper: {},
+};
+
+/** Estimated fraction of a plan week. No inference about eligibility or cash charges. */
+export function taskWeekShare(key: string, cost: TaskCost): number | undefined {
+  const seat = key.startsWith("claude-code/")
+    ? SEAT_MEASURED.anthropic
+    : key.startsWith("openai-codex/")
+      ? SEAT_MEASURED.openai
+      : undefined;
+  return seat && cost.listUsdPerFinished / seat.weeklyListUsd;
+}
+
+/** Only shift the existing head start. Never buy access, extend a pair or override quota scoring. */
+export function taskCostLead(
+  kind: TaskCostClass,
+  pair: readonly string[],
+  fallback: string,
+): string {
+  const rows = TASK_COST[kind];
+  const incumbent = rows[fallback];
+  const other = pair.find((key) => key !== fallback);
+  if (!incumbent || !other) return fallback;
+  const challenger = rows[other];
+  // Small cohorts do not displace a trusted worker. Turn proxies are confined to bounded work.
+  if (
+    !challenger ||
+    incumbent.basis !== challenger.basis ||
+    Math.min(incumbent.finished, challenger.finished) < 10
+  )
+    return fallback;
+  if (
+    incumbent.basis === "proof" &&
+    (challenger.finished / challenger.observed < incumbent.finished / incumbent.observed ||
+      challenger.medianSeconds > incumbent.medianSeconds)
+  )
+    return fallback;
+  const a = taskWeekShare(fallback, incumbent);
+  const b = taskWeekShare(other, challenger);
+  return a !== undefined && b !== undefined && b < a ? other : fallback;
 }

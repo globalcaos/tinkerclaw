@@ -117,24 +117,29 @@ describe("outcomes", () => {
   it("closed: the same ask is done with proof on a newer card", () => {
     const id = card(
       "Old",
-      [{ label: "Grok on Mia", ask: "make grok work in mia and goku same as here" }],
+      [
+        {
+          label: "Harbor preview",
+          ask: "enable print previews for both harbor and summit reports",
+        },
+      ],
       NOW - 9 * DAY,
     );
     card(
       "New",
       [
         {
-          label: "Grok",
-          ask: "make grok work in mia and goku same as here please",
+          label: "Preview",
+          ask: "enable print previews for both harbor and summit reports please",
           state: "done",
-          proof: "Mia answers on Grok",
+          proof: "Harbor and Summit render print previews",
         },
       ],
       NOW - DAY,
     );
     const d = of(plan(), id);
     assert.equal(d.outcome, "closed");
-    assert.match(d.source.ref, /Mia answers on Grok/);
+    assert.match(d.source.ref, /Harbor and Summit render print previews/);
   });
 
   it("joined: every open step is asked on a bigger card about the same subject; it joins that card", () => {
@@ -172,33 +177,33 @@ describe("outcomes", () => {
     assert.equal(of(plan(), small).into, big);
   });
 
-  it("open: one sentence of his sent to two workers on two subjects is two jobs (Sister Mac / Mia ship, 12-22)", () => {
-    const wait = "Robin's Mac back on Tailscale; watcher longjob ios-signin-mac-test";
-    const mac = card("😅 Sister Mac iOS update", [
+  it("open: identical instructions to different workers on unrelated subjects are separate jobs", () => {
+    const wait = "Waiting for the shared preview server";
+    const map = card("Atlas map legend", [
       {
-        label: "Rework: agent.example.com sign-in change not done",
+        label: "Correct the scale indicator",
         state: "done",
-        ticket: ticket("mx5wa2g4"),
+        ticket: ticket("worker01"),
       },
       {
-        label: "Mac is on, finish the Mia upgrades with what we have now",
+        label: "The server is ready, publish the revised preview",
         state: "parked",
         waitsFor: wait,
-        ticket: ticket("mx5wa2g4"),
+        ticket: ticket("worker01"),
       },
     ]);
-    const mia = card("🐙 Tinkerclaw Clawhub Mia ship", [
-      { label: "a", state: "done", ticket: ticket("mx5vbyav") },
-      { label: "b", state: "done", ticket: ticket("mx5vbyav") },
+    const menu = card("Orchard lunch menu", [
+      { label: "a", state: "done", ticket: ticket("worker02") },
+      { label: "b", state: "done", ticket: ticket("worker02") },
       {
-        label: "Mac is on, finish the Mia upgrades with what we have now",
+        label: "The server is ready, publish the revised preview",
         state: "parked",
         waitsFor: wait,
-        ticket: ticket("mx5vbyav"),
+        ticket: ticket("worker02"),
       },
     ]);
     const d = plan();
-    assert.deepEqual([of(d, mac).outcome, of(d, mia).outcome], ["open", "open"]);
+    assert.deepEqual([of(d, map).outcome, of(d, menu).outcome], ["open", "open"]);
   });
 
   it("open: no proof", () => {

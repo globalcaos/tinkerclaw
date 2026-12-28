@@ -41,6 +41,10 @@ Give a profile call a `--timeout` (milliseconds) longer than its `seconds`. In t
 repository `node scripts/gateway-diag.mjs eventloop|cpu|heap|heap-sample|caches|stalls` prints the
 same answers as tables.
 
+Only request `diag.heapSample` during a maintenance window. Stopping a sample can force a
+full garbage collection on the gateway thread. One stop on the Pi lasted 18.3 s. The gateway
+heartbeat continues to report memory use and pressure without starting this profiler.
+
 ## What it touches
 
 - It reads numbers about the gateway's own process. It sends nothing anywhere and opens no port.
@@ -49,6 +53,11 @@ same answers as tables.
   paths and line numbers of the running code, not your messages. If that folder is a link or belongs
   to another user, the call is refused. Both need the `operator.admin` scope; the rest is
   `operator.read`.
+- On Linux the stall watchdog checks a shared tick once a second in a worker. After two missed
+  checks it samples the main thread through procfs. At most five `[diag] main-thread wait` lines
+  per pause record the sample time, thread state, wait channel, syscall number, CPU and run queue
+  time, faults, I/O, cgroup throttling and host swap counters where available. Compare counters
+  within the same PID and tick. The time inside each line is when the worker observed the wait.
 - While it is on it wraps Node's `fs.watch` to count live file watchers by the code that opened
   them. Recent OpenClaw versions warn about this when they install the plugin (`host-patch`).
   `watchAccounting: false` leaves `fs.watch` alone.

@@ -113,7 +113,7 @@ describe("mode off: nothing is opened", () => {
     expect(getCallRouter()).toBeUndefined();
     expect(getRoutingReadProvider()).toBeUndefined();
     expect(t.listeners).toHaveLength(0);
-    expect(t.rt.status()).toMatchObject({ mode: "off", running: false, cards: 0 });
+    expect(await t.rt.status()).toMatchObject({ mode: "off", running: false, cards: 0 });
     expect(t.rt.shortlist()).toBeUndefined();
   });
 
@@ -133,6 +133,20 @@ describe("mode off: nothing is opened", () => {
 });
 
 describe("mode shadow: it starts what it needs and creates the folder itself", () => {
+  it("keeps status available when the count reader fails and retries on the next request", async () => {
+    const store = new ThalamusStore(":memory:");
+    const t = make({ mode: "shadow" }, { store });
+    await t.rt.start();
+    vi.spyOn(store, "countsCached").mockRejectedValueOnce(new Error("reader failed"));
+    const sync = vi.spyOn(store, "counts");
+    const status = await t.rt.status();
+    expect(status.running).toBe(true);
+    expect(status.counts).toBeUndefined();
+    expect(sync).not.toHaveBeenCalled();
+    expect(t.logs.some((s) => s.includes("reader failed"))).toBe(true);
+    expect((await t.rt.status()).counts).toBeDefined();
+  });
+
   it("creates the data folder that did not exist, with a private token file", async () => {
     const t = make({ mode: "shadow" });
     await t.rt.start();
@@ -154,7 +168,7 @@ describe("mode shadow: it starts what it needs and creates the folder itself", (
     t.rt.stop();
     expect(getCallRouter()).toBeUndefined();
     expect(t.listeners).toHaveLength(0);
-    expect(t.rt.status().running).toBe(false);
+    expect((await t.rt.status()).running).toBe(false);
   });
 
   it("does not register the routing provider unless Jev is on", async () => {
@@ -292,14 +306,14 @@ describe("mode shadow: it starts what it needs and creates the folder itself", (
     const store = new ThalamusStore(":memory:");
     const t = make({ mode: "shadow" }, { store, now: () => clock });
     await t.rt.start();
-    const { cards } = t.rt.status();
+    const { cards } = await t.rt.status();
     expect(cards).toBeGreaterThan(0);
     store.activeCards = () => {
       throw new Error("database is locked");
     };
     clock += 11 * 60_000;
     await expect(t.rt.maybeRefreshCards()).rejects.toThrow("database is locked");
-    expect(t.rt.status().cards).toBe(cards);
+    expect((await t.rt.status()).cards).toBe(cards);
   });
 
   it("does not start twice", async () => {
@@ -312,7 +326,7 @@ describe("mode shadow: it starts what it needs and creates the folder itself", (
   it("two starts at the same time are one start", async () => {
     const t = make({ mode: "shadow" });
     await Promise.all([t.rt.start(), t.rt.start()]);
-    expect(t.rt.status().running).toBe(true);
+    expect((await t.rt.status()).running).toBe(true);
     expect(t.listeners).toHaveLength(1);
     expect(t.logs.filter((l) => l.includes("started ("))).toHaveLength(1);
     // A stop in between is another matter: the start after it is a new one, and it counts.
@@ -320,7 +334,7 @@ describe("mode shadow: it starts what it needs and creates the folder itself", (
     const stopped = t.rt.start();
     t.rt.stop();
     await Promise.all([stopped, t.rt.start()]);
-    expect(t.rt.status().running).toBe(true);
+    expect((await t.rt.status()).running).toBe(true);
     expect(t.listeners).toHaveLength(1);
   });
 
@@ -335,7 +349,7 @@ describe("mode shadow: it starts what it needs and creates the folder itself", (
     expect(t.rt.shortlist()).toBeUndefined();
     rmSync(endpoint, { recursive: true });
     await t.rt.start();
-    expect(t.rt.status().running).toBe(true);
+    expect((await t.rt.status()).running).toBe(true);
     expect(t.listeners).toHaveLength(1);
   });
 
@@ -354,7 +368,7 @@ describe("mode shadow: it starts what it needs and creates the folder itself", (
     t.rt.stop();
     await Promise.all([first, t.rt.start()]);
     expect(t.listeners).toHaveLength(1);
-    expect(t.rt.status().running).toBe(true);
+    expect((await t.rt.status()).running).toBe(true);
   });
 
   it("leaves nothing installed when it fails, and starts clean the next time", async () => {
@@ -369,7 +383,7 @@ describe("mode shadow: it starts what it needs and creates the folder itself", (
     rmSync(endpoint, { recursive: true });
     await t.rt.start();
     expect(t.listeners).toHaveLength(1);
-    expect(t.rt.status().running).toBe(true);
+    expect((await t.rt.status()).running).toBe(true);
   });
 
   it("survives a card seeding that fails", async () => {
@@ -382,7 +396,7 @@ describe("mode shadow: it starts what it needs and creates the folder itself", (
       },
     );
     await t.rt.start();
-    expect(t.rt.status().running).toBe(true);
+    expect((await t.rt.status()).running).toBe(true);
     expect(t.logs.some((l) => l.includes("card seeding failed"))).toBe(true);
   });
 });
@@ -418,7 +432,7 @@ describe("mode shadow: what the bus does", () => {
       output: 40,
     });
     store.close();
-    expect(t.rt.status()).toMatchObject({
+    expect(await t.rt.status()).toMatchObject({
       mode: "shadow",
       running: true,
       counts: { decisions: 1, outcomes: 1 },
@@ -475,7 +489,7 @@ describe("mode shadow: what the bus does", () => {
       runId: "stranger",
       data: { phase: "end", callIndex: 4, input: 1, cacheRead: 0, cacheWrite: 1 },
     });
-    expect(t.rt.status().counts!.outcomes).toBe(0);
+    expect((await t.rt.status()).counts!.outcomes).toBe(0);
   });
 
   it("a refusal read before the run ended reaches the routing tutor, and only for that run", async () => {
@@ -710,8 +724,12 @@ describe("status", () => {
     try {
       const t = make({ mode: "shadow", jev: { enabled: true } });
       await t.rt.start();
-      const s = JSON.stringify(t.rt.status());
-      expect(t.rt.status().jev).toEqual({ enabled: true, sendRealSituations: false, hasKey: true });
+      const s = JSON.stringify(await t.rt.status());
+      expect((await t.rt.status()).jev).toEqual({
+        enabled: true,
+        sendRealSituations: false,
+        hasKey: true,
+      });
       expect(s).not.toContain("k-secret");
     } finally {
       delete process.env.TYPESAFE_API_KEY;

@@ -66,6 +66,29 @@ afterEach(() => {
 });
 
 describe("chat.send durable guard and the ledger's re-dispatch pass", () => {
+  it("a queue delivery replay with a lost ACK leaves recovery to the ledger before the marker exists", async () => {
+    ledgerDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-ledger-receipt-"));
+    const options = { dir: ledgerDir, log: { info() {}, warn() {} } };
+    const key = "chatq-replay";
+    expect(
+      new PromptLedger(options).accept({
+        key,
+        sessionKey: "main",
+        agentId: "main",
+        params: { message: "what is the plan?" },
+      }),
+    ).toBe(true);
+    setPromptLedgerForTest(new PromptLedger(options));
+    const reply = await send(createContext(), key);
+    expect(reply).toHaveBeenCalledWith(
+      true,
+      { runId: key, status: "in_flight", durable: true },
+      undefined,
+      expect.anything(),
+    );
+    expect(dispatchMock.dispatchInboundMessage).not.toHaveBeenCalled();
+  });
+
   it("a client resend is answered from the transcript; the ledger's pass dispatches it again with the same key", async () => {
     ledgerDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-ledger-durable-"));
     setPromptLedgerForTest(new PromptLedger({ dir: ledgerDir, log: { info() {}, warn() {} } }));

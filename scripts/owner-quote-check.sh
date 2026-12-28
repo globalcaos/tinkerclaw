@@ -12,6 +12,9 @@ RE="${WHO}(?:'s)?(?: (?:said|asked|wrote|wants?|requested|insisted|noted|added|o
 # FORK 2026-12-15: a time stamp between the name and the quote (`the owner 11:49 "…"`, `the owner, 09:38 "…"`) and
 # `His words: "…"` passed the rule above; the 12-15 publish found nine such lines by hand.
 RE+="|${WHO}[ ,]+(?:20[0-9]{2}-[0-9]{2}-[0-9]{2},? )?[0-9]{1,2}:[0-9]{2}:? *[*_]*[\"“]|\\b[Hh]is (?:own )?words: *[*_]*[\"“]"
+# FORK 2026-12-28: a date with no time between the name and the quote (`(owner 2026-12-24 "…"`), and a bare
+# `owner` after a comma or bracket with a time or a date (`, owner 07:09: "…"`) passed too; the 12-28 publish found one of each.
+RE+="|${WHO}[ ,]+20[0-9]{2}-[0-9]{2}-[0-9]{2}:? *[*_]*[\"“]|[(,;] *owner[ ,]+(?:20[0-9]{2}-[0-9]{2}-[0-9]{2}(?:,? [0-9]{1,2}:[0-9]{2})?|[0-9]{1,2}:[0-9]{2}):? *[*_]*[\"“]"
 diff_lines=$(awk '
   /^\+\+\+ / { f = substr($0, 7); next }
   /^\+/ && f != "CLAUDE.md" && f != "AGENTS.md" && f !~ /owner-quote-check/ { print f ": " substr($0, 2) }

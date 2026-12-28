@@ -249,8 +249,6 @@ body.look-themed .dict-overlay .dict-doubt {
 body.look-themed .chat-input button:not(.rec-btn) {
   color: var(--look-on-accent);
 }
-/* FORK 2026-12-11: the outlined Queue button and the waiting list take the theme's own colours. */
-body.look-themed .chat-input #queue-btn,
 body.look-themed .chatq-strip,
 body.look-themed .chatq-strip button:not(.chatq-save),
 body.look-themed .chatq-edit {

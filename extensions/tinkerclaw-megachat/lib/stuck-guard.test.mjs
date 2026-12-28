@@ -129,6 +129,20 @@ describe("claimedBlock (cause 1)", () => {
     assert.match(b, /From the ticket that woke you:/);
     assert.match(b, /--done --proof/);
   });
+  it("a joined wake: the claims of every ticket that woke it come first", () => {
+    const TK2 = "agent:main:tinker:tk2";
+    const prompt = `turn finished, continue\n⟦FROM⟧ ${TK}\n\nturn finished, continue\n⟦FROM⟧ ${TK2}`;
+    assert.deepEqual(G.wokenByAll(prompt), [TK, TK2]);
+    const b = G.claimedBlock({
+      check: [e("t-third", "agent:main:tinker:tk3"), e("t-two", TK2), e("t-mine", TK)],
+      fromTicket: G.wokenByAll(prompt),
+      cli: "/x/t.mjs",
+    });
+    const woke = b.slice(b.indexOf("From the ticket that woke you:"), b.indexOf("Also waiting:"));
+    assert.match(woke, /t-mine/);
+    assert.match(woke, /t-two/);
+    assert.doesNotMatch(woke, /t-third/);
+  });
   it("nothing claimed and no notes: no block", () => {
     assert.equal(G.claimedBlock({ check: [], fromTicket: "", cli: "x" }), "");
   });

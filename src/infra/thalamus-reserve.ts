@@ -2,7 +2,7 @@
 // the climb seen between two readings of each seat, and the Claude picks Auto made since the last reading. One ledger in
 // this process, so the chat path, the spawns, the leaves and the cron rule count each other's starts.
 import {
-  WEEK_FULL_PERCENT,
+  WEEK_RESERVE_LIMIT_PERCENT,
   fiveHourReserve,
   reservePercent,
   type ReserveSeat,
@@ -104,7 +104,7 @@ export function claudeReserveVerdict(
 
 /**
  * THE CHATGPT PLAN (2026-12-25): the same marks as Claude. A 5-hour window (when the plan reports one) is held at the
- * reserve, a week at the vault's FULL mark. On 2026-12-24 Auto sent Astra work at 98 % of the ChatGPT week, the week
+ * reserve, a week at the week reserve (90 %, 2026-12-28; it was the vault's FULL mark, 97 %). On 2026-12-24 Auto sent Astra work at 98 % of the ChatGPT week, the week
  * ran dry at 18:1x, and the next scheduled Astra job failed at once. A window nobody read, one past its reset, or one
  * already spent holds nothing: the billing check refuses an unverified or spent plan, and a spent plan is no plan with
  * room that paid credit must wait behind (review 2026-12-25, B3).
@@ -123,7 +123,7 @@ export function chatgptReserveWhy(
   if (live.some((w) => w.used * 100 >= 100)) return undefined;
   for (const w of live) {
     const short = w.lengthMs !== undefined && w.lengthMs <= 5 * 60 * 60_000;
-    const limit = short ? 100 - reserve : WEEK_FULL_PERCENT;
+    const limit = short ? 100 - reserve : WEEK_RESERVE_LIMIT_PERCENT;
     const pct = w.used * 100;
     if (pct >= limit) return `${w.label} ${Math.round(pct)}% (limit ${limit}%)`;
   }

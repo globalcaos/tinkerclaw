@@ -288,6 +288,7 @@ const METHOD_SCOPE_GROUPS: Record<OperatorScope, readonly string[]> = {
     "chatQueue.add",
     "chatQueue.update",
     "chatQueue.remove",
+    "chatQueue.sendNow",
     // FORK 2026-12-11: the composer's unsent draft. The tier of chat.send (the page's chat connection holds it);
     // get is WRITE too, not READ, because it answers what the owner typed and has not sent.
     "tinker.draft.set",

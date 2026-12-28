@@ -14,7 +14,7 @@ import { type LookChoices, lookText, readLookSetting } from "./look-settings.js"
 import { UI_SPANISH } from "./ui-lang.js";
 import { startUiTranslator } from "./ui-translate.js";
 
-// Look part quietRight (2026-12-22, from Zen's page (Mia), INVENTORY row 23): the right column's titles in plain
+// Look part quietRight: the right column's titles in plain
 // words, no emojis, in the reader's language; everything else is CSS. And lane C's stylesheet and hooks.
 
 const base = readLookSetting(undefined)!.defaults;

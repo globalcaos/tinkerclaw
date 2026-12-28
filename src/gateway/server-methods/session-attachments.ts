@@ -36,6 +36,7 @@
 
 import {
   listSessionAttachmentsAsync,
+  type ScanTrace,
   type SessionAttachment,
 } from "../../sessions/session-attachments.js";
 import { ErrorCodes, errorShape } from "../protocol/index.js";
@@ -108,6 +109,8 @@ export type ListSessionAttachmentsFn = (input: {
    * read-only list may share the scanner's table of the last 2 s with other callers.
    */
   fresh?: boolean;
+  /** FORK 2026-12-28: filled with the scan's phase counts and times, for `[attachments-wait]`. */
+  trace?: ScanTrace;
 }) => SessionAttachment[] | Promise<SessionAttachment[]>;
 
 export type SessionAttachmentsDeps = {
@@ -286,6 +289,33 @@ async function stopProcessAttachment(
 }
 
 /**
+ * FORK 2026-12-28 — the phases of one slow list, counts and milliseconds only (no ids, no
+ * cmdlines). All times are elapsed time around an await, so event-loop queueing is inside them.
+ * `afterScanMs` runs from the scan's return to this handler resuming: the run-state lookup, the
+ * process-row build and filtering in `listSessionAttachmentsAsync`, plus any loop queueing. It is
+ * not /proc time. A phase the scan did not measure (no scan, or a read started without a trace)
+ * prints as `-`, never as 0.
+ */
+export function formatScanTrace(trace: ScanTrace, endedAt: number): string {
+  const n = (value: number | undefined) => (value === undefined ? "-" : String(value));
+  const afterScanMs = trace.doneAt === undefined ? undefined : Math.max(0, endedAt - trace.doneAt);
+  return [
+    `source=${trace.source ?? "-"}`,
+    `waitMs=${n(trace.waitMs)}`,
+    `tableAgeMs=${n(trace.tableAgeMs)}`,
+    `readMs=${n(trace.readMs)}`,
+    `pids=${n(trace.listed)}`,
+    `skipped=${n(trace.skipped)}`,
+    `cmdlines=${n(trace.cmdlineReads)}`,
+    `slowestMs=${n(trace.slowestMs)}`,
+    `over1s=${n(trace.over1s)}`,
+    `matches=${n(trace.matches)}`,
+    `detailMs=${n(trace.detailMs)}`,
+    `afterScanMs=${n(afterScanMs)}`,
+  ].join(" ");
+}
+
+/**
  * Factory so the unit tests can drive the handlers with the process-signalling seam,
  * the clock and the attachment source all injected. Production uses the zero-arg call.
  */
@@ -295,7 +325,7 @@ export function createSessionAttachmentsHandlers(
   const deps: SessionAttachmentsDeps = { ...defaultDeps, ...overrides };
 
   return {
-    "sessions.attachments": async ({ params, respond }) => {
+    "sessions.attachments": async ({ params, respond, context }) => {
       const target = readTarget(params);
       if (!target.sessionKey && !target.sessionId) {
         respond(
@@ -309,7 +339,16 @@ export function createSessionAttachmentsHandlers(
         return;
       }
       const now = deps.now();
-      const attachments = await deps.listAttachments({ ...target, now });
+      const started = Date.now();
+      const trace: ScanTrace = {};
+      const attachments = await deps.listAttachments({ ...target, now, trace });
+      const ended = Date.now();
+      const elapsed = ended - started;
+      if (elapsed >= 1000) {
+        context?.logGateway?.info?.(
+          `[attachments-wait] listMs=${elapsed} rows=${attachments.length} ${formatScanTrace(trace, ended)}`,
+        );
+      }
       respond(true, { attachments, now }, undefined);
     },
 

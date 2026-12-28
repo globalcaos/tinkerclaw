@@ -64,6 +64,26 @@ describe("scripts/owner-quote-check.sh", () => {
     ).toBe(0);
   });
 
+  it("blocks a date with no time before the quote, and a bare owner with a time or date (2026-12-28)", () => {
+    expect(
+      run(added("a.ts", ' * WEEK RESERVE (owner 2026-12-24 "keep a little back", later)')),
+    ).toBe(1);
+    expect(
+      run(added("a.ts", ' * FORK 2026-12-28 (wakes, owner 07:09: "sort them by topic")')),
+    ).toBe(1);
+    expect(run(added("q.md", '- the owner, 2026-12-24 "keep a little back"'))).toBe(1);
+    expect(run(added("a.ts", '// (unsorted, owner 2026-12-24, 07:09 "sort them")'))).toBe(1);
+    expect(run(added("a.ts", 'const owner = "x"; // owner 07:09 run'))).toBe(0);
+    expect(
+      run(
+        added(
+          "a.ts",
+          '  it("leaves a seat at 90 % of its week (owner: keep ~10 % unused)", () => {',
+        ),
+      ),
+    ).toBe(0);
+  });
+
   it("passes neutral comments and upstream-style prompts that address the user", () => {
     expect(run(added("a.ts", "// FORK 2026-10-28: wake the phone app via FCM"))).toBe(0);
     expect(run(added("a.ts", 'const p = "Ask the user: \\"Continue?\\"";'))).toBe(0);

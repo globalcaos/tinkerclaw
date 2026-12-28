@@ -37,3 +37,7 @@ turn. Read your plan file (path will be given) before doing anything — your
 prior notes tell you what is already complete.
 
 When all steps are done, call `prefrontal.plan.close` with status:"done", the same way.
+When the plan is dropped before it is done (a later message changes the
+request), close it the same way with status:"aborted"; close accepts only these
+two. Do not leave it open: a restart resumes from the open plan and would bring
+the dropped work back.

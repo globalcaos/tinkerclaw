@@ -1,0 +1,44 @@
+{
+  "area": "synthetic",
+  "root": "agent:main:tinker:root0001",
+  "gateway": "ok",
+  "tickets": [
+    {
+      "key": "agent:main:tinker:tk000001",
+      "title": "🎙️ Voice page",
+      "tab": "open",
+      "busy": true,
+      "model": "m",
+      "lastActivityAt": 1000000000000,
+      "lastPrompt": "Sender (untrusted metadata): do not show"
+    },
+    {
+      "key": "agent:main:tinker:tk000002",
+      "title": "🌲 Forest trees",
+      "tab": "open",
+      "busy": false,
+      "model": "m",
+      "lastActivityAt": 999999000000,
+      "lastPrompt": null
+    },
+    {
+      "key": "agent:main:tinker:tk000003",
+      "title": "Old asleep thing",
+      "tab": "asleep",
+      "busy": false,
+      "model": "m",
+      "lastActivityAt": 999000000000,
+      "lastPrompt": null
+    },
+    {
+      "key": "agent:main:tinker:tk000004",
+      "title": "Parked builder",
+      "tab": "asleep",
+      "busy": false,
+      "model": "m",
+      "lastActivityAt": 998000000000,
+      "lastPrompt": null
+    }
+  ],
+  "deletedChats": []
+}

@@ -50,7 +50,7 @@ import {
   codeKeys,
   quotaShareOn,
 } from "../shared/thalamus-code-rule.js";
-import { rolePair } from "../shared/thalamus-role-routing.js";
+import { rolePair, taskRoute } from "../shared/thalamus-role-routing.js";
 import { sanitizeForLog } from "../terminal/ansi.js";
 import { createTrajectoryRuntimeRecorder } from "../trajectory/runtime.js";
 import { resolveMessageChannel } from "../utils/message-channel.js";
@@ -817,10 +817,11 @@ async function agentCommandInternal(
     // spawn, or of a session an agent pinned, stays on the one it is on while that one has subscription room; else the
     // quota share picks. Never Sol, Terra, Grok or Sonnet. When neither can run, the run waits and says so.
     // FORK 2026-12-18 (src/shared/thalamus-advisor.ts): a run whose tools are read-only is an advisor, never code labour.
+    const advisor = isReadOnlyToolSet(opts.toolsAllow);
     const codeRun =
       !hasExplicitRunOverride &&
       !keepsRunModel &&
-      !isReadOnlyToolSet(opts.toolsAllow) &&
+      !advisor &&
       codeRuleOn() &&
       Boolean(managedSpawn || sessionEntry?.modelOverrideBy === "agent") &&
       Boolean(sessionKey) &&
@@ -879,15 +880,25 @@ async function agentCommandInternal(
         sessionEntry.providerOverride?.trim() || defaultProvider,
         sessionEntry.modelOverride ?? "",
       );
+      // Marked work has already gone through codeRun above. A read-only reviewer keeps its
+      // requested model even if the review prompt itself resembles a closed extraction.
+      const currentPair = advisor
+        ? undefined
+        : (taskRoute(role, opts.message ?? body, { previousModel: current })?.pair ??
+          rolePair(role));
       if (
         // An orchestrate leaf keeps the model it was priced to (2026-12-21): a cheap lookup is not moved to Astra max.
-        (spawnSite === "subagent" && !rolePair(role).includes(toGptBoardKey(current))) ||
+        (spawnSite === "subagent" &&
+          currentPair &&
+          !currentPair.includes(toGptBoardKey(current))) ||
         thalamusRouteUnavailable(cfg, current, true, Date.now()) ||
         (!allowAnyModel && !allowedModelKeys.has(current))
       ) {
+        if (advisor) throw new Error("The requested read-only review model is unavailable.");
         // A child already running: the five-hour reserve is kept for exactly this, so it does not bind the re-pick.
         const replacement = pickOwnedModel(spawnSite, {
           prompt: opts.message ?? body,
+          previousModel: current,
           role,
           reserve: false,
         });

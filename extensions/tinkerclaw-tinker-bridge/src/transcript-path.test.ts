@@ -57,6 +57,22 @@ describe("resolveTranscriptPath", () => {
     const p = resolveTranscriptPath("rel/sub", "s1");
     expect(p).toBe(path.join(tmpHome, ".claude", "projects", expectedEncoded, "s1.jsonl"));
   });
+
+  it("encodes the symlink's target, the directory claude-cli actually writes under", () => {
+    // 2026-12-22: `~/.openclaw/jarvis-workspace` was a symlink to `~/.openclaw/workspace`; claude wrote under the
+    // target and every resume guard looked under the link, so 40 of 40 resumes in two days started fresh.
+    const real = fs.mkdtempSync(path.join(os.tmpdir(), "tp-real-"));
+    const link = `${real}-link`;
+    fs.symlinkSync(real, link);
+    try {
+      const p = resolveTranscriptPath(link, "s2");
+      const expectedEncoded = encodeProjectDir(fs.realpathSync(real));
+      expect(p).toBe(path.join(tmpHome, ".claude", "projects", expectedEncoded, "s2.jsonl"));
+    } finally {
+      fs.rmSync(link, { force: true });
+      fs.rmSync(real, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("isTranscriptOversized", () => {

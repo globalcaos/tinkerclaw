@@ -52,3 +52,12 @@ answers (the Tinker page posts them to `/api/pins`) and butler nudges. `dams.py`
 - every click on any card is logged in `events`, and senders he answers within four hours rise one step.
 
 `python3 -I dams.py` (or `GET /api/dams`) prints each dam's level, what waits behind it and the current load.
+
+## Local identity
+
+The butler uses `owner` in `settings.json`, or “the owner” if blank. For a different display name without
+changing Teams matching, set `owner` in a private `identity.json` beside `settings.json` (mode 0600).
+Optional `role` and `teams_hint` are trusted context for the butler prompt. To enable Slack, also set
+`slack_user_id` in that file to the member ID for the user token. Without it, Slack sync stops before touching
+cards. `slack_community` can record which workspace the ID belongs to; it is a local note, not a routing key.
+Keep this file out of source control. The token source is unchanged.

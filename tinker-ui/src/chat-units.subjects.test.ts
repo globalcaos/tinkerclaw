@@ -620,3 +620,141 @@ describe("quiet mega-chat", () => {
     expect(html([say("a1", quota), user("p", "again"), say("a2", quota)])).not.toContain("×");
   });
 });
+
+// FORK 2026-12-28 (unsorted wakes, owner 07:09) — a wake the butler did not tag goes to the topic it serves.
+describe("buildChatUnits — untagged wakes find their topic", () => {
+  const T0 = Date.parse("2026-12-27T10:00:00Z");
+  const at = (row: Row, min: number): Row => ({ ...row, timestamp: T0 + min * 60_000 });
+  const wakeOf = (id: string, ticket: string) =>
+    user(
+      id,
+      `⟦AGENT:${ticket}⟧ turn finished, continue\n⟦FROM⟧ agent:main:tinker:${ticket}\n⟦TASK⟧ go on`,
+    );
+  const page = [
+    at(wakeOf("w1", "mxparts1"), 0),
+    at(say("a1", "The parts are on the way.\n\n⟦subject:t-abcd⟧"), 1),
+    at(wakeOf("w2", "mxparts1"), 2),
+    at(say("s2", "NO_REPLY"), 3),
+    at(wakeOf("w3", "mxlunch1"), 4),
+    at(say("a3", "Pasta is booked."), 5),
+    at(user("w4", "⟦AGENT:⏰ Reminder⟧ standing job\nPrompt file: /x/thebook.md"), 6),
+    at(say("s4", "NO_REPLY"), 7),
+    at(wakeOf("w5", "mxnobody"), 8),
+    at(say("a5", "Something else."), 9),
+    // a joined row of two tickets' wakes names neither
+    at(user("w6", `${textOf(wakeOf("x", "mxparts1"))}\n\n${textOf(wakeOf("y", "mxlunch1"))}`), 10),
+    at(say("s6", "NO_REPLY"), 11),
+  ];
+  const block = (units: { key: string; html: string }[], id: string) => {
+    const keys = units.map((u) => u.key);
+    const from = keys.indexOf(`topic-head:${id}`);
+    const to = keys.indexOf(`topic-foot:${id}`);
+    return from < 0 || to < from
+      ? ""
+      : units
+          .slice(from, to + 1)
+          .map((u) => u.html)
+          .join("");
+  };
+  const ticketTopics = new Map([["agent:main:tinker:mxlunch1", "t-food"]]);
+
+  it("takes the ticket's tagged topic, then its board card, then Auto-remind; the rest is Unsorted", () => {
+    const units = buildChatUnits(page, deps({ reports: reports({ ticketTopics }).deps }));
+    const parts = block(units, "t-abcd");
+    expect(parts).toContain('data-uid="w1"');
+    expect(parts).toContain('data-uid="w2"');
+    expect(block(units, "t-food")).toContain('data-uid="a3"');
+    expect(block(units, "t-autoremind")).toContain('data-uid="w4"');
+    expect(block(units, "t-autoremind")).toContain("Auto-remind");
+    const unsorted = block(units, "t-unsorted");
+    expect(unsorted).toContain('data-uid="a5"');
+    expect(unsorted).not.toContain('data-uid="w2"');
+    expect(unsorted).not.toContain('data-uid="w4"');
+    expect(unsorted).toContain('data-uid="w6"');
+    // every block still ends in its Dismiss
+    expect(units.filter((u) => u.key.startsWith("topic-foot:")).length).toBe(4);
+  });
+
+  it("without the board, a ticket with no tagged wake stays Unsorted", () => {
+    const units = buildChatUnits(page, deps({ reports: reports().deps }));
+    expect(block(units, "t-food")).toBe("");
+    expect(block(units, "t-unsorted")).toContain('data-uid="a3"');
+  });
+
+  it("a silent wake after a Dismiss does not open the topic again", () => {
+    const dismissedSubjects = new Map([["t-abcd", T0 + 90_000]]);
+    const units = buildChatUnits(
+      page,
+      deps({ reports: reports({ ticketTopics, dismissedSubjects }).deps }),
+    );
+    expect(units.map((u) => u.key)).toContain("subject-dismissed:t-abcd");
+    expect(units.map((u) => u.key)).not.toContain("topic-head:t-abcd");
+  });
+
+  // FORK 2026-12-28 (joined wakes): a row of two tickets' wakes, the gateway's join of wakes that waited together.
+  it("a joined row goes to a topic only when its tickets agree on it", () => {
+    const both = new Map([
+      ["agent:main:tinker:mxlunch1", "t-food"],
+      ["agent:main:tinker:mxparts1", "t-food"],
+    ]);
+    const joined = [
+      at(user("j1", `${textOf(wakeOf("x", "mxparts1"))}\n\n${textOf(wakeOf("y", "mxlunch1"))}`), 0),
+      at(say("ja", "Both handled."), 1),
+    ];
+    const agree = buildChatUnits(joined, deps({ reports: reports({ ticketTopics: both }).deps }));
+    expect(block(agree, "t-food")).toContain('data-uid="ja"');
+    const split = buildChatUnits(
+      page.slice(0, 2).concat(joined.map((r) => at(r, 30 + (r === joined[0] ? 0 : 1)))),
+      deps({ reports: reports({ ticketTopics }).deps }),
+    );
+    expect(block(split, "t-unsorted")).toContain('data-uid="ja"');
+  });
+
+  it("an untagged answer is never guessed into a topic the butler closed with final", () => {
+    const closed = [
+      at(wakeOf("w1", "mxparts1"), 0),
+      at(say("a1", "All parts are in.\n\n⟦subject:t-abcd final⟧"), 1),
+      at(wakeOf("w2", "mxparts1"), 2),
+      at(say("a2", "One more crate came."), 3),
+      at(wakeOf("w3", "mxparts1"), 4),
+      at(say("s3", "NO_REPLY"), 5),
+    ];
+    const units = buildChatUnits(closed, deps({ reports: reports().deps }));
+    expect(block(units, "t-unsorted")).toContain('data-uid="a2"');
+    expect(block(units, "t-unsorted")).not.toContain('data-uid="w3"');
+  });
+
+  it("a topic closed by a joined row's final mark is not reopened by one of its tickets' untagged answers", () => {
+    const rows = [
+      at(wakeOf("w1", "mxparts1"), 0),
+      at(say("a1", "Parts ordered.\n\n⟦subject:t-abcd⟧"), 1),
+      at(user("j2", `${textOf(wakeOf("x", "mxlunch1"))}\n\n${textOf(wakeOf("y", "mxparts1"))}`), 2),
+      at(say("a2", "Both settled.\n\n⟦subject:t-abcd final⟧"), 3),
+      at(wakeOf("w3", "mxparts1"), 4),
+      at(say("a3", "A late note on the parts."), 5),
+    ];
+    const units = buildChatUnits(rows, deps({ reports: reports().deps }));
+    expect(block(units, "t-unsorted")).toContain('data-uid="a3"');
+  });
+
+  it("a wake still being written gets no guessed topic: it stays at the bottom, the dismissed topic stays shut", () => {
+    const dismissedSubjects = new Map([["t-abcd", T0 + 90_000]]);
+    const live = [
+      ...page.slice(0, 2),
+      at(wakeOf("w9", "mxparts1"), 20),
+      at(say("a9", "Checking the parts again"), 21),
+    ];
+    const units = buildChatUnits(
+      live,
+      deps({ reports: reports({ ticketTopics, dismissedSubjects, tailInFlight: true }).deps }),
+    );
+    const keys = units.map((u) => u.key);
+    expect(keys).not.toContain("topic-head:t-abcd");
+    expect(block(units, "t-abcd")).toBe("");
+    const tail = units
+      .slice(-3)
+      .map((u) => u.html)
+      .join("");
+    expect(tail).toContain('data-uid="a9"');
+  });
+});

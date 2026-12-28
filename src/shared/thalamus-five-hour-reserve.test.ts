@@ -76,6 +76,15 @@ describe("five-hour reserve", () => {
     });
   });
 
+  it("week reserve: automatic work leaves a seat at 90 % of its week (owner: keep ~10 % unused)", () => {
+    expect(run([seat("a", 0, 90)])).toMatchObject({ room: false });
+    expect(run([seat("a", 0, 89)])).toMatchObject({ room: true, seat: "a" });
+    // three seats at 97, 69 and 0 % of their weeks: the one at 97 never counts as room
+    const verdict = run([seat("os", 0, 97), seat("sv", 0, 69), seat("gc", 0, 0)]);
+    expect(verdict).toMatchObject({ room: true });
+    expect(verdict.room && verdict.seat).not.toBe("os");
+  });
+
   it("reset: a five-hour window past its reset reads as empty, and only picks after the reset count", () => {
     const over = seat("a", 99, 50, { fiveResetAtMs: NOW - 2 * MIN });
     expect(run([over])).toMatchObject({ room: true, seat: "a" });

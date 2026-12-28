@@ -76,6 +76,8 @@ verify:
     cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && node --test scripts/tinker-prod-ui.bring-up.test.mjs >/dev/null
   - name: tinker-prod-ui's build census (/api/ui-build pages) names every open page's device (phone app, phone browser, computer) and build, and the phone app's last page after its stream closed, for the owner desk only — scripts/tinker-prod-ui.census.test.mjs passes (2026-12-26)
     cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && node --test scripts/tinker-prod-ui.census.test.mjs >/dev/null
+  - name: /live/ is the live-voice talk page (apps/live-voice, 127.0.0.1:18832): tinker-prod-ui redirects /live, strips the prefix, refuses another site's page, drops credentials and the upstream when the page goes away; the service binds loopback, checks its own Host and Origin, runs only list/card/need/read and a confirmed once-only send/stop, never sweep, and its Luna threads carry no tools — scripts/tinker-prod-ui.live.test.mjs and apps/live-voice/test pass (2026-12-28)
+    cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && grep -qF 'function routeLiveVoice(' scripts/tinker-prod-ui.mjs && node --test scripts/tinker-prod-ui.live.test.mjs apps/live-voice/test/*.test.mjs >/dev/null
   - name: a long job's row opens its job trail, the trail is a chat unit placed by time, and the server reads the job's transcripts (§5.8AR, 2026-11-14)
     cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && grep -qF 'jobTrails: jobTrailUnits,' tinker-ui/src/app.ts && grep -qF '.thinking-run.job-run-openable[data-job-id]' tinker-ui/src/app.ts && grep -qF 'deps.jobTrails?.()' tinker-ui/src/chat-units.ts && grep -qF 'job-trail.css' tinker-ui/index.html && grep -qF 'void handleLongjobTrail(' scripts/tinker-prod-ui.mjs && node --test scripts/lib/longjob-trail.test.mjs >/dev/null && node scripts/run-vitest.mjs run --config tinker-ui/vitest.config.ts tinker-ui/src/job-trail.test.ts >/dev/null
   - name: the Token burner tab sits under Recipes, reads and writes tokenBurner.settings.*, and the CLI carries the objective into every job (§5.8AO, 2026-11-03)
@@ -1569,12 +1571,11 @@ flowchart TD
 
 ### 5.21 Auto-Expanding Textarea
 
-- **Status:** `DEPLOYED-UNTESTED`
-- **Deployed:** 2026-03-07
-- **What:** Chat input textarea grows vertically as user types (up to 40vh), shrinks back to one line on send. No horizontal scroll arrows.
-- **Implementation:** `autoResizeTA()` sets `height: auto` then `height: scrollHeight`. Called on `input` event and on page load (for restored drafts). Reset to `auto` on send (Enter key + button click). Auto-focuses on page load.
-- **CSS:** `max-height: 40vh; overflow-y: auto` (was `max-height: 120px`)
-- **Files:** `app.ts` (`autoResizeTA()`, input/send handlers), `base.css`
+- The composer grows with the draft and returns to one line after Send or a successful Queue. The desktop keeps its horizontal row and 40vh limit.
+- **Phone (2026-12-27).** Keep Mic, Queue and Send 44 px tall with 6 px gaps. At **144 px** of text box height, put them in a single column on the right, with Send at the bottom. Return to the row below **116 px**. Measure both limits at the row's text width. The wider box can lose lines without reversing the switch. The 28 px gap covers a line of large text.
+- Count only visible buttons. With Queue hidden, two buttons need 94 px and return below 66 px. With a paperclip and Queue, four need 194 px and return below 166 px. Keep the row whenever the column would exceed a third of the visible screen, including with the keyboard open. Defer the switch through a button press.
+- Keep the same textarea and buttons. Resize on input, restored drafts, changes to the controls and viewport changes. Preserve selection, focus and the text scroll offset wherever the new text still scrolls that far.
+- **Files** in `tinker-ui/` include `src/app.ts`, `src/phone/composer.ts`, `src/styles/{base,phone}.css` and the phone regression in `scripts/mega2-shots.mjs --lane phone`.
 
 ### 5.19 Fallback-Aware Streaming
 

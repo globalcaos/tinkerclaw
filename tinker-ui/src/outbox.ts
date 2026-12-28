@@ -20,7 +20,7 @@
 //
 // THE FIX: a durable outbox. The prompt is written to localStorage SYNCHRONOUSLY, before any
 // await and before any network call, and is removed ONLY on positive proof that the gateway has
-// it — i.e. it appears in the server transcript. Anything still unproven is re-sent on reconnect
+// it, either a keyed transcript row or a durable receipt. Unacknowledged sends retry on reconnect
 // and on page load, reusing the ORIGINAL idempotencyKey so a replay cannot double-run a turn the
 // gateway already accepted — until the gateway acks it or its automatic replays are spent
 // (`dueForReplay`). Either way the entry itself stays until that proof, or the owner's Dismiss.
@@ -67,6 +67,9 @@ export type OutboxEntry = {
   /** The RAW text the user typed — never the injected prompt. A replay re-derives the injection,
    *  so a prompt cannot be re-sent with a stale amygdala/fractal preamble. */
   text: string;
+  /** Keep the original route and files across a reload or a lost socket acknowledgement. */
+  queue?: { model?: string; thinking?: string };
+  attachments?: Array<{ type: string; mimeType: string; fileName: string; content: string }>;
   /** Card revisions explicitly addressed by this composer send. */
   discussReplies?: OutboxDiscussReply[];
   /** Task cards explicitly discussed by this composer send. */
@@ -95,7 +98,7 @@ export type OutboxEntry = {
    * -> entry destroyed, last copy gone.
    *
    * The honest resolution is to stop REPLAYING without stopping PROTECTING. An acked entry is
-   * parked, not retired: only transcript proof (`reconcileWithHistory`) or the owner's Dismiss
+   * parked until a durable receipt, transcript proof (`reconcileWithHistory`) or the owner's Dismiss
    * (`dismissOutboxEntry`, step U4) may retire it. A reconnect does not re-arm it: the socket
    * changing says nothing about whether the accepted turn ran, and replaying after the gateway's
    * short-lived dedupe cache expires can execute real work a second time. If the transcript never
@@ -193,7 +196,7 @@ export type OutboxEntry = {
    * Resend that would re-run an answered prompt. It also kept its session's transcript read every
    * PROOF_RECHECK_MS, up to OUTBOX_CURSOR_PROOF_LIMIT rows a time, for good.
    *
-   * A FACT, never a retirement (PQ-9): the entry stays until keyed transcript proof or the owner's
+   * A FACT, never a retirement (PQ-9): the entry stays until a receipt, keyed transcript proof or the owner's
    * Dismiss. The stamp changes what the entry COSTS: no bubble (`outboxEntriesNeedingBubble`), no
    * replay (`dueForReplay`), no proof read of its own (`outboxSessionsNeedingProof`), and never
    * LOST (prompt-state.ts `gatewayHolderFacts`). A read made for another entry of its session still
@@ -441,6 +444,9 @@ function persistOutbox(
     store.setItem(OUTBOX_STORAGE_KEY, JSON.stringify(capped));
     shed = entries.slice(0, over);
   } catch {
+    // A large file must never evict earlier offline prompts. Leave the draft intact
+    // and let this send try the gateway without replacing the existing outbox.
+    if (capped.some((entry) => entry.attachments?.length)) return { ok: false, shed: [] };
     // FORK 2026-08-16 (2nd pass) — a QUOTA failure here silently disarms the whole safety net, and
     // this origin accumulates months of drafts, tab state and per-session EEG stores, so a full
     // localStorage is a live possibility rather than a theoretical one. Shed the OLDEST half and
@@ -475,6 +481,8 @@ export function enqueueOutbox(
     Partial<
       Pick<
         OutboxEntry,
+        | "queue"
+        | "attachments"
         | "sentAfterSeq"
         | "sentEpoch"
         | "retryOf"
@@ -597,7 +605,7 @@ export function removeFromOutbox(store: OutboxStore, id: string, now: number = D
 
 /**
  * Record that the gateway ACKED this id. Parks the entry against further replay WITHOUT retiring
- * it — see `OutboxEntry.ackedAt`. Retirement remains the exclusive privilege of transcript proof.
+ * it — see `OutboxEntry.ackedAt`. A durable receipt is handled separately below.
  */
 export function markAcked(store: OutboxStore, id: string, now: number): void {
   const entries = readOutbox(store);
@@ -609,6 +617,26 @@ export function markAcked(store: OutboxStore, id: string, now: number): void {
     }
   }
   persistAndReport(store, entries, moved, "acked");
+}
+
+/** A normal transport ACK parks a send. Only a durable receipt transfers recovery
+ * to the gateway. Keep the journal text, including when history has not caught up. */
+export function recordPromptReceipt(
+  store: OutboxStore,
+  id: string,
+  now: number,
+  ack: unknown,
+): void {
+  markAcked(store, id, now);
+  if ((ack as { durable?: unknown } | null)?.durable !== true) return;
+  stampJournal(store, [id], "acceptedAt", now);
+  const entries = readOutbox(store);
+  if (entries.some((e) => e.id === id)) {
+    writeOutbox(
+      store,
+      entries.filter((e) => e.id !== id),
+    );
+  }
 }
 
 /**
@@ -1081,13 +1109,14 @@ export type JournalEntry = {
    * check itself), its own run was stopped (`cancelledAt`) or answered it (`answeredAt`), or it was
    * already put back in the outbox once (`recoveredAt`). Stamps only; the row and its text stay.
    */
+  acceptedAt?: number;
   provenAt?: number;
   cancelledAt?: number;
   answeredAt?: number;
   recoveredAt?: number;
 };
 
-type JournalStamp = "provenAt" | "cancelledAt" | "answeredAt" | "recoveredAt";
+type JournalStamp = "acceptedAt" | "provenAt" | "cancelledAt" | "answeredAt" | "recoveredAt";
 
 /**
  * Stamp `field` on the journal rows of these ids that do not carry it yet. Never re-appends a row
@@ -1163,8 +1192,8 @@ export function appendJournal(store: OutboxStore, entry: JournalEntry): void {
 /**
  * FORK 2026-09-24 — TINKER_UI_DESIGN_BIBLE/prompt-queue.md §6.1 / §7 step U4 (PQ-9, PQ-12).
  *
- * THE OWNER'S RETIREMENT of an outbox entry. PQ-9 allows exactly two: keyed transcript proof
- * (`reconcileWithHistory` → app.ts markPromptDelivered → `removeFromOutbox`), and this one. It is
+ * THE OWNER'S RETIREMENT of an outbox entry. PQ-9 also allows a durable receipt and keyed proof
+ * (`reconcileWithHistory` → app.ts markPromptDelivered → `removeFromOutbox`). Dismiss is
  * reached only from an explicit click on a LOST prompt: Dismiss, or Resend once the NEW prompt is on
  * disk (`resentAs` names it).
  *
@@ -1481,6 +1510,7 @@ export function journalRecoveryCandidates(
       !j.text.trimStart().startsWith("/") &&
       typeof j.dismissedAt !== "number" &&
       typeof j.resentAs !== "string" &&
+      typeof j.acceptedAt !== "number" &&
       typeof j.provenAt !== "number" &&
       typeof j.cancelledAt !== "number" &&
       typeof j.answeredAt !== "number" &&
@@ -1540,9 +1570,14 @@ export function recoverJournalPrompts(
 ): string[] {
   const entries = readOutbox(store);
   const held = new Set(entries.map((e) => e.id));
+  // A receipt can arrive during journal recovery's paged history read.
+  for (const row of readJournal(store)) {
+    if (row.acceptedAt || row.provenAt || row.answeredAt || row.cancelledAt || row.dismissedAt)
+      held.add(row.id);
+  }
   const added: OutboxEntry[] = [];
   for (const j of rows) {
-    if (held.has(j.id)) {
+    if (held.has(j.id) || typeof j.acceptedAt === "number") {
       continue;
     }
     held.add(j.id);

@@ -23,7 +23,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from attachments import texts_for_topic
-from common import APP, CLAUDE, HOME, JIRA_CLI, MEMORY_DIRS, OUTLOOK_CLI, db, log, now_iso, parse_json, run, settings, source_of, unique_texts
+from common import APP, CLAUDE, HOME, JIRA_CLI, MEMORY_DIRS, OUTLOOK_CLI, db, log, now_iso, parse_json, run, settings, source_of, unique_texts, local_identity
 import owner
 
 # 2026-10-22: no limit of 3 emails per turn; the primary agent detects what is new and starts one helper per
@@ -45,9 +45,9 @@ CREATE TABLE IF NOT EXISTS butler(
 """
 KIT_COLUMNS = ("brief", "links", "commands")  # 2026-10-22: what the task means, links to open, commands to run
 
-SYSTEM = """You are Oscar Serra's butler. Before he even opens this topic, take it as far as you can, so that all he
-has to do is check and press send. the architect runs technology at Orbis Works (ORBIS). Work mail is Outlook
-(owner@example.com); his personal mail is Gmail (owner@example.com), where many service receipts and invoices arrive.
+SYSTEM = """You are <OWNER>'s butler. Before the topic is opened, take it as far as you can, so that all that
+remains is to check and press send. <ROLE>Work mail is Outlook; personal mail is Gmail, where many service
+receipts and invoices arrive.
 
 You have tools to SEARCH and READ both mailboxes and to download attachments:
 - Gmail: `gog gmail search '<query>' --max 30 --json --no-input`, `gog gmail thread get <threadId> --json --no-input`,
@@ -62,9 +62,9 @@ Write files only inside <FOLDER>.
   never report that as a missing permission. Read chats through Teams' own chat service instead:
   `node <TEAMS>/chat-recent.mjs --from "<name>" --since <YYYY-MM-DD>` (who wrote what, with the chat id),
   `node <TEAMS>/chat-read-chatsvc.mjs <chatId> 50 --full` (one chat's last messages), and
-  `node <TEAMS>/teams.mjs users --search "<surname>"` (a person's directory id; the 1:1 chat id with the architect is
-  `19:<idA>_<idB>@unq.gbl.spaces`, the two ids in ascending order, the architect's starts <owner-id>). For OrbisVision work the
-  people are usually two named colleagues.
+  `node <TEAMS>/teams.mjs users --search "<surname>"` (a person's directory id; the 1:1 chat id with <SHORT> is
+  `19:<idA>_<idB>@unq.gbl.spaces`, the two ids in ascending order).<TEAMS_HINT>
+
 - OrbisVision 2.0 (SV2) lives on branch sv2/build of the orbisvision repo, checked out in <REPOS>: its docs are in
   sv2/docs (the test sheet testers follow is sv2/docs/books/usecases/src/test-sheet.md; also TESTING.md, MANUAL.md and
   sv2/deploy/testpc/kit-README.md). The laptop's sv2-build folder is not on this machine: do not ask for it.
@@ -76,32 +76,32 @@ Write files only inside <FOLDER>.
 You cannot send, delete or change anything, and you must not try.
 
 The topic may come from mail, a Jira task, a Teams chat or WhatsApp. Whatever it is, find out what it REALLY asks of
-the architect before you answer: a Jira task with one line ("provar SV2 i validar-lo") means whatever the people involved said
+<SHORT> before you answer: a Jira task with one line ("verify the warehouse label preview") means whatever the people involved said
 about it in Teams and mail, so search Teams and mail for its key, its words and the people, read the repo docs it
 points to, and say what it means in practice. You may write "nothing more is known" only after you searched every
 source above and list the searches in "done".
 
-Save the architect time: put every link he needs in "links" (documents, PDFs as absolute file paths, web pages, the Jira or
+Save <SHORT> time: put every link he needs in "links" (documents, PDFs as absolute file paths, web pages, the Jira or
 Teams link) and every command he would run in "commands", copied exactly from the repo or the conversation (for
 example the command that starts a program he has to test). Never invent a command or a path you did not find.
 
 Do the work the thread asks for. If it asks for invoices, receipts, a document, figures or dates, find them and
 download the documents into <FOLDER>. Check each document really matches (supplier, date within a few days, amount;
 dollars and euros differ by the exchange rate). Do not invent anything you did not find. Attach everything you found that belongs; never plan to "forward it
-separately". In the draft, never state as fact on the architect's behalf anything he has not said himself in the thread:
+separately". In the draft, never state as fact on <SHORT>'s behalf anything he has not said himself in the thread:
 who made a purchase, who approved it, a promise or a date. Present what you attach and let him add the rest.
 
 Then reply with ONE JSON object and nothing else:
-{"brief": "one or two sentences, in the language of the thread: what this really asks of the architect and what the
+{"brief": "one or two sentences, in the language of the thread: what this really asks of <SHORT> and what the
    next step is",
  "links": [{"label": "short name", "target": "https://... or an absolute file path you found"}],
  "commands": [{"label": "what it does", "cmd": "the exact command, copied from where you found it"}],
- "draft": "only when someone waits for an answer by mail: the full reply the architect would send, in the language of the thread, short and warm, saying what is attached and,
+ "draft": "only when someone waits for an answer by mail: the full reply <SHORT> would send, in the language of the thread, short and warm, saying what is attached and,
    if something is still missing, that he is looking for the rest; greeting and a one-word sign-off, no signature",
  "attach": ["file names in <FOLDER> to attach to the reply, only the ones that belong"],
- "note": "to the architect, in the language of the thread, 2-4 sentences: what you did, what you found, what is missing, and
+ "note": "to <SHORT>, in the language of the thread, 2-4 sentences: what you did, what you found, what is missing, and
    anything he should know before sending (for example a document that shows a personal address or a personal project)",
- "needs": [{"what": "what you could not get", "how": "the simplest way the architect could give you access next time (a login
+ "needs": [{"what": "what you could not get", "how": "the simplest way <SHORT> could give you access next time (a login
    to share in the browser, a billing email to move to his work address, an export to set up), one sentence"}],
  "done": ["short lines: each thing you did"]}"""
 
@@ -159,16 +159,25 @@ def candidates(conn):
     return [t for t in rows if source_of(t["conv"]) != "jarvis" and done.get(t["id"]) != t["sig"]]
 
 
+def _owner_prompt(identity):
+    role = (identity.get("role") or "").strip()
+    hint = (identity.get("teams_hint") or "").strip()
+    return (SYSTEM.replace("<OWNER>", identity["owner"]).replace("<SHORT>", identity["short"])
+            .replace("<ROLE>", role + " " if role else "").replace("<TEAMS_HINT>", " " + hint if hint else ""))
+
+
 def work_topic(conn, t):
     folder = _folder(t)
     folder.mkdir(parents=True, exist_ok=True)
     msgs = conn.execute("SELECT * FROM messages WHERE acct=? AND conv=? ORDER BY date", (t["acct"], t["conv"])).fetchall()
-    me = settings()["accounts"][t["acct"]]["address"].lower()
+    cfg = settings()
+    identity = local_identity(cfg)
+    me = cfg["accounts"][t["acct"]]["address"].lower()
     texts = unique_texts([m["body"] for m in msgs])
     item = {
         "today": datetime.date.today().isoformat(), "mailbox": t["acct"], "topic": t["title"], "summary": t["summary"],
         "current_draft": t["draft"],
-        "thread": [{"from": "the architect" if m["from_addr"] == me else (m["from_name"] or m["from_addr"]), "date": (m["date"] or "")[:16],
+        "thread": [{"from": identity["short"] if m["from_addr"] == me else (m["from_name"] or m["from_addr"]), "date": (m["date"] or "")[:16],
                     "text": x[:3000]} for m, x in list(zip(msgs, texts))[-10:]],
         "attachments_in_thread": texts_for_topic(conn, t["id"]),
         "folder": str(folder),
@@ -177,7 +186,7 @@ def work_topic(conn, t):
     item["owner"] = owner.brief()
     repos = [str(r) for r in REPOS + (DOCS if t["acct"] == "work" else []) if r.is_dir()]
     mem = [str(d) for d in MEMORY_DIRS if d.is_dir()]
-    system = (SYSTEM.replace("<FOLDER>", str(folder)).replace("<OUTLOOK>", str(OUTLOOK_CLI)).replace("<APP>", str(APP))
+    system = (_owner_prompt(identity).replace("<FOLDER>", str(folder)).replace("<OUTLOOK>", str(OUTLOOK_CLI)).replace("<APP>", str(APP))
               .replace("<TEAMS>", str(TEAMS_DIR)).replace("<JIRA>", str(JIRA_CLI)).replace("<REPOS>", ", ".join(repos))
               .replace("<MEMORY>", ", ".join(mem)))
     hooks = _settings_file()

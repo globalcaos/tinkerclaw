@@ -225,7 +225,7 @@ Presence in source is not appearance. Native `/tinker/` on the hive agent is a d
 - Password page in front of the proxy (optional extra door; token-required is the minimum).
 - Per-user tokens (nice later; one house token + seats is enough for “IT must not wander”).
 - Splitting crons, graphs, keys, models, MEMORY.
-- Mia revival, Lia, `--profile` anything.
+- Reviving retired agents, adding more agents or supporting `--profile`.
 - Public cloner UX. Hivemind is a raised-child feature first; cloners get it when the artifact boots it.
 
 ## 10. Rulings ledger

@@ -377,13 +377,13 @@ describe("the reader's language", () => {
   });
 
   it("Spanish: the box asks what he needs in the area, and Main reads Principal", () => {
-    expect(composerPlaceholder("mega", "Mia", "Regalo Navidad", "es")).toBe(
-      "Dile a Mia qué necesitas en Regalo Navidad…",
+    expect(composerPlaceholder("mega", "Luna", "Biblioteca", "es")).toBe(
+      "Dile a Luna qué necesitas en Biblioteca…",
     );
     expect(composerPlaceholder("mega", " ", "Main", "es")).toBe(
       "Dile al agente qué necesitas en Principal…",
     );
-    expect(composerPlaceholder("ticket", "Mia", "Work", "es")).toBe(
+    expect(composerPlaceholder("ticket", "Luna", "Work", "es")).toBe(
       "Habla directamente con este trabajador…",
     );
     expect(shownAreaName("Main", "es")).toBe("Principal");
@@ -393,8 +393,8 @@ describe("the reader's language", () => {
   it("follows the look's language when none is given: the tab, the head and the box", () => {
     spanish();
     try {
-      expect(composerPlaceholder("mega", "Mia", "Main")).toBe(
-        "Dile a Mia qué necesitas en Principal…",
+      expect(composerPlaceholder("mega", "Luna", "Main")).toBe(
+        "Dile a Luna qué necesitas en Principal…",
       );
       const tab = el(
         areaTabHtml(

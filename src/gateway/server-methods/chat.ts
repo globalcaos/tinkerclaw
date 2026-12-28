@@ -815,9 +815,11 @@ function isComposerClient(client: GatewayRequestHandlerOptions["client"]): boole
   return mode === GATEWAY_CLIENT_MODES.WEBCHAT || mode === GATEWAY_CLIENT_MODES.UI;
 }
 
-function clearDraftForSend(sessionKey: string): void {
+function clearDraftForSend(sessionKey: string, message: string): void {
   try {
-    getDraftStore().delete(sessionKey);
+    // A replay, panel tap or slow send must never clear a different draft.
+    const store = getDraftStore();
+    if (store.get(sessionKey).text === message) store.delete(sessionKey);
   } catch {
     /* a draft that cannot be deleted is overwritten by the page's own clear; the send goes on */
   }
@@ -2826,14 +2828,28 @@ export function projectChatHistoryWindow(params: {
 async function prewarmChatHistoryReads(
   sessionKey: string,
   params: Record<string, unknown>,
+  busy?: Map<string, { ms: number; n: number }>,
 ): Promise<PreparedSessionHistoryTail | undefined> {
   // FORK 2026-12-21: each step has its own name, so a stall line says which one held the loop.
+  // FORK 2026-12-28: and its own sync busy time, so a slow history-wait line shows how much of
+  // prewarmMs the timed slices took. prewarmMs minus their sum is UNATTRIBUTED, not loop wait:
+  // it holds waits on reads another caller already started, async file I/O, other tasks on a
+  // busy loop and any work outside the timed slices.
   const step =
     (name: string) =>
-    <T>(fn: () => T): T =>
-      runSyncSection("rpc", `chat.history (prewarm ${name})`, fn);
+    <T>(fn: () => T): T => {
+      const t0 = performance.now();
+      try {
+        return runSyncSection("rpc", `chat.history (prewarm ${name})`, fn);
+      } finally {
+        const slot = busy?.get(name) ?? { ms: 0, n: 0 };
+        slot.ms += performance.now() - t0;
+        slot.n += 1;
+        busy?.set(name, slot);
+      }
+    };
   try {
-    const { cfg, storePath, entry } = loadSessionEntry(sessionKey);
+    const { cfg, storePath, entry } = step("load entry")(() => loadSessionEntry(sessionKey));
     const cliSessionIds = resolveClaudeCliProvenanceSessionIds({ entry });
     const { limit, afterSeq, beforeSeq, maxChars } = params;
     const smallTail =
@@ -2902,6 +2918,21 @@ async function prewarmChatHistoryReads(
   } catch {
     // The synchronous read below meets the same failure and reports it as before.
   }
+}
+
+/**
+ * ` busy=index:812/40,merge:95/6` (step:sync ms/slices). Step names only: no keys, ids or content.
+ * prewarmMs minus the sum is unattributed time (shared waits, async I/O, other work), never pure
+ * loop wait.
+ */
+export function formatPrewarmBusy(busy: ReadonlyMap<string, { ms: number; n: number }>): string {
+  if (busy.size === 0) {
+    return "";
+  }
+  const parts = [...busy].map(
+    ([name, { ms, n }]) => `${name.replace(/ /g, "-")}:${Math.round(ms)}/${n}`,
+  );
+  return ` busy=${parts.join(",")}`;
 }
 
 const handlers = {
@@ -3492,6 +3523,19 @@ const handlers = {
     // memory armed only by the ledger, one use per arm; no wire parameter reaches it. The
     // in-flight guard still applies.
     const ledgerRedispatch = takeLedgerRedispatch(clientRunId);
+    // An ACK can be lost before the transcript has a marker, including across boots.
+    // Browser replay and the disk queue must leave redispatch to the ledger in that gap.
+    const held =
+      !ledgerRedispatch && (isComposerClient(client) || clientRunId.startsWith("chatq-"))
+        ? getPromptLedger().get(clientRunId)
+        : undefined;
+    if (held && held.sessionKey === sessionKey && !held.attachmentsDropped) {
+      respond(true, { runId: clientRunId, status: "in_flight", durable: true }, undefined, {
+        cached: true,
+        runId: clientRunId,
+      });
+      return;
+    }
     const cached = ledgerRedispatch ? undefined : context.dedupe.get(`chat:${clientRunId}`);
     if (cached) {
       logChatSendDuplicate({
@@ -3658,19 +3702,19 @@ const handlers = {
         runId: clientRunId,
         status: "started" as const,
       };
-      respond(true, ackPayload, undefined, { runId: clientRunId });
       // dispatchAgent:false short-circuits everything past the synchronous
       // ack — no transcript write, no agent dispatch, no chat broadcasts.
       // Lets bible invariant probes verify "dispatch path alive" without
       // polluting the user's webchat session. See flows.md F1.
       if (p.dispatchAgent === false) {
+        respond(true, ackPayload, undefined, { runId: clientRunId });
         return;
       }
       // FORK 2026-12-11: a composer's confirmed send replaces its unsent draft, so the gateway's copy goes.
       // Composer clients only: a loopback wake, a queued delivery or a channel send must not wipe what the
       // owner is still typing.
       if (isComposerClient(client)) {
-        clearDraftForSend(sessionKey);
+        clearDraftForSend(sessionKey, p.message);
       }
       // FORK 2026-09-25 (prompt-queue.md §2 ACCEPTED, §7 G5) — until the reply pipeline places this
       // prompt, only its controller holds it: get-reply's media / link understanding and
@@ -3743,7 +3787,7 @@ const handlers = {
       // stored (promptLedgerExemption). Every hook below is a no-op for a key the ledger does not hold.
       const promptLedger = getPromptLedger();
       void loadPromptLedgerRuntime().catch(() => {});
-      promptLedger.accept({
+      const recorded = promptLedger.accept({
         key: clientRunId,
         sessionKey,
         agentId,
@@ -3774,6 +3818,13 @@ const handlers = {
             ? { systemProvenanceReceipt: p.systemProvenanceReceipt }
             : {}),
         },
+      });
+      // A receipt transfers recovery to the ledger only after the complete payload
+      // reached disk. Exempt and truncated sends still need the browser's proof path.
+      const durable =
+        isComposerClient(client) && recorded && !promptLedger.get(clientRunId)?.attachmentsDropped;
+      respond(true, durable ? { ...ackPayload, durable } : ackPayload, undefined, {
+        runId: clientRunId,
       });
       // Set by onPromptRefused: the refusal text is not an answer.
       let ledgerRefused = false;
@@ -4732,10 +4783,23 @@ export const chatHandlers: GatewayRequestHandlers = {
   ...handlers,
   "chat.history": async (opts) => {
     const p = opts.params;
+    const started = Date.now();
+    const busy = new Map<string, { ms: number; n: number }>();
     const tail =
       typeof p?.sessionKey === "string" && p.resetArchiveBefore === undefined
-        ? await prewarmChatHistoryReads(p.sessionKey, p)
+        ? await prewarmChatHistoryReads(p.sessionKey, p, busy)
         : undefined;
-    return await runSyncSection("rpc", "chat.history", () => handlers["chat.history"](opts, tail));
+    const ready = Date.now();
+    const result = await runSyncSection("rpc", "chat.history", () =>
+      handlers["chat.history"](opts, tail),
+    );
+    const end = Date.now();
+    if (end - started >= 1000) {
+      opts.context?.logGateway?.info?.(
+        `[history-wait] prewarmMs=${ready - started} handlerMs=${end - ready} tail=${Boolean(tail)}` +
+          formatPrewarmBusy(busy),
+      );
+    }
+    return result;
   },
 };

@@ -44,6 +44,7 @@ const BASE_METHODS = [
   "chatQueue.add",
   "chatQueue.update",
   "chatQueue.remove",
+  "chatQueue.sendNow",
   // FORK 2026-12-11: the prompt ledger's status (READ in method-scopes.ts).
   "promptLedger.status",
   // FORK 2026-12-11: the composer's unsent draft (set/get WRITE, recent READ in method-scopes.ts).

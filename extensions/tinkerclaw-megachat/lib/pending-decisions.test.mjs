@@ -28,6 +28,7 @@ import {
   showGuard,
   FROM_MARK,
   fromKeyOf,
+  wakesOf,
   isCommandShaped,
   openItems,
   parseOptionLine,
@@ -1085,7 +1086,16 @@ describe("reportKeyOf and reportsOf", () => {
     ]);
     assert.deepEqual(
       { ...bare.at(-1), at: null },
-      { key: null, at: null, label: "Next", from: null, task: "", title: "", answered: false },
+      {
+        key: null,
+        at: null,
+        label: "Next",
+        from: null,
+        wakes: [],
+        task: "",
+        title: "",
+        answered: false,
+      },
     );
     assert.deepEqual(reportsOf(null), []);
     // 2026-12-11: an answer to his own prompt is a report the butler can list and fold, like the page's
@@ -1139,6 +1149,40 @@ describe("reportKeyOf and reportsOf", () => {
       assert.equal(fromKeyOf(bad), null, JSON.stringify(bad));
     }
     assert.equal(fromKeyOf(`x\n⟦FROM⟧ agent:${"a".repeat(120)}`), `agent:${"a".repeat(120)}`);
+  });
+
+  // FORK 2026-12-28 (joined wakes): the gateway joins wakes of different tickets that waited together into one row.
+  it("wakesOf and reportsOf name every ticket of a joined row, each with its own task", () => {
+    const A = "agent:main:tinker:aaa111";
+    const B = "agent:main:tinker:bbb222";
+    const w = (k, label, task) =>
+      `⟦AGENT:${label}⟧ turn finished, continue\n⟦FROM⟧ ${k}${task ? `\n⟦TASK⟧ ${task}` : ""}`;
+    const joined = `${w(A, "Beds", "")}\n\n${w(B, "Pond", "Fill it")}\n\n${w(A, "Beds", "Dig")}`;
+    assert.deepEqual(wakesOf(joined), [
+      { from: A, task: "Dig" },
+      { from: B, task: "Fill it" },
+    ]);
+    assert.deepEqual(wakesOf("x\n⟦FROM⟧ tinker:short\n⟦TASK⟧ lost"), []);
+    const [r] = reportsOf([
+      { role: "user", content: joined },
+      { role: "assistant", content: "Both done." },
+    ]);
+    assert.equal(r.from, A, "`from` stays the first ticket");
+    assert.deepEqual(
+      r.wakes.map((x) => x.from),
+      [A, B],
+    );
+    // two openers back to back: the first one's ticket is carried into the report of the second
+    const rows = reportsOf([
+      { role: "user", content: w(B, "Pond", "Fill it") },
+      { role: "user", content: w(A, "Beds", "Dig") },
+      { role: "assistant", content: "Done." },
+    ]);
+    assert.equal(rows.length, 1);
+    assert.deepEqual(rows[0].wakes, [
+      { from: B, task: "Fill it" },
+      { from: A, task: "Dig" },
+    ]);
   });
 
   it("a ⟦FROM⟧ line gives `from` and changes no label, task, title or key", () => {

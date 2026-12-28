@@ -292,7 +292,8 @@ function progressOf(card: { state?: string; steps?: readonly { state?: string }[
 
 /** The look of a subject from the page's cards, or the fallback look of a card it does not know. */
 export function subjectLook(id: string, looks?: ReadonlyMap<string, SubjectLook>): SubjectLook {
-  return looks?.get(id) ?? subjectLookOf({ id });
+  // FORK 2026-12-28 (unsorted wakes): the Auto-remind block has its own look, as Unsorted has (topicBlocks).
+  return looks?.get(id) ?? (id === AUTOREMIND_ID ? AUTOREMIND_LOOK : subjectLookOf({ id }));
 }
 
 // ── Texture, counts, badge and joins (FORK 2026-12-18, subjects weave: tinker-ui/SUBJECTS-WEAVE.md) ──
@@ -648,7 +649,88 @@ export type SubjectExchange = {
    * Read is "read"). Absent: not a report, or the server keeps no receipts; such an exchange is never unread.
    */
   receipt?: "unseen" | "glimpsed" | "read";
+  /** FORK 2026-12-28 (unsorted wakes): the ticket key on the opening row's first `⟦FROM⟧` line (a ticket's wake). */
+  from?: string;
+  /** FORK 2026-12-28 (unsorted wakes): the opening row is an Auto-remind fire (`⟦AGENT:⏰ Reminder⟧`). */
+  reminder?: boolean;
 };
+
+/**
+ * FORK 2026-12-28 (unsorted wakes: show which topic each wake spends its tokens on) — the topic a wake
+ * serves when the butler wrote no `⟦subject:…⟧` line for it (a NO_REPLY can carry none; some answers forgot it).
+ * Measured over the 7 days to 28 Dec: 2,156 of the 2,500 Unsorted exchanges were such ticket wakes. In order:
+ *   1. the topic the butler gave the nearest other wake from the same ticket (the latest before it, else the first
+ *      after it), so a ticket's silent wakes sit with its tagged ones;
+ *   2. the ticket's one card on the board (`ticketTopics`: ticket key -> card id, only tickets with one card);
+ *   3. an Auto-remind fire goes to the Auto-remind topic.
+ * Never `final` (only the butler's own mark closes a topic). A settled exchange gets it as `home`, so it still moves,
+ * opens and reopens nothing; a complete one as its mark, except into a topic whose latest mark so far was `final`
+ * (by any exchange): a guess never reopens a closed topic, so that answer stays Unsorted, in view. A run still being written and his own prompts are left alone.
+ */
+export function inferWakeTopics(
+  exchanges: readonly SubjectExchange[],
+  ticketTopics?: ReadonlyMap<string, string>,
+): SubjectExchange[] {
+  const own = (e: SubjectExchange) => e.mark?.id ?? e.home ?? null;
+  // Two passes, linear: each ticket's latest own topic before an exchange, and its first one after.
+  const before: Array<string | null> = exchanges.map(() => null);
+  const after: Array<string | null> = exchanges.map(() => null);
+  const seen = new Map<string, string>();
+  exchanges.forEach((e, i) => {
+    if (!e.from) return;
+    before[i] = seen.get(e.from) ?? null;
+    const t = own(e);
+    if (t) seen.set(e.from, t);
+  });
+  seen.clear();
+  for (let i = exchanges.length - 1; i >= 0; i--) {
+    const e = exchanges[i];
+    if (!e.from) continue;
+    after[i] = seen.get(e.from) ?? null;
+    const t = own(e);
+    if (t) seen.set(e.from, t);
+  }
+  // topic id -> closed by its latest own mark so far (`final`), whoever wrote it: no complete answer is guessed into a
+  // closed topic (topicClosed reads the topic's last exchange)
+  const closed = new Map<string, boolean>();
+  return exchanges.map((e, i) => {
+    const out = (() => {
+      if (own(e) || e.owner || !(e.complete || e.settled) || !(e.from || e.reminder)) {
+        return e;
+      }
+      const id =
+        (e.from ? (before[i] ?? after[i] ?? ticketTopics?.get(e.from)) : undefined) ??
+        (e.reminder ? AUTOREMIND_ID : undefined);
+      if (!id || (!e.settled && closed.get(id))) {
+        return e;
+      }
+      return e.settled ? { ...e, home: id } : { ...e, mark: { id, final: false } };
+    })();
+    if (out.mark) closed.set(out.mark.id, out.mark.final);
+    return out;
+  });
+}
+
+/**
+ * FORK 2026-12-28 (unsorted wakes) — ticket session key -> the one card whose steps name it (a joined card counts as the
+ * card it went into, `joined`). A ticket on two cards names neither: inferWakeTopics then leaves its wake alone.
+ */
+export function ticketTopicsOf(
+  cards: readonly { id: string; steps?: readonly { ticket?: { key?: string } | null }[] }[],
+  joined?: Readonly<Record<string, string>>,
+): Map<string, string> {
+  const seen = new Map<string, string | null>();
+  for (const c of cards) {
+    const id = joined?.[c.id] ?? c.id;
+    for (const s of c.steps ?? []) {
+      const key = s.ticket?.key;
+      if (!key) continue;
+      const had = seen.get(key);
+      seen.set(key, had === undefined || had === id ? id : null);
+    }
+  }
+  return new Map([...seen].filter((kv): kv is [string, string] => kv[1] !== null));
+}
 
 /** Each closed cycle by the index of its final, and each subject's exchanges after its last complete final. */
 function cyclesOf(exchanges: readonly SubjectExchange[]): {
@@ -778,7 +860,8 @@ export function fillSubjectChips(
     const html = u.html.replace(SLOT_RE, (_all, n: string, where: "prompt" | "answer") => {
       const i = Number(n);
       const id = exchanges[i]?.mark?.id;
-      if (!id) {
+      // A fixed block (Unsorted, Auto-remind) is not a focus: its rows carry no chip, as Unsorted rows never did.
+      if (!id || isFixedTopic(id)) {
         return "";
       }
       return subjectChipHtml(subjectLook(id, looks), where, esc, {
@@ -1265,6 +1348,19 @@ const UNSORTED_LOOK: SubjectLook = {
   icon: "🗂️",
   color: "#8a8f98",
 };
+/**
+ * FORK 2026-12-28 (unsorted wakes) — the block of the area's Auto-remind turns (its standing job and its stuck sweep)
+ * that name no card (inferWakeTopics). Like Unsorted, no card has this id and it passes SUBJECT_ID_RE.
+ */
+export const AUTOREMIND_ID = "t-autoremind";
+const AUTOREMIND_LOOK: SubjectLook = {
+  id: AUTOREMIND_ID,
+  name: "Auto-remind",
+  icon: "⏰",
+  color: "#a08a5c",
+};
+/** The two blocks no card owns: a plain badge, never a focus. */
+export const isFixedTopic = (id: string): boolean => id === UNSORTED_ID || id === AUTOREMIND_ID;
 
 /**
  * FORK 2026-12-21 — the topic each exchange stands in: its mark; Unsorted for a complete answer with none; null for a
@@ -1329,10 +1425,9 @@ export function topicHeadHtml(
   unread: number,
   esc: Escape,
 ): string {
-  const badge =
-    look.id === UNSORTED_ID
-      ? `<span class="subject-badge topic-badge--plain"><span class="subject-swatch" aria-hidden="true"></span>${iconAndName(look, esc)}</span>`
-      : subjectBadgeHtml(look, esc, { title: `Show all of ${look.name}` });
+  const badge = isFixedTopic(look.id)
+    ? `<span class="subject-badge topic-badge--plain"><span class="subject-swatch" aria-hidden="true"></span>${iconAndName(look, esc)}</span>`
+    : subjectBadgeHtml(look, esc, { title: `Show all of ${look.name}` });
   return (
     `<div class="topic-head" role="group" aria-label="${esc(look.name)}">${badge}` +
     `<span class="topic-head-count">· ${esc(messagesWords(messages))}</span>${unreadWords(unread)}` +
@@ -1522,7 +1617,7 @@ export function topicBlocks(
       }
       continue;
     }
-    if (id !== UNSORTED_ID && (last?.at ?? 0) < REST_CUTOFF) keepOpen.push(id);
+    if (!isFixedTopic(id) && (last?.at ?? 0) < REST_CUTOFF) keepOpen.push(id);
     let promptI: number | undefined;
     for (let k = list.length - 1; k >= 0; k--) {
       const e = exchanges[list[k]];

@@ -1,5 +1,5 @@
 // Jarvis's body (2026-12-22: the assistant is read and heard, and now also seen). A small 3D figure drawn
-// by code on a 2D canvas, the way the Wenlow folk are procedural: a skeleton of joints in 3D, posed by a handful of
+// by code on a 2D canvas, the way the Scene folk are procedural: a skeleton of joints in 3D, posed by a handful of
 // numbers, turned by a yaw, seen by a camera that looks slightly down, and drawn back to front as lit volumes with a
 // soft contact shadow. No mesh files, no WebGL, no library. Area uniforms and personal looks share the same rig.
 //

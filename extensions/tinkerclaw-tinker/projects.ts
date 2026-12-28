@@ -245,7 +245,7 @@ function save(config: ProjectsConfig, root: string, projects: Project[], body: u
   return [200, { ok: true, text: saved }];
 }
 
-// 2026-12-22, from Zen's page (Mia), INVENTORY rows 15-17 (look part projectEdit): a project made from the page, and a
+// Project editor: a project made from the page, and a
 // new title for one. The page names the project; the server picks the file, inside the folder of the sheets.
 const NAME_MAX = 80;
 

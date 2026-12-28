@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import {
@@ -168,6 +169,121 @@ describe("the decision records what the read said", () => {
     raw.close();
     expect(store.outcomeFacts().map((f) => f.ts)).toEqual([NOW + 2]);
     store.close();
+  });
+});
+
+describe("the sliced learning snapshot", () => {
+  function fixture() {
+    const root = mkdtempSync(join(tmpdir(), "thalamus-slices-"));
+    dirs.push(root);
+    const file = join(root, "ledger.sqlite");
+    const store = new ThalamusStore(file);
+    const raw = new Database(file, { timeout: 0 });
+    stops.push(
+      () => raw.close(),
+      () => store.close(),
+    );
+    // Legacy rows first, then out-of-order timestamps with ties crossing many batches.
+    raw.exec(`
+      WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<4097)
+      INSERT INTO decisions(id,run_id,domain,step_kind)
+        SELECT i, 'run-'||i, CASE WHEN i>600 THEN 'code' END, 'tool' FROM seq;
+      INSERT INTO outcomes(decision_id,ts,actual_model,input,outcome,ttft_ms)
+        SELECT id, (rowid*17)%31, 'answer', rowid, 'done', CASE WHEN rowid%2=0 THEN 0 END
+        FROM decisions ORDER BY rowid;
+      UPDATE outcomes SET actual_model=NULL WHERE input=601;
+      UPDATE outcomes SET ts=-1 WHERE input=602;
+      UPDATE decisions SET step_kind=NULL WHERE id='603';
+    `);
+    return { store, checkpoint: () => raw.pragma("wal_checkpoint(TRUNCATE)", { simple: true }) };
+  }
+
+  it("lets the writer grade an unread outcome between turns without changing this snapshot", async () => {
+    const { store, checkpoint } = fixture();
+    const before = store.outcomeFacts();
+    expect(before).toHaveLength(4097 - 603);
+    const write = nextTurn().then(() => {
+      const changed = store.gradeRunOutcomes("run-4097", "corrected");
+      // A pinned WAL proves the callback ran during the scan, not just after a blocking read.
+      return { changed, busy: checkpoint() };
+    });
+    const [facts, progress] = await Promise.all([store.outcomeFactsSliced(), write]);
+    expect(progress).toEqual({ changed: 1, busy: 1 });
+    expect(checkpoint()).toBe(0);
+    expect(facts).toStrictEqual(before);
+    expect(
+      facts
+        .filter((f) => f.ts === 0)
+        .slice(0, 2)
+        .map((f) => f.input),
+    ).toEqual([620, 651]);
+    expect(facts[0]).toMatchObject({ topic: "none", rungKey: "answer", ttftMs: 0, output: 0 });
+    expect(facts[1]).not.toHaveProperty("ttftMs");
+    expect(store.getOutcome("4097")?.outcome).toBe("corrected");
+  });
+
+  it("releases the snapshot on error and never returns a partial result after close", async () => {
+    const { store, checkpoint } = fixture();
+    await expect(
+      store.outcomeFactsSliced(async () => {
+        throw new Error("interrupted");
+      }),
+    ).rejects.toThrow("interrupted");
+    expect(checkpoint()).toBe(0);
+    const pending = store.outcomeFactsSliced();
+    store.close();
+    await expect(pending).rejects.toThrow("closed");
+    expect(checkpoint()).toBe(0);
+  });
+
+  it.each(["close", "replace"])("stops before cards on %s during estimates", async (action) => {
+    const { store } = fixture();
+    let current = store;
+    const cardLoop = vi.fn(() => undefined);
+    const priorFor = vi
+      .fn(() => 0.5)
+      .mockImplementationOnce(() => {
+        setImmediate(() => {
+          if (action === "close") {
+            store.close();
+          } else {
+            current = fixture().store;
+          }
+        });
+        return 0.5;
+      });
+    const learning = createLearning({
+      cfg: () => parseConfig({ mode: "shadow" }),
+      store: () => current,
+      now: () => NOW,
+      priorFor,
+      cardLoop,
+    });
+    await expect(learning.run({ dry: true })).resolves.toEqual({ ok: false, error: "not-running" });
+    expect(priorFor).toHaveBeenCalled();
+    expect(cardLoop).not.toHaveBeenCalled();
+  });
+
+  it("times individual read slices separately from gateway waits", async () => {
+    const { store } = fixture();
+    const learning = createLearning({
+      cfg: () => parseConfig({ mode: "shadow" }),
+      store: () => store,
+      now: () => NOW,
+    });
+    const result = await learning.run({ dry: true });
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    const { stages, counts } = result.report.timing!;
+    const read = stages.find((s) => s.stage === "facts.read")!;
+    const wait = stages.find((s) => s.stage === "learning.yield")!;
+    expect(counts.facts).toBe(4097 - 603);
+    expect(read.n).toBeGreaterThan(1);
+    expect(read.maxWallMs).toBeLessThanOrEqual(read.wallMs);
+    expect(wait.n).toBe(read.n + 2);
+    expect(wait.cpuMs).toBeUndefined();
   });
 });
 

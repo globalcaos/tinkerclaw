@@ -12,12 +12,18 @@ afterAll(() => {
 });
 
 const unavailable = vi.hoisted(() => ({
+  paidOnly: false,
   why: undefined as string | undefined,
   only: undefined as string | undefined,
 }));
 vi.mock("../infra/thalamus-billing.js", () => ({
-  thalamusRouteUnavailable: vi.fn((_cfg: unknown, key: string) =>
-    !unavailable.only || key.includes(unavailable.only) ? unavailable.why : undefined,
+  thalamusRouteUnavailable: vi.fn(
+    (_cfg: unknown, key: string, _strict: boolean, _now: number, allowExtra = false) =>
+      unavailable.paidOnly && allowExtra && key.startsWith("claude-code/")
+        ? undefined
+        : !unavailable.only || key.includes(unavailable.only)
+          ? unavailable.why
+          : undefined,
   ),
 }));
 
@@ -42,6 +48,7 @@ const CODE_TASK =
   "LANE SERVER. Build extensions/tinkerclaw-llm-vault/server/llmvaultd.py and test_llmvaultd.py; commit each step.";
 
 afterEach(() => {
+  unavailable.paidOnly = false;
   unavailable.why = undefined;
   unavailable.only = undefined;
   owned.pick = undefined;
@@ -173,6 +180,24 @@ describe("code runs on Astra or Opus at spawn (2026-12-21)", () => {
       expect(plan("worker")).toMatchObject({ status: "ok", resolvedModel: ASTRA });
     } finally {
       process.env.OPENCLAW_THALAMUS_FIVEH_RESERVE = "off";
+    }
+  });
+
+  it("waits for subscription room even with an overage grant and an agent naming Opus", () => {
+    unavailable.paidOnly = true;
+    unavailable.why = "subscription capacity is unverified";
+    for (const task of [CODE_TASK, "Write a summary of the harbour chapter"]) {
+      expect(
+        resolveSubagentModelAndThinkingPlan({
+          cfg,
+          targetAgentId: "main",
+          modelOverride: OPUS,
+          task,
+        }),
+      ).toMatchObject({
+        status: "error",
+        error: expect.stringContaining("when a seat has room"),
+      });
     }
   });
 

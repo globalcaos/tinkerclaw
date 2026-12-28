@@ -24,6 +24,9 @@ export type GSeries = {
   color?: string;
   dash?: boolean;
   cumulative?: boolean;
+  /** Trailing N-day mean of the daily values; a day with fewer than N days behind it averages the days that exist. */
+  movingAverage?: number;
+  site?: { since: string; status: string; order?: number };
   axis?: "left" | "right";
 };
 export type GGroup = {
@@ -39,6 +42,10 @@ export type GGroup = {
   marker?: GMarker;
   /** A logarithmic Y axis with a tick per power of ten; a zero sits on the bottom line. */
   logY?: boolean;
+  /** Time the snapshot was made, independent of the last day with a count. */
+  updatedAt?: number;
+  /** One line of plain text under the chart. */
+  note?: string;
 };
 
 /**
@@ -219,6 +226,20 @@ export function seriesPoints(s: GSeries): GPoint[] {
   if (s.cumulative) {
     let run = 0;
     pts = pts.map((p) => ({ ts: p.ts, value: (run += p.value) }));
+  }
+  const n = s.movingAverage;
+  if (n && n > 1) {
+    // Points are one per day (dailyLast); a missing day is unknown, not zero, so it is left out.
+    const daily = pts;
+    pts = daily.map((p, i) => {
+      let sum = 0,
+        count = 0;
+      for (let j = i; j >= 0 && daily[j].ts > p.ts - n * DAY; j--) {
+        sum += daily[j].value;
+        count++;
+      }
+      return { ts: p.ts, value: sum / count };
+    });
   }
   return pts;
 }
@@ -644,6 +665,10 @@ export function healthMarker(
 }
 
 function chartHtml(g: GGroup): string {
+  // Omit the artificial 0–1 scale until a site reports a point.
+  const emptySites =
+    g.series.some((line) => line.site?.order !== undefined) &&
+    g.series.every((line) => !line.points.length);
   const collapsed = loadCollapsed()[g.key] ? " collapsed" : "";
   const marker = g.marker
     ? `<span class="pg-health pg-health-${g.marker.kind}" title="${esc(g.marker.title)}">${esc(g.marker.text)}</span>`
@@ -653,7 +678,9 @@ function chartHtml(g: GGroup): string {
       <div class="pg-head" title="Drag to reorder · click to collapse">
         <span class="pg-grip">⠿</span><span class="pg-icon">${icon(g.key)}</span><span class="pg-name">${esc(g.title)}</span>${g.accent ? `<span class="pg-accent">${esc(g.accent)}</span>` : ""}${marker}
       </div>
-      <div class="pg-body">${renderSvg(g)}</div>
+      <div class="pg-body"${emptySites ? " hidden" : ""}>${renderSvg(g)}</div>
+      ${g.note ? `<div class="pg-note">${esc(g.note)}</div>` : ""}
+      ${g.updatedAt ? `<div class="pg-updated"><span>Updated</span> <time datetime="${new Date(g.updatedAt).toISOString()}">${esc(new Date(g.updatedAt).toLocaleString())}</time></div>` : ""}
     </div>`;
 }
 

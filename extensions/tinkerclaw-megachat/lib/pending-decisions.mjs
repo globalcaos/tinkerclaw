@@ -1553,6 +1553,30 @@ export function fromKeyOf(text) {
   return FROM_KEY_RE.test(k) ? k : null;
 }
 
+/**
+ * FORK 2026-12-28 (joined wakes): every wake a prompt row carries, in order -> [{ from, task }]. The gateway joins
+ * wakes of different tickets that waited together into one row (queue/drain.ts ticketWakeKey), so a row may hold
+ * several `⟦FROM⟧` lines; each wake's `⟦TASK⟧` line follows its own `⟦FROM⟧` line. A key that fails FROM_KEY_RE
+ * is left out, and a ticket named twice is listed once (its last task kept).
+ */
+export function wakesOf(text) {
+  const out = [];
+  let last = null;
+  for (const line of String(text ?? "").split("\n")) {
+    const t = line.trim();
+    if (t.startsWith(FROM_MARK)) {
+      const k = t.slice(FROM_MARK.length).trim();
+      last = FROM_KEY_RE.test(k) ? (out.find((w) => w.from === k) ?? { from: k, task: "" }) : null;
+      if (last && !out.includes(last)) {
+        out.push(last);
+      }
+    } else if (last && /^⟦TASK⟧/u.test(t)) {
+      last.task = t.replace(/^⟦TASK⟧[ \t]*/u, "");
+    }
+  }
+  return out;
+}
+
 /** Who opened the report: the label in `⟦AGENT:…⟧`, "Overseer", "System", or "Agent" for another opener. */
 /** report-acts.ts dismissFields for a prompt he typed: "He asked: " and its first line of words. */
 function hisLine(head) {
@@ -1640,6 +1664,7 @@ function titleOf(source) {
  *   at: the time of its last answer row (or of its opener), ms or null; label: who opened it (fromOf), or
  *   "He asked: <first line>" for a prompt he typed (hisLine); his prompt gives no task line;
  *   from: the ticket's key on the opener's `⟦FROM⟧` line (fromKeyOf), or null;
+ *   wakes: every ticket of the row with its own task, in order (wakesOf): a joined row has several;
  *   task: the opener's `⟦TASK⟧` line, or ""; title: the answer's first plain line (titleOf), or "";
  *   answered: it has an answer.
  * `tailInFlight`: the chat's turn is still going, so its last exchange is not complete (the butler calling
@@ -1649,6 +1674,8 @@ export function reportsOf(rows, { tailInFlight = false } = {}) {
   const view = Array.isArray(rows) ? rows.filter(isObj) : [];
   const out = [];
   const bounds = [];
+  // the wakes of openers answered by the next exchange (see below): they belong to that exchange's report
+  let carried = [];
   view.forEach((r, i) => {
     if (isBoundary(r)) {
       bounds.push(i);
@@ -1665,6 +1692,7 @@ export function reportsOf(rows, { tailInFlight = false } = {}) {
     const his = !isOpener(view[at]);
     // two openers back to back: the first is answered by the second's exchange (chat-units.ts joinsNext)
     if (!his && next === at + 1 && next < view.length && isOpener(view[next])) {
+      carried.push(...wakesOf(userText(view[at])));
       continue;
     }
     const opener = userText(view[at]);
@@ -1674,11 +1702,19 @@ export function reportsOf(rows, { tailInFlight = false } = {}) {
     const complete = answers.length > 0 && !(last && tailInFlight);
     const head = openerHead(opener);
     const task = his ? "" : (TASK_LINE_RE.exec(opener)?.[1] ?? "");
+    const wakeList = carried;
+    carried = [];
     out.push({
       key: complete ? reportKeyOf(source) : null,
       at: rowTime(answers.at(-1) ?? view[at]),
       label: his ? hisLine(head) : fromOf(head),
       from: his ? null : fromKeyOf(opener),
+      // FORK 2026-12-28 (joined wakes): every ticket of a joined row, with its own task (wakesOf); [] for his prompt.
+      wakes: his
+        ? []
+        : [...wakeList, ...wakesOf(opener)]
+            .filter((w, i, all) => all.findIndex((x) => x.from === w.from) === i)
+            .map((w) => ({ from: w.from, task: oneLine(w.task, MARK_TEXT_MAX.task) })),
       task: oneLine(task, MARK_TEXT_MAX.task),
       title: answers.length ? titleOf(source) : "",
       answered: answers.length > 0,

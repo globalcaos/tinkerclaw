@@ -20,7 +20,7 @@
  * transaction as the first call that uses it. Old rows are never converted. Joining the parts
  * rebuilds the old request text byte for byte (`request_bytes` checks it). Readers:
  * readLedgerRequestText / decodeLedgerRequest here, scripts/ledger-segments.py (backup and
- * restore), secret-keeper scrubber/requests_scan.py, Mia's purge-copies.py.
+ * restore), secret-keeper scrubber/requests_scan.py, a downstream copy cleanup script.
  *
  * Recording must never break a model call: every write is deferred and every failure is
  * swallowed after one warning.

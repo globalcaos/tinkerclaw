@@ -318,24 +318,46 @@ def nights_section(cfg, date, tonight_finished, tonight_seconds, tonight_bytes, 
                 break
             streak += 1
     real, false, real_rows = 0, 0, []
+    real_dates = set()
+    triage_ok = True
+    first_day = (d0 - datetime.timedelta(days=days - 1)).isoformat()
     try:
         with open(os.path.join(cfg["state_dir"], "triage.tsv"), encoding="utf-8") as f:
             for line in f:
                 p = line.rstrip("\n").split("\t")
-                if len(p) < 5 or p[0] < (d0 - datetime.timedelta(days=days)).isoformat():
+                if len(p) < 5 or not first_day <= p[0] <= date:
                     continue
                 if p[3] == "real":
                     real += 1
+                    real_dates.add(p[0])
                     real_rows.append("- %s %s: %s" % (safeout.ident(p[0]), safeout.ident(p[2]), re.sub(r"[^\w .,:;()/'-]", "", p[4])[:120]))
                 elif p[3] == "false":
                     false += 1
-    except OSError:
-        pass
+    except FileNotFoundError:
+        pass  # the file is created on the first judgement
+    except (OSError, UnicodeError):
+        triage_ok = False
+        real_rows.clear()
+    # The full and requests searches can be judged after the night was reported. Use the
+    # discovery date from triage, even for an earlier night, without rewriting old reports.
+    clean = 0
+    for i in range(min(streak, days)):
+        if (d0 - datetime.timedelta(days=i)).isoformat() in real_dates:
+            break
+        clean += 1
     md = ["## Nights and finds (to judge how often this search runs)", "",
+          "A finished night means the nightly search completed without missing a planted test key. "
+          "A clean night also requires zero confirmed real findings for that date.", "",
+          "The nightly, full and request searches all count. A confirmed real finding breaks only the clean streak "
+          "on the discovery date recorded in triage, even for a known credential. False alarms do not break either streak. "
+          "After a later review, the next report recalculates the last %d days. Earlier reports stay unchanged." % days, "",
           "| what | count |", "|---|---|",
           "| finished nights in a row, tonight included | %d |" % streak,
-          "| real secrets found in the last %d days / false alarms (judged in triage.tsv) | %d / %d |" % (days, real, false),
-          "| proposal on the table | %d finished nights in a row with no real secret found; the frequency is the owner's decision |" % STREAK_GOAL,
+          "| real secrets found in the last %d days / false alarms (judged in triage.tsv) | %s |" %
+          (days, "%d / %d" % (real, false) if triage_ok else "unknown (triage unreadable)"),
+          "| consecutive finished nights without a confirmed real find (up to %d, all searches) | %s |" %
+          (days, clean if triage_ok else "unknown"),
+          "| proposal on the table | After %d consecutive clean nights, the owner decides whether to search less often. |" % STREAK_GOAL,
           "", "| night | finished | minutes | GB read |", "|---|---|---|---|",
           "| %s (tonight) | %s | %d | %.2f |" % (date, "yes" if tonight_finished else "NO", tonight_seconds // 60, tonight_bytes / 1e9)]
     for d, ok, sec, gb in nights[:days - 1]:
@@ -425,7 +447,7 @@ class Plumber:
 
     def scrubber_pass(self, full, seconds=None, hard_stop=None):
         """L1, the scrubber's own pass with the night's time budget, in a child process: the memory of its whole state
-        goes back to the system before the hunt starts. -> {status, seconds, counts}. A child that dies (an error, or a
+        goes back to the system before the hunt starts. -> {status, seconds, counts, due, backlog_files}. A child that dies (an error, or a
         kill: the kernel's out-of-memory kill is a SIGKILL) gives status "died" and `how`, in words for the report."""
         scfg = dict(self.cfg, max_seconds=seconds or self.scrubber_seconds)
         sys.stdout.flush()
@@ -440,7 +462,7 @@ class Plumber:
                 # the 2-minute timer's own pass may hold the lock at 02:15 (26 Dec: busy, 0 s, nothing read): wait it out
                 res = scrubberd.Scrubber(scfg, clock=self.clock, identity=self.identity).run_pass(full=full, wait=self.scrubber_lock_wait)
                 with os.fdopen(write_end, "w") as f:
-                    json.dump({k: res[k] for k in ("status", "seconds", "counts") if k in res}, f)
+                    json.dump({k: res[k] for k in ("status", "seconds", "counts", "due", "backlog_files") if k in res}, f)
                 code = 0
             except BaseException as e:  # noqa: BLE001 - only the class goes out, as in main()
                 sys.stderr.write("STOPPED in the scrubber's pass: %s\n" % e.__class__.__name__)
@@ -692,7 +714,7 @@ class Plumber:
         md += ["## Summary", "",
               "| what | count |", "|---|---|",
               "| L1 redacted by the scrubber since the last night | %d |" % red_n,
-              "| L1 still found in stores tonight (inside the 300 s wait, in report mode, or deferred) | %d |" % l1_n,
+              "| L1 matches since the last report (all searches, including copies) | %d |" % l1_n,
               "| L2 open tickets (new or still seen tonight: %d) | %d |" % (seen_n, open_n),
               "| L2 tickets open more than 7 days | %d |" % old_n,
               "| L3 pushed findings since %s | %d |" % (since, sum(l3_by_rule.values())),
@@ -704,6 +726,7 @@ class Plumber:
               "| canaries planted tonight | %d (%s) |" % (rp["planted"], planted_word),
               "| canaries live at tonight's check | %d |" % cres["live"],
               "| scrubber pass | %s, %s s |" % (res.get("status"), res.get("seconds", 0)),
+              "| scrubber files still due / old files awaiting processing | %s / %s |" % (res.get("due", "-"), res.get("backlog_files", "-")),
               "| scan exit | %d |" % scan_rc,
               "| gzip values in databases, skipped by this pass | %d |" % hunt.get("cells_gzip", 0),
               "| databases read: in part (new rows and -wal; old rows are the full search's) / whole | %s |" % db_row(hunt, "parts"),
@@ -720,6 +743,9 @@ class Plumber:
               "| keeper keys dead (last probe) | %s |" % (sum(1 for _, e in probe_rows if e.get("liveness") == "dead")
                                                          if probe is not None else "no probe file"),
               ""]
+        if rp.get("reason") == "stale":
+            md += ["The previous canary set was over %d hours old. This triggered the scheduled replacement." %
+                   (canary.REPLANT_SECONDS // 3600), ""]
         md += nights_section(cfg, date, not died and not cres["missed"], int(time.monotonic() - t0), hunt.get("bytes_read", 0), self.clock())
         if probe is not None:
             md += ["### Keeper probe (written %s)" % probe.get("written", "?"), "",
@@ -731,7 +757,7 @@ class Plumber:
         md += table("L1 redacted, by rule", ranked(red_by_rule))
         md += table("L1 redacted, by writer (the same writer twice = a code defect to fix at the source)", ranked(red_by_writer))
         md += table("Repeat leak sources (writer with 2 or more)", repeat_sources)
-        md += table("L1 still found, by store", ranked(l1_by_store))
+        md += table("L1 matches, by store", ranked(l1_by_store))
         md += table("L2 tickets open, by rule", ranked(open_by_rule))
         md += table("L3 pushed, by rule", ranked(l3_by_rule))
         md += table("L4 suspects, by store", ranked(l4_by_store))
@@ -762,6 +788,9 @@ class Plumber:
             with open(report_path, "a", encoding="utf-8") as f:
                 f.write("\nScrubber pass after the report: %s, %s s (what it redacted counts in the next report).\n"
                         % (safeout.ident(str(res2.get("status"))), int(res2.get("seconds", 0))))
+                f.write("Files still due / old files awaiting processing: %s / %s. Database operational errors: %s.\n" %
+                        (res2.get("due", "-"), res2.get("backlog_files", "-"),
+                         res2.get("counts", {}).get("errors.databases.OperationalError", 0) if "due" in res2 else "unknown"))
         if died:  # above a missed canary: the keeper takes "missed_canary" for a good night. The report holds both
             return 3
         return 1 if (cres["missed"] or cres["overdue"]) else 0
@@ -933,7 +962,7 @@ def main(argv=None):
     ap.add_argument("--rule")
     ap.add_argument("--verdict", choices=["real", "false"])
     ap.add_argument("--how", default="", help="triage: how the value got there (who wrote it, through what), never the value")
-    ap.add_argument("--date")
+    ap.add_argument("--date", help="triage: discovery date (YYYY-MM-DD, defaults to the local date). Use the original UTC search date for later reviews.")
     a = ap.parse_args(argv)
     if a.cmd == "triage":
         cfg = keeperconf.load(a.config)

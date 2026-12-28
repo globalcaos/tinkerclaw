@@ -14,7 +14,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-from common import TEAMS_CLI, WHATSAPP_DB, gog, jira, log, now_iso, outlook, run, source_of
+from common import TEAMS_CLI, WHATSAPP_DB, gog, jira, log, now_iso, outlook, run, source_of, local_identity, settings
 
 QUOTE_MARKERS = [
     r"^-{2,}\s*Original Message\s*-{2,}", r"^-{2,}\s*Mensaje original\s*-{2,}", r"^-{2,}\s*Missatge original\s*-{2,}",
@@ -272,7 +272,7 @@ def fetch_github(conn, acct, owner_login="globalcaos"):
 
 # ─── Slack and ClawHub radar lanes (2026-10-22: Slack and ClawHub always available to the agent) ─────
 
-SLACK_ME = "U0C887M8SBU"  # the architect in The Frontier (Matthew Berman's community); the token is read-only, user scopes
+
 
 
 def _slack_token():
@@ -286,9 +286,11 @@ def _slack_token():
 
 
 def fetch_slack(conn, acct, me, days=14):
-    """The Frontier, read only: every thread the architect posted in during the last `days` where someone wrote after his last
-    post, one pseudo-thread each (slack:<channel>:<thread>), from his last post on. A thread whose last word is his
-    leaves the list: nothing waits for him there."""
+    """One read-only card per Slack thread with replies after the owner's last post."""
+    identity = local_identity(settings())
+    slack_id = (identity.get("slack_user_id") or "").strip()
+    if not slack_id:
+        raise RuntimeError("Slack requires slack_user_id in identity.json")
     tok = _slack_token()
 
     def api(method, **params):
@@ -316,7 +318,7 @@ def fetch_slack(conn, acct, me, days=14):
             continue
         seen.add((ch, root))
         msgs = api("conversations.replies", channel=ch, ts=root, limit=200).get("messages", [])
-        mine = max((float(x["ts"]) for x in msgs if x.get("user") == SLACK_ME), default=0)
+        mine = max((float(x["ts"]) for x in msgs if x.get("user") == slack_id), default=0)
         if not any(float(x["ts"]) > mine for x in msgs):
             continue
         conv = f"slack:{ch}:{root}"
@@ -327,9 +329,9 @@ def fetch_slack(conn, acct, me, days=14):
         for x in msgs:
             if float(x["ts"]) < mine:
                 continue
-            own = x.get("user") == SLACK_ME
+            own = x.get("user") == slack_id
             reacts = " ".join(f":{e['name']}: {e['count']}" for e in x.get("reactions", []))
-            rows.append({"id": f"{conv}@{x['ts']}", "from_name": "the architect" if own else name(x.get("user") or ""),
+            rows.append({"id": f"{conv}@{x['ts']}", "from_name": identity["short"] if own else name(x.get("user") or ""),
                          "from_addr": me if own else "slack:" + (x.get("user") or ""), "subject": subject,
                          "date": datetime.datetime.fromtimestamp(float(x["ts"])).astimezone().isoformat(),
                          "body": (x.get("text") or "") + (f"\n[reactions: {reacts}]" if reacts else ""),
@@ -337,7 +339,7 @@ def fetch_slack(conn, acct, me, days=14):
         _put(conn, acct, conv, rows)
     _close_gone(conn, acct, "slack:", live)
     conn.commit()
-    log(f"[slack] {acct}: {len(seen)} threads with the architect's posts in {days} days, {len(live)} with replies after his")
+    log(f"[slack] {acct}: {len(seen)} threads in {days} days, {len(live)} with replies after the owner's last post")
 
 
 CLAWHUB_API = "https://clawhub.ai/api/v1"

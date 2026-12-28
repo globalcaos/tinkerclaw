@@ -156,9 +156,56 @@ function cmdlineText(raw: string): string {
   return raw.split("\0").filter(Boolean).join(" ").trim();
 }
 
+/*
+ * FORK 2026-12-28 (phone hour: 378 polls, 85 over 1 s, 41 over 3 s, 0 rows on the worst) — where a
+ * slow list spent its time. Counts and milliseconds only: no pid, cmdline, key or id. Filled by
+ * `scan` when the caller passes one; the gateway prints it on its slow-only `[attachments-wait]`.
+ *   source     own = this call read /proc; inflight = joined another caller's read in progress;
+ *              table = served the shared table; fresh = a Stop's own read; skip = nothing scanned
+ *   waitMs     elapsed time around this call's await for the table (its own read, or the one it
+ *              joined). It includes time the resolved promise waited in the event-loop queue.
+ *   tableAgeMs age of the table it got, measured when that await resumed (a joined read can be old)
+ *   readMs     elapsed time of the read that built the table (whoever started it), queueing included
+ *   listed / skipped / cmdlineReads  pids in /proc, known kernel threads skipped, cmdlines read
+ *   slowestMs / over1s  the single slowest cmdline await (elapsed, queueing included), and how many
+ *              took 1 s or more. Measured only when the caller that STARTED the read passed a trace;
+ *              a call that joined or was served an untimed read leaves both undefined (not 0).
+ *   matches / detailMs  matching rows, and the elapsed stat+cgroup phase for them (0 = no matches)
+ *   doneAt     clock when the scan returned, so the caller can measure what came after it
+ * A call without a trace makes no extra clock reads: a Stop's fresh scan stays as cheap as before.
+ */
+export type ScanTrace = {
+  source?: "own" | "inflight" | "table" | "fresh" | "skip";
+  waitMs?: number;
+  tableAgeMs?: number;
+  readMs?: number;
+  listed?: number;
+  skipped?: number;
+  cmdlineReads?: number;
+  slowestMs?: number;
+  over1s?: number;
+  matches?: number;
+  detailMs?: number;
+  doneAt?: number;
+};
+
+type TableRead = {
+  rows: Array<{ pid: number; cmdline: string }>;
+  readMs: number;
+  listed: number;
+  skipped: number;
+  cmdlineReads: number;
+  /** Undefined when the read was not timed (its starter passed no trace). */
+  slowestMs?: number;
+  over1s?: number;
+};
+
 export type ProcessScanner = {
   /** The processes whose cmdline contains one of `needles`, with startedAt and unit. */
-  scan: (needles: readonly string[], opts?: { fresh?: boolean }) => Promise<ProcessProbe[]>;
+  scan: (
+    needles: readonly string[],
+    opts?: { fresh?: boolean; trace?: ScanTrace },
+  ) => Promise<ProcessProbe[]>;
   /** Reads made since creation (tests and the bench). */
   stats: () => { scans: number; cmdlineReads: number; detailReads: number; shared: number };
 };
@@ -179,17 +226,28 @@ export function createProcessScanner(
   const recheckMs = opts.kthreadRecheckMs ?? KTHREAD_RECHECK_MS;
   const kthreads = new Set<number>();
   let kthreadsCheckedAt = 0;
-  let table: { at: number; rows: Array<{ pid: number; cmdline: string }> } | null = null;
-  let inFlight: Promise<Array<{ pid: number; cmdline: string }>> | null = null;
+  let table: ({ at: number } & TableRead) | null = null;
+  let inFlight: { at: number; run: Promise<TableRead> } | null = null;
   const stats = { scans: 0, cmdlineReads: 0, detailReads: 0, shared: 0 };
 
-  const readTable = async (): Promise<Array<{ pid: number; cmdline: string }>> => {
+  // `timed`: clock each cmdline read (two clock reads per pid). Only when the starter traces.
+  const readTable = async (timed: boolean): Promise<TableRead> => {
     stats.scans += 1;
+    const read: TableRead = {
+      rows: [],
+      readMs: 0,
+      listed: 0,
+      skipped: 0,
+      cmdlineReads: 0,
+      ...(timed ? { slowestMs: 0, over1s: 0 } : {}),
+    };
+    const readStart = now();
     let entries: string[];
     try {
       entries = await reader.readdir("/proc");
     } catch {
-      return [];
+      read.readMs = now() - readStart;
+      return read;
     }
     const startedAt = now();
     const recheck = startedAt - kthreadsCheckedAt >= recheckMs;
@@ -214,9 +272,13 @@ export function createProcessScanner(
         kthreads.delete(pid);
       }
     }
-    const rows: Array<{ pid: number; cmdline: string }> = [];
+    read.listed = listed.size;
+    read.skipped = listed.size - toRead.length;
+    const rows = read.rows;
     await eachLimited(toRead, SCAN_CONCURRENCY, async (pid) => {
       stats.cmdlineReads += 1;
+      read.cmdlineReads += 1;
+      const readAt = timed ? now() : 0;
       try {
         const cmdline = cmdlineText(await reader.readFile(`/proc/${pid}/cmdline`));
         if (cmdline) {
@@ -227,33 +289,47 @@ export function createProcessScanner(
         }
       } catch {
         // pid exited mid-scan or is unreadable: skip silently by design
+      } finally {
+        if (timed) {
+          const tookMs = now() - readAt;
+          read.slowestMs = Math.max(read.slowestMs ?? 0, tookMs);
+          if (tookMs >= 1000) {
+            read.over1s = (read.over1s ?? 0) + 1;
+          }
+        }
       }
     });
-    return rows;
+    read.readMs = now() - readStart;
+    return read;
   };
 
-  const tableFor = async (fresh: boolean): Promise<Array<{ pid: number; cmdline: string }>> => {
+  const tableFor = async (
+    fresh: boolean,
+    timed: boolean,
+  ): Promise<{ source: "own" | "inflight" | "table" | "fresh"; at: number; read: TableRead }> => {
     if (!fresh && table && now() - table.at < ttlMs) {
       stats.shared += 1;
-      return table.rows;
+      return { source: "table", at: table.at, read: table };
     }
     if (!fresh && inFlight) {
       stats.shared += 1;
-      return await inFlight;
+      const joined = inFlight;
+      return { source: "inflight", at: joined.at, read: await joined.run };
     }
     const at = now();
-    const run = readTable();
+    const run = readTable(timed);
+    const mine = { at, run };
     if (!fresh) {
-      inFlight = run;
+      inFlight = mine;
     }
     try {
-      const rows = await run;
+      const read = await run;
       if (!table || at >= table.at) {
-        table = { at, rows };
+        table = { at, ...read };
       }
-      return rows;
+      return { source: fresh ? "fresh" : "own", at, read };
     } finally {
-      if (inFlight === run) {
+      if (inFlight === mine) {
         inFlight = null;
       }
     }
@@ -262,14 +338,38 @@ export function createProcessScanner(
   return {
     stats: () => ({ ...stats }),
     scan: async (needles, scanOpts) => {
+      const trace = scanOpts?.trace;
       if (platform !== "linux" || needles.length === 0) {
+        if (trace) {
+          trace.source = "skip";
+          trace.doneAt = now();
+        }
         return [];
       }
-      const rows = await tableFor(scanOpts?.fresh === true);
-      const matches = rows.filter((row) => needles.some((needle) => row.cmdline.includes(needle)));
+      const waitStart = trace ? now() : 0;
+      const got = await tableFor(scanOpts?.fresh === true, trace !== undefined);
+      const matches = got.read.rows.filter((row) =>
+        needles.some((needle) => row.cmdline.includes(needle)),
+      );
+      if (trace) {
+        const t = now();
+        trace.source = got.source;
+        trace.waitMs = t - waitStart;
+        trace.tableAgeMs = t - got.at;
+        trace.readMs = got.read.readMs;
+        trace.listed = got.read.listed;
+        trace.skipped = got.read.skipped;
+        trace.cmdlineReads = got.read.cmdlineReads;
+        trace.slowestMs = got.read.slowestMs;
+        trace.over1s = got.read.over1s;
+        trace.matches = matches.length;
+        trace.detailMs = 0;
+        trace.doneAt = t;
+      }
       if (matches.length === 0) {
         return [];
       }
+      const detailStart = trace ? now() : 0;
       let bootTimeMs: number | undefined;
       try {
         bootTimeMs = parseBootTimeMs(await reader.readFile("/proc/stat"));
@@ -300,6 +400,10 @@ export function createProcessScanner(
         }
         probes.push({ pid, cmdline, startedAt, unit });
       });
+      if (trace) {
+        trace.doneAt = now();
+        trace.detailMs = trace.doneAt - detailStart;
+      }
       return probes.toSorted((a, b) => a.pid - b.pid);
     },
   };
@@ -394,6 +498,8 @@ export async function listSessionAttachmentsAsync(params: {
   now?: number;
   fresh?: boolean;
   scanner?: ProcessScanner;
+  /** Filled with the scan's phase counts and times (FORK 2026-12-28); never contents or ids. */
+  trace?: ScanTrace;
 }): Promise<SessionAttachment[]> {
   const now = params.now ?? Date.now();
   const needles = attachmentNeedles(params);
@@ -402,6 +508,7 @@ export async function listSessionAttachmentsAsync(params: {
     try {
       probes = await (params.scanner ?? sessionProcessScanner).scan(needles, {
         fresh: params.fresh,
+        trace: params.trace,
       });
     } catch {
       probes = [];

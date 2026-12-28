@@ -2109,7 +2109,7 @@ describe("the prompts whose turn a restart has cut", () => {
       off();
       const h = harness(newLedger("boot-3"));
       await runBootReplay(h.deps);
-      // The owner's prompt that no turn had taken goes first, as itself (s17 round 3, ownerHandsOverAsItself).
+      // The owner's prompt that no turn had taken goes first, as itself (s17 round 3, carriedHandsOverAsItself).
       expect(h.sent.map((r) => r.key)).toEqual(["key-behind", ...sent, "key-new"]);
     },
   );

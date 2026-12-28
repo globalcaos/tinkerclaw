@@ -134,7 +134,7 @@ describe("the worker provider (design D5)", () => {
     expect(getWorkerProvider()).toBeUndefined();
     expect(getToolResultDigester()).toBeUndefined();
     expect(getCallRouter()).toBeUndefined();
-    expect(t.rt.status()).toMatchObject({ running: false });
+    expect(await t.rt.status()).toMatchObject({ running: false });
   });
 
   it("counts a sub-agent call from its start and end frames, one row, with the output joined in", async () => {

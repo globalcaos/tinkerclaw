@@ -45,6 +45,8 @@ describe("method scope resolution", () => {
     ["ccBridge.backgroundTasks", ["operator.read"]],
     // FORK 2026-10-21: the ask-session card reads a transcript slice; READ.
     ["askSession.slice", ["operator.read"]],
+    ["chatQueue.add", ["operator.write"]],
+    ["chatQueue.sendNow", ["operator.write"]],
     ["node.pair.approve", ["operator.pairing"]],
     ["poll", ["operator.write"]],
     ["update.status", ["operator.admin"]],

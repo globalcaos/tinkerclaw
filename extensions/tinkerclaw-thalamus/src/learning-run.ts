@@ -13,6 +13,7 @@
 // JOINED BY WHO ANSWERED. Outcomes are grouped by the model that answered the call (the usage event's model), never by the
 // pick, so credit never goes to a model that did not run (the v2 registry's fault).
 
+import { setImmediate as nextTurn } from "node:timers/promises";
 import {
   activeRefusalVetoes,
   aggregate,
@@ -96,8 +97,27 @@ export function createLearning(d: LearningDeps) {
     const now = d.now();
     const st = createStageTimer({ dry: o.dry });
 
-    const facts = store.outcomeFacts();
-    st.lap("facts.read");
+    // A lap measures one uninterrupted slice. Time spent serving other gateway work is a wait.
+    async function yieldAfter(stage: string) {
+      st.lap(stage);
+      await nextTurn();
+      st.lap("learning.yield", { wait: true });
+    }
+    // A restart may close or replace this store while the gateway handles a callback.
+    const current = () => store.isOpen() && d.store() === store;
+    let facts;
+    try {
+      facts = await store.outcomeFactsSliced(() => yieldAfter("facts.read"));
+    } catch (error) {
+      if (!current()) {
+        return { ok: false, error: "not-running" };
+      }
+      throw error;
+    }
+    await yieldAfter("facts.read");
+    if (!current()) {
+      return { ok: false, error: "not-running" };
+    }
     st.count("facts", facts.length);
     const table = estimates(aggregate(facts), priorFor);
     const previous = new Map(
@@ -127,11 +147,17 @@ export function createLearning(d: LearningDeps) {
         a.rung.localeCompare(b.rung),
     );
 
-    st.lap("estimates");
+    await yieldAfter("estimates");
+    if (!current()) {
+      return { ok: false, error: "not-running" };
+    }
     const times = rungTimeStats(facts);
     const records = refusalRecordsFrom(facts, now);
     const vetoes = activeRefusalVetoes(records, now);
-    st.lap("rungs-refusals");
+    await yieldAfter("rungs-refusals");
+    if (!current()) {
+      return { ok: false, error: "not-running" };
+    }
 
     let cards: CardLoopReport | null = null;
     try {
@@ -142,6 +168,9 @@ export function createLearning(d: LearningDeps) {
     }
     // A card loop that throws keeps the time it spent in this stage instead of losing it.
     st.lap("cards.end");
+    if (!current()) {
+      return { ok: false, error: "not-running" };
+    }
 
     const report: LearningReport = {
       dry: o.dry,

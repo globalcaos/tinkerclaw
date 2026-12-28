@@ -1,4 +1,4 @@
-/* The right column's model parts of the look, lane C (2026-12-22, from Zen's page (Mia), INVENTORY rows 23, 25-27).
+/* The right column's model parts of the look, lane C.
    Every rule sits under its part's body class (look-parts.ts), so with the parts off nothing here applies. The
    modules: look-part-quiet-right.ts, look-part-model-table.ts, look-part-model-list.ts. A shut group keeps folding
    what is not a row (base.css), so the table's header and "more" button only show in an open group. */

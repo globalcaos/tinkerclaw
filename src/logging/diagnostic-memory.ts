@@ -172,7 +172,7 @@ export function emitDiagnosticMemorySample(options?: {
   uptimeMs?: number;
   thresholds?: DiagnosticMemoryThresholds;
   emitSample?: boolean;
-  /** FORK 2026-10-29: test seam for the heap sample a critical event starts (end of file). */
+  /** Profiling is opt-in. The live heartbeat never requests it. */
   heapSample?: DiagnosticHeapSampleOptions;
   /** FORK 2026-12-09: test seam for the 10-minute memory breakdown (below); false skips it. */
   breakdown?: MemoryBreakdownOptions | false;
@@ -200,7 +200,7 @@ export function emitDiagnosticMemorySample(options?: {
       type: "diagnostic.memory.pressure",
       ...pressure,
     });
-    // FORK 2026-10-29: a critical event also samples the heap's allocation sites (end of file).
+    // Only explicit profiling callers may sample allocation sites (end of file).
     if (pressure.level === "critical") {
       maybeStartHeapSample(pressure, now, options?.heapSample);
     }
@@ -238,7 +238,7 @@ export function resetDiagnosticMemoryForTest(): void {
 //
 // Inside the main heap, used = registered heap caches + UNOWNED (used bytes no cache claims). A
 // breakdown whose unowned heap grew by HEAP_GROWTH_SAMPLE_FRACTION of the used heap since the
-// previous one starts the retained heap sample below, so growth is named and not only pressure.
+// previous one can start the retained heap sample below only with explicit opt-in.
 //
 // COST. One /proc/self/status read, v8.getHeapStatistics(), one getHeapStatistics() per worker
 // (an interrupt on its isolate, bounded by WORKER_HEAP_TIMEOUT_MS), and each cache reporter, cheap
@@ -253,7 +253,7 @@ export const MEMORY_BREAKDOWN_INTERVAL_MS = 10 * 60 * 1000;
 
 /**
  * Unowned main-heap growth between two breakdowns, as a share of the used heap, that starts a
- * retained heap sample (still at most one an hour, HEAP_SAMPLE_MIN_INTERVAL_MS). 1/32 is about
+ * retained heap sample when enabled (at most one an hour, HEAP_SAMPLE_MIN_INTERVAL_MS). 1/32 is about
  * 40 MB at the 1.3 GB used heap of 2026-12-09, under that night's 50-125 MB per 10 minutes and
  * above a quiet heap's drift between two GCs. Derived from the live heap, so it scales with it.
  */
@@ -508,7 +508,7 @@ async function runMemoryBreakdown(
         })),
       },
     });
-    // Growth no cache claims gets a retained heap sample (end of file), still hourly at most.
+    // The same opt-in covers growth no cache claims (at most hourly).
     if (
       previous &&
       breakdown.heapUnownedBytes - previous.heapUnownedBytes >=
@@ -535,7 +535,7 @@ async function runMemoryBreakdown(
 //
 // WHY. The gateway heap jumps from 0.4-0.8 GB to as much as 4.5 GB in turn bursts, and no record
 // says what allocates it: the pressure event above names a level and a reason, never a site, so a
-// cut would be a guess. A critical event now runs V8's sampling heap profiler for one bounded
+// cut would be a guess. When explicitly enabled, a critical event runs V8's profiler for one bounded
 // window and writes the top allocation sites as one log line and one `gw.memory.heap_sample`
 // events row (logging.md §4.1), stamped with the time and level:reason of the pressure event.
 //
@@ -551,8 +551,8 @@ async function runMemoryBreakdown(
 // forces a full GC, so a site's size is what it allocated in the window and still holds: the
 // accumulation. Run by hand that night (diag.heapSample, includeCollected false, 300 s), it named
 // the holders at once (forensic run loads 89 MB, transcript cache refresh 77 MB, ...). Churn stays
-// one call away: diag.heapSample {includeCollected: true}. The sample now also starts when a
-// memory breakdown sees the unowned heap grow (above), not only on critical pressure.
+// one call away: diag.heapSample {includeCollected: true}. Both critical pressure and unowned
+// growth require opt-in. On the Pi on 2026-12-27 the stop alone took 18,296 ms on the live thread.
 //
 // COST. Each sampled allocation records a stack (its CPU share is not measured here). The stop
 // forces one full GC (V8's inspector always asks for it) and parses the profile on the main
@@ -607,6 +607,8 @@ export type DiagnosticHeapSampleSession = {
 };
 
 export type DiagnosticHeapSampleOptions = {
+  /** Stopping the inspector forces a full GC. Never opt the gateway heartbeat in. */
+  enabled?: boolean;
   /** Returns a connected session, or null when this runtime has no inspector. */
   openSession?: () => DiagnosticHeapSampleSession | null;
 };
@@ -651,6 +653,9 @@ function maybeStartHeapSample(
   now: number,
   options: DiagnosticHeapSampleOptions | undefined,
 ): void {
+  if (options?.enabled !== true) {
+    return;
+  }
   try {
     const last = heapSampleState.lastStartAtMs;
     if (
@@ -668,7 +673,7 @@ function maybeStartHeapSample(
     };
     heapSampleState.lastStartAtMs = now;
     heapSampleState.inFlight = true;
-    void runHeapSample(trigger, options?.openSession ?? openInspectorSession).catch(() => {
+    void runHeapSample(trigger, options.openSession ?? openInspectorSession).catch(() => {
       // runHeapSample logs its own failures; nothing may reach the heartbeat.
     });
   } catch {

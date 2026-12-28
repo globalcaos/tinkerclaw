@@ -31,7 +31,7 @@ test("a timestamp does not turn a worker or system notice into the owner's words
     "Relaunched by Jarvis: at 22:04:09 a gateway restart's drain held the turn that was answering this chat.",
     "From the walls ticket (mxbo35ho). Round 3 is built in code.",
     "From mxey3sab 03:1x: Shambala live check PASSED",
-    "TURN s17 of the Wenlow Footpath editor work",
+    "TURN s17 of the Scene Footpath editor work",
     "# plants-100 · turn 05 order",
     "# Order s18: one rule for every reply",
     "ORBIS Projects (ticket mxz8xbm8), 23 Dec 08:1x: the TIA VM on Desk1 is OFF",

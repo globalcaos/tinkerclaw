@@ -28,7 +28,7 @@ import { isStopWord } from "./enhancement-recall.js";
 import { taskText } from "./enhancement-text.js";
 import {
   applyEdit,
-  evaluateEdit,
+  evaluateEditSteps,
   MAX_EDIT_CHARS,
   type CardEdit,
   type EditVerdict,
@@ -199,14 +199,14 @@ export function splitCases<T extends { ts: number }>(
  * and keep it when the loop's rule says so. Kept edits accumulate: the next card is judged against the cards as already edited.
  * `rank` is the retriever (recall over the cards in production), so what is scored is what a prompt is ranked by.
  */
-export function learnTriggers(p: {
+export function* learnTriggerSteps(p: {
   cases: readonly TriggerCase[];
   cards: readonly EnhancementCard[];
   rank: Ranker;
   /** What a use counts, as the loop weighs it (1 when absent). */
   weight?: (taskId: string, cardId: string, onList: boolean) => number;
   maxCards?: number;
-}): TriggerResult {
+}): Generator<void, TriggerResult> {
   const { train, validation } = splitCases(p.cases);
   const weight = p.weight ?? (() => 1);
   const byCard = new Map<string, TriggerCase[]>();
@@ -232,11 +232,17 @@ export function learnTriggers(p: {
     for (const id of c.pinned ?? [])
       replay.push({ taskId: c.taskId, text: c.text, usedCardId: id, weight: 1, pinned: true });
 
-  const inFirst3 = (set: readonly EnhancementCard[]): number =>
-    replay.filter((t) => {
+  function* inFirst3(set: readonly EnhancementCard[]): Generator<void, number> {
+    let hits = 0;
+    for (const t of replay) {
       const r = rankOfIn(p.rank(t.text, set), t.usedCardId);
-      return r !== undefined && r <= 3;
-    }).length;
+      if (r !== undefined && r <= 3) {
+        hits++;
+      }
+      yield;
+    }
+    return hits;
+  }
 
   let cards = [...p.cards];
   const attempts: TriggerAttempt[] = [];
@@ -262,8 +268,7 @@ export function learnTriggers(p: {
       continue;
     }
     const after = cards.map((c) => (c.id === cardId ? next : c));
-    const v = evaluateEdit({ tasks: replay, before: cards, after, rank: p.rank });
-    const hit3 = inFirst3;
+    const v = yield* evaluateEditSteps({ tasks: replay, before: cards, after, rank: p.rank });
     attempts.push({
       ...base,
       kept: v.keep,
@@ -271,8 +276,8 @@ export function learnTriggers(p: {
       before: v.before,
       after: v.after,
       n: v.n,
-      hit3Before: hit3(cards),
-      hit3After: hit3(after),
+      hit3Before: yield* inFirst3(cards),
+      hit3After: yield* inFirst3(after),
     });
     if (v.keep) {
       kept += 1;
@@ -280,11 +285,21 @@ export function learnTriggers(p: {
     }
   }
   return {
-    hit3: { before: inFirst3(p.cards), after: inFirst3(cards), n: replay.length },
+    hit3: { before: yield* inFirst3(p.cards), after: yield* inFirst3(cards), n: replay.length },
     attempts,
     cards,
     kept,
     train: train.length,
     validation: validation.length,
   };
+}
+
+/** Offline replay and the gateway drive the same ordered pass. */
+export function learnTriggers(p: Parameters<typeof learnTriggerSteps>[0]): TriggerResult {
+  const steps = learnTriggerSteps(p);
+  let step = steps.next();
+  while (!step.done) {
+    step = steps.next();
+  }
+  return step.value;
 }

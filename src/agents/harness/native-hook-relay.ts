@@ -487,12 +487,21 @@ export async function invokeNativeHookRelay(
   });
   if (registration.currentTurnId) {
     // The first hook can reach the socket before the turn/start response reaches its caller.
-    if (
-      !normalized.turnId ||
-      normalized.turnId !==
-        (await withTimeout(registration.currentTurnId(), DEFAULT_RELAY_TIMEOUT_MS))
-    ) {
-      throw new Error("native hook relay turn mismatch");
+    if (!normalized.turnId) {
+      throw new Error("native hook relay turn mismatch: missing hook turn");
+    }
+    const expected = await withTimeout(registration.currentTurnId(), DEFAULT_RELAY_TIMEOUT_MS);
+    if (normalized.turnId !== expected) {
+      // Distinguish a stale turn from a hook that reached a registration before turn/start.
+      // Correlate repeat attempts locally without sending identifiers to the hook client.
+      log.warn(
+        `turn check relay=${redactIdentifier(relayId)} run=${redactIdentifier(registration.runId)} expected=${redactIdentifier(expected)} received=${redactIdentifier(normalized.turnId)}`,
+      );
+      throw new Error(
+        expected
+          ? "native hook relay turn mismatch: different turn"
+          : "native hook relay turn mismatch: no active turn",
+      );
     }
     assertRelayActive(registration);
   }

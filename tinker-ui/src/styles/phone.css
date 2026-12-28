@@ -38,6 +38,27 @@ body.phone .bottom-right-panel {
   display: none !important;
 }
 
+/* The first layout runs before the phone controller adds body.phone. On a
+   narrow screen even that layout must avoid downloading the desktop photos.
+   Keep the existing colours, blend and contrast with a small CSS gradient. */
+@media (max-width: 820px) {
+  body:not(.look-themed) :is(.msg.user, .msg.assistant, .chat-input) {
+    background-image: linear-gradient(135deg, #d6d3c9, #bbb8ae);
+  }
+  body:not(.look-themed) .chat-area::before,
+  body:not(.look-themed) .alt-view::before,
+  body:not(.look-themed) :is(.bottom-right-panel, .context-timeline, .treemap-footer) {
+    background-image: none;
+  }
+  body:not(.look-themed) .tab.tab-active,
+  body:not(.look-themed) .tab.tab-active:hover {
+    background-image: none;
+  }
+  body:not(.look-themed) .chat-area.tv > :is(.messages, .attach-strip, .rec-chip, #slave-watch) {
+    background-image: linear-gradient(var(--tv-sheet), var(--tv-sheet));
+  }
+}
+
 /* ── header ── */
 body.phone .phone-header {
   grid-column: 1;
@@ -212,6 +233,7 @@ body.phone .msg img {
   height: auto;
 }
 body.phone .chat-input {
+  align-items: flex-end;
   gap: 6px;
   padding: 6px max(8px, env(safe-area-inset-right, 0px)) max(6px, env(safe-area-inset-bottom, 0px))
     max(8px, env(safe-area-inset-left, 0px));
@@ -226,18 +248,22 @@ body.phone .chat-input textarea {
   max-height: calc(var(--phone-vh, 100dvh) / 3);
   overflow-y: auto;
 }
+/* Same row as the desktop until all visible buttons fit vertically (phone/composer.ts). */
+body.phone #composer-actions {
+  display: flex;
+  gap: inherit;
+}
+body.phone #composer-actions.stacked {
+  flex-direction: column;
+}
 body.phone .chat-input button {
+  height: 44px;
   min-width: 64px;
   min-height: 44px;
   font-size: 14px;
 }
 body.phone .chat-input button.rec-btn {
   min-width: 44px;
-}
-/* FORK 2026-12-11: Queue and Send share the row with the mic; Queue gives up width first. */
-body.phone .chat-input #queue-btn {
-  min-width: 56px;
-  padding: 0 8px;
 }
 body.phone .chatq-strip {
   font-size: 14px;

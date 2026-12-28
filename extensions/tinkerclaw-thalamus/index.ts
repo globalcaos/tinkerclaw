@@ -319,9 +319,9 @@ export default definePluginEntry({
     }
 
     const method = (name: string, fn: (p: Record<string, unknown>) => unknown): void => {
-      api.registerGatewayMethod(name, ({ params, respond }) => {
+      api.registerGatewayMethod(name, async ({ params, respond }) => {
         try {
-          respond(true, fn((params ?? {}) as Record<string, unknown>));
+          respond(true, await fn((params ?? {}) as Record<string, unknown>));
         } catch (err) {
           console.error(`[thalamus] ${name} failed`, err);
           respond(true, { ok: false, error: String(err) });
@@ -442,12 +442,14 @@ export default definePluginEntry({
     // The load that started the runtime owns its heartbeat and its stop; a load that shares it adds neither.
     const timer = shared
       ? undefined
-      : setInterval(() => {
+      : setInterval(async () => {
           try {
-            broadcast("thalamus.status", runtime.status());
             runtime.maybeRefreshCards().catch((err: unknown) => {
               api.logger.warn(`[thalamus] card refresh failed: ${String(err)}`);
             });
+            const status = await runtime.status();
+            if (live.get(cfg.dataDir) !== runtime) return;
+            broadcast("thalamus.status", status);
           } catch (err) {
             api.logger.warn(`[thalamus] heartbeat failed: ${String(err)}`);
           }

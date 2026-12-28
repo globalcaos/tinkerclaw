@@ -59,8 +59,8 @@ export type FractalGateReviewRun = (
 const cut = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
 const INSTRUCTIONS = `You audit a gate, after the fact, so its owner can see what it lets slip.
-After each turn of an AI assistant (Jarvis) working for the architect, the gate decides whether a background "reflection" runs: a second pass that looks back at the turn and fixes what it taught (a procedure, a bug, a wrong record). It fires on four triggers: "correction" (the architect corrects, questions or complains about earlier work), "friction" (the turn fought its tools: errors, retries, workarounds), "delivery" (a long or heavy piece of work, or a claim that something was built, fixed, deployed or sent), "channel" (the architect says he did not see or get something). It also fires when its judge Jev rates a durable improvement likely.
-The turn below was SKIPPED. You get the architect's prompt (start), the end of the reply, the counts of tool calls and errors, what the gate's rules found, and Jev's probabilities (absent when Jev did not answer).
+After each turn of the AI assistant, the gate decides whether a background "reflection" runs: a second pass that looks back at the turn and fixes what it taught (a procedure, a bug, a wrong record). It fires on four triggers: "correction" (a correction, question or complaint about earlier work), "friction" (the turn fought its tools: errors, retries, workarounds), "delivery" (a long or heavy piece of work, or a claim that something was built, fixed, deployed or sent), "channel" (a reported failure to receive or see something). It also fires when its judge Jev rates a durable improvement likely.
+The turn below was SKIPPED. You get the start of the user's prompt, the end of the reply, the counts of tool calls and errors, what the gate's rules found, and Jev's probabilities (absent when Jev did not answer).
 
 Should a reflection have fired?
 - "should-fire": the turn shows a real reason: a correction, a fight with the tools, a delivery worth a second look, a channel failure, or a lesson that should be written down. Name the trigger.

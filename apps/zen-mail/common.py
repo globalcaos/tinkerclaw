@@ -110,6 +110,17 @@ def settings():
     return merged
 
 
+def local_identity(cfg):
+    """Keep private display and Slack details separate from mailbox settings and Teams matching."""
+    path = DATA / "identity.json"
+    try:
+        private = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        private = {}
+    name = (private.get("owner") or "").strip() or (cfg.get("owner") or "").strip()
+    return {**private, "owner": name or "the owner", "short": name.split()[0] if name else "the owner"}
+
+
 def db():
     DATA.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DATA / "zen.db", timeout=30)

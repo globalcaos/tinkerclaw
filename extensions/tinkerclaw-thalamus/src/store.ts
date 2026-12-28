@@ -15,6 +15,8 @@
 
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { Worker } from "node:worker_threads";
 import Database from "better-sqlite3";
 import type {
   CalibrationMap,
@@ -56,6 +58,7 @@ CREATE TABLE IF NOT EXISTS decisions(
   options_json TEXT, vetoes_json TEXT, ladder_json TEXT, compute_ms REAL);
 CREATE INDEX IF NOT EXISTS decisions_run ON decisions(run_id, call_index);
 CREATE INDEX IF NOT EXISTS decisions_ts ON decisions(ts);
+CREATE INDEX IF NOT EXISTS decisions_would_change ON decisions(would_change) WHERE would_change=1;
 CREATE TABLE IF NOT EXISTS outcomes(
   decision_id TEXT PRIMARY KEY REFERENCES decisions(id), ts INT, actual_model TEXT,
   input INT, cache_read INT, cache_write INT, output INT, duration_ms INT, ttft_ms INT,
@@ -369,6 +372,119 @@ function useWal(db: Database.Database): void {
   }
 }
 
+const FACT_COLUMNS = `o.ts, d.domain, d.topic, d.step_kind, o.actual_model AS rung, o.outcome,
+  o.refused, o.input, o.cache_read, o.cache_write, o.output, o.duration_ms, o.ttft_ms`;
+const FACT_FILTER = `o.ts >= ? AND d.domain IS NOT NULL AND d.step_kind IS NOT NULL AND o.actual_model IS NOT NULL`;
+
+function outcomeFact(r: Record<string, unknown>): OutcomeFact {
+  return {
+    ts: Number(r.ts),
+    domain: String(r.domain) as OutcomeFact["domain"],
+    topic: (typeof r.topic === "string" && r.topic ? r.topic : "none") as OutcomeFact["topic"],
+    stepKind: String(r.step_kind) as OutcomeFact["stepKind"],
+    rungKey: String(r.rung),
+    outcome: (typeof r.outcome === "string" && r.outcome
+      ? r.outcome
+      : "done") as OutcomeFact["outcome"],
+    refused: Number(r.refused) === 1,
+    input: Number(r.input ?? 0),
+    cacheRead: Number(r.cache_read ?? 0),
+    cacheWrite: Number(r.cache_write ?? 0),
+    output: Number(r.output ?? 0),
+    durationMs: Number(r.duration_ms ?? 0),
+    ...(r.ttft_ms != null ? { ttftMs: Number(r.ttft_ms) } : {}),
+  };
+}
+
+const byTimestamp = (a: OutcomeFact, b: OutcomeFact) => a.ts - b.ts;
+
+/** Stable within and across batches: equal timestamps keep outcome rowid order. The last merge
+ * writes directly into the result in slices, not a single large sort or flatten at the end. */
+async function mergeFactRuns(
+  runs: OutcomeFact[][],
+  pause: () => Promise<void>,
+): Promise<OutcomeFact[]> {
+  let copied = 0;
+  while (runs.length > 1) {
+    const next: OutcomeFact[][] = [];
+    for (let i = 0; i < runs.length; i += 2) {
+      const left = runs[i];
+      const right = runs[i + 1];
+      if (!right) {
+        next.push(left);
+        break;
+      }
+      const merged: OutcomeFact[] = [];
+      let l = 0;
+      let r = 0;
+      while (l < left.length || r < right.length) {
+        merged.push(
+          r === right.length || (l < left.length && left[l].ts <= right[r].ts)
+            ? left[l++]
+            : right[r++],
+        );
+        if (++copied === 8192) {
+          await pause();
+          copied = 0;
+        }
+      }
+      next.push(merged);
+    }
+    runs = next;
+  }
+  return runs[0] ?? [];
+}
+
+type StoreCounts = {
+  decisions: number;
+  wouldChange: number;
+  outcomes: number;
+  cards: number;
+  uses: number;
+  freshPoints: number;
+  rawResults: number;
+  subagentCalls: number;
+  planUnits: number;
+};
+
+// One statement keeps all totals on the same WAL snapshot. Only the totals cross threads.
+const COUNTS_SQL = `SELECT
+  (SELECT COUNT(*) FROM decisions) AS decisions,
+  (SELECT COUNT(*) FROM decisions WHERE would_change=1) AS wouldChange,
+  (SELECT COUNT(*) FROM outcomes) AS outcomes,
+  (SELECT COUNT(*) FROM enh_active) AS cards,
+  (SELECT COUNT(*) FROM enh_uses) AS uses,
+  (SELECT COUNT(*) FROM fresh_points) AS freshPoints,
+  (SELECT COUNT(*) FROM raw_results) AS rawResults,
+  (SELECT COUNT(*) FROM subagent_calls) AS subagentCalls,
+  (SELECT COUNT(*) FROM units) AS planUnits`;
+
+function readStatusCounts(path: string): Promise<StoreCounts> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(
+      `const { parentPort, workerData } = require("node:worker_threads");
+       const { DatabaseSync } = require("node:sqlite");
+       const db = new DatabaseSync(workerData.path, { readOnly: true });
+       try {
+         db.exec("PRAGMA busy_timeout = 5000");
+         parentPort.postMessage(db.prepare(workerData.sql).get());
+       } finally {
+         db.close();
+       }`,
+      {
+        eval: true,
+        workerData: { path, sql: COUNTS_SQL },
+        execArgv: ["--disable-warning=ExperimentalWarning"],
+      },
+    );
+    worker.once("message", resolve);
+    worker.once("error", reject);
+    worker.once("exit", (code) =>
+      reject(new Error(`Status reader exited before replying (${code})`)),
+    );
+  });
+}
+
 export class ThalamusStore implements RoleSink {
   private readonly db: Database.Database;
 
@@ -436,6 +552,10 @@ export class ThalamusStore implements RoleSink {
     if (!row || !(Number(row.value) > SCHEMA_VERSION)) return;
     this.db.close();
     throw new Error(`thalamus store is schema ${row.value}, this build knows ${SCHEMA_VERSION}`);
+  }
+
+  isOpen(): boolean {
+    return this.db.open;
   }
 
   close(): void {
@@ -1008,33 +1128,64 @@ export class ThalamusStore implements RoleSink {
    * has no domain, topic or step kind and is left out: nothing honest can be said about its kind of work.
    */
   outcomeFacts(o: { sinceTs?: number } = {}): OutcomeFact[] {
-    const rows = this.db
-      .prepare(
-        `SELECT o.ts ts, d.domain domain, d.topic topic, d.step_kind step_kind, o.actual_model rung, o.outcome outcome,
-                o.refused refused, o.input input, o.cache_read cache_read, o.cache_write cache_write, o.output output,
-                o.duration_ms duration_ms, o.ttft_ms ttft_ms
-         FROM outcomes o JOIN decisions d ON d.id = o.decision_id
-         WHERE o.ts >= ? AND d.domain IS NOT NULL AND d.step_kind IS NOT NULL AND o.actual_model IS NOT NULL
-         ORDER BY o.ts`,
+    return this.db
+      .prepare<[number], Record<string, unknown>>(
+        `SELECT ${FACT_COLUMNS} FROM outcomes o JOIN decisions d ON d.id = o.decision_id
+         WHERE ${FACT_FILTER} ORDER BY o.ts, o.rowid`,
       )
-      .all(o.sinceTs ?? 0) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      ts: Number(r.ts),
-      domain: String(r.domain) as OutcomeFact["domain"],
-      topic: (typeof r.topic === "string" && r.topic ? r.topic : "none") as OutcomeFact["topic"],
-      stepKind: String(r.step_kind) as OutcomeFact["stepKind"],
-      rungKey: String(r.rung),
-      outcome: (typeof r.outcome === "string" && r.outcome
-        ? r.outcome
-        : "done") as OutcomeFact["outcome"],
-      refused: Number(r.refused) === 1,
-      input: Number(r.input ?? 0),
-      cacheRead: Number(r.cache_read ?? 0),
-      cacheWrite: Number(r.cache_write ?? 0),
-      output: Number(r.output ?? 0),
-      durationMs: Number(r.duration_ms ?? 0),
-      ...(r.ttft_ms != null ? { ttftMs: Number(r.ttft_ms) } : {}),
-    }));
+      .all(o.sinceTs ?? 0)
+      .map(outcomeFact);
+  }
+
+  /** One SELECT holds one WAL snapshot across turns, never an iterator on the gateway's writer.
+   * ORDER BY ts would sort the whole join before the first step. Scan in rowid order instead;
+   * even excluded rows get a step so a long stretch of legacy decisions cannot hide a stall. */
+  async outcomeFactsSliced(pause: () => Promise<void> = () => nextTurn()): Promise<OutcomeFact[]> {
+    const checkOpen = () => {
+      if (!this.db.open) {
+        throw new Error("Thalamus store closed during learning");
+      }
+    };
+    checkOpen();
+    const runs: OutcomeFact[][] = [];
+    let run: OutcomeFact[] = [];
+    let deadline = performance.now() + 15;
+    // Only injected in-memory stores have no file to reopen.
+    const reader = new Database(this.db.memory ? this.db.serialize() : this.db.name, {
+      readonly: true,
+      timeout: 25,
+    });
+    try {
+      const rows = reader.prepare<[number], Record<string, unknown>>(
+        `SELECT ${FACT_COLUMNS}, (${FACT_FILTER}) AS eligible
+         FROM outcomes o LEFT JOIN decisions d ON d.id = o.decision_id ORDER BY o.rowid`,
+      );
+      let scanned = 0;
+      for (const row of rows.iterate(0)) {
+        if (row.eligible) {
+          run.push(outcomeFact(row));
+        }
+        if (++scanned >= 512 || performance.now() >= deadline) {
+          if (run.length) {
+            runs.push(run.toSorted(byTimestamp));
+          }
+          run = [];
+          scanned = 0;
+          await pause();
+          checkOpen();
+          deadline = performance.now() + 15;
+        }
+      }
+    } finally {
+      reader.close();
+    }
+    if (run.length) {
+      runs.push(run.toSorted(byTimestamp));
+    }
+    return mergeFactRuns(runs, async () => {
+      await pause();
+      checkOpen();
+    });
   }
 
   /** Replace the estimates with the latest aggregate of the retained outcomes. */
@@ -2041,49 +2192,44 @@ export class ThalamusStore implements RoleSink {
 
   // ─── housekeeping ───────────────────────────────────────────────────────────────────────────
 
-  counts(): {
-    decisions: number;
-    wouldChange: number;
-    outcomes: number;
-    cards: number;
-    uses: number;
-    freshPoints: number;
-    rawResults: number;
-    subagentCalls: number;
-    planUnits: number;
-  } {
-    const n = (sql: string): number => (this.db.prepare(sql).get() as { n: number }).n;
-    const out = {
-      decisions: n("SELECT COUNT(*) n FROM decisions"),
-      wouldChange: n("SELECT COUNT(*) n FROM decisions WHERE would_change=1"),
-      outcomes: n("SELECT COUNT(*) n FROM outcomes"),
-      cards: n("SELECT COUNT(*) n FROM enh_active"),
-      uses: n("SELECT COUNT(*) n FROM enh_uses"),
-      freshPoints: n("SELECT COUNT(*) n FROM fresh_points"),
-      rawResults: n("SELECT COUNT(*) n FROM raw_results"),
-      subagentCalls: n("SELECT COUNT(*) n FROM subagent_calls"),
-      planUnits: n("SELECT COUNT(*) n FROM units"),
-    };
+  counts(): StoreCounts {
+    const out = this.db.prepare(COUNTS_SQL).get() as StoreCounts;
     this.countsMemo = { at: Date.now(), value: { ...out } };
+    this.countsPending = undefined;
     return out;
   }
 
-  /**
-   * FORK 2026-11-28: `counts()` from at most `maxAgeMs` ago. Nine COUNT(*) scans of a ~1 GB file
-   * took 1-2 s of the gateway's event loop on the Pi; the status heartbeat (every minute) and the
-   * panel only show these totals, so a few minutes old is fine for them. Prune forgets the memo.
-   */
-  countsCached(maxAgeMs: number, now: number = Date.now()): ReturnType<ThalamusStore["counts"]> {
+  // A cache miss used to read the entire decision ledger on the gateway thread every five minutes.
+  // Concurrent status requests share one snapshot. A prune or explicit count supersedes that read.
+  async countsCached(
+    maxAgeMs: number,
+    now: number = Date.now(),
+    onRefresh?: (ms: number) => void,
+  ): Promise<StoreCounts> {
     const memo = this.countsMemo;
     if (memo && now - memo.at >= 0 && now - memo.at < maxAgeMs) {
       return { ...memo.value };
     }
-    const value = this.counts();
-    this.countsMemo = { at: now, value: { ...value } };
-    return value;
+    if (this.db.memory) {
+      const value = this.counts();
+      this.countsMemo = { at: now, value: { ...value } };
+      return value;
+    }
+    const pending = (this.countsPending ??= readStatusCounts(this.db.name));
+    try {
+      const value = await pending;
+      if (this.countsPending === pending) {
+        this.countsMemo = { at: now, value };
+        onRefresh?.(Date.now() - now);
+      }
+      return { ...value };
+    } finally {
+      if (this.countsPending === pending) this.countsPending = undefined;
+    }
   }
 
-  private countsMemo: { at: number; value: ReturnType<ThalamusStore["counts"]> } | undefined;
+  private countsPending?: Promise<StoreCounts>;
+  private countsMemo?: { at: number; value: StoreCounts };
 
   /** Drop decisions, fresh-point records and sub-agent counts (and outcomes) older than the cutoff. Cards and uses are the loop's history and stay; raw results are pruned by the raw store, which owns the files. */
   pruneDecisions(olderThanTs: number): number {
@@ -2104,6 +2250,7 @@ export class ThalamusStore implements RoleSink {
       this.db.prepare("DELETE FROM role_links WHERE ts < ?").run(ts);
       return this.db.prepare("DELETE FROM decisions WHERE ts < ?").run(ts).changes;
     });
+    this.countsPending = undefined;
     this.countsMemo = undefined;
     return tx(olderThanTs);
   }

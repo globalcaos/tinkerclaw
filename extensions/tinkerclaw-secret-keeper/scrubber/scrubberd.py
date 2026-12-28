@@ -426,7 +426,9 @@ class Scrubber:
                 if not round_done and self.monotonic() > deadline:
                     break
             if data["due"]:
-                self.bump("stopped_at_deadline")
+                self.bump("files_still_due", len(data["due"]))
+                if self.monotonic() >= deadline:
+                    self.bump("stopped_at_deadline")
             data.prune_first_seen(self.now - FIRST_SEEN_KEEP, self.touched)
             self.state.save()
             self.write_ledger()
@@ -826,15 +828,20 @@ class Scrubber:
             return True
         if backlog:
             return self.backlog_lines(path, cls, st, e, deadline, mode)
-        if e and not full and e.get("ino") == st.st_ino and st.st_size >= e.get("clean_to", 0):
-            if e["size"] == st.st_size and e["mtime_ns"] == st.st_mtime_ns and not e.get("waiting") and not e.get("incomplete"):
+        version = redact.file_version(st) if cls == "forensics" else None
+        start = 0
+        if e and e.get("ino") == st.st_ino and st.st_size >= e.get("clean_to", 0):
+            if not full and e["size"] == st.st_size and e["mtime_ns"] == st.st_mtime_ns and not e.get("waiting") and not e.get("incomplete"):
                 return True
-            # turn 23: a forensic file is ONE document its writer rewrites whole, not a log it appends to. Resuming at
-            # clean_to read only a fragment, so old text the writer put back was never seen again (two-at-once run B:
-            # the key stayed for all 200 rounds). Read it from the start.
-            start = 0 if cls == "forensics" else e.get("clean_to", 0)
-        else:
-            start = 0
+            if version is not None:
+                # A whole-document writer can put old text back anywhere. Only a deadline cut
+                # on this unchanged file, in the same kind of pass, may use the saved boundary.
+                if e.get("incomplete") and e.get("forensic_resume") == [version, mode, full, self.code]:
+                    start = e.get("clean_to", 0)
+                    if start:
+                        self.bump("forensics.resumed")
+            elif not full:
+                start = e.get("clean_to", 0)
         # an earlier finding not redacted yet stays recorded (the backlog works it); a new read starts at clean_to, so
         # an append is read at once and never waits behind old content
         keep = (e or {}).get("open_from")
@@ -844,7 +851,7 @@ class Scrubber:
                           "open_from": keep, "seen": self.seen_for(e, st)}
             return True
         r = self.redactor(mode, self.cur_store, deadline)
-        r.redact_jsonl(path, start=start, final=self.old_file)
+        r.redact_jsonl(path, start=start, final=self.old_file, expected=version)
         self.note_too_big(path, r, start)
         self.bump("%s.files_read" % cls)
         self.absorb(r, cls, mode)
@@ -858,6 +865,14 @@ class Scrubber:
         files[key] = {"size": st2.st_size, "mtime_ns": st2.st_mtime_ns, "ino": st2.st_ino, "clean_to": clean_to,
                       "waiting": r.first_waiting is not None or tail, "open_from": min_or_none(keep, self.open_mark(r, mode)),
                       "seen": self.seen_for(e, st2)}
+        if version is not None:
+            if version != redact.file_version(st2):
+                # Any change during the read invalidates the prefix, including our own writes.
+                files[key].update(incomplete=True, clean_to=0)
+                self.bump("forensics.restart_after_change")
+                return False
+            if r.incomplete:
+                files[key]["forensic_resume"] = [version, mode, full, self.code]
         if r.incomplete:
             files[key]["incomplete"] = True
             self.bump("%s.cut_by_deadline" % cls)

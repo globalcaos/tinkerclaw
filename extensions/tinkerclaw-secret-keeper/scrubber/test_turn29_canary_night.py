@@ -133,19 +133,20 @@ class TestAGoodNight(NightBase):
             seen.append((self.row(report, "canaries planted tonight"), int(self.row(report, "canaries live at tonight's check"))))
             for bad in ("NO LIVE CANARIES", "CANARY REPLANT FAILED", "CANARY MISSED", "CANARY NOT REPORTED IN TIME"):
                 self.assertNotIn(bad, report, "night %d" % (night + 1))
+        self.assertIn("The previous canary set was over 20 hours old", report)
         self.assertEqual([n for _, n in seen], [10, 11, 12, 12])
         self.assertEqual([p for p, _ in seen], ["10 (no_live)"] + ["10 (stale)"] * 3)
 
     def test_the_set_trips_no_count_no_ticket_and_is_adopted_as_canary(self):
         cfg = self.cfg()
         _, first = self.night(cfg)
-        self.assertEqual(self.row(first, "L1 still found in stores tonight (inside the 300 s wait, in report mode, or deferred)"), "0",
+        self.assertEqual(self.row(first, "L1 matches since the last report (all searches, including copies)"), "0",
                          "ten values sit in the stores, inside their wait: the hunt skips them as made-up")
         self.minute_passes(cfg)
         self.clock.t += NIGHT
         rc, second = self.night(cfg, hours_to_the_check=3)
         self.assertEqual(rc, 0, second)
-        self.assertEqual(self.row(second, "L1 still found in stores tonight (inside the 300 s wait, in report mode, or deferred)"), "0",
+        self.assertEqual(self.row(second, "L1 matches since the last report (all searches, including copies)"), "0",
                          "the database and archive canaries stay in place by design (report mode): still not counted")
         self.assertEqual(self.row(second, "L2 open tickets (new or still seen tonight: 0)"), "0")
         self.assertEqual(self.tickets_naming_a_canary(cfg), 0)
@@ -159,7 +160,7 @@ class TestAGoodNight(NightBase):
         real = canary.make_canaries
         with mock.patch.object(canary, "make_canaries", lambda marker="": real("")):
             _, first = self.night(cfg)
-        counted = int(self.row(first, "L1 still found in stores tonight (inside the 300 s wait, in report mode, or deferred)"))
+        counted = int(self.row(first, "L1 matches since the last report (all searches, including copies)"))
         self.assertGreaterEqual(counted, 5, "unmarked, the five hot values inside their wait are listed as real leaks")
 
 

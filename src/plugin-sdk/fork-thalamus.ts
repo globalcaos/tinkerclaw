@@ -104,6 +104,7 @@ export {
   rankRoleRoutes,
   roleLead,
   rolePair,
+  taskRoute,
   THALAMUS_ROLE_LEAD,
   THALAMUS_ROLE_PAIRS,
   taskEffort,

@@ -9,6 +9,7 @@ import {
   listSessionAttachmentsAsync,
   type ProcessProbe,
   type ProcReader,
+  type ScanTrace,
 } from "./session-attachments.js";
 
 const SESSION_ID = "315076d6-1111-2222-3333-444455556666";
@@ -335,6 +336,138 @@ describe("createProcessScanner", () => {
     clock += 60_000;
     await scanner.scan([KEY], { fresh: true });
     expect(proc.reads.filter((f) => f.endsWith("/cmdline"))).toHaveLength(5);
+  });
+
+  // FORK 2026-12-28 (phone hour: 41 lists over 3 s, the worst with 0 rows): the trace tells a slow
+  // cmdline read from a wait on another caller's read and from a stale shared table.
+  it("traces where a slow list spent its time, with counts only", async () => {
+    let clock = NOW;
+    const proc = fakeProc(table());
+    const slow: ProcReader = {
+      readdir: proc.readdir,
+      readFile: async (file) => {
+        const text = await proc.readFile(file);
+        if (file === "/proc/700/cmdline") {
+          // a process deep in swap holds its cmdline read; the other reads finish first
+          await new Promise((resolve) => setImmediate(resolve));
+          clock += 1_500;
+        }
+        return text;
+      },
+    };
+    const scanner = createProcessScanner({ reader: slow, now: () => clock, platform: "linux" });
+    const own: ScanTrace = {};
+    const joined: ScanTrace = {};
+    await Promise.all([
+      scanner.scan(["nobody"], { trace: own }),
+      scanner.scan(["nobody"], { trace: joined }),
+    ]);
+    expect(own).toMatchObject({
+      source: "own",
+      listed: 5,
+      skipped: 0,
+      cmdlineReads: 5,
+      over1s: 1,
+      matches: 0,
+      detailMs: 0,
+    });
+    expect(own.slowestMs).toBeGreaterThanOrEqual(1_500);
+    expect(own.waitMs).toBeGreaterThanOrEqual(1_500);
+    expect(joined.source).toBe("inflight");
+    expect(joined.readMs).toBe(own.readMs);
+    expect(joined.waitMs).toBeGreaterThanOrEqual(1_500);
+
+    // the table's age counts from when its read STARTED: a 1.5 s read leaves 0.5 s of sharing
+    clock += 200;
+    const shared: ScanTrace = {};
+    await scanner.scan([KEY], { trace: shared });
+    expect(shared).toMatchObject({ source: "table", waitMs: 0, tableAgeMs: 1_700, matches: 1 });
+
+    const stop: ScanTrace = {};
+    const rows = await scanner.scan([KEY], { fresh: true, trace: stop });
+    expect(rows.map((p) => p.pid)).toEqual([701]);
+    expect(stop).toMatchObject({ source: "fresh", skipped: 3, cmdlineReads: 2, matches: 1 });
+    expect(stop.doneAt).toBe(clock);
+    // nothing but numbers and the source word: no pid, cmdline or key can reach the log
+    for (const value of Object.values(stop)) {
+      expect(typeof value === "number" || value === "fresh").toBe(true);
+    }
+  });
+
+  it("times cmdline reads only for a traced starter; a join on an untimed read reports unknown", async () => {
+    let clock = NOW;
+    let clockReads = 0;
+    const proc = fakeProc(table());
+    const scanner = createProcessScanner({
+      reader: proc,
+      now: () => {
+        clockReads += 1;
+        return clock;
+      },
+      platform: "linux",
+    });
+
+    // a Stop: fresh, no trace. Its clock reads do not grow with the pids it reads.
+    clockReads = 0;
+    await scanner.scan([KEY], { fresh: true });
+    const untracedReads = clockReads;
+    clockReads = 0;
+    await scanner.scan([KEY], { fresh: true });
+    expect(clockReads).toBe(untracedReads); // same pids, same few reads
+    const before = scanner.stats().cmdlineReads;
+    clockReads = 0;
+    await scanner.scan([KEY], { fresh: true, trace: {} });
+    const cmdlines = scanner.stats().cmdlineReads - before;
+    expect(cmdlines).toBeGreaterThan(0);
+    expect(clockReads - untracedReads).toBeGreaterThanOrEqual(2 * cmdlines);
+
+    // an untraced caller starts the shared read; a traced list joins it
+    clock += 10_000;
+    const joined: ScanTrace = {};
+    await Promise.all([scanner.scan(["nobody"]), scanner.scan(["nobody"], { trace: joined })]);
+    expect(joined.source).toBe("inflight");
+    expect(joined.cmdlineReads).toBeGreaterThan(0);
+    expect(joined.slowestMs).toBeUndefined();
+    expect(joined.over1s).toBeUndefined();
+    // served from that untimed table: still unknown, not 0
+    const served: ScanTrace = {};
+    await scanner.scan(["nobody"], { trace: served });
+    expect(served.source).toBe("table");
+    expect(served.slowestMs).toBeUndefined();
+    expect(served.over1s).toBeUndefined();
+  });
+
+  it("re-reads a slow process's cmdline on every expired table, so each list pays it again", async () => {
+    let clock = NOW;
+    const proc = fakeProc(table());
+    let slowReads = 0;
+    const slow: ProcReader = {
+      readdir: proc.readdir,
+      readFile: async (file) => {
+        const text = await proc.readFile(file);
+        if (file === "/proc/700/cmdline") {
+          slowReads += 1;
+          await new Promise((resolve) => setImmediate(resolve));
+          clock += 1_500;
+        }
+        return text;
+      },
+    };
+    const scanner = createProcessScanner({ reader: slow, now: () => clock, platform: "linux" });
+    const traces: ScanTrace[] = [];
+    for (let poll = 0; poll < 3; poll += 1) {
+      const trace: ScanTrace = {};
+      await scanner.scan(["nobody"], { trace });
+      traces.push(trace);
+      clock += 5_000; // the page polls every 5 s, past the 2 s table
+    }
+    // the cmdline is not cached: an exec can change it under the same pid and start time
+    expect(slowReads).toBe(3);
+    expect(traces.map((t) => [t.source, t.over1s, t.matches])).toEqual([
+      ["own", 1, 0],
+      ["own", 1, 0],
+      ["own", 1, 0],
+    ]);
   });
 
   it("returns nothing off Linux and reads nothing", async () => {

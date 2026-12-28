@@ -674,7 +674,7 @@ if (LANE === "phone") {
     ["tab-w2", pk("w2"), "📊 Price comparison", "work"],
     ["tab-w3", pk("w3"), "🗓️ Meeting notes", "work"],
   ];
-  const phoneDesk = async (ctx) => {
+  const phoneDesk = async (ctx, active = "tab-w3") => {
     const state = {
       collapsed: {},
       flags: {},
@@ -690,7 +690,7 @@ if (LANE === "phone") {
           tabs: Object.fromEntries(PHONE_CHATS.map(([id, , , area]) => [id, area])),
           chats: Object.fromEntries(PHONE_CHATS.map(([, key, , area]) => [key, area])),
         }),
-        "tab:active": "tab-w3",
+        "tab:active": active,
       },
       tabs: PHONE_CHATS.map(([id, sessionKey, title]) => ({
         id,
@@ -1114,6 +1114,58 @@ if (LANE === "phone") {
   await page.waitForTimeout(300);
   check((await shownTabs(page)).length === 4, "keyboard down: the tabs are back");
   await ctx.close();
+
+  // At 411 CSS pixels, keep the same caret through both reflows with the keyboard up.
+  {
+    const { ctx: c, page: p } = await phoneAt(
+      { width: 411, height: 922 },
+      { hasTouch: true, isMobile: true },
+      (context) => phoneDesk(context, "tab-main"),
+    );
+    await p.focus("#chat-textarea");
+    await p.setViewportSize({ width: 411, height: 520 });
+    await settle(p);
+    const result = await p.$eval("#chat-textarea", (ta) => {
+      const buttons = ["rec-btn", "queue-btn", "action-btn"].map((id) =>
+        document.getElementById(id),
+      );
+      const narrow = ta.clientWidth;
+      const changes = [];
+      let column = false;
+      let stable = true;
+      const text = "Keep the doors clear for the next delivery. ".repeat(5);
+      const edit = (length) => {
+        ta.value = text.slice(0, length);
+        ta.dispatchEvent(new Event("input"));
+        const [mic, queue, send] = buttons.map((b) => b.getBoundingClientRect());
+        const stacked = mic.top < queue.top && queue.top < send.top;
+        stable &&= [mic, queue, send].every((r) => r.height === 44);
+        stable &&=
+          document.activeElement === ta &&
+          ta.selectionStart === length &&
+          ta.selectionEnd === length;
+        stable &&= !stacked || (mic.right === send.right && ta.clientWidth > narrow);
+        if (column !== stacked) changes.push(length);
+        column = stacked;
+      };
+      for (let n = 1; n <= text.length; n++) edit(n);
+      const up = changes.length;
+      for (let n = text.length - 1; n >= 0; n--) edit(n);
+      return { stable, up, changes, column };
+    });
+    check(
+      result.stable &&
+        result.up === 1 &&
+        result.changes.length === 2 &&
+        result.changes[1] > 0 &&
+        result.changes[1] < result.changes[0] - 1 &&
+        !result.column &&
+        (await onBody(p, "phone-keyboard")),
+      "composer: fixed touch targets, one switch each way with a lower return threshold",
+      JSON.stringify(result),
+    );
+    await c.close();
+  }
 
   // 9b. touch: an edge drag opens the panel of its half of the screen; taps inside the tickets drawer.
   {

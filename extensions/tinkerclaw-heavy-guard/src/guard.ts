@@ -9,7 +9,7 @@
  * Kept out of index.ts so it can be tested without the plugin SDK. Sync file reads only: the rules file is re-read
  * when its mtime moves, the host registry at most every 5 s, and nothing is read for a command the rules' prefilter
  * misses (most calls). Any error lets the call run (the hook runner treats a throwing before_tool_call as a block).
- * The one exception is a Wenlow candidate (below): it waits for the Wenlow hook, bounded, and when an installed hook
+ * The one exception is a Scene candidate (below): it waits for the Scene hook, bounded, and when an installed hook
  * cannot answer, the call is refused with a retry instead of running unchecked.
  */
 import { spawn } from "node:child_process";
@@ -25,14 +25,14 @@ export type HeavyGuardConfig = {
   logPath?: string;
   tools?: string[];
   defaultCwd?: string;
-  wenlowHook?: string;
+  sceneHook?: string;
 };
 export type HeavyGuardDeps = {
   log: (msg: string) => void;
   env?: NodeJS.ProcessEnv;
   home?: string;
   now?: () => number;
-  /** Runs the Wenlow hook; tests replace it. Default: `python3 -I <hook>`, JSON on stdin, killed at `timeoutMs`. */
+  /** Runs the Scene hook; tests replace it. Default: `python3 -I <hook>`, JSON on stdin, killed at `timeoutMs`. */
   runHook?: (hook: string, input: string, opts: HookOpts) => Promise<HookRun>;
   /** Wait for a slot plus the check, per call (tests shorten it). Default HOOK_BUDGET_MS. */
   hookBudgetMs?: number;
@@ -52,11 +52,11 @@ type ToolResult = { block: true; blockReason: string } | undefined;
 export const DEFAULT_TOOLS = ["exec", "bash", "shell", "local_shell", "exec_command"];
 const STATE_TTL_MS = 5_000;
 /**
- * The Wenlow guard (Claude's PreToolUse hook): refuses a Wenlow page render or sea-life test typed on the Pi and names
+ * The Scene guard (Claude's PreToolUse hook): refuses a Scene page render or sea-life test typed on the Pi and names
  * its Desk1 route. Its own first test is `page.mjs|sealife` on folder + command, and it only refuses a `node` start,
  * possibly behind a variable. A call that misses either starts no process.
  */
-const WENLOW_MAYBE = /page\.mjs|sealife/;
+const SCENE_MAYBE = /page\.mjs|sealife/;
 /**
  * A `node` word (also inside `bash -lc '…'`), or a variable word followed by a script in the same simple command
  * (`"$N" tests/sealife/a.mjs`). A variable inside a path (`cat "$PWD/page.mjs"`) starts nothing. Linear in the text.
@@ -78,12 +78,12 @@ const HOOK_MAX_STDERR = 64 * 1024;
  * All the hook reads from the environment: HOME, PATH, the locale and its off switch, plus `PWD`, which is set to the
  * call's own folder (never the gateway's). No gateway secret reaches its `$VAR`s.
  */
-const HOOK_ENV = ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TC_WENLOW_GUARD"];
+const HOOK_ENV = ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TC_SCENE_GUARD"];
 /** The answer when an installed, enabled hook could not give one. It names no command. */
 const retryText = (why: string) =>
-  `REFUSED for now (${why}): the Wenlow guard could not check this command, so it did not run. Send the same call ` +
-  "again in a few seconds. A Wenlow page render or sea-life test does not run on this machine: run it on Desk1 " +
-  "with wenlow-run (see wenlow-run --help).";
+  `REFUSED for now (${why}): the Scene guard could not check this command, so it did not run. Send the same call ` +
+  "again in a few seconds. A Scene page render or sea-life test does not run on this machine: run it on Desk1 " +
+  "with scene-run (see scene-run --help).";
 
 /** `python3 -I <hook>` with no shell: the command line goes in as JSON data, the folder runs in the hook's own. */
 function runPythonHook(hook: string, input: string, opts: HookOpts): Promise<HookRun> {
@@ -157,8 +157,8 @@ export function createHeavyGuard(cfg: HeavyGuardConfig, deps: HeavyGuardDeps) {
   const logPath = expand(cfg.logPath ?? "~/.openclaw/logs/heavy-guard.log");
   const tools = new Set(cfg.tools?.length ? cfg.tools : DEFAULT_TOOLS);
   // Absolute once: the hook runs from its own folder, so a relative path must not be read again from there.
-  const wenlowHook = path.resolve(
-    expand(cfg.wenlowHook ?? "~/.openclaw/workspace/scripts/wenlow_guard.py"),
+  const sceneHook = path.resolve(
+    expand(cfg.sceneHook ?? "~/.openclaw/workspace/scripts/scene_guard.py"),
   );
   const runHook = deps.runHook ?? runPythonHook;
   const hookBudgetMs = deps.hookBudgetMs ?? HOOK_BUDGET_MS;
@@ -270,11 +270,11 @@ export function createHeavyGuard(cfg: HeavyGuardConfig, deps: HeavyGuardDeps) {
   };
 
   /**
-   * Asks the Wenlow hook with the stdin a Claude PreToolUse call gets; exit 2 refuses with its text, exit 0 leaves the
+   * Asks the Scene hook with the stdin a Claude PreToolUse call gets; exit 2 refuses with its text, exit 0 leaves the
    * call to the heavy rules. Anything else (no slot, the time used up, a signal, another exit, an error) refuses with a
    * retry: an installed, enabled hook never lets a candidate through unchecked.
    */
-  const wenlow = async (
+  const scene = async (
     event: ToolEvent,
     ctx: ToolCtx | undefined,
     command: string,
@@ -284,7 +284,7 @@ export function createHeavyGuard(cfg: HeavyGuardConfig, deps: HeavyGuardDeps) {
   ): Promise<ToolResult> => {
     const tag = `tool=${field(event.toolName)} session=${field(ctx?.sessionKey)}`;
     const retry = (reason: string, why: string): ToolResult => {
-      refusedLine(`wenlow-retry reason=${reason} ${tag}`);
+      refusedLine(`scene-retry reason=${reason} ${tag}`);
       return { block: true, blockReason: retryText(why) };
     };
     if (command.length > HOOK_MAX_INPUT) {
@@ -314,7 +314,7 @@ export function createHeavyGuard(cfg: HeavyGuardConfig, deps: HeavyGuardDeps) {
     try {
       // The slot stays taken until the process is gone; the caller is answered by the deadline even if it is not.
       const running = Promise.resolve().then(() =>
-        runHook(wenlowHook, input, { timeoutMs, env: hookEnv }),
+        runHook(sceneHook, input, { timeoutMs, env: hookEnv }),
       );
       running.then(release, release);
       let late: ReturnType<typeof setTimeout> | undefined;
@@ -325,9 +325,7 @@ export function createHeavyGuard(cfg: HeavyGuardConfig, deps: HeavyGuardDeps) {
         }),
       ]).finally(() => clearTimeout(late));
     } catch (err) {
-      once(
-        `wenlow hook error: ${(err instanceof Error ? err.message : String(err)).slice(0, 200)}`,
-      );
+      once(`scene hook error: ${(err instanceof Error ? err.message : String(err)).slice(0, 200)}`);
       return retry("error", "the guard failed");
     }
     if (run === "late" || run.timedOut) {
@@ -337,8 +335,8 @@ export function createHeavyGuard(cfg: HeavyGuardConfig, deps: HeavyGuardDeps) {
       return retry("signal", "the guard was stopped");
     }
     if (run.code === 2) {
-      refusedLine(`wenlow-refused ${tag}`);
-      return { block: true, blockReason: run.stderr.trim() || "REFUSED by the Wenlow guard." };
+      refusedLine(`scene-refused ${tag}`);
+      return { block: true, blockReason: run.stderr.trim() || "REFUSED by the Scene guard." };
     }
     if (run.code !== 0) {
       return retry(`exit-${run.code}`, "the guard failed");
@@ -351,7 +349,7 @@ export function createHeavyGuard(cfg: HeavyGuardConfig, deps: HeavyGuardDeps) {
     }
   };
 
-  /** Sync for every call except a Wenlow candidate, which waits for the hook (bounded). */
+  /** Sync for every call except a Scene candidate, which waits for the hook (bounded). */
   return function beforeToolCall(
     event: ToolEvent,
     ctx?: ToolCtx,
@@ -364,7 +362,7 @@ export function createHeavyGuard(cfg: HeavyGuardConfig, deps: HeavyGuardDeps) {
         return undefined;
       }
       const p = event.params ?? {};
-      // The heavy rules read `command`, as before. The Wenlow hook also reads codex exec_command's `cmd`.
+      // The heavy rules read `command`, as before. The Scene hook also reads codex exec_command's `cmd`.
       const heavyCommand = commandLine(p.command);
       const command = heavyCommand || commandLine(p.cmd);
       if (!command) {
@@ -381,14 +379,14 @@ export function createHeavyGuard(cfg: HeavyGuardConfig, deps: HeavyGuardDeps) {
       const folder = work
         ? path.resolve(expand(relayed ?? "."), expand(work))
         : path.resolve(expand(relayed ?? str(cfg.defaultCwd) ?? "."));
-      // host=node runs on another machine: the Pi's Wenlow rule is not its affair.
+      // host=node runs on another machine: the Pi's Scene rule is not its affair.
       if (
         str(p.host) !== "node" &&
-        WENLOW_MAYBE.test(`${folder} ${command}`) &&
+        SCENE_MAYBE.test(`${folder} ${command}`) &&
         mayStartNode(command) &&
-        fs.existsSync(wenlowHook)
+        fs.existsSync(sceneHook)
       ) {
-        return wenlow(event, ctx, command, folder, heavyCommand, cwd);
+        return scene(event, ctx, command, folder, heavyCommand, cwd);
       }
       return heavyCommand ? heavy(event, ctx, heavyCommand, cwd) : undefined;
     } catch (err) {

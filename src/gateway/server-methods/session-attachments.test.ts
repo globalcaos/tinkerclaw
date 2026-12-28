@@ -142,7 +142,11 @@ describe("sessions.attachments", () => {
     const res = await call(handlers, "sessions.attachments", { sessionKey: "agent:main:main" });
     expect(res.ok).toBe(true);
     expect(res.payload).toEqual({ attachments: [attachment], now: 1_700_000_000_000 });
-    expect(listCalls[0]).toEqual({ sessionKey: "agent:main:main", now: 1_700_000_000_000 });
+    expect(listCalls[0]).toEqual({
+      sessionKey: "agent:main:main",
+      now: 1_700_000_000_000,
+      trace: expect.any(Object),
+    });
   });
 
   // FORK 2026-12-08 (offload v2, lane H): the read-only list may share the scanner's 2 s table; a
@@ -163,6 +167,93 @@ describe("sessions.attachments", () => {
     });
     const res = await call(handlers, "sessions.attachments", { sessionKey: "s" });
     expect(res.payload).toEqual({ attachments: [attachment], now: 5 });
+  });
+});
+
+// FORK 2026-12-28 (phone hour: 85 lists over 1 s, 27,505 ms in the await): the slow-only line
+// names the phase that took the time, with counts and milliseconds only.
+describe("sessions.attachments [attachments-wait]", () => {
+  async function listWithLog(listAttachments: ListSessionAttachmentsFn, clock: number[]) {
+    const lines: string[] = [];
+    const handlers = createSessionAttachmentsHandlers({ listAttachments, now: () => 1 });
+    const spy = vi.spyOn(Date, "now").mockImplementation(() => clock.shift() ?? 0);
+    try {
+      await handlers["sessions.attachments"]!({
+        params: { sessionKey: "agent:main:tinker:secret-key" },
+        respond: () => {},
+        context: { logGateway: { info: (line: string) => lines.push(line) } },
+      } as unknown as GatewayRequestHandlerOptions);
+    } finally {
+      spy.mockRestore();
+    }
+    return lines;
+  }
+
+  it("prints the scan phases and the time after the scan returned, without ids", async () => {
+    const lines = await listWithLog(
+      async ({ trace }) => {
+        Object.assign(trace!, {
+          source: "inflight",
+          waitMs: 2_900,
+          tableAgeMs: 2_950,
+          readMs: 3_100,
+          listed: 3_300,
+          skipped: 3_000,
+          cmdlineReads: 300,
+          slowestMs: 2_800,
+          over1s: 1,
+          matches: 0,
+          detailMs: 0,
+          doneAt: 13_000,
+        });
+        return [];
+      },
+      [10_000, 13_400],
+    );
+    expect(lines).toEqual([
+      "[attachments-wait] listMs=3400 rows=0 source=inflight waitMs=2900 tableAgeMs=2950" +
+        " readMs=3100 pids=3300 skipped=3000 cmdlines=300 slowestMs=2800 over1s=1 matches=0" +
+        " detailMs=0 afterScanMs=400",
+    ]);
+    expect(lines[0]).not.toContain("secret-key");
+  });
+
+  it("prints dashes for phases a lister did not report", async () => {
+    const lines = await listWithLog(async () => [], [0, 1_200]);
+    expect(lines).toEqual([
+      "[attachments-wait] listMs=1200 rows=0 source=- waitMs=- tableAgeMs=- readMs=- pids=-" +
+        " skipped=- cmdlines=- slowestMs=- over1s=- matches=- detailMs=- afterScanMs=-",
+    ]);
+  });
+
+  it("prints dashes, not 0, for the per-read timing of a joined untimed read", async () => {
+    const lines = await listWithLog(
+      async ({ trace }) => {
+        Object.assign(trace!, {
+          source: "inflight",
+          waitMs: 1_100,
+          tableAgeMs: 1_150,
+          readMs: 1_200,
+          listed: 40,
+          skipped: 30,
+          cmdlineReads: 10,
+          matches: 0,
+          detailMs: 0,
+          doneAt: 1_150,
+        });
+        return [];
+      },
+      [0, 1_200],
+    );
+    expect(lines).toEqual([
+      "[attachments-wait] listMs=1200 rows=0 source=inflight waitMs=1100 tableAgeMs=1150" +
+        " readMs=1200 pids=40 skipped=30 cmdlines=10 slowestMs=- over1s=- matches=0" +
+        " detailMs=0 afterScanMs=50",
+    ]);
+  });
+
+  it("stays quiet under 1 s, as before", async () => {
+    expect(await listWithLog(async () => [], [0, 999])).toEqual([]);
   });
 });
 

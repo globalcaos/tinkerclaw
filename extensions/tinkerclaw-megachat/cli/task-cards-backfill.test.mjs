@@ -252,6 +252,39 @@ test("an ask sent to three or more tickets is a broadcast and gets no step", () 
   assert.deepEqual(labels("c"), ["Shared by two only"]);
 });
 
+// FORK 2026-12-28 (joined wakes): a joined row stands for each of its tickets, and one Dismiss closes none of them.
+test("a joined report gives each ticket its own ask, and its Dismiss marks no step done", () => {
+  const t0 = 1_800_000_000_000;
+  const A = "agent:main:tinker:ja";
+  const B = "agent:main:tinker:jb";
+  const cards = planArea({
+    tickets: [A, B].map((key) => ({ key, title: key, lastAt: t0 - 60_000, busy: true })),
+    reports: [
+      {
+        key: "r1",
+        from: A,
+        task: "Dig the beds",
+        wakes: [
+          { from: A, task: "Dig the beds" },
+          { from: B, task: "Fill the pond" },
+        ],
+        at: t0 - 120_000,
+        answered: true,
+      },
+    ],
+    marks: new Map([
+      ["r1", { mark: { by: "butler", at: t0 - 100_000 }, at: t0 - 100_000, by: "butler" }],
+    ]),
+    now: t0,
+    days: 7,
+  });
+  const step = (k) => cards.find((c) => c.ticket.key === k)?.steps[0];
+  assert.equal(step(A).label, "Dig the beds");
+  assert.equal(step(B).label, "Fill the pond");
+  assert.equal(step(A).state, "going");
+  assert.equal(step(B).state, "going");
+});
+
 test("a ticket with more asks than a card holds keeps its newest ones", () => {
   const t0 = 1_800_000_000_000;
   const reports = Array.from({ length: 45 }, (_, i) => ({

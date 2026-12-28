@@ -646,13 +646,8 @@ export const PROVEN_PROMPT_FACTS: Readonly<Partial<PromptStateInputs>> = Object.
  * states are UNSENT and LOST.
  *   - unacked: the replay tick still owns it. UNSENT while `attempts` is under the outbox cap, LOST
  *     once the automatic replays are exhausted (§2 `UNSENT → LOST`).
- *   - acked: the gateway took it, and it is neither on this page nor in the transcript. LOST
- *     (§2 `ACCEPTED → LOST`), with Resend and Dismiss. These are the STARTING facts, not the last
- *     word: since step U4 the caller (app.ts `reinjectOutboxBubbles`) spreads the gateway's
- *     evidence over them (prompt-state.ts `gatewayHolderFacts`), so a key the `pendingPrompts`
- *     report still names, or whose linked follow-up run has started, is drawn in that phase
- *     (BEHIND, STEERED, PREPARING, RUNNING) instead. That closed the limit U2 left here. With no
- *     such evidence the acked copy stays LOST.
+ *   - acked: wait for actual evidence from gatewayHolderFacts. A missing first
+ *     snapshot is not a loss. Journal recovery has already checked the history.
  *   - stopped: FORK 2026-09-25 — the entry's own `cancelledAt` (outbox.ts `markCancelled`, stamped
  *     when the prompt's OWN run ended `aborted`) adds `cancelled`. So a stopped prompt that left no
  *     transcript row is re-drawn CANCELLED after a reload, as the page drew it, never LOST with a
@@ -662,13 +657,14 @@ export const PROVEN_PROMPT_FACTS: Readonly<Partial<PromptStateInputs>> = Object.
  * A FRESH object on every call, because `notePromptFacts` records into it in place.
  */
 export function outboxPromptFacts(entry: {
+  recoveredAt?: number;
   attempts: number;
   ackedAt?: number;
   cancelledAt?: number;
 }): PromptStateInputs {
   const facts: PromptStateInputs =
     entry.ackedAt !== undefined
-      ? { transport: "acked", noGatewayHolder: true }
+      ? { transport: "acked", noGatewayHolder: typeof entry.recoveredAt === "number" }
       : { transport: "rejected", attempts: entry.attempts };
   return typeof entry.cancelledAt === "number" ? { ...facts, cancelled: true } : facts;
 }

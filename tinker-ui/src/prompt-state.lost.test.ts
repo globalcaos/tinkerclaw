@@ -171,8 +171,8 @@ function selectorHasClass(sel: string, cls: string): boolean {
 describe("U4 — a prompt the snapshot reports BEHIND is NOT LOST across a reload", () => {
   const e = ackedEntry();
 
-  it("CONTROL — U2 re-drew this acked, unproven prompt LOST (its known limit)", () => {
-    expect(promptStateOf(redrawnBeforeU4(e))).toBe("LOST");
+  it("an ACK alone is ACCEPTED while waiting for evidence", () => {
+    expect(promptStateOf(redrawnBeforeU4(e))).toBe("ACCEPTED");
   });
 
   it("is re-drawn BEHIND: grey `waiting for the current turn`, dimmed, and no control", () => {
@@ -474,7 +474,7 @@ describe("Stop across a reload — the outbox's cancel stamp re-draws CANCELLED 
 
   it("only a number is a stop: a stored value of any other type reads as none", () => {
     const junk = { ...ackedEntry(), cancelledAt: "soon" as unknown as number };
-    expect(promptStateOf(redrawnBeforeU4(junk))).toBe("LOST");
+    expect(promptStateOf(redrawnBeforeU4(junk))).toBe("ACCEPTED");
   });
 
   it("the stamp retires nothing: the entry and its text stay until proof or Dismiss (PQ-9)", () => {
@@ -561,11 +561,11 @@ describe("An answered prompt across a reload — never re-drawn, never LOST", ()
     expect(promptStateOf(redrawn(spent, lostEvidence({ outbox: spent })))).toBe("ANSWERED");
   });
 
-  it("the clock moves a copy that never saw the final from LOST to ANSWERED", () => {
+  it("the clock moves a copy that never saw the final from ACCEPTED to ANSWERED", () => {
     // Another tab answered it (the outbox is one per browser) while this page drew it from disk.
     const [e] = readOutbox(answeredStore(true));
     const b = redrawnBeforeU4(e);
-    expect(promptStateOf(b)).toBe("LOST"); // CONTROL: the outbox's starting facts alone
+    expect(promptStateOf(b)).toBe("ACCEPTED"); // No loss verdict before the snapshot.
     notePromptFacts(b, gatewayHolderFacts(lostEvidence({ outbox: e })));
     expect(promptStateOf(b)).toBe("ANSWERED");
   });
